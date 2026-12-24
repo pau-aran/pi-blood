@@ -117,6 +117,15 @@ pub fn Conversation.messages(c: Conversation) -> [pi_blood.message.Message] {
     c.messages.view_of()
 }
 
+pub fn Conversation.model(c: Conversation) -> view pi_blood.provider.Model from { c } {
+    c.model
+}
+
+/// The session file and its id; `.None` when the conversation is not saved.
+pub fn Conversation.session(c: Conversation) -> Option<view pi_blood.session.Session> {
+    if c.session is .Some(session) { .Some(session) } else { .None }
+}
+
 /// Runs `prompt` as one user turn. `run` has the details.
 pub fn Conversation.run_turn(
     mut c: Conversation,
@@ -341,6 +350,37 @@ priv fn entry_id(session: Option<pi_blood.session.Session>, at: u64) -> str fail
     context[at].entry_id.clone()
 }
 
+/// Switches to the model `name`, which is read as `start` reads it, and records that.
+pub fn Conversation.set_model(mut c: Conversation, name: str)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { pi_blood.provider.SetupError, ConversationError }
+{
+    let model = pi_blood.provider.select_model(name)?
+    let api_key = provide { std.sys.Env.Fixed(c.env.clone()) } { pi_blood.provider.api_key(model.provider)? }
+    save(mut c.session, .Model { provider: model.provider.name(), id: model.id.clone() })?
+    c.model = model
+    c.api_key = api_key
+}
+
+pub fn Conversation.set_session_name(mut c: Conversation, name: str)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { ConversationError }
+{
+    save(mut c.session, .Name(name.clone()))?
+}
+
+/// Starts over with the same model. A saved conversation goes on in a new file next to the old one.
+pub fn Conversation.new_session(mut c: Conversation)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { ConversationError }
+{
+    let storage: Storage = if c.session is .Some(old) { .New(std.path.parent(old.path) ?? ".") } else { .Unsaved }
+    let (session, messages, summary) = open_storage(move storage, c.cwd, c.model, .None)?
+    c.session = session
+    c.messages = messages
+    c.summary = summary
+}
+
 priv fn finished_message(event: pi_blood.message.Event) -> Option<pi_blood.message.Message> {
     match event {
         .AssistantEnd(message) => .Some(.Assistant(message.clone())),
@@ -353,6 +393,8 @@ priv fn finished_message(event: pi_blood.message.Event) -> Option<pi_blood.messa
 priv enum Record {
     Message { message: pi_blood.message.Message },
     Compaction { summary: str, first_kept: str, tokens_before: u64 },
+    Model { provider: str, id: str },
+    Name { name: str },
 }
 
 /// Does nothing for a conversation that is not saved.
@@ -365,6 +407,8 @@ priv fn save(mut session: Option<pi_blood.session.Session>, record: Record)
         let _ = match record {
             .Message(message) => open.append_message(message)?,
             .Compaction { summary, first_kept, tokens_before } => open.append_compaction(summary, first_kept, tokens_before)?,
+            .Model { provider, id } => open.append_model_change(provider, id)?,
+            .Name(name) => open.append_session_info(name)?,
         }
         .None
     } catch {
