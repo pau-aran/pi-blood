@@ -25,8 +25,10 @@ pub struct Args {
     export: Option<str>,
     @cli.Command(help: "Do not save the session")
     no_session: bool,
-    @cli.Command(short: "a", help: "Trust the skills of this project for this run")
+    @cli.Command(short: "a", conflicts: "no_approve", help: "Trust project settings and resources for this run")
     approve: bool,
+    @cli.Command(help: "Skip protected project settings and resources for this run")
+    no_approve: bool,
     @cli.Command(positional: true, help: "What to ask; piped stdin goes in front of it")
     prompt: Option<str>,
 }
@@ -126,12 +128,40 @@ priv fn open_conversation(args: Args) -> pi_blood.coding_agent.conversation.Conv
     let name = (args.name.clone() ?? "").replace("\n", " ").trim()
     if args.name.is_some() && name.is_empty() { fail Refused { reason: "--name needs a name" } }
     let here = std.sys.Fs.resolve(".")?
-    let store = session_store(args, here)
-    let Choice { cwd, storage } = choose_storage(args, store, here)?
-    let conversation = pi_blood.coding_agent.conversation.start(args.model, cwd, move storage, args.approve)?
-    conversation.store = store
+    let session_dir = given_session_dir(args, here)
+    let Choice { cwd, storage } = choose_storage(args, session_store(session_dir, here), here)?
+    let settings = configuration(args, cwd)?
+    let conversation = pi_blood.coding_agent.conversation.start(args.model, cwd, move storage, move settings)?
+    conversation.session_dir = session_dir
+    conversation.approval = approval(args)
     if !name.is_empty() { conversation.set_session_name(name)? }
     conversation
+}
+
+/// What the flags say about trusting projects, for the whole run.
+priv fn approval(args: Args) -> Option<bool> {
+    if args.approve || args.no_approve { .Some(args.approve) } else { .None }
+}
+
+priv fn configuration(args: Args, cwd: str) -> pi_blood.coding_agent.settings.Settings
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused }
+{
+    let home = pi_blood.coding_agent.conversation.home()
+    let agent = pi_blood.coding_agent.conversation.agent_dir()
+    let settings = pi_blood.coding_agent.settings.load_settings(home, agent, cwd, approval(args))
+    if !settings.ask || args.mode.is_some() || !is_interactive(args) { return settings }
+    if !pi_blood.coding_agent.trust.needs_approval(home, cwd) { return settings }
+    std.sys.Stdio.eprintln(pi_blood.coding_agent.trust.question(cwd))
+    let input = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in(mut input)?
+    let answer = (try input.to_str()).ok() ?? ""
+    let yes = answer.trim() == "y"
+    if !yes && answer.trim() != "n" { return settings }
+    pi_blood.coding_agent.trust.save_decision(agent, cwd, yes) catch {
+        pi_blood.coding_agent.settings.InvalidSetting { message } => fail Refused { reason: message },
+        _ => ?,
+    }
+    pi_blood.coding_agent.settings.load_settings(home, agent, cwd, .Some(yes))
 }
 
 /// Piped stdin, then the prompt argument.

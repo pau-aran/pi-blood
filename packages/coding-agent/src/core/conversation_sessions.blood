@@ -41,7 +41,7 @@ priv fn Conversation.summarise_branch(c: Conversation, leaf: Option<str>, instru
     for i in abandoned {
         if c.session.entries[i].kind == "branch_summary" { files.add_details(c.session.entries[i].value) }
     }
-    let reserve = pi_blood.coding_agent.compaction.DEFAULT_RESERVE_TOKENS
+    let reserve = c.settings.branch_reserve()
     let budget = c.model.context_window - std.num.min(reserve, c.model.context_window)
     let request = pi_blood.coding_agent.compaction.branch_request(messages, budget)
     let summary = summarise(c, request, if instructions.is_empty() { "" } else { "\n\nThe user adds: $instructions" }, cancel)?
@@ -122,9 +122,21 @@ pub fn Conversation.switch_session(mut c: Conversation, path: str, cwd: Option<s
         fail ConversationError { message: "The session's directory $target no longer exists" }
     }
     let model = session.model() ?? "${c.model.provider.name()}/${c.model.id}"
-    let store = c.store.clone()
-    c = provide { std.sys.Env.Fixed(c.env.clone()) } { start(.Some(model), target, .Resume(session), c.trust_project)? }
-    c.store = store
+    let session_dir = c.session_dir.clone()
+    let approval = c.approval
+    c = provide { std.sys.Env.Fixed(c.env.clone()) } {
+        let settings = pi_blood.coding_agent.settings.load_settings(home(), agent_dir(), target, approval)
+        start(.Some(model), target, .Resume(session), move settings)?
+    }
+    c.session_dir = session_dir
+    c.approval = approval
+}
+
+/// Finds saved sessions, and says where new ones go.
+pub fn Conversation.store(c: Conversation) -> pi_blood.coding_agent.session.Store {
+    let agent_dir = provide { std.sys.Env.Fixed(c.env.clone()) } { agent_dir() }
+    let custom = if c.session_dir.is_some() { c.session_dir.clone() } else { c.settings.session_dir.clone() }
+    pi_blood.coding_agent.session.Store { agent_dir, custom }
 }
 
 /// Goes on in `session`, which is still only in memory. It gets a file if the conversation has one.
@@ -136,7 +148,7 @@ priv fn Conversation.adopt(mut c: Conversation, move session: pi_blood.coding_ag
     let storage: Storage = if c.session.path.is_empty() {
         .Resume(session)
     } else {
-        .Copy { session, dir: c.store.dir(c.cwd) }
+        .Copy { session, dir: c.store().dir(c.cwd) }
     }
     let (next, messages, summary) = open_storage(move storage, c.cwd, c.model, recorded)?
     c.session = next

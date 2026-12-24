@@ -131,6 +131,19 @@ test "context files and skills reach the model, and a skipped skill is reported"
     }
 }
 
+test "settings select the model and session directory; CLI overrides both" {
+    provide { std.sys.Host, std.tasks.PoolTasks, pi_blood.coding_agent.interactive.Terminal } {
+        let home = std.r#test.TempDir.with_prefix("home")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        std.sys.Fs.make_dir_all(home.join(".pi/agent")?)?
+        std.sys.write_text(home.join(".pi/agent/settings.json")?, r#"{"defaultProvider":"anthropic","defaultModel":"custom","sessionDir":"~/saved"}"#)?
+        let ran = run_in(home.path(), ["hi"], [pi_blood.coding_agent.conversation.says("Hello")])?
+        assert ran.contains("custom") && std.sys.Fs.list(home.join("saved")?)?.len() == 1
+        let other = run_in(home.path(), ["--session-dir", "~/other", "--model", "claude-sonnet-5-6", "hi"], [pi_blood.coding_agent.conversation.says("Hi")])?
+        assert other.contains("claude-sonnet-5-6") && std.sys.Fs.list(home.join("other")?)?.len() == 1
+    }
+}
+
 test "a project's skills need --approve, and are skipped with one warning" {
     provide { std.sys.Host, std.tasks.PoolTasks, pi_blood.coding_agent.interactive.Terminal } {
         let home = std.r#test.TempDir.with_prefix("home")?
@@ -142,11 +155,18 @@ test "a project's skills need --approve, and are skipped with one warning" {
             std.sys.write_text(std.path.join(dir, "SKILL.md"), "---\nname: $name\ndescription: Does $name\n---\nGo.")?
         }
         let path = pi_blood.coding_agent.session.create(home.path(), work)?.path
+        std.sys.write_text(std.path.join(work, ".pi/settings.json"), r#"{"skills":["../extra"],"enableSkillCommands":false}"#)?
+        std.sys.Fs.make_dir_all(std.path.join(work, "extra"))?
+        std.sys.write_text(std.path.join(work, "extra/SKILL.md"), "---\nname: extra\ndescription: More tools\n---\nPrivate instructions.")?
         let skipped = run_in(home.path(), ["--session", path.clone(), "hi"], [pi_blood.coding_agent.conversation.says("Hello")])?
         assert skipped.split("the project is not trusted").len() == 2
-        assert !skipped.contains("Does tidy") && !skipped.contains("Does sort")
+        assert !skipped.contains("More tools") && !skipped.contains("Does tidy") && !skipped.contains("Does sort")
+        pi_blood.coding_agent.trust.save_decision(home.join(".pi/agent")?, work, true)?
+        let denied = run_in(home.path(), ["--no-approve", "--session", path.clone(), "hi"], [pi_blood.coding_agent.conversation.says("Hello")])?
+        assert denied.starts_with("0 ") && !denied.contains("More tools")
         for flag in ["-a", "--approve"] {
-            let trusted = run_in(home.path(), [flag.clone(), "--session", path.clone(), "hi"], [pi_blood.coding_agent.conversation.says("Hello")])?
+            let trusted = run_in(home.path(), [flag.clone(), "--session", path.clone(), "/skill:extra"], [pi_blood.coding_agent.conversation.says("Hello")])?
+            assert trusted.contains("More tools") && !trusted.contains("Private instructions")
             assert trusted.contains("Does tidy") && trusted.contains("Does sort") && !trusted.contains("not trusted")
         }
     }

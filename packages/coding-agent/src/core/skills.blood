@@ -15,9 +15,8 @@ pub struct Skills { pub skills: Vec<Skill>, pub warnings: Vec<str> }
 /// Loads every skill visible from `cwd`. On a name collision the earlier location wins:
 /// `cwd/.pi/skills`, `.agents/skills` from `cwd` up to the repository root, then the user's.
 /// The first two belong to the project and are read only with `trust_project` (Pi's
-/// docs/security.md). Pi does not document the format of its saved trust decisions, so the
-/// caller decides, and passes `false` unless the user has approved.
-pub fn load_skills(home: str, agent_dir: str, cwd: str, trust_project: bool) -> Skills needs { std.sys.Fs } {
+/// docs/security.md). Configured paths have already passed the same trust check.
+pub fn load_skills(home: str, agent_dir: str, cwd: str, trust_project: bool, configured: Vec<str> = []) -> Skills needs { std.sys.Fs } {
     let found = Skills { skills: [], warnings: [] }
     let user: Vec<str> = [std.path.join(agent_dir, "skills"), std.path.join(home, ".agents/skills")]
     let roots = project_roots(cwd, [resolved(root) for root in user])
@@ -26,9 +25,17 @@ pub fn load_skills(home: str, agent_dir: str, cwd: str, trust_project: bool) -> 
         roots = []
     }
     for root in user { roots.push(root.clone()) }
+    for path in configured {
+        if path.starts_with("!") || path.starts_with("-") { continue }
+        roots.push((try std.text.strip_prefix(path, "+")).ok() ?? path.clone())
+    }
     let seen = Set.new<str>()
     for root in roots {
-        scan(root, mut seen, mut found)
+        if (try std.sys.Fs.stat(root)) is .Ok(info) && info.kind is .File {
+            if included(root, configured) { add_skill(root, mut found) }
+        } else {
+            scan(root, configured, mut seen, mut found)
+        }
     }
     found
 }
@@ -52,13 +59,26 @@ priv fn resolved(path: str) -> str needs { std.sys.Fs } {
     (try std.sys.Fs.resolve(path)).ok().unwrap_or(path.clone())
 }
 
+priv fn included(file: str, configured: Vec<str>) -> bool {
+    let dir = std.path.parent(file) ?? "."
+    let include = true
+    for rule in configured {
+        if rule.starts_with("!") {
+            if walk.glob_at(rule[1..], 0, file, 0, .Sensitive) || walk.glob_at(rule[1..], 0, dir, 0, .Sensitive) { include = false }
+        } else if rule.starts_with("+") || rule.starts_with("-") {
+            if rule[1..] == file || rule[1..] == dir { include = rule.starts_with("+") }
+        }
+    }
+    include
+}
+
 /// A directory with a `SKILL.md` is one skill; any other is searched. `seen` holds resolved
 /// paths, which stops symlink loops.
-priv fn scan(dir: str, mut seen: Set<str>, mut found: Skills) needs { std.sys.Fs } {
+priv fn scan(dir: str, configured: Vec<str>, mut seen: Set<str>, mut found: Skills) needs { std.sys.Fs } {
     if !seen.insert(resolved(dir)) { return }
     let file = std.path.join(dir, "SKILL.md")
     if (try std.sys.Fs.exists(file)).ok().unwrap_or(false) {
-        add_skill(file, mut found)
+        if included(file, configured) { add_skill(file, mut found) }
         return
     }
     // Missing roots and plain files cannot be listed.
@@ -69,7 +89,7 @@ priv fn scan(dir: str, mut seen: Set<str>, mut found: Skills) needs { std.sys.Fs
     }
     names.sort()
     for name in names {
-        scan(std.path.join(dir, name), mut seen, mut found)
+        scan(std.path.join(dir, name), configured, mut seen, mut found)
     }
 }
 
