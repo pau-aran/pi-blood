@@ -91,7 +91,8 @@ priv fn Decoder.new(model: str, timestamp: u64) -> Decoder {
     Decoder { reply: pi_blood.provider.unfinished_reply(API, "openai", model, timestamp) }
 }
 
-/// The text or thinking delta that `event` carries. Once the reply is done, events are ignored.
+/// The text or thinking delta that `event` carries. A finished block, of any kind, is reported by a
+/// `ThinkingDelta` without text; no other delta is empty. Once the reply is done, events are ignored.
 priv fn Decoder.push(mut d: Decoder, event: http.SseEvent) -> Option<pi_blood.message.Event> {
     if d.done { return .None }
     try { d.apply(event)? } catch {
@@ -126,12 +127,18 @@ priv fn Decoder.apply(
         "response.output_text.delta" | "response.refusal.delta" => {
             let text = data.field("delta")?.as_str()?
             d.text.push(text)
-            return .Some(.TextDelta(text))
+            if !text.is_empty() { return .Some(.TextDelta(text)) }
         },
-        "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" =>
-            return .Some(d.think(data.field("delta")?.as_str()?)),
+        "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+            let text = data.field("delta")?.as_str()?
+            if !text.is_empty() { return .Some(d.think(text)) }
+        },
         "response.reasoning_summary_part.added" => if !d.thinking.is_empty() { return .Some(d.think("\n\n")) },
-        "response.output_item.done" => d.close_item(data.field("item")?)?,
+        "response.output_item.done" => {
+            let blocks = d.reply.content.len()
+            d.close_item(data.field("item")?)?
+            if d.reply.content.len() > blocks { return .Some(.ThinkingDelta("")) }
+        },
         "response.completed" => d.complete(data.field("response")?)?,
         "response.incomplete" => d.cut_short(data.field("response")?)?,
         "response.failed" => {
@@ -212,7 +219,8 @@ priv fn reason(error: std.json.Cursor) -> str fails { std.json.Bad } {
 /// Which model to ask and how. `max_tokens` caps the reply, reasoning included.
 pub struct Config { pub api_key: str, pub model: str, pub max_tokens: u64 }
 
-/// Streams one reply, passing text and thinking to `on_event` as they arrive. A failure comes back
+/// Streams one reply, passing text and thinking to `on_event` as they arrive, and a `ThinkingDelta`
+/// without text after each finished block. A failure comes back
 /// in the reply's `stop` and `error`. Cancelling the task scope aborts the reply, even mid-wait.
 pub fn stream(
     config: Config,
