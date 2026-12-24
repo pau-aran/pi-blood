@@ -1,5 +1,7 @@
 namespace pi_blood.openai
 
+const CONFIG: Config = Config { api_key: "test-key", model: "m", max_tokens: 100 }
+
 test "encodes the prompt, history and tools of a Responses request" {
     let reply = pi_blood.message.Assistant {
         content: [
@@ -26,102 +28,122 @@ test "encodes the prompt, history and tools of a Responses request" {
         r#""tools":[{"type":"function","name":"read","description":"Read","parameters":{"type":"object"},"strict":false}],"#,
         r#""max_output_tokens":100,"stream":true,"store":false,"include":["reasoning.encrypted_content"]}"#,
     ]
-    assert request("sys", history, tools, "m", 100)? == std.text.join(want, "")
+    assert encode_request(CONFIG, "sys", history, tools)? == std.text.join(want, "")
 }
 
-test "replays no reasoning from another API and nothing from a failed reply" {
-    let foreign = pi_blood.message.Assistant {
-        content: [pi_blood.message.Block.Thinking { text: "t", signature: "opaque", redacted: false }, pi_blood.message.Block.Text { text: "kept" }],
-        api: "anthropic-messages", provider: "anthropic", model: "c", usage: pi_blood.message.Usage {},
-        stop: .Stop, error: .None, timestamp: 1,
+/// Streams from a scripted server that answers with `reply`, `chunk_size` bytes at a time (0 for all
+/// at once), and renders the deltas and the reply as text, so a test can compare all of it.
+priv fn stream_stub(move reply: http.StubReply, chunk_size: u64) -> str {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig { chunk_size, default_reply: .Some(reply) }) } {
+        let log = ""
+        let message = stream(CONFIG, "", [], []) { event => log.push(show_event(event)) }
+        log.push(show_reply(message))
+        assert http.ClientStubCtrl.open_body_count() == 0
+        log
     }
-    let failed = pi_blood.message.Assistant {
-        content: [pi_blood.message.Block.Text { text: "dropped" }],
-        api: "openai-responses", provider: "openai", model: "m", usage: pi_blood.message.Usage {},
-        stop: .Aborted, error: .None, timestamp: 2,
-    }
-    let history: Vec<pi_blood.message.Message> = [pi_blood.message.Message.Assistant { message: move foreign }, pi_blood.message.Message.Assistant { message: move failed }]
-    let body = request("sys", history, [], "m", 16)?
-    assert body.contains(r#""input":[{"type":"message","role":"assistant","content":"kept"}],"tools":[]"#)
 }
 
-/// Feeds a recorded stream, one `event:`/`data:` pair at a time, and returns what the decoder reported.
-priv fn replay(mut decoder: Decoder, path: str) -> Vec<pi_blood.message.Event> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    let events: Vec<pi_blood.message.Event> = []
-    let name = ""
-    for line in std.sys.Fs.read_text(path)?.lines() {
-        if line.starts_with("event: ") { name = line[7..].clone() }
-        if line.starts_with("data: ") { events.append_move(decoder.push(name, line[6..])) }
+priv fn show_event(event: pi_blood.message.Event) -> str {
+    match event {
+        .TextDelta(text) => "text+ [$text]\n",
+        .ThinkingDelta(text) => "thinking+ [$text]\n",
+        _ => "unexpected event\n",
     }
-    events.append_move(decoder.finish())
-    events
 }
 
-/// Joins the deltas into a readable trace and hands back the final message.
-priv fn split(move events: Vec<pi_blood.message.Event>) -> (str, Vec<pi_blood.message.Assistant>) {
-    let trace = ""
-    let ends: Vec<pi_blood.message.Assistant> = []
-    for event in move events {
-        match move event {
-            .TextDelta { text } => trace.push("text($text)"),
-            .ThinkingDelta { text } => trace.push("think($text)"),
-            .AssistantEnd { message } => ends.push(move message),
-            _ => trace.push("unexpected"),
-        }
-    }
-    (trace, ends)
+priv fn show_reply(reply: pi_blood.message.Assistant) -> str {
+    let out = "${reply.api} ${reply.provider} ${reply.model}\n"
+    for block in reply.content { out.push(show_block(block)) }
+    let u = reply.usage
+    let stop = match reply.stop { .Stop => "stop", .Length => "length", .ToolUse => "tool_use", .Error => "error", .Aborted => "aborted" }
+    out.push("usage ${u.input} ${u.output} ${u.cache_read} ${u.cache_write}\n")
+    out.push("$stop ${reply.error ?? "-"}\n")
+    out
 }
+
+priv fn show_block(block: pi_blood.message.Block) -> str {
+    match block {
+        .Text(text) => "text [$text]\n",
+        .Thinking { text, signature, .. } => "thinking [$text] $signature\n",
+        .Call(call) => "call ${call.id} ${call.name} ${call.arguments.encode()}\n",
+    }
+}
+
+priv fn stream_event(name: str, data: str) -> str {
+    stream_stub(.Ok { status: 200, body: std.bytes.of_str("event: $name\ndata: $data\n\n") }, 0)
+}
+
+const TOOL_CALL_PATH: str = "testdata/openai/tool_call.sse"
 
 test "streams reasoning, text and a tool call, then the whole message" {
-    provide { std.sys.Host } {
-        let decoder = Decoder.new("m", 7)
-        let (trace, ends) = split(replay(mut decoder, "testdata/openai/tool_call.sse")?)
-        assert trace == "think(Look first.)think(\n\n)think(Then read.)text(Read)text(ing é.)"
-        assert ends.len() == 1
-        assert ends[0].content.len() == 3
-        assert ends[0].content[0] is .Thinking { text, signature, .. } && text == "Look first.\n\nThen read." && signature.starts_with(r#"{"type":"reasoning","id":"rs_1""#) && signature.contains(r#""encrypted_content":"gAAA""#)
-        assert ends[0].content[1] is .Text { text } && text == "Reading é."
-        assert ends[0].content[2] is .Call(call) && call.id == "call_1" && call.name == "read" && call.arguments.encode() == r#"{"path":"a"}"#
-        assert ends[0].stop == .ToolUse && ends[0].error.is_none()
-        assert ends[0].usage.input == 30 && ends[0].usage.cache_read == 60 && ends[0].usage.cache_write == 10 && ends[0].usage.output == 20
-        assert ends[0].api == "openai-responses" && ends[0].provider == "openai" && ends[0].model == "m" && ends[0].timestamp == 7
+    let sse = provide { std.sys.Host } { std.sys.Fs.read(TOOL_CALL_PATH)? }
+    assert stream_stub(.Ok { status: 200, body: sse }, 0) == """
+        thinking+ [Look first.]
+        thinking+ [
+
+        ]
+        thinking+ [Then read.]
+        text+ [Read]
+        text+ [ing é.]
+        openai-responses openai m
+        thinking [Look first.
+
+        Then read.] {"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"Look first."},{"type":"summary_text","text":"Then read."}],"encrypted_content":"gAAA"}
+        text [Reading é.]
+        call call_1 read {"path":"a"}
+        usage 30 20 60 10
+        tool_use -
+
+        """
+}
+
+test "a reply split at any byte decodes the same" {
+    let sse = provide { std.sys.Host } { std.sys.Fs.read(TOOL_CALL_PATH)? }
+    let whole = stream_stub(.Ok { status: 200, body: sse.clone() }, 0)
+    for size in 1..sse.len() {
+        assert stream_stub(.Ok { status: 200, body: sse.clone() }, size) == whole
     }
 }
 
 test "an incomplete response keeps its text and drops the cut-off call" {
-    provide { std.sys.Host } {
-        let decoder = Decoder.new("m", 1)
-        let (_, ends) = split(replay(mut decoder, "testdata/openai/incomplete.sse")?)
-        assert ends.len() == 1
-        assert ends[0].stop == .Length && ends[0].content.len() == 1
-        assert ends[0].content[0] is .Text { text } && text == "Once"
-        assert ends[0].usage.input == 5 && ends[0].usage.output == 16
+    let sse = provide { std.sys.Host } { std.sys.Fs.read("testdata/openai/incomplete.sse")? }
+    assert stream_stub(.Ok { status: 200, body: sse }, 0)
+        == "text+ [Once]\nopenai-responses openai m\ntext [Once]\nusage 5 16 0 0\nlength -\n"
+}
+
+const NOTHING: str = "openai-responses openai m\nusage 0 0 0 0\n"
+
+test "failures end the reply with their reason" {
+    let cases: Vec<(str, str, str)> = [
+        ("error", r#"{"type":"error","code":"rate_limit_exceeded","message":"Slow down","param":null}"#, "rate_limit_exceeded: Slow down"),
+        ("error", r#"{"type":"error","code":null,"message":"Broken","param":null}"#, "Broken"),
+        ("response.failed", r#"{"response":{"status":"failed","usage":null,"error":{"code":"server_error","message":"Oops"}}}"#, "server_error: Oops"),
+        ("response.incomplete", r#"{"response":{"incomplete_details":{"reason":"content_filter"}}}"#, "response incomplete: content_filter"),
+        ("response.output_text.delta", "{", "OpenAI sent a malformed response.output_text.delta event"),
+    ]
+    for (name, data, want) in cases {
+        assert stream_event(name, data) == "${NOTHING}error $want\n"
     }
 }
 
-priv fn failure(name: str, data: str) -> str {
-    let decoder = Decoder.new("m", 1)
-    let (_, ends) = split(decoder.push(name, data))
-    let (_, after) = split(decoder.finish())
-    assert ends.len() == 1 && after.is_empty() && ends[0].stop == .Error
-    ends[0].error.clone() ?? ""
-}
-
-test "failures end the reply with their reason" {
-    assert failure("error", r#"{"type":"error","code":"rate_limit_exceeded","message":"Slow down","param":null}"#) == "rate_limit_exceeded: Slow down"
-    assert failure("error", r#"{"type":"error","code":null,"message":"Broken","param":null}"#) == "Broken"
-    assert failure("response.failed", r#"{"response":{"status":"failed","usage":null,"error":{"code":"server_error","message":"Oops"}}}"#) == "server_error: Oops"
-    assert failure("response.incomplete", r#"{"response":{"incomplete_details":{"reason":"content_filter"}}}"#) == "response incomplete: content_filter"
-    assert failure("response.output_text.delta", "{").starts_with("unreadable response.output_text.delta event")
-}
-
 test "a truncated stream is an error that keeps the partial reply" {
-    let decoder = Decoder.new("m", 1)
-    let events = decoder.push("response.reasoning_text.delta", r#"{"delta":"hm"}"#)
-    events.append_move(decoder.push("response.refusal.delta", r#"{"delta":"No"}"#))
-    events.append_move(decoder.finish())
-    let (trace, ends) = split(move events)
-    assert trace == "think(hm)text(No)"
-    assert ends[0].stop == .Error && (ends[0].error.clone() ?? "") == "stream ended before the response finished"
-    assert ends[0].content.len() == 2
+    let sse = "event: response.reasoning_text.delta\ndata: {\"delta\":\"hm\"}\n\nevent: response.refusal.delta\ndata: {\"delta\":\"No\"}\n\n"
+    let partial = "thinking+ [hm]\ntext+ [No]\nopenai-responses openai m\nthinking [hm] \ntext [No]\nusage 0 0 0 0\n"
+    assert stream_stub(.Ok { status: 200, body: std.bytes.of_str(sse) }, 0) == "${partial}error the reply ended before it was complete\n"
+    assert stream_stub(.BodyErr { prefix: std.bytes.of_str(sse), kind: .Cancelled }, 0) == "${partial}aborted cancelled\n"
+}
+
+test "a refused request reports OpenAI's error" {
+    let body = std.bytes.of_str(r#"{"error":{"message":"Incorrect API key provided","type":"invalid_request_error","param":null,"code":"invalid_api_key"}}"#)
+    assert stream_stub(.Ok { status: 401, body }, 7) == "${NOTHING}error OpenAI error: Incorrect API key provided (invalid_request_error)\n"
+}
+
+test "stream posts an authenticated Responses request" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let _ = stream(CONFIG, "sys", [], []) { _ => () }
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1 && sent[0].method is .Post && sent[0].url == "https://api.openai.com/v1/responses"
+        assert sent[0].headers.get("authorization") == .Some("Bearer test-key")
+        assert sent[0].body is .Json(data) && data == encode_request(CONFIG, "sys", [], [])?
+    }
 }
