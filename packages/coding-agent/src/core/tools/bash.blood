@@ -7,7 +7,7 @@ const DRAIN_NS: u64 = 500_000_000
 
 /// Passes the command's output on to us. Once we stop reading, it discards the rest, so background
 /// processes can keep writing instead of dying of SIGPIPE. `exec` keeps the exit status exact.
-const RELAY: str = r#"exec > >(trap "" PIPE; cat 2>/dev/null; exec cat >/dev/null) 2>&1; exec bash -c "$1""#
+const RELAY: str = r#"exec > >(trap "" PIPE; cat 2>/dev/null; exec cat >/dev/null) 2>&1; exec "$0" -c "$1""#
 
 priv struct BadArguments { reason: str }
 
@@ -41,14 +41,14 @@ pub fn spec() -> pi_blood.ai.message.ToolSpec {
 /// Cancelling `cancel` from any thread kills every process in that session. Processes the command
 /// leaves in the background survive only when it exits by itself. Inside a `fork`, provide
 /// `std.sys.Env.Fixed`: the system `Env` is out of reach there.
-pub fn run(call: pi_blood.ai.message.ToolCall, cwd: str, cancel: std.tasks.CancelSource) -> pi_blood.ai.message.ToolResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
-    run_outcome(call, cwd, cancel).result
+pub fn run(call: pi_blood.ai.message.ToolCall, cwd: str, cancel: std.tasks.CancelSource, shell: pi_blood.coding_agent.settings.Shell = pi_blood.coding_agent.settings.Shell {}) -> pi_blood.ai.message.ToolResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    run_outcome(call, cwd, cancel, shell).result
 }
 
 /// `run`, for callers that need more than the model does.
-pub fn run_outcome(call: pi_blood.ai.message.ToolCall, cwd: str, cancel: std.tasks.CancelSource) -> Outcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub fn run_outcome(call: pi_blood.ai.message.ToolCall, cwd: str, cancel: std.tasks.CancelSource, shell: pi_blood.coding_agent.settings.Shell = pi_blood.coding_agent.settings.Shell {}) -> Outcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let report = try {
-        execute(call.arguments, cwd, cancel)?
+        execute(call.arguments, cwd, cancel, shell)?
     } catch {
         BadArguments { reason } => not_run(reason, false),
         std.sys.IoError { kind, path } => not_run("Could not run the command: ${kind.message()}: $path", false),
@@ -76,7 +76,7 @@ priv fn model_text(report: Report) -> str {
     text
 }
 
-priv fn execute(arguments: std.json.Value, cwd: str, cancel: std.tasks.CancelSource) -> Report needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { BadArguments, std.sys.IoError } {
+priv fn execute(arguments: std.json.Value, cwd: str, cancel: std.tasks.CancelSource, shell: pi_blood.coding_agent.settings.Shell) -> Report needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { BadArguments, std.sys.IoError } {
     let .Some(command) = string_argument(arguments, "command") else {
         fail BadArguments { reason: "`command` must be a string" }
     }
@@ -86,7 +86,7 @@ priv fn execute(arguments: std.json.Value, cwd: str, cancel: std.tasks.CancelSou
     }
     let dir = std.r#test.TempDir.with_prefix("pi-bash")?
     let log = std.path.join(dir.path(), "output.log")
-    let result = try run_logged(command, cwd, timeout, log, cancel)
+    let result = try run_logged(command, cwd, timeout, log, cancel, shell)
     if result is .Ok(report) && report.log.is_some() {
         let _ = std.r#test.TempDir.keep(move dir)
     } else {
@@ -108,12 +108,12 @@ priv fn timeout_argument(arguments: std.json.Value) -> Option<f64> fails { BadAr
 }
 
 /// Output comes through a pipe: a command that opens /dev/stderr would truncate a file.
-priv fn run_logged(command: str, cwd: str, timeout: Option<f64>, log: str, cancel: std.tasks.CancelSource) -> Report needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+priv fn run_logged(command: str, cwd: str, timeout: Option<f64>, log: str, cancel: std.tasks.CancelSource, shell: pi_blood.coding_agent.settings.Shell) -> Report needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command("bash")
     std.sys.arg(mut cmd, "-c")
     std.sys.arg(mut cmd, RELAY)
-    std.sys.arg(mut cmd, "bash")
-    std.sys.arg(mut cmd, command)
+    std.sys.arg(mut cmd, shell.path)
+    std.sys.arg(mut cmd, if shell.prefix.is_empty() { command.clone() } else { "${shell.prefix}\n$command" })
     std.sys.in_dir(mut cmd, cwd)
     let fd = std.sys.Fs.open(log, .Truncate)?
     defer std.sys.Fs.close_quiet(move fd)

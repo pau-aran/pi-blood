@@ -56,8 +56,15 @@ It serves `prompt`, `steer`, `follow_up`, `abort`, `new_session`, `compact`, `se
 what is running, kills its processes and exits. A second signal exits at once.
 
 `AGENTS.md` files and skills are read from the places Pi reads them, and a prompt that starts with
-`/skill:name` loads that skill. A project's own skills are skipped, with a warning, unless you
-pass `--approve`.
+`/skill:name` loads that skill unless `enableSkillCommands` is false. Pi Blood reads `settings.json`
+from the agent directory, then `.pi/settings.json` in trusted projects. Nested settings merge;
+skill paths are combined and resolved relative to their settings file. Model defaults, compaction,
+session storage, shell path and command prefix take effect at startup. Invalid JSON is reported.
+
+Project trust uses the nearest saved directory decision in the agent directory's `trust.json`, then
+`defaultProjectTrust` (`ask`, `always` or `never`). `ask` skips protected resources outside interactive
+mode. Use `/trust` to save a decision for future runs. Context files and the initial `sessionDir`
+lookup do not require trust. Trust does not sandbox tools.
 
 When the context is nearly full, a summary replaces its older messages. Both modes say when that
 happens, print mode on stderr.
@@ -66,11 +73,13 @@ happens, print mode on stderr.
 |---|---|
 | `-p`, `--print` | Run the prompt and exit; implied when stdin or stdout is redirected |
 | `--mode rpc` | Serve JSON commands on stdin; takes no prompt |
-| `--model <id>` | `claude-*`, `gpt-*`, `anthropic/<id>` or `openai/<id>`; the default is the resumed session's model, or `claude-opus-5-6` |
+| `--model <id>` | `claude-*`, `gpt-*`, `anthropic/<id>` or `openai/<id>`; defaults to the resumed model, then settings, then `claude-opus-5-6` |
 | `-c`, `--continue` | Continue the newest session of the current directory |
 | `--session <path>` | Continue a session file, in the directory it belongs to |
 | `--no-session` | Do not save the session |
-| `-a`, `--approve` | Trust the project for this run: also load skills from its `.pi/skills` and `.agents/skills` |
+| `--session-dir <dir>` | Override `PI_CODING_AGENT_SESSION_DIR`, then `sessionDir`; relative paths start in the working directory |
+| `-a`, `--approve` | Trust project settings and skills for this run |
+| `--no-approve` | Skip protected project settings and skills for this run |
 
 Sessions are saved in Pi's own format and place, `~/.pi/agent/sessions/`, so Pi can continue them
 and the reverse. `PI_CODING_AGENT_DIR` replaces `~/.pi/agent`.

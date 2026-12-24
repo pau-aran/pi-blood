@@ -1,0 +1,233 @@
+namespace pi_blood.coding_agent.settings
+
+pub struct Settings {
+    pub values: std.json.Value,
+    pub trusted: bool,
+    pub ask: bool,
+    pub default_project_trust: str,
+    pub provider: Option<str>,
+    pub model: Option<str>,
+    pub thinking: str,
+    pub steering_mode: str,
+    pub follow_up_mode: str,
+    pub retry: Retry,
+    pub shell: Shell,
+    pub session_dir: Option<str>,
+    pub skills: Vec<str>,
+    pub enable_skill_commands: bool,
+    pub warnings: Vec<str>,
+}
+
+pub struct Shell { pub path: str = "bash", pub prefix: str = "" }
+
+@derive(Copy)
+pub struct Retry {
+    pub enabled: bool,
+    pub max_retries: u64,
+    pub base_delay_ms: u64,
+    pub max_agent_delay_ms: u64,
+    pub provider_timeout_ms: u64,
+    pub provider_max_retries: u64,
+    pub provider_max_retry_delay_ms: u64,
+}
+
+@derive(Copy)
+pub struct Compaction { pub enabled: bool, pub reserve: u64, pub keep_recent: u64 }
+pub struct InvalidSetting { pub message: str }
+
+pub fn read_object(path: str) -> std.json.Value needs { std.sys.Fs } fails { InvalidSetting } {
+    try {
+        if !std.sys.Fs.exists(path)? { return std.json.object().finish() }
+        let v = std.json.Value.parse(std.sys.Fs.read_text(path)?)?
+        if v.is_object() { return v }
+    } catch {
+        std.sys.IoError { kind, .. } => fail InvalidSetting { message: "$path: ${kind.message()}" },
+        std.Malformed { .. } => fail InvalidSetting { message: "$path: not UTF-8" },
+        std.json.Bad { .. } => fail InvalidSetting { message: "$path: invalid JSON" },
+    }
+    fail InvalidSetting { message: "$path: expected a JSON object" }
+}
+
+/// Reread immediately before replacing one top-level key. Never overwrite malformed files.
+pub fn write_setting(path: str, key: str, value: std.json.Value) needs { std.sys.Fs } fails { InvalidSetting, std.sys.IoError } {
+    let old = read_object(path)?
+    let out = std.json.object()
+    if old is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != key { out.push(keys[i].clone(), values[i].clone()) }
+        }
+    }
+    out.push(key, value)
+    let text = "${std.json.encode_pretty(out.finish())}\n"
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of())?
+}
+
+priv fn read_settings(dir: str, mut warnings: Vec<str>) -> std.json.Value needs { std.sys.Fs } {
+    read_object(std.path.join(dir, "settings.json")) catch {
+        InvalidSetting { message } => { warnings.push(message); std.json.object().finish() },
+    }
+}
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value {
+    (try v.get(key)).ok() ?? .Null
+}
+
+priv fn string(v: std.json.Value, key: str) -> Option<str> {
+    let s = v.get_view(key)?.as_str()?
+    if s.trim().is_empty() { return .None }
+    .Some(s)
+}
+
+priv fn choice(v: std.json.Value, key: str, choices: Vec<str>) -> str {
+    if string(v, key) is .Some(s) && choices.contains(s) { return s }
+    choices[0].clone()
+}
+
+pub fn expand_home(home: str, path: str) -> str {
+    if path == "~" { return home.clone() }
+    if (try std.text.strip_prefix(path, "~/")) is .Ok(rest) { return std.path.join(home, rest) }
+    path.clone()
+}
+
+pub fn resolve_path(home: str, dir: str, path: str) -> str {
+    let expanded = expand_home(home, path)
+    std.path.normalize(if std.path.is_abs(expanded) { expanded } else { std.path.join(dir, expanded) })
+}
+
+priv fn resource(home: str, dir: str, path: str) -> std.json.Value {
+    for prefix in ["!", "+", "-", ""] {
+        if (try std.text.strip_prefix(path, prefix)) is .Ok(rest) {
+            if rest.starts_with("builtin:") { return .Str(path.clone()) }
+            return .Str("$prefix${resolve_path(home, dir, rest)}")
+        }
+    }
+    .Str(path.clone())
+}
+
+priv fn includes(keys: Vec<str>, key: str) -> bool { keys.contains(key) }
+
+priv fn layer(home: str, dir: str, raw: std.json.Value, project: bool) -> std.json.Value {
+    let out = std.json.object()
+    if raw is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = keys[i].clone()
+            if project && includes(["defaultProjectTrust", "httpProxy", "selfUpdateCommand", "cacheWarming"], key) { continue }
+            let value = values[i].clone()
+            if includes(["skills", "extensions", "prompts", "themes"], key) {
+                let items: Vec<std.json.Value> = [resource(home, dir, field_item) for field_item in strings(value)]
+                value = .List { items: items.items }
+            }
+            out.push(key, value)
+        }
+    }
+    out.finish()
+}
+
+priv fn strings(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .List { items } {
+        for i in 0..items.len() {
+            if items[i].as_str() is .Some(s) && !s.trim().is_empty() { out.push(s) }
+        }
+    }
+    out
+}
+
+priv fn merge(base: std.json.Value, local: std.json.Value, root: bool) -> std.json.Value {
+    let .Object { keys, values } = local else { return local.clone() }
+    let out = std.json.object()
+    if base is .Object { keys: names, values: old } {
+        for i in 0..names.len() {
+            if local.get_view(names[i]).is_none() { out.push(names[i].clone(), old[i].clone()) }
+        }
+    }
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        let inherited = field(base, key)
+        if root && includes(["skills", "extensions", "prompts", "themes", "packages"], key) {
+            out.push(key, combine(inherited, values[i]))
+        } else {
+            out.push(key, merge(inherited, values[i], false))
+        }
+    }
+    out.finish()
+}
+
+priv fn combine(a: std.json.Value, b: std.json.Value) -> std.json.Value {
+    let all: Vec<std.json.Value> = []
+    for list in [a.clone(), b.clone()] {
+        if list is .List { items } {
+            for i in 0..items.len() { all.push(items[i].clone()) }
+        }
+    }
+    .List { items: all.items }
+}
+
+pub fn load_settings(home: str, agent: str, cwd: str, approval: Option<bool>) -> Settings needs { std.sys.Fs } {
+    let warnings: Vec<str> = []
+    let global = layer(home, agent, read_settings(agent, mut warnings), false)
+    let dir = std.path.join(cwd, ".pi")
+    let project = read_settings(dir, mut warnings)
+    let session = string(project, "sessionDir") ?? string(global, "sessionDir") ?? ""
+    let policy = choice(global, "defaultProjectTrust", ["ask", "always", "never"])
+    let decision = if approval.is_some() { approval } else { pi_blood.coding_agent.trust.saved_decision(agent, cwd, mut warnings) }
+    let ask = decision.is_none() && policy == "ask"
+    let trusted = decision ?? (policy == "always")
+    let v = if trusted { merge(global, layer(home, dir, project, true), true) } else { global }
+    let skills = strings(field(v, "skills"))
+    let modes: Vec<str> = ["one-at-a-time", "all"]
+    Settings {
+        trusted, ask, default_project_trust: policy, warnings, skills,
+        provider: string(v, "defaultProvider"), model: string(v, "defaultModel"),
+        thinking: choice(v, "defaultThinkingLevel", ["medium", "off", "minimal", "low", "high", "xhigh", "max"]),
+        steering_mode: choice(v, "steeringMode", modes), follow_up_mode: choice(v, "followUpMode", modes),
+        retry: retry_settings(v),
+        shell: Shell { path: expand_home(home, string(v, "shellPath") ?? "bash"), prefix: string(v, "shellCommandPrefix") ?? "" },
+        session_dir: if session.is_empty() { .None } else { .Some(resolve_path(home, cwd, session)) },
+        enable_skill_commands: field(v, "enableSkillCommands").as_bool() ?? true,
+        values: v,
+    }
+}
+
+priv fn safe_integer(value: std.json.Value) -> Option<u64> {
+    let n = value.as_f64()?
+    if n < 0.0 || n > 9007199254740991.0 || n.to_u64().to_f64() != n { return .None }
+    .Some(n.to_u64())
+}
+
+priv fn number(v: std.json.Value, key: str, fallback: u64) -> u64 {
+    safe_integer(field(v, key)) ?? fallback
+}
+
+priv fn retry_settings(v: std.json.Value) -> Retry {
+    let retry = field(v, "retry")
+    let provider = field(retry, "provider")
+    let idle = if string(v, "httpIdleTimeoutMs") == .Some("disabled") { 0 } else { number(v, "httpIdleTimeoutMs", 300000) }
+    Retry {
+        enabled: field(retry, "enabled").as_bool() ?? true,
+        max_retries: number(retry, "maxRetries", 3), base_delay_ms: number(retry, "baseDelayMs", 2000),
+        max_agent_delay_ms: number(retry, "maxAgentDelayMs", 60000),
+        provider_timeout_ms: number(provider, "timeoutMs", idle), provider_max_retries: number(provider, "maxRetries", 0),
+        provider_max_retry_delay_ms: number(provider, "maxRetryDelayMs", 60000),
+    }
+}
+
+priv fn tokens(v: std.json.Value, key: str, fallback: u64) -> u64 fails { InvalidSetting } {
+    let .Some(value) = v.get_view(key) else { return fallback }
+    if safe_integer(value) is .Some(n) { return n }
+    fail InvalidSetting { message: "compaction $key must be a non-negative safe integer" }
+}
+
+pub fn Settings.compaction(s: Settings, model: str) -> Compaction fails { InvalidSetting } {
+    let v = field(s.values, "compaction")
+    let reserve = tokens(v, "reserveTokens", pi_blood.coding_agent.compaction.DEFAULT_RESERVE_TOKENS)?
+    let keep = tokens(v, "keepRecentTokens", pi_blood.coding_agent.compaction.DEFAULT_KEEP_RECENT_TOKENS)?
+    let overrides = field(v, "modelOverrides")
+    let entry = (try overrides.get(model)).ok() ?? std.json.object().finish()
+    if !entry.is_object() { fail InvalidSetting { message: "compaction.modelOverrides.$model must be an object" } }
+    Compaction {
+        enabled: field(v, "enabled").as_bool() ?? true,
+        reserve: tokens(entry, "reserveTokens", reserve)?, keep_recent: tokens(entry, "keepRecentTokens", keep)?,
+    }
+}
