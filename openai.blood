@@ -18,6 +18,10 @@ struct Request {
 @derive(std.Json)
 struct Tool { r#type: str, name: str, description: str, parameters: std.json.Value, strict: bool }
 
+/// Pi's form of a text block's signature.
+@derive(std.Json)
+struct TextSignature { v: u64, id: str, phase: str }
+
 /// The JSON body for `POST /v1/responses`. Fails when a tool schema is not JSON.
 priv fn encode_request(
     config: Config,
@@ -58,8 +62,16 @@ priv fn push_input(mut input: Vec<std.json.Value>, m: pi_blood.message.Message) 
 
 priv fn push_block(mut input: Vec<std.json.Value>, block: pi_blood.message.Block) {
     match block {
-        .Text { text } => input.push(item([("type", "message"), ("role", "assistant"), ("content", text.clone())])),
-        .Thinking { signature, .. } => if (try std.json.Value.parse(signature)) is .Ok(reasoning) { input.push(reasoning) },
+        .Text { text, signature } => {
+            let fields: Vec<(str, str)> = [("type", "message"), ("role", "assistant"), ("content", text.clone())]
+            let phase = phase_of(signature)
+            if phase == "commentary" || phase == "final_answer" { fields.push(("phase", phase)) }
+            input.push(item(fields))
+        },
+        // A session file can hold any signature; as another kind of item it could pose as instructions.
+        .Thinking { signature, .. } => if (try std.json.Value.parse(signature)) is .Ok(saved) && string_at(saved, "type") == "reasoning" {
+            input.push(saved)
+        },
         .Call { call } => input.push(item([
             ("type", "function_call"),
             ("call_id", call.id.clone()),
@@ -67,6 +79,18 @@ priv fn push_block(mut input: Vec<std.json.Value>, block: pi_blood.message.Block
             ("arguments", call.arguments.encode()),
         ])),
     }
+}
+
+/// The API asks for the phase of its messages back. It is kept as Pi keeps it, in the signature.
+priv fn phase_of(signature: str) -> str {
+    let .Ok(saved) = try std.json.Value.parse(signature) else { return "" }
+    string_at(saved, "phase")
+}
+
+/// Empty when `v` has no string at `key`.
+priv fn string_at(v: std.json.Value, key: str) -> str {
+    let .Some(found) = v.get_view(key) else { return "" }
+    found.as_str() ?? ""
 }
 
 /// A JSON object whose values are all strings.
@@ -84,6 +108,7 @@ priv struct Decoder {
     priv reply: pi_blood.message.Assistant,
     priv text: str = "",
     priv thinking: str = "",
+    priv refused: bool = false,
     priv done: bool = false,
 }
 
@@ -112,7 +137,7 @@ priv fn Decoder.finish(move d: Decoder) -> pi_blood.message.Assistant {
     if !d.thinking.is_empty() {
         d.reply.content.push(.Thinking { text: std.mem.take(mut d.thinking), signature: "", redacted: false })
     }
-    d.flush_text()
+    d.flush_text("")
     d.reply
 }
 
@@ -130,6 +155,7 @@ priv fn Decoder.apply(
     match event.event {
         "response.output_text.delta" | "response.refusal.delta" => {
             let text = data.field("delta")?.as_str()?
+            d.refused = d.refused || event.event == "response.refusal.delta"
             d.text.push(text)
             return .Some(.TextDelta(text))
         },
@@ -162,7 +188,12 @@ priv fn Decoder.close_item(mut d: Decoder, item: std.json.Cursor) fails { std.js
             let signature = std.text.from_utf8_slice(item.raw()?)?
             d.reply.content.push(.Thinking { text: std.mem.take(mut d.thinking), signature, redacted: false })
         },
-        "message" => d.flush_text(),
+        "message" => {
+            let signature = if item.opt_str("phase")? is .Some(phase) {
+                std.json.encode(TextSignature { v: 1, id: item.field("id")?.as_str()?, phase })
+            } else { "" }
+            d.flush_text(signature)
+        },
         "function_call" => if item.str_or("status", "")? != "incomplete" {
             let raw = item.field("arguments")?.as_str()?
             // Arguments that are not JSON go through as a string, for the tool to reject.
@@ -175,12 +206,17 @@ priv fn Decoder.close_item(mut d: Decoder, item: std.json.Cursor) fails { std.js
     }
 }
 
-priv fn Decoder.flush_text(mut d: Decoder) {
-    if !d.text.is_empty() { d.reply.content.push(.Text { text: std.mem.take(mut d.text) }) }
+priv fn Decoder.flush_text(mut d: Decoder, move signature: str) {
+    if !d.text.is_empty() { d.reply.content.push(.Text { text: std.mem.take(mut d.text), signature }) }
 }
 
+/// The API calls a refusal completed too, but its text does not answer the request.
 priv fn Decoder.complete(mut d: Decoder, response: std.json.Cursor) fails { std.json.Bad } {
     read_usage(mut d.reply.usage, response)?
+    if d.refused {
+        d.end(.Error, .Some("OpenAI stopped the reply: refusal"))
+        return
+    }
     let called = d.reply.content.any { block => block is .Call(_) }
     d.end(if called { .ToolUse } else { .Stop }, .None)
 }

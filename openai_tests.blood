@@ -63,7 +63,7 @@ priv fn show_reply(reply: pi_blood.message.Assistant) -> str {
 
 priv fn show_block(block: pi_blood.message.Block) -> str {
     match block {
-        .Text(text) => "text [$text]\n",
+        .Text { text, .. } => "text [$text]\n",
         .Thinking { text, signature, .. } => "thinking [$text] $signature\n",
         .Call(call) => "call ${call.id} ${call.name} ${call.arguments.encode()}\n",
     }
@@ -139,6 +139,32 @@ test "a truncated stream is an error that keeps the partial reply" {
     let partial = "thinking+ [hm]\ntext+ [No]\nopenai-responses openai m\nthinking [hm] \ntext [No]\nusage 0 0 0 0\n"
     assert stream_stub(.Ok { status: 200, body: std.bytes.of_str(sse) }, 0) == "${partial}error the reply ended before it was complete\n"
     assert stream_stub(.BodyErr { prefix: std.bytes.of_str(sse), kind: .Cancelled }, 0) == "${partial}aborted cancelled\n"
+}
+
+/// The stream of one finished message item.
+priv fn message_item(fields: str, text: str) -> str {
+    let item = "{\"type\":\"message\",\"id\":\"msg_1\"$fields}"
+    "event: response.output_text.delta\ndata: {\"delta\":\"$text\"}\n\nevent: response.output_item.done\ndata: {\"item\":$item}\n\n"
+}
+
+test "a message's phase is kept as Pi keeps it, and goes back to the API" {
+    let sse = std.text.join([message_item(r#","phase":"commentary""#, "Looking"), message_item(r#","phase":null"#, "Hm"), message_item("", "Done")], "")
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig { default_reply: .Some(.Ok { status: 200, body: std.bytes.of_str(sse) }) }) } {
+        let reply = stream(CONFIG, "", [], []) { _ => () }
+        assert reply.content.len() == 3
+        assert reply.content[0] is .Text { signature, .. } && signature == r#"{"v":1,"id":"msg_1","phase":"commentary"}"#
+        assert reply.content[1] is .Text { signature: "", .. } && reply.content[2] is .Text { signature: "", .. }
+        reply.content.push(.Text { text: "Other", signature: r#"{"v":1,"id":"msg_2","phase":"loud"}"# })
+        let body = encode_request(CONFIG, "", [.Assistant(reply)], [])?
+        assert body.contains(r#"{"type":"message","role":"assistant","content":"Looking","phase":"commentary"},{"type":"message","role":"assistant","content":"Hm"},"#)
+        assert body.contains(r#"{"type":"message","role":"assistant","content":"Done"},{"type":"message","role":"assistant","content":"Other"}]"#)
+    }
+}
+
+test "a completed refusal is an error that keeps its text" {
+    let sse = "event: response.refusal.delta\ndata: {\"delta\":\"No\"}\n\nevent: response.completed\ndata: {\"response\":{}}\n\n"
+    assert stream_stub(.Ok { status: 200, body: std.bytes.of_str(sse) }, 0)
+        == "text+ [No]\nopenai-responses openai m\ntext [No]\nusage 0 0 0 0\nerror OpenAI stopped the reply: refusal\n"
 }
 
 test "a refused request reports OpenAI's error" {

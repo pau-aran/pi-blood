@@ -316,6 +316,25 @@ test "a failed summary leaves the conversation whole and the turn goes on" {
     }
 }
 
+/// A finished OpenAI reply whose text came in `delta` events.
+priv fn openai_says(delta: str, text: str) -> http.StubReply {
+    let sse = "event: $delta\ndata: {\"delta\":\"$text\"}\n\nevent: response.completed\ndata: {\"response\":{}}\n\n"
+    .Ok { status: 200, body: std.bytes.of_str(sse) }
+}
+
+test "a refusal to summarise leaves the conversation whole" {
+    let text = "response.output_text.delta"
+    let script: Vec<http.StubReply> = [openai_says(text, "First"), openai_says(text, "Second"), openai_says("response.refusal.delta", "I cannot")]
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel(script) } {
+        let c = provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("OPENAI_API_KEY", "test-key")])?) } { start(.Some("gpt-6-luna"), "/", .Unsaved, false)? }
+        let _ = run_long_turn(mut c)?
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        assert (try c.compact(.None, cancel)) is .Err(ConversationError { message: "OpenAI stopped the reply: refusal" })
+        assert c.messages().len() == 4 && c.summary.is_none()
+    }
+}
+
 test "a request that is too long is compacted and sent again once" {
     for (last, stop, reports) in [
         (says("Done"), pi_blood.message.StopReason.Stop, "user reply overflow compacted reply "),
@@ -420,6 +439,18 @@ test "a session from Pi goes on here, and its entries stay as they were" {
         let _ = c.run_turn("next", cancel) { _ => () }?
         let _ = resumed.run_turn("next", cancel) { _ => () }?
         assert sent(2)?.contains("Notes") && sent(2)? == sent(3)?
+    }
+}
+
+test "a session that fails to resume stays as it was" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("conversation")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = pi_blood.session.copy_of_tree(dir, "{\"type\":\"message\",\"id\":\"bad\",\"parentId\":null,\"message\":{\"role\":\"user\"}}\n")?
+        let before = std.sys.Fs.read_text(path)?
+        let problem = try { let _ = start_test(dir.path(), .Resume(pi_blood.session.open(path)?))?; "" } catch { ConversationError { message } => message, _ => ? }
+        assert problem == "The session has a message with a bad content"
+        assert std.sys.Fs.read_text(path)? == before
     }
 }
 
