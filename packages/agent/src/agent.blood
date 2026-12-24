@@ -5,7 +5,7 @@ namespace pi_blood.agent
 ///
 /// Every message appended to `messages` is reported whole by `AssistantEnd` or `ToolEnd`: persist it there.
 /// `model` sends its deltas to the callback it is given, and reports failure through the reply's `stop`.
-/// `execute` answers `.None` for a tool it does not have and `.Err` for one that failed.
+/// `execute` answers `.None` for a tool it does not have.
 /// Both must watch `cancel` themselves to return early.
 ///
 /// Calls in an `Error` or `Aborted` reply are dropped, since they may be cut short. So every call
@@ -15,7 +15,7 @@ pub fn run(
     mut messages: Vec<pi_blood.ai.message.Message>,
     cancel: std.tasks.CancelSource,
     model: (Vec<pi_blood.ai.message.Message>, pi_blood.ai.message.Event -> ()) -> pi_blood.ai.message.Assistant,
-    execute: pi_blood.ai.message.ToolCall -> Option<Result<str, str>>,
+    execute: pi_blood.ai.message.ToolCall -> Option<pi_blood.ai.message.ToolResult>,
     emit: pi_blood.ai.message.Event -> (),
 ) -> pi_blood.ai.message.StopReason needs { std.sys.Clock } {
     while !cancel.is_cancelled() {
@@ -30,16 +30,15 @@ pub fn run(
         if calls.is_empty() { return stop }
         for call in calls {
             emit(.ToolStart(call.clone()))
-            let outcome: Result<str, str> = if cancel.is_cancelled() {
-                .Err("Cancelled before the tool ran")
+            let result = if cancel.is_cancelled() {
+                refusal(call, "Cancelled before the tool ran")
             } else if stop is .Length {
-                .Err("Not run: the reply hit the output limit, so this call may be incomplete")
+                refusal(call, "Not run: the reply hit the output limit, so this call may be incomplete")
             } else if !call.arguments.is_object() {
-                .Err("Tool arguments must be a JSON object")
+                refusal(call, "Tool arguments must be a JSON object")
             } else {
-                execute(call) ?? .Err("Unknown tool: ${call.name}")
+                execute(call) ?? refusal(call, "Unknown tool: ${call.name}")
             }
-            let result = tool_result(call, move outcome)
             messages.push(.ToolResult(result.clone()))
             emit(.ToolEnd(move result))
         }
@@ -55,12 +54,6 @@ priv fn tool_calls(reply: pi_blood.ai.message.Assistant) -> Vec<pi_blood.ai.mess
     calls
 }
 
-priv fn tool_result(call: pi_blood.ai.message.ToolCall, move outcome: Result<str, str>) -> pi_blood.ai.message.ToolResult needs { std.sys.Clock } {
-    let is_error = outcome.is_err()
-    let text = match move outcome {
-        .Ok(text) => text,
-        .Err(text) => text,
-    }
-    let timestamp = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
-    pi_blood.ai.message.ToolResult { call_id: call.id.clone(), tool_name: call.name.clone(), text, is_error, timestamp }
+priv fn refusal(call: pi_blood.ai.message.ToolCall, reason: str) -> pi_blood.ai.message.ToolResult needs { std.sys.Clock } {
+    call.text_result(reason, true, (std.sys.Clock.wall().ns / 1_000_000).to_u64())
 }

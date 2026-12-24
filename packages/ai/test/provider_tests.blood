@@ -41,7 +41,7 @@ test "each provider reads only its own key" {
 priv fn ask(model: str, sse: str) -> (str, std.json.Value, pi_blood.ai.message.Assistant) fails { SetupError, std.json.Bad } {
     let reply = http.StubReply.Ok { status: 200, body: std.bytes.of_str(sse) }
     provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig { default_reply: .Some(reply) }) } {
-        let answer = stream(select_model(model)?, "test-key", "Be brief", [.User { text: "Hi", timestamp: 0 }], []) { _ => () }
+        let answer = stream(select_model(model)?, "test-key", "Be brief", [pi_blood.ai.message.user_message("Hi", 0)], []) { _ => () }
         let sent = http.ClientStubCtrl.requests()
         let body = if sent[0].body is .Json(data) { data.clone() } else { "" }
         (sent[0].url.clone(), std.json.Value.parse(body)?, answer)
@@ -61,7 +61,7 @@ test "stream asks the model's own provider with its limits" {
 }
 
 priv fn user(text: str) -> pi_blood.ai.message.Message {
-    .User { text: text.clone(), timestamp: 0 }
+    pi_blood.ai.message.user_message(text, 0)
 }
 
 priv fn turn(api: str, stop: pi_blood.ai.message.StopReason, move content: Vec<pi_blood.ai.message.Block>) -> pi_blood.ai.message.Message {
@@ -80,7 +80,7 @@ priv fn call(id: str, arguments: str) -> pi_blood.ai.message.Block fails { std.j
 }
 
 priv fn result(id: str) -> pi_blood.ai.message.Message {
-    .ToolResult(pi_blood.ai.message.ToolResult { call_id: id.clone(), tool_name: "read", text: "out $id", is_error: false, timestamp: 0 })
+    .ToolResult(pi_blood.ai.message.ToolResult { call_id: id.clone(), tool_name: "read", content: [.Text("out $id")], is_error: false, timestamp: 0 })
 }
 
 /// The conversation in the request that a scripted server gets for `history`.
@@ -214,6 +214,33 @@ test "reasoning that is not a Responses item is left out" {
         assert replayed("gpt-6.3-astra", "input", [turn("openai-responses", .Stop, [thinking(signature), .Text { text: "Hi" }])])?
             == r#"[{"type":"message","role":"assistant","content":"Hi"}]"#
     }
+}
+
+/// A prompt and a tool result with an image each.
+priv fn with_images() -> Vec<pi_blood.ai.message.Message> fails { std.json.Bad } {
+    let image: pi_blood.ai.message.Part = .Image { data: "AAAA", mime_type: "image/png" }
+    let shown = pi_blood.ai.message.ToolResult { call_id: "a", tool_name: "read", content: [.Text("x.png"), image.clone()], details: .Some(.Bool(true)), is_error: false, timestamp: 0 }
+    [.User { content: [.Text(" "), .Text("Look"), image], timestamp: 0 }, turn("p", .ToolUse, [call("a", "{}")?]), .ToolResult(shown)]
+}
+
+test "Anthropic gets images from prompts and tool results" {
+    let image = r#"{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}"#
+    let want: Vec<str> = [
+        r#"[{"role":"user","content":[{"type":"text","text":"Look"},"#, image.clone(), r#"]},"#,
+        r#"{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"read","input":{}}]},"#,
+        r#"{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":[{"type":"text","text":"x.png"},"#, image, r#"],"is_error":false}]}]"#,
+    ]
+    assert replayed("claude-opus-5-6", "messages", with_images()?)? == std.text.join(want, "")
+}
+
+test "OpenAI gets images from prompts and tool results" {
+    let image = r#"{"type":"input_image","image_url":"data:image/png;base64,AAAA"}"#
+    let want: Vec<str> = [
+        r#"[{"role":"user","content":[{"type":"input_text","text":"Look"},"#, image.clone(), r#"]},"#,
+        r#"{"type":"function_call","call_id":"a","name":"read","arguments":"{}"},"#,
+        r#"{"type":"function_call_output","call_id":"a","output":[{"type":"input_text","text":"x.png"},"#, image, r#"]}]"#,
+    ]
+    assert replayed("gpt-6.3-astra", "input", with_images()?)? == std.text.join(want, "")
 }
 
 test "a blank prompt is left out" {

@@ -16,6 +16,10 @@ const TURN_PREFIX_INSTRUCTIONS: str = "This transcript is the first part of a tu
 
 const TOOL_RESULT_LIMIT: u64 = 2000
 
+/// Four bytes for each of the 4,784 tokens that an image takes at most:
+/// https://platform.claude.com/docs/en/build-with-claude/vision
+const IMAGE_BYTES: u64 = 19_136
+
 pub struct Plan {
     /// Index of the first message kept verbatim.
     pub first_kept: u64,
@@ -73,7 +77,7 @@ pub fn plan(messages: [pi_blood.ai.message.Message], previous_summary: Option<st
 
 /// The summary followed by the kept messages.
 pub fn compacted(messages: [pi_blood.ai.message.Message], first_kept: u64, summary: str, timestamp: u64) -> Vec<pi_blood.ai.message.Message> {
-    let next: Vec<pi_blood.ai.message.Message> = [.User { text: pi_blood.coding_agent.message_json.compaction_text(summary), timestamp }]
+    let next: Vec<pi_blood.ai.message.Message> = [pi_blood.ai.message.user_message(pi_blood.coding_agent.message_json.compaction_text(summary), timestamp)]
     for i in first_kept..messages.len() {
         next.push(kept_message(messages[i].clone()))
     }
@@ -97,18 +101,25 @@ pub fn kept_message(move m: pi_blood.ai.message.Message) -> pi_blood.ai.message.
 fn reported_tokens(m: pi_blood.ai.message.Message) -> u64 {
     let .Assistant { message } = m else { return 0 }
     if message.stop is .Error | .Aborted { return 0 }
-    let u = message.usage
-    u.input + u.output + u.cache_read + u.cache_write
+    message.usage.total_tokens()
 }
 
 /// About four bytes per token.
 fn estimate_tokens(m: pi_blood.ai.message.Message) -> u64 {
     let bytes = match m {
-        .User { text, .. } => text.len(),
-        .ToolResult { result } => result.text.len(),
+        .User { content, .. } => part_bytes(content.view_of()),
+        .ToolResult { result } => part_bytes(result.content.view_of()),
         .Assistant { message } => content_bytes(message.content.view_of()),
     }
     (bytes + 3) / 4
+}
+
+fn part_bytes(content: [pi_blood.ai.message.Part]) -> u64 {
+    let bytes: u64 = 0
+    for part in content {
+        bytes += match part { .Text(text) => text.len(), .Image { .. } => IMAGE_BYTES }
+    }
+    bytes
 }
 
 fn content_bytes(content: [pi_blood.ai.message.Block]) -> u64 {
@@ -170,16 +181,16 @@ fn history_request(messages: [pi_blood.ai.message.Message], previous_summary: Op
 }
 
 fn request(body: str, instructions: str) -> pi_blood.ai.message.Message {
-    .User { text: "$body\n$instructions", timestamp: 0 }
+    pi_blood.ai.message.user_message("$body\n$instructions", 0)
 }
 
 fn transcript(messages: [pi_blood.ai.message.Message]) -> str {
     let out = "<transcript>\n"
     for m in messages {
         match m {
-            .User { text, .. } => out.push("[User]: $text\n"),
+            .User { content, .. } => out.push("[User]: ${pi_blood.ai.message.text_of(content)}\n"),
             .Assistant { message } => push_reply(mut out, message.content.view_of()),
-            .ToolResult { result } => push_tool_result(mut out, result.text),
+            .ToolResult { result } => push_tool_result(mut out, pi_blood.ai.message.text_of(result.content)),
         }
     }
     out.push("</transcript>\n")
