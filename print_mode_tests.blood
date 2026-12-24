@@ -96,6 +96,42 @@ test "SIGTERM stops a large delta between pipe writes" {
     }
 }
 
+test "SIGPIPE does not bypass print cleanup" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let command = "{\"command\":\"kill -PIPE ${std.sys.Process.pid()}\"}"
+        let printed = print_replies([pi_blood.conversation.calls("bash", command), pi_blood.conversation.says("Done")])?
+        assert printed.status == 0
+    }
+}
+
+test "losing stdout while bash runs aborts the command" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, std.r#test.TrapChild } {
+        let dir = std.r#test.TempDir.with_prefix("print")?
+        defer { let _ = try { dir.close()? } }
+        let pid = dir.join("pid")?
+        let command = "{\"command\":\"echo $$$$ > $pid; echo ready > /proc/${std.sys.Process.pid()}/fd/1; exec sleep 3\"}"
+        let pipe = std.sys.PipePair { read: -1, write: -1 }
+        let _ = std.r#test.TrapChild.pipe(mut pipe)?
+        let _ = std.os.Libc.fcntl(pipe.read, std.os.F_SETFD, std.os.FD_CLOEXEC)?
+        let saved = std.os.Libc.fcntl(1, 0, 3)?
+        defer std.sys.close_raw(saved)
+        let _ = std.r#test.TrapChild.dup2(pipe.write, 1)?
+        std.sys.close_raw(pipe.write)
+        defer { let _ = std.r#test.TrapChild.dup2(saved, 1) ?? -1 }
+        scope {
+            let reader = fork {
+                let ready = std.os.term_poll(pipe.read, std.os.POLLIN, 2000)
+                std.sys.close_raw(pipe.read)
+                assert ready > 0
+            }
+            defer std.tasks.Task.join_ok(move reader)
+            let printed = print_replies([pi_blood.conversation.calls("bash", command)])?
+            assert printed.status == 1 && printed.err.ends_with("Command aborted\n")
+            assert pi_blood.bash_tool.count_survivors(std.sys.Fs.read_text(pid)?.lines()) == 0
+        }
+    }
+}
+
 test "a closed stdout ends the run without success" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         provide {
