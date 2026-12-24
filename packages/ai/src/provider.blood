@@ -42,26 +42,29 @@ pub fn stream(
     let reply = match request.model.api {
         "anthropic-messages" => pi_blood.ai.anthropic.stream(request, on_event)?,
         "openai-responses" => pi_blood.ai.openai.stream(request, on_event)?,
-        other => pi_blood.ai.message.Assistant { error: .Some("no support for the API $other"), ..new_reply(request) },
+        other => pi_blood.ai.message.Assistant { error: .Some("no support for the API $other"), retryable: false, ..new_reply(request) },
     }
+    reply.retryable = reply.retryable && reply.stop is .Error
     reply.usage.cost = request.model.cost(reply.usage)
     reply.thinking = if request.model.effort(request.thinking) is .Some(effort) { .Some(effort.level) } else { .None }
     reply
 }
 
-/// An unfinished reply to `request`, from now.
+/// An unfinished reply to `request`, from now. If it stays that way the connection was lost.
 pub fn new_reply(request: Request) -> pi_blood.ai.message.Assistant needs { std.sys.Clock } {
     let m = request.model
-    unfinished_reply(m.api, m.provider, m.id, (std.sys.Clock.wall().ns / 1_000_000).to_u64())
+    let reply = unfinished_reply(m.api, m.provider, m.id, (std.sys.Clock.wall().ns / 1_000_000).to_u64())
+    reply.retryable = true
+    reply
 }
 
-/// Why a request brought no complete reply.
-pub struct Failure { pub stop: pi_blood.ai.message.StopReason, pub error: str }
+/// Why a request brought no complete reply. `retryable` is as in `Assistant`.
+pub struct Failure { pub stop: pi_blood.ai.message.StopReason, pub error: str, pub retryable: bool = false }
 
 /// The messages of `request` as its API accepts them back, whatever a resumed session holds: thinking
 /// only from the same provider and API, images only for a model that sees them, arguments that are
 /// objects, no blank text, and every call followed at once by its result. A reply that failed or was
-/// aborted keeps only its text. The same messages always give the same result, because prompt caches
+/// aborted keeps only its text, and one that was asked again nothing. The same messages always give the same result, because prompt caches
 /// and thinking are only good for as long as what comes before them stays the same.
 pub fn replayable(request: Request) -> Vec<pi_blood.ai.message.Message> {
     let messages = request.messages.view_of()
@@ -73,12 +76,18 @@ pub fn replayable(request: Request) -> Vec<pi_blood.ai.message.Message> {
                 let kept = replay_parts(content, request.model.images)
                 if !kept.is_empty() { out.push(.User { content: kept, timestamp }) }
             },
-            .Assistant(reply) => push_turn(mut out, mut taken, replay_blocks(reply, request.model), reply, messages[i + 1..], request.model.images),
+            .Assistant(reply) => if !asked_again(reply, messages[i + 1..]) { push_turn(mut out, mut taken, replay_blocks(reply, request.model), reply, messages[i + 1..], request.model.images) },
             // Goes in behind its call.
             .ToolResult(_) => {},
         }
     }
     out
+}
+
+/// Whether `reply` failed and the next one, in `later` or being asked for now, takes its place. No
+/// model saw it then, and Anthropic takes no request that ends with a reply.
+priv fn asked_again(reply: pi_blood.ai.message.Assistant, later: [pi_blood.ai.message.Message]) -> bool {
+    reply.stop is .Error | .Aborted && (later.is_empty() || later[0] is .Assistant(_))
 }
 
 /// Anthropic rejects blank text.
@@ -200,9 +209,9 @@ pub fn exchange(
         }
     }
     let opened = http.Client.open(post) catch { e => fail client_failure(e) }
-    let (status, _, handle) = http.OpenedResponse.into_parts(move opened)
+    let (status, reply_headers, handle) = http.OpenedResponse.into_parts(move opened)
     defer http.Client.close_body_quiet(move handle)
-    if status != 200 { fail Failure { stop: .Error, error: read_error(name, status, mut handle)? } }
+    if status != 200 { fail read_error(name, status, reply_headers, mut handle)? }
     let sse = http.SseParser.new()
     let done = false
     while !done {
@@ -230,24 +239,41 @@ priv fn read_events(
 
 priv fn client_failure(error: http.ClientError) -> Failure {
     if error is http.ClientError.Request { kind: .Cancelled, .. } { return Failure { stop: .Aborted, error: "cancelled" } }
-    Failure { stop: .Error, error: http.ClientError.describe(error) }
+    let retryable = error is http.ClientError.Request { kind: .Connect { .. } | .Dns { .. } | .Timeout { .. } | .Transport { .. } | .BodyRead { .. }, .. }
+    Failure { stop: .Error, error: http.ClientError.describe(error), retryable }
 }
 
 /// What a refused request says went wrong. A proxy's error page is not JSON, so it shows its status.
-priv fn read_error(name: str, status: u16, mut handle: http.BodyHandle) -> str needs { http.Client } fails { Failure } {
+priv fn read_error(name: str, status: u16, headers: http.ClientHeaders, mut handle: http.BodyHandle) -> Failure needs { http.Client } fails { Failure } {
     let data = std.bytes.Bytes.new()
     while data.len() < 65_536 {
         let chunk = http.Client.read_body(mut handle, 16_384) catch { e => fail client_failure(e) }
         data.push_bytes(chunk.data)
         if chunk.done { break }
     }
-    error_text(name, std.json.Cursor.new(data)) ?? "$name returned HTTP $status"
+    let passes = status is 408 | 409 | 429 || status >= 500
+    let retryable = if headers.get("x-should-retry") is .Some(advice) { advice == "true" } else { passes && !is_spent(std.text.from_utf8_lossy(data)) }
+    let failure = reported_error(name, std.json.Cursor.new(data)) ?? Failure { stop: .Error, error: "$name returned HTTP $status" }
+    Failure { retryable, ..failure }
+}
+
+/// Whether an error is about money. Those come as HTTP 429 too, but waiting does not help:
+/// https://developers.openai.com/api/docs/guides/error-codes
+/// https://platform.claude.com/docs/en/api/errors
+priv fn is_spent(body: str) -> bool {
+    body.contains("spend_limit") || body.contains("usage_limit") || body.contains("credit_balance") || body.contains("insufficient_quota")
 }
 
 /// Reads the `error` object that the providers send. OpenAI's `code` says more than its `type`, but
 /// can be missing or null; Anthropic has only the `type`.
-pub fn error_text(name: str, data: std.json.Cursor) -> str fails { std.json.Bad } {
+pub fn reported_error(name: str, data: std.json.Cursor) -> Failure fails { std.json.Bad } {
     let error = data.field("error")?
     let kind = error.opt_str("code")? ?? error.field("type")?.as_str()?
-    "$name error: ${error.field("message")?.as_str()?} ($kind)"
+    Failure { stop: .Error, error: "$name error: ${error.field("message")?.as_str()?} ($kind)", retryable: is_passing(kind) }
+}
+
+/// Whether `kind`, a provider's name for an error inside a reply, means that asking again can work.
+pub fn is_passing(kind: str) -> bool {
+    kind is "api_error" | "overloaded_error" | "rate_limit_error" | "timeout_error"
+        | "rate_limit_exceeded" | "server_error" | "server_is_overloaded" | "slow_down"
 }

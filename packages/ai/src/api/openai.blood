@@ -147,8 +147,9 @@ priv fn Decoder.finish(move d: Decoder) -> pi_blood.ai.message.Assistant {
     d.reply
 }
 
-priv fn Decoder.end(mut d: Decoder, stop: pi_blood.ai.message.StopReason, error: Option<str>) {
+priv fn Decoder.end(mut d: Decoder, stop: pi_blood.ai.message.StopReason, error: Option<str>, retryable: bool = false) {
     d.reply.stop = stop
+    d.reply.retryable = retryable
     d.reply.error = error.clone()
     d.done = true
 }
@@ -174,9 +175,9 @@ priv fn Decoder.apply(
         "response.failed" => {
             let response = data.field("response")?
             read_usage(mut d.reply.usage, response)?
-            d.end(.Error, .Some(reason(response.field("error")?)?))
+            d.fail_with(response.field("error")?)?
         },
-        "error" => d.end(.Error, .Some(reason(data)?)),
+        "error" => d.fail_with(data)?,
         _ => {},
     }
     .None
@@ -249,11 +250,11 @@ priv fn read_usage(mut u: pi_blood.ai.message.Usage, response: std.json.Cursor) 
     if usage.opt_field("output_tokens_details")? is .Some(details) { u.reasoning = details.u64_or("reasoning_tokens", 0)? }
 }
 
-priv fn reason(error: std.json.Cursor) -> str fails { std.json.Bad } {
+priv fn Decoder.fail_with(mut d: Decoder, error: std.json.Cursor) fails { std.json.Bad } {
     let message = error.field("message")?.as_str()?
     match error.opt_str("code")? {
-        .Some(code) => "$code: $message",
-        .None => message,
+        .Some(code) => d.end(.Error, .Some("$code: $message"), pi_blood.ai.provider.is_passing(code)),
+        .None => d.end(.Error, .Some(message)),
     }
 }
 
@@ -274,7 +275,7 @@ pub fn stream(
         }?
     } catch {
         std.json.Bad { .. } => d.end(.Error, .Some("a tool's parameters are not valid JSON")),
-        pi_blood.ai.provider.Failure { stop, error } => d.end(stop, .Some(error.clone())),
+        pi_blood.ai.provider.Failure { stop, error, retryable } => d.end(stop, .Some(error.clone()), retryable),
         _ => ?,
     }
     Decoder.finish(move d)
