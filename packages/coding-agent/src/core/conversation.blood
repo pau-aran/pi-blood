@@ -9,6 +9,7 @@ pub struct Conversation {
     priv cwd: str,
     priv system: str,
     priv skills: Vec<pi_blood.coding_agent.skills.Skill>,
+    priv tools: Vec<pi_blood.ai.message.ToolSpec>,
     priv env: std.sys.EnvMap,
     priv messages: Vec<pi_blood.ai.message.Message>,
     /// What the last compaction wrote. If there is one, the first message holds it.
@@ -71,7 +72,13 @@ priv fn home() -> str needs { std.sys.Env } {
 /// `model_name` is anything `provider.select_model` reads; without one a resumed session keeps its
 /// model. A new session file is created only once the model and its key are known. Without
 /// `trust_project`, which only the user may grant, the project's own skills are skipped with a warning.
-pub fn start(model_name: Option<str>, cwd: str, move storage: Storage, trust_project: bool) -> Conversation
+pub fn start(
+    model_name: Option<str>,
+    cwd: str,
+    move storage: Storage,
+    trust_project: bool,
+    selected_tools: Option<Vec<str>> = .None,
+) -> Conversation
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random }
     fails { pi_blood.ai.provider.SetupError, ConversationError }
 {
@@ -82,8 +89,9 @@ pub fn start(model_name: Option<str>, cwd: str, move storage: Storage, trust_pro
     let pi_blood.coding_agent.context.Context { files, warnings } = pi_blood.coding_agent.context.load_context(agent_dir(), cwd)
     let pi_blood.coding_agent.skills.Skills { skills, warnings: skill_warnings } = pi_blood.coding_agent.skills.load_skills(home(), agent_dir(), cwd, trust_project)
     for warning in move skill_warnings { warnings.push(warning) }
-    let system = pi_blood.coding_agent.context.system_prompt(tools(), files, skills, today(), cwd)
-    Conversation { model, api_key, cwd: cwd.clone(), system, skills, env: std.sys.Env.snapshot(), messages, summary, session, warnings }
+    let enabled = select_tools(selected_tools)
+    let system = pi_blood.coding_agent.context.system_prompt(enabled, files, skills, today(), cwd)
+    Conversation { model, api_key, cwd: cwd.clone(), system, skills, tools: enabled, env: std.sys.Env.snapshot(), messages, summary, session, warnings }
 }
 
 priv fn today() -> str needs { std.sys.Clock } {
@@ -219,10 +227,10 @@ priv fn Conversation.run_round(
             { history, emit =>
                 if asked { end_of_round() } else {
                     asked = true
-                    ask(c, c.system, history, tools(), cancel, emit)
+                    ask(c, c.system, history, c.tools.clone(), cancel, emit)
                 }
             },
-            { call => execute(call, c.cwd, cancel) },
+            { call => execute(call, c.cwd, c.tools.view_of(), cancel) },
             { event =>
                 let ended = replied && event is .AssistantEnd(_)
                 replied = replied || event is .AssistantEnd(_)
@@ -460,13 +468,48 @@ priv fn forward_cancel(cancel: std.tasks.CancelSource, request: std.tasks.Cancel
     request.cancel()
 }
 
-priv fn tools() -> Vec<pi_blood.ai.message.ToolSpec> {
-    [pi_blood.coding_agent.file_tools.read_spec(), pi_blood.coding_agent.bash_tool.spec(), pi_blood.coding_agent.file_tools.edit_spec(), pi_blood.coding_agent.file_tools.write_spec()]
+/// Every built-in tool this program knows how to run.
+pub fn builtin_tool_names() -> Vec<str> {
+    [tool.name.clone() for tool in all_tools()]
 }
 
-priv fn execute(call: pi_blood.ai.message.ToolCall, cwd: str, cancel: std.tasks.CancelSource) -> Option<Result<str, str>>
+/// The built-in tools enabled when no tool flags are given.
+pub fn default_tool_names() -> Vec<str> {
+    ["read", "bash", "edit", "write"]
+}
+
+priv fn all_tools() -> Vec<pi_blood.ai.message.ToolSpec> {
+    [
+        pi_blood.coding_agent.file_tools.read_spec(),
+        pi_blood.coding_agent.bash_tool.spec(),
+        pi_blood.coding_agent.file_tools.edit_spec(),
+        pi_blood.coding_agent.file_tools.write_spec(),
+    ]
+}
+
+priv fn select_tools(selected: Option<Vec<str>>) -> Vec<pi_blood.ai.message.ToolSpec> {
+    let names = selected ?? default_tool_names()
+    let catalog = all_tools()
+    let out: Vec<pi_blood.ai.message.ToolSpec> = []
+    for name in names {
+        for tool in catalog {
+            if tool.name == name { out.push(tool.clone()) }
+        }
+    }
+    out
+}
+
+priv fn has_tool(enabled: [pi_blood.ai.message.ToolSpec], name: str) -> bool {
+    for tool in enabled {
+        if tool.name == name { return true }
+    }
+    false
+}
+
+priv fn execute(call: pi_blood.ai.message.ToolCall, cwd: str, enabled: [pi_blood.ai.message.ToolSpec], cancel: std.tasks.CancelSource) -> Option<Result<str, str>>
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
 {
+    if !has_tool(enabled, call.name) { return .None }
     let outcome = match call.name {
         "bash" => {
             let result = pi_blood.coding_agent.bash_tool.run(call, cwd, cancel)
