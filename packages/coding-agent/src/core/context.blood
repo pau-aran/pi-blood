@@ -1,0 +1,79 @@
+/// Context files (`AGENTS.md`) and the system prompt.
+namespace pi_blood.coding_agent.context
+
+pub struct ContextFile { pub path: str, pub text: str }
+
+pub struct Context { pub files: Vec<ContextFile>, pub warnings: Vec<str> }
+
+/// Per directory, the first of these that exists is that directory's context file.
+priv const CONTEXT_FILE_NAMES: [str; 5] = ["AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"]
+
+/// `cwd` and every directory above it, nearest first.
+pub fn ancestors(cwd: str) -> Vec<str> {
+    let dirs: Vec<str> = [std.path.normalize(cwd)]
+    loop {
+        let parent = std.path.parent(dirs[dirs.len() - 1]) ?? break
+        if parent == dirs[dirs.len() - 1] { break }
+        dirs.push(parent)
+    }
+    dirs
+}
+
+/// The agent directory's context file, then one per directory from the filesystem root down to `cwd`.
+pub fn load_context(agent_dir: str, cwd: str) -> Context needs { std.sys.Fs } {
+    let context = Context { files: [], warnings: [] }
+    let dirs = ancestors(cwd)
+    dirs.push(std.path.normalize(agent_dir))
+    dirs.reverse()
+    let seen = Set.new<str>()
+    for dir in dirs {
+        if seen.insert(dir.clone()) { add_context_file(dir, mut context) }
+    }
+    context
+}
+
+priv fn add_context_file(dir: str, mut context: Context) needs { std.sys.Fs } {
+    for name in CONTEXT_FILE_NAMES {
+        let path = std.path.join(dir, name)
+        if !(try std.sys.Fs.exists(path)).ok().unwrap_or(false) { continue }
+        try {
+            let text = std.sys.Fs.read_text(path)?
+            context.files.push(ContextFile { path, text })
+        } catch {
+            std.sys.IoError { .. } => context.warnings.push("cannot read context file $path"),
+            std.Malformed { .. } => context.warnings.push("context file $path is not UTF-8"),
+        }
+        break
+    }
+}
+
+priv const PREAMBLE: str = "You are pi-blood, a coding agent working in the user's terminal. Help with their task by reading and changing files and running commands. Inspect before you change anything, keep changes to what was asked, check your work, and answer briefly."
+
+/// The whole system prompt. `date` is shown as given.
+pub fn system_prompt(tools: [pi_blood.ai.message.ToolSpec], files: [ContextFile], skills: [pi_blood.coding_agent.skills.Skill], date: str, cwd: str) -> str {
+    let prompt = PREAMBLE.clone()
+
+    let listed: Vec<str> = []
+    for tool in tools { listed.push("- ${tool.name}: ${tool.description}") }
+    add_section(mut prompt, "# Tools", listed, "\n")
+
+    let instructions: Vec<str> = []
+    for file in files { instructions.push("## ${file.path}\n\n${file.text.trim()}") }
+    add_section(mut prompt, "# Project instructions\n\nFollow these. A later file is closer to the working directory and wins a conflict.", instructions, "\n\n")
+
+    let index: Vec<str> = []
+    for skill in skills {
+        if skill.disable_model_invocation { continue }
+        index.push("- ${skill.name}: ${skill.description.replace("\n", " ")} (${skill.path})")
+    }
+    add_section(mut prompt, "# Skills\n\nWhen a task matches a skill, read its file first. Paths inside it are relative to its directory.", index, "\n")
+
+    prompt.push("\n\nDate: $date\nWorking directory: $cwd\n")
+    prompt
+}
+
+priv fn add_section(mut prompt: str, heading: str, items: Vec<str>, separator: str) {
+    if items.is_empty() { return }
+    let body = std.text.join(items, separator)
+    prompt.push("\n\n$heading\n\n$body")
+}

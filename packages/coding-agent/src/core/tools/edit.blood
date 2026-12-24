@@ -1,0 +1,107 @@
+namespace pi_blood.coding_agent.file_tools
+
+const NO_EDITS: str = "edits must be a non-empty array."
+
+pub fn edit_spec() -> pi_blood.ai.message.ToolSpec {
+    pi_blood.ai.message.ToolSpec {
+        name: "edit",
+        description: "Replace exact text in a file. Each oldText is matched against the file as it was before any edit, must occur exactly once, and must not overlap another. Either every edit applies or none does.",
+        parameters: r#"{"type":"object","properties":{"path":{"type":"string","description":"File path, relative to the working directory or absolute"},"edits":{"type":"array","items":{"type":"object","properties":{"oldText":{"type":"string","description":"Exact text to replace"},"newText":{"type":"string","description":"Replacement text"}},"required":["oldText","newText"]}}},"required":["path","edits"]}"#,
+    }
+}
+
+pub fn run_edit(cwd: str, arguments: std.json.Value) -> str needs { std.sys.Fs } fails { ToolError } {
+    let path = target(cwd, arguments)?
+    let .Some(edits) = arguments.get_view("edits") else { fail ToolError { message: NO_EDITS } }
+    let count = edits.len()
+    if !edits.is_array() || count == 0 { fail ToolError { message: NO_EDITS } }
+    let text = load_text(path)?
+    let spans: Vec<Span> = []
+    for index in 0..count {
+        if edits.at_view(index) is .Some(edit) { spans.push(locate(path, text, edit, index)?) }
+    }
+    save(path, splice(text, mut spans)?)?
+    "Replaced $count block(s) in $path."
+}
+
+/// One edit, placed as a byte range of the original file.
+struct Span { from: u64, to: u64, index: u64, replacement: str }
+
+/// Finds edit `index` in `text`, comparing with every CRLF read as LF.
+priv fn locate(path: str, text: str, edit: std.json.Value, index: u64) -> Span fails { ToolError } {
+    let old = edit_text(edit, index, "oldText")?.replace("\r\n", "\n")
+    let new = edit_text(edit, index, "newText")?.replace("\r\n", "\n")
+    if old.is_empty() { fail ToolError { message: "edits[$index].oldText must not be empty." } }
+    let normal = text.replace("\r\n", "\n")
+    let found = occurrences(normal, old)
+    if found.is_empty() {
+        fail ToolError { message: "edits[$index].oldText was not found in $path. It must match exactly, including whitespace; read the file and retry." }
+    }
+    if found.len() > 1 {
+        fail ToolError { message: "edits[$index].oldText matches ${found.len()} times in $path; add surrounding lines so it matches once." }
+    }
+    let returns = dropped_returns(text)
+    let from = original_offset(returns, found[0])
+    let to = original_offset(returns, found[0] + old.len())
+    let replaced: view str = text[from..to]
+    // The replaced text decides the line ending; if it has none, the file does.
+    let crlf = if replaced.contains("\n") { replaced.contains("\r\n") } else { !returns.is_empty() }
+    let replacement = if crlf { new.replace("\n", "\r\n") } else { new }
+    Span { from, to, index, replacement }
+}
+
+priv fn edit_text(edit: std.json.Value, index: u64, key: str) -> str fails { ToolError } {
+    let .Some(text) = string_argument(edit, key) else {
+        fail ToolError { message: "edits[$index] needs string oldText and newText." }
+    }
+    text
+}
+
+/// Where `needle` starts in `text`, overlapping occurrences included.
+priv fn occurrences(text: str, needle: str) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let from: u64 = 0
+    while (try text.find_from(needle, from)).ok() is .Some(at) {
+        found.push(at)
+        from = at + 1
+    }
+    found
+}
+
+/// The offsets, in LF-only text, of the newlines that were CRLF in `text`.
+priv fn dropped_returns(text: str) -> Vec<u64> {
+    let parts = text.split("\r\n")
+    let returns: Vec<u64> = []
+    let at: u64 = 0
+    for i in 1..parts.len() {
+        at += parts[i - 1].len()
+        returns.push(at)
+        at += 1
+    }
+    returns
+}
+
+priv fn original_offset(returns: Vec<u64>, offset: u64) -> u64 {
+    let original = offset
+    for at in returns {
+        if at < offset { original += 1 }
+    }
+    original
+}
+
+/// Applies all spans to `text`, failing if any two overlap.
+priv fn splice(text: str, mut spans: Vec<Span>) -> str fails { ToolError } {
+    spans.sort_by { a, b => a.from.cmp(b.from) }
+    let out = ""
+    let done: u64 = 0
+    for i in 0..spans.len() {
+        if spans[i].from < done {
+            fail ToolError { message: "edits[${spans[i - 1].index}] and edits[${spans[i].index}] overlap; merge them into one edit." }
+        }
+        out.push(text[done..spans[i].from])
+        out.push(spans[i].replacement)
+        done = spans[i].to
+    }
+    out.push(text[done..])
+    out
+}

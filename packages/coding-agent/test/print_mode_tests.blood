@@ -1,0 +1,145 @@
+namespace pi_blood.coding_agent.print_mode
+
+priv struct Printed { status: u8, out: str, err: str }
+
+/// Runs `prompts` one after another. `status` is the last one's.
+priv fn print_replies(move script: Vec<http.StubReply>, prompts: Vec<str> = ["hi"]) -> Printed
+    needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
+    fails { std.Malformed, std.sys.IoError, pi_blood.ai.provider.SetupError, pi_blood.coding_agent.conversation.ConversationError }
+{
+    provide {
+        std.sys.Stdio.Capture,
+        http.Client.Stub(http.ClientStubConfig { chunk_size: 7 }),
+        pi_blood.coding_agent.conversation.ScriptedModel(script),
+    } {
+        let conversation = pi_blood.coding_agent.conversation.start_test("/")?
+        let status: u8 = 0
+        for prompt in prompts { status = run(mut conversation, prompt)? }
+        Printed { status, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()? }
+    }
+}
+
+test "a reply goes to stdout and ends its line" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let printed = print_replies([pi_blood.coding_agent.conversation.says("Hello")])?
+        assert printed.status == 0 && printed.out == "Hello\n" && printed.err == ""
+        assert print_replies([pi_blood.coding_agent.conversation.says("Hello\n")])?.out == "Hello\n"
+    }
+}
+
+test "tool calls and their errors go to stderr" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let printed = print_replies([pi_blood.coding_agent.conversation.calls("read", r#"{"path":""}"#), pi_blood.coding_agent.conversation.says("Sorry")])?
+        assert printed.status == 0 && printed.out == "Sorry\n"
+        assert printed.err == "read {\"path\":\"\"}\npath must be a non-empty string.\n"
+    }
+}
+
+test "a failed request goes to stderr" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let printed = print_replies([.Ok { status: 502, body: [] }])?
+        assert printed.status == 1 && printed.out == "" && printed.err == "Anthropic returned HTTP 502\n"
+    }
+}
+
+test "a reply cut off at the output limit is printed but not a success" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let printed = print_replies([pi_blood.coding_agent.conversation.says("Hel", "max_tokens")])?
+        assert printed.status == 1 && printed.out == "Hel\n" && printed.err == "The reply was cut off at the output limit\n"
+    }
+}
+
+test "compaction is reported on stderr, whether it works or not" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let prompts: Vec<str> = ["one", pi_blood.coding_agent.compaction.filler(25_000)]
+        for (summary, notice) in [
+            (pi_blood.coding_agent.conversation.says("Notes"), "Replaced older messages with a summary; the context was "),
+            (http.StubReply.Ok { status: 502, body: [] }, "Could not compact the context: Anthropic returned HTTP 502\n"),
+        ] {
+            let script: Vec<http.StubReply> = [pi_blood.coding_agent.conversation.says("First"), pi_blood.coding_agent.conversation.fills_context(), summary.clone(), pi_blood.coding_agent.conversation.says("Done")]
+            let printed = print_replies(script, prompts)?
+            assert printed.status == 0 && printed.out == "First\nDone\n"
+            assert printed.err.contains("\nThe context is nearly full; compacting it\n$notice")
+        }
+    }
+}
+
+test "Ctrl-C, SIGTERM and SIGHUP abort the turn" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        for signal in ["INT", "TERM", "HUP"] {
+            let command = "{\"command\":\"kill -$signal ${std.sys.Process.pid()}; sleep 300\"}"
+            let printed = print_replies([pi_blood.coding_agent.conversation.calls("bash", command)])?
+            assert printed.status == 1 && printed.err.ends_with("Command aborted\n")
+        }
+    }
+}
+
+/// The reader takes one write, then interrupts the program instead of reading more.
+layer InterruptReader: std.sys.Stdio needs { std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Stdio.write_out(bytes)?
+        std.sys.Process.kill(std.sys.Process.pid().to_u64(), 15) ?? ()
+        std.time.sleep(std.time.millis(100))
+    }
+    ..
+}
+
+test "SIGTERM stops a large delta between pipe writes" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let text = pi_blood.coding_agent.compaction.filler(20_000)
+        provide { std.sys.Stdio.Capture, InterruptReader, http.Client.Stub(http.ClientStubConfig { default_reply: .Some(pi_blood.coding_agent.conversation.says(text)) }) } {
+            let conversation = pi_blood.coding_agent.conversation.start_test("/")?
+            assert run(mut conversation, "hi")? == 1
+            let written = std.sys.Stdio.Capture.stdout_bytes().len()
+            assert written > 0 && written < text.len()
+        }
+    }
+}
+
+test "SIGPIPE does not bypass print cleanup" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let command = "{\"command\":\"kill -PIPE ${std.sys.Process.pid()}\"}"
+        let printed = print_replies([pi_blood.coding_agent.conversation.calls("bash", command), pi_blood.coding_agent.conversation.says("Done")])?
+        assert printed.status == 0
+    }
+}
+
+test "losing stdout while bash runs aborts the command" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, std.r#test.TrapChild } {
+        let dir = std.r#test.TempDir.with_prefix("print")?
+        defer { let _ = try { dir.close()? } }
+        let pid = dir.join("pid")?
+        let command = "{\"command\":\"echo $$$$ > $pid; echo ready > /proc/${std.sys.Process.pid()}/fd/1; exec sleep 3\"}"
+        let pipe = std.sys.PipePair { read: -1, write: -1 }
+        let _ = std.r#test.TrapChild.pipe(mut pipe)?
+        let _ = std.os.Libc.fcntl(pipe.read, std.os.F_SETFD, std.os.FD_CLOEXEC)?
+        let saved = std.os.Libc.fcntl(1, 0, 3)?
+        defer std.sys.close_raw(saved)
+        let _ = std.r#test.TrapChild.dup2(pipe.write, 1)?
+        std.sys.close_raw(pipe.write)
+        defer { let _ = std.r#test.TrapChild.dup2(saved, 1) ?? -1 }
+        scope {
+            let reader = fork {
+                let ready = std.os.term_poll(pipe.read, std.os.POLLIN, 2000)
+                std.sys.close_raw(pipe.read)
+                assert ready > 0
+            }
+            defer std.tasks.Task.join_ok(move reader)
+            let printed = print_replies([pi_blood.coding_agent.conversation.calls("bash", command)])?
+            assert printed.status == 1 && printed.err.ends_with("Command aborted\n")
+            assert pi_blood.coding_agent.bash_tool.count_survivors(std.sys.Fs.read_text(pid)?.lines()) == 0
+        }
+    }
+}
+
+test "a closed stdout ends the run without success" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        provide {
+            std.sys.Stdio.BrokenPipe,
+            http.Client.Stub(http.ClientStubConfig { default_reply: .Some(pi_blood.coding_agent.conversation.says("Hello")) }),
+        } {
+            let conversation = pi_blood.coding_agent.conversation.start_test("/")?
+            assert run(mut conversation, "hi")? == 1
+        }
+    }
+}

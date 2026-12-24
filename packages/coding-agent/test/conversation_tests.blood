@@ -1,0 +1,520 @@
+namespace pi_blood.coding_agent.conversation
+
+/// Answers request number `n` with `script[n]`, a few bytes at a time.
+layer ScriptedModel(move script: Vec<http.StubReply>): http.Client needs { http.Client, http.ClientStubCtrl } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        http.ClientStubCtrl.set_default_reply(script.get_cloned(http.ClientStubCtrl.request_count()))
+        http.Client.open(req)?
+    }
+    ..
+}
+
+/// A reply of one content block, as Anthropic streams it.
+fn reply(start: str, delta: str, stop_reason: str) -> http.StubReply {
+    stream_blocks([(start.clone(), delta.clone())], stop_reason, 0)
+}
+
+/// A reply to a request of `input` tokens. Each block is its start and its only delta.
+priv fn stream_blocks(blocks: Vec<(str, str)>, stop_reason: str, input: u64) -> http.StubReply {
+    let events: Vec<(str, str)> = []
+    for (start, delta) in blocks {
+        events.push(("content_block_start", "\"index\":0,\"content_block\":$start"))
+        events.push(("content_block_delta", "\"index\":0,\"delta\":$delta"))
+        events.push(("content_block_stop", "\"index\":0"))
+    }
+    events.push(("message_delta", "\"delta\":{\"stop_reason\":\"$stop_reason\"},\"usage\":{\"input_tokens\":$input}"))
+    events.push(("message_stop", "\"done\":true"))
+    let sse = ""
+    for (name, data) in events { sse.push("event: $name\ndata: {\"type\":\"$name\",$data}\n\n") }
+    .Ok { status: 200, body: std.bytes.of_str(sse) }
+}
+
+fn calls(tool: str, arguments: str) -> http.StubReply {
+    reply(
+        "{\"type\":\"tool_use\",\"id\":\"c1\",\"name\":\"$tool\",\"input\":{}}",
+        "{\"type\":\"input_json_delta\",\"partial_json\":${std.json.encode(arguments)}}",
+        "tool_use",
+    )
+}
+
+fn says(text: str, stop_reason: str = "end_turn") -> http.StubReply {
+    reply(r#"{"type":"text","text":""}"#, "{\"type\":\"text_delta\",\"text\":${std.json.encode(text)}}", stop_reason)
+}
+
+fn start_test(cwd: str, move storage: Storage = .Unsaved) -> Conversation
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { std.Malformed, pi_blood.ai.provider.SetupError, ConversationError }
+{
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("ANTHROPIC_API_KEY", "test-key")])?) } { start(.None, cwd, move storage, false)? }
+}
+
+/// Runs `prompt` as one user turn and reports only the agent's events.
+fn Conversation.run_turn(
+    mut c: Conversation,
+    prompt: str,
+    cancel: std.tasks.CancelSource,
+    on_event: pi_blood.ai.message.Event -> (),
+) -> pi_blood.ai.message.StopReason
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    fails { ConversationError }
+{
+    let prompts: Vec<str> = [prompt.clone()]
+    c.run(cancel, { => std.mem.take(mut prompts) }) { progress =>
+        if progress is .Agent(event) { on_event(event) }
+    }?
+}
+
+/// The `messages` of request number `n`.
+priv fn sent(n: u64) -> str needs { http.ClientStubCtrl } fails { std.json.Bad, NotFound } {
+    let http.ClientBody.Json { data } = http.ClientStubCtrl.requests()[n].body else { return "" }
+    std.json.Value.parse(data)?.get("messages")?.encode()
+}
+
+test "a second turn sends the first one along" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([says("Hello"), says("Again")]) } {
+        let c = start_test("/")?
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        assert c.run_turn("one", cancel) { _ => () }? == .Stop
+        assert c.run_turn("two", cancel) { _ => () }? == .Stop
+        assert sent(1)? == r#"[{"role":"user","content":[{"type":"text","text":"one"}]},{"role":"assistant","content":[{"type":"text","text":"Hello"}]},{"role":"user","content":[{"type":"text","text":"two"}]}]"#
+    }
+}
+
+test "the model edits a file and hears how it went" {
+    let edit = r#"{"path":"a.txt","edits":[{"oldText":"one","newText":"two"}]}"#
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([calls("edit", edit), says("Done")]) } {
+        let dir = std.r#test.TempDir.with_prefix("conversation")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("a.txt")?
+        std.sys.write_text(path, "one\n")?
+        let c = start_test(dir.path())?
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        assert c.run_turn("edit it", cancel) { _ => () }? == .Stop
+        assert std.sys.Fs.read_text(path)? == "two\n"
+        assert sent(1)?.ends_with("{\"type\":\"tool_result\",\"tool_use_id\":\"c1\",\"content\":\"Replaced 1 block(s) in $path.\",\"is_error\":false}]}]")
+    }
+}
+
+test "every advertised tool runs" {
+    provide { std.sys.Host } {
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        for tool in tools() {
+            let call = pi_blood.ai.message.ToolCall { id: "c1", name: tool.name.clone(), arguments: std.json.Value.parse("{}")? }
+            assert execute(call, "/", cancel) is .Some(.Err(_))
+        }
+        let call = pi_blood.ai.message.ToolCall { id: "c1", name: "nope", arguments: .Null }
+        assert execute(call, "/", cancel) is .None
+    }
+}
+
+test "cancelling during bash kills its processes, and the saved session resumes" {
+    let bash = "{\"command\":${std.json.encode(pi_blood.coding_agent.bash_tool.stubborn_script("pids"))}}"
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([calls("bash", bash), says("Resumed")]) } {
+        let dir = std.r#test.TempDir.with_prefix("conversation")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = start_test(dir.path(), .New(dir.join("sessions")?))?
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let ready = dir.join("pids.ready")?
+        scope {
+            let canceller = fork { pi_blood.coding_agent.bash_tool.cancel_when_exists(ready, cancel) }
+            let stop = try c.run_turn("wait", cancel) { _ => () }
+            std.tasks.Task.join_ok(move canceller)
+            assert stop is .Ok(.Aborted)
+        }
+        let pids = std.sys.Fs.read_text(dir.join("pids")?)?.lines()
+        assert pids.len() == 4
+        assert pi_blood.coding_agent.bash_tool.count_survivors(pids) == 0
+        let again = std.tasks.CancelSource.new()
+        defer again.close()
+        let path = pi_blood.coding_agent.session.latest(dir.join("sessions")?, dir.path())? ?? ""
+        let resumed = start_test(dir.path(), .Resume(pi_blood.coding_agent.session.open(path)?))?
+        assert resumed.run_turn("go on", again) { _ => () }? == .Stop
+        assert sent(1)?.contains(r#"Command aborted","is_error":true}"#)
+    }
+}
+
+test "a message that cannot be saved ends the turn and is reported" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([calls("bash", r#"{"command":"rm -r sessions"}"#), says("never")]) } {
+        let dir = std.r#test.TempDir.with_prefix("conversation")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = start_test(dir.path(), .New(dir.join("sessions")?))?
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let reported: Vec<str> = []
+        let problem = try {
+            let _ = c.run_turn("go", cancel) { event =>
+                if event is .AssistantEnd(_) { reported.push("assistant") }
+                if event is .ToolEnd(_) { reported.push("tool") }
+            }?
+            ""
+        } catch { ConversationError { message } => message }
+        assert problem.starts_with("Cannot save the session: ") && problem.contains(".jsonl")
+        assert http.ClientStubCtrl.request_count() == 1
+        assert c.messages.len() == 2
+        assert reported == ["assistant"]
+    }
+}
+
+/// Cancels `cancel` once the reply is being read, then stays silent until its task scope is cancelled.
+priv layer SilentModel(cancel: std.tasks.CancelSource): http.Client needs { http.Client, std.tasks.Tasks } {
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        cancel.cancel()
+        try { std.tasks.sleep(std.time.millis(20_000))? } catch {
+            std.tasks.Cancelled { .. } => fail http.ClientError.Request { method: .Post, url: "", kind: .Cancelled },
+        }
+        http.Client.read_body(mut handle, max_bytes)?
+    }
+    ..
+}
+
+priv fn run_shared(conversation: std.sync.Mutex<Conversation>, cancel: std.tasks.CancelSource) -> pi_blood.ai.message.StopReason
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+{
+    conversation.with { mut c => c.run_turn("go", cancel) { _ => () } ?? .Error }
+}
+
+test "cancelling while the model is silent aborts the request, on the main path and in a fork" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for forked in [false, true] {
+            let cancel = std.tasks.CancelSource.new()
+            defer cancel.close()
+            provide { http.Client.Stub(http.ClientStubConfig { default_reply: .Some(says("late")) }), SilentModel(cancel) } {
+                let conversation = std.sync.Mutex.new(start_test("/")?)
+                scope {
+                    let stop = if forked {
+                        std.tasks.Task.join_ok(fork { run_shared(conversation, cancel) })
+                    } else {
+                        run_shared(conversation, cancel)
+                    }
+                    assert stop == .Aborted
+                }
+                let _ = std.sync.Mutex.into_inner(move conversation)
+                assert http.ClientStubCtrl.open_body_count() == 0
+            }
+        }
+    }
+}
+
+/// A turn as interactive mode runs it: on a worker, with the system `Env` out of reach.
+test "a turn runs commands inside a fork" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([calls("bash", r#"{"command":"echo hi"}"#), says("Done")]) } {
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let conversation = std.sync.Mutex.new(start_test("/")?)
+        scope {
+            let worker = fork { run_shared(conversation, cancel) }
+            assert std.tasks.Task.join_ok(move worker) == .Stop
+        }
+        let _ = std.sync.Mutex.into_inner(move conversation)
+        assert sent(1)?.contains(r#""content":"hi\n","is_error":false}"#)
+    }
+}
+
+/// A thought and a tool call that leave the context nearly full.
+fn fills_context() -> http.StubReply {
+    stream_blocks([
+        (r#"{"type":"thinking"}"#, r#"{"type":"thinking_delta","thinking":"hm"}"#),
+        (r#"{"type":"tool_use","id":"c1","name":"read","input":{}}"#, r#"{"type":"input_json_delta","partial_json":"{\"path\":\"\"}"}"#),
+    ], "tool_use", 990_000)
+}
+
+priv fn too_long() -> http.StubReply {
+    let body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 1000001 tokens > 1000000 maximum"}}"#
+    .Ok { status: 400, body: std.bytes.of_str(body) }
+}
+
+priv fn overflowed_after(model: str, move reply: http.StubReply) -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    fails { std.Malformed, pi_blood.ai.provider.SetupError, ConversationError }
+{
+    let keys = std.sys.EnvMap.from([("ANTHROPIC_API_KEY", "test-key"), ("OPENAI_API_KEY", "test-key")])?
+    provide { std.sys.Env.Fixed(keys), http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([reply]) } {
+        let c = start(.Some(model.clone()), "/", .Unsaved, false)?
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let _ = c.run_turn("one", cancel) { _ => () }?
+        overflowed(c)
+    }
+}
+
+test "a context that is too long is told from other refusals by what the providers document" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let refused = r#"{"error":{"message":"Too much","type":"invalid_request_error","param":"input","code":"context_length_exceeded"}}"#
+        let failed = r#"{"response":{"status":"failed","usage":null,"error":{"code":"context_length_exceeded","message":"Too much"}}}"#
+        let other = r#"{"error":{"message":"The maximum context length is a number","type":"invalid_request_error","param":null,"code":null}}"#
+        assert overflowed_after("claude-opus-5-6", too_long())?
+        assert overflowed_after("gpt-6-luna", .Ok { status: 400, body: std.bytes.of_str(refused) })?
+        assert overflowed_after("gpt-6-luna", .Ok { status: 200, body: std.bytes.of_str("event: response.failed\ndata: $failed\n\n") })?
+        assert !overflowed_after("gpt-6-luna", .Ok { status: 400, body: std.bytes.of_str(other) })?
+        assert !overflowed_after("claude-opus-5-6", says("prompt is too long"))?
+    }
+}
+
+/// The run as one word per report, leaving out what streams.
+priv fn describe(progress: Progress) -> str {
+    match progress {
+        .User(_) => "user ",
+        .Agent(.AssistantEnd(_)) => "reply ",
+        .Agent(.ToolEnd(_)) => "tool ",
+        .Agent(_) => "",
+        .CompactionStart(reason) => if reason == .Threshold { "threshold " } else { "overflow " },
+        .CompactionEnd { outcome, .. } => if outcome.is_ok() { "compacted " } else { "failed " },
+    }
+}
+
+/// Runs a short turn, then one whose prompt fills what compaction keeps. Returns why the second
+/// stopped and what it reported.
+priv fn run_long_turn(mut c: Conversation) -> (pi_blood.ai.message.StopReason, str)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    fails { ConversationError }
+{
+    let cancel = std.tasks.CancelSource.new()
+    defer cancel.close()
+    let _ = c.run_turn("one", cancel) { _ => () }?
+    let prompts: Vec<str> = [pi_blood.coding_agent.compaction.filler(25_000)]
+    let reports = ""
+    let stop = c.run(cancel, { => std.mem.take(mut prompts) }) { progress => reports.push(describe(progress)) }?
+    (stop, reports)
+}
+
+priv fn has_thinking(messages: [pi_blood.ai.message.Message]) -> bool {
+    for m in messages {
+        if m is .Assistant(reply) {
+            for block in reply.content { if block is .Thinking { .. } { return true } }
+        }
+    }
+    false
+}
+
+test "a context that fills up between tool rounds is compacted, live and resumed alike" {
+    let script: Vec<http.StubReply> = [says("First"), fills_context(), says("Notes"), says("Done"), says("Live"), says("Resumed")]
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel(script) } {
+        let dir = std.r#test.TempDir.with_prefix("conversation")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = start_test(dir.path(), .New(dir.join("sessions")?))?
+        let (stop, reports) = run_long_turn(mut c)?
+        assert stop == .Stop && reports == "user reply tool threshold compacted reply "
+        assert sent(2)?.contains("[User]: one") && !sent(2)?.contains("abcd")
+        let after = sent(3)?
+        assert after.contains("Notes") && !after.contains("First") && after.contains("abcd") && after.contains("tool_result")
+
+        let session = pi_blood.coding_agent.session.open(pi_blood.coding_agent.session.latest(dir.join("sessions")?, dir.path())? ?? "")?
+        let resumed = start_test(dir.path(), .Resume(session))?
+        assert !has_thinking(c.messages()) && !has_thinking(resumed.messages())
+        assert resumed.summary == .Some("Notes")
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let _ = c.run_turn("next", cancel) { _ => () }?
+        let _ = resumed.run_turn("next", cancel) { _ => () }?
+        assert sent(4)? == sent(5)?
+    }
+}
+
+test "a failed summary leaves the conversation whole and the turn goes on" {
+    let script: Vec<http.StubReply> = [says("First"), fills_context(), .Ok { status: 502, body: [] }, says("Done")]
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel(script) } {
+        let c = start_test("/")?
+        let (stop, reports) = run_long_turn(mut c)?
+        assert stop == .Stop && reports == "user reply tool threshold failed reply "
+        assert sent(3)?.contains("\"one\"") && c.messages().len() == 6
+    }
+}
+
+/// A finished OpenAI reply whose text came in `delta` events.
+priv fn openai_says(delta: str, text: str) -> http.StubReply {
+    let sse = "event: $delta\ndata: {\"delta\":\"$text\"}\n\nevent: response.completed\ndata: {\"response\":{}}\n\n"
+    .Ok { status: 200, body: std.bytes.of_str(sse) }
+}
+
+test "a refusal to summarise leaves the conversation whole" {
+    let text = "response.output_text.delta"
+    let script: Vec<http.StubReply> = [openai_says(text, "First"), openai_says(text, "Second"), openai_says("response.refusal.delta", "I cannot")]
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel(script) } {
+        let c = provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("OPENAI_API_KEY", "test-key")])?) } { start(.Some("gpt-6-luna"), "/", .Unsaved, false)? }
+        let _ = run_long_turn(mut c)?
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        assert (try c.compact(.None, cancel)) is .Err(ConversationError { message: "OpenAI stopped the reply: refusal" })
+        assert c.messages().len() == 4 && c.summary.is_none()
+    }
+}
+
+test "a request that is too long is compacted and sent again once" {
+    for (last, stop, reports) in [
+        (says("Done"), pi_blood.ai.message.StopReason.Stop, "user reply overflow compacted reply "),
+        (too_long(), .Error, "user reply overflow compacted reply "),
+    ] {
+        provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([says("First"), too_long(), says("Notes"), last.clone()]) } {
+            let c = start_test("/")?
+            assert run_long_turn(mut c)? == (stop, reports.clone())
+            assert http.ClientStubCtrl.request_count() == 4
+            assert sent(3)?.contains("Notes") && sent(3)?.contains("abcd") && !sent(3)?.contains("First")
+        }
+    }
+}
+
+test "a request that stays too long because its summary failed ends the turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([says("First"), too_long(), says("Not", "max_tokens")]) } {
+        let c = start_test("/")?
+        assert run_long_turn(mut c)? == (.Error, "user reply overflow failed ")
+        assert http.ClientStubCtrl.request_count() == 3 && c.messages().len() == 4
+    }
+}
+
+test "a steering message reaches the model behind the tool results" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([calls("read", "{}"), says("Done")]) } {
+        let c = start_test("/")?
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let waiting: Vec<str> = ["stop that", "go"]
+        let reports = ""
+        let stop = c.run(cancel, { => [waiting.pop() ?? ""] }) { progress => reports.push(describe(progress)) }?
+        assert stop == .Stop && reports == "user reply tool user reply "
+        assert sent(1)?.contains("tool_result") && sent(1)?.ends_with(r#"{"role":"user","content":[{"type":"text","text":"stop that"}]}]"#)
+    }
+}
+
+test "a cancel between tool rounds leaves waiting messages where they are" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([says("First"), fills_context(), says("Notes")]) } {
+        let c = start_test("/")?
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let _ = c.run_turn("one", cancel) { _ => () }?
+        let waiting: Vec<str> = ["steer", pi_blood.coding_agent.compaction.filler(25_000)]
+        let stop = c.run(cancel, { => [waiting.pop() ?? ""] }) { progress =>
+            if progress is .CompactionStart(_) { cancel.cancel() }
+        }?
+        assert stop == .Aborted && waiting.len() == 1
+    }
+}
+
+test "compact follows its instructions, builds on the last summary and is saved" {
+    let script: Vec<http.StubReply> = [says("First"), says("Second"), says("Notes"), says("Third"), says("More notes")]
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel(script) } {
+        let dir = std.r#test.TempDir.with_prefix("conversation")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = start_test(dir.path(), .New(dir.path()))?
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        assert (try c.compact(.None, cancel)) is .Err(ConversationError { message: "There is nothing to compact" })
+        let _ = run_long_turn(mut c)?
+        let done = c.compact(.Some("keep the port number"), cancel)?
+        assert sent(2)?.contains("keep the port number")
+        assert done.summary == "Notes" && done.messages.len() == 3
+        let path = pi_blood.coding_agent.session.latest(dir.path(), dir.path())? ?? ""
+        assert pi_blood.coding_agent.session.open(path)?.context()?[1].entry_id == done.first_kept_entry_id
+
+        let _ = c.run_turn(pi_blood.coding_agent.compaction.filler(25_000), cancel) { _ => () }?
+        assert c.compact(.None, cancel)?.summary == "More notes"
+        assert sent(4)?.contains("<previous-summary>\\nNotes\\n") && !sent(4)?.contains("compacted into")
+        let resumed = start_test(dir.path(), .Resume(pi_blood.coding_agent.session.open(path)?))?
+        assert resumed.messages().len() == 3 && resumed.summary == .Some("More notes")
+    }
+}
+
+test "a cancelled compaction changes nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([says("First"), says("Second"), says("Notes")]) } {
+        let c = start_test("/")?
+        let _ = run_long_turn(mut c)?
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        provide { SilentModel(cancel) } {
+            assert (try c.compact(.None, cancel)) is .Err(ConversationError { message: "cancelled" })
+        }
+        assert c.messages().len() == 4 && c.summary.is_none()
+    }
+}
+
+test "a session from Pi goes on here, and its entries stay as they were" {
+    let script: Vec<http.StubReply> = [says("Here"), says("Notes"), says("Live"), says("Resumed")]
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel(script) } {
+        let dir = std.r#test.TempDir.with_prefix("conversation")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = pi_blood.coding_agent.session.copy_of_tree(dir, "")?
+        let c = start_test(dir.path(), .Resume(pi_blood.coding_agent.session.open(path)?))?
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let _ = c.run_turn(pi_blood.coding_agent.compaction.filler(25_000), cancel) { _ => () }?
+        assert sent(0)?.contains("newer summary") && sent(0)?.contains("last question") && !sent(0)?.contains("dropped question")
+        let _ = c.compact(.None, cancel)?
+        assert std.sys.Fs.read_text(path)?.starts_with(std.sys.Fs.read_text(pi_blood.coding_agent.session.TREE)?)
+
+        let resumed = start_test(dir.path(), .Resume(pi_blood.coding_agent.session.open(path)?))?
+        let _ = c.run_turn("next", cancel) { _ => () }?
+        let _ = resumed.run_turn("next", cancel) { _ => () }?
+        assert sent(2)?.contains("Notes") && sent(2)? == sent(3)?
+    }
+}
+
+test "a session that fails to resume stays as it was" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("conversation")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = pi_blood.coding_agent.session.copy_of_tree(dir, "{\"type\":\"message\",\"id\":\"bad\",\"parentId\":null,\"message\":{\"role\":\"user\"}}\n")?
+        let before = std.sys.Fs.read_text(path)?
+        let problem = try { let _ = start_test(dir.path(), .Resume(pi_blood.coding_agent.session.open(path)?))?; "" } catch { ConversationError { message } => message, _ => ? }
+        assert problem == "The session has a message with a bad content"
+        assert std.sys.Fs.read_text(path)? == before
+    }
+}
+
+test "the model, the name and a new session are saved" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([says("Hello")]) } {
+        let dir = std.r#test.TempDir.with_prefix("conversation")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = start_test(dir.path(), .New(dir.path()))?
+        c.set_model("claude-haiku-5-5")?
+        let refused: Option<()> = try c.set_model("gpt-6-luna")
+        assert refused.is_none() && c.model().id == "claude-haiku-5-5"
+        c.set_session_name("port hunt")?
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let _ = c.run_turn("hi", cancel) { _ => () }?
+        let .Some(first) = c.session().map({ move s => s.path.clone() }) else { assert false; return }
+        let saved = pi_blood.coding_agent.session.open(first)?
+        assert saved.model() == .Some("anthropic/claude-haiku-5-5")
+        assert saved.entries[2].kind == "session_info" && saved.entries[2].value.get("name")?.encode() == "\"port hunt\""
+
+        c.new_session()?
+        assert c.messages().is_empty()
+        let .Some(second) = c.session().map({ move s => s.path.clone() }) else { assert false; return }
+        assert second != first && std.path.parent(second)? == dir.path()
+        assert pi_blood.coding_agent.session.open(second)?.model() == .Some("anthropic/claude-haiku-5-5")
+    }
+}
+
+test "add_bash_execution saves bashExecution, respects excludeFromContext, and stays aligned with compaction" {
+    let script: Vec<http.StubReply> = [says("First"), says("Second"), says("Notes"), says("Live"), says("Resumed")]
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel(script) } {
+        let dir = std.r#test.TempDir.with_prefix("conversation")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = start_test(dir.path(), .New(dir.path()))?
+        let hidden = pi_blood.coding_agent.message_json.BashExecution {
+            command: "echo secret", output: "secret\n", exit_code: .Some(0), cancelled: false, truncated: false,
+            full_output_path: .None, exclude_from_context: true, timestamp: 1,
+        }
+        let shown = pi_blood.coding_agent.message_json.BashExecution {
+            command: "echo hi", output: "hi\n", exit_code: .Some(2), cancelled: false, truncated: false,
+            full_output_path: .None, exclude_from_context: false, timestamp: 2,
+        }
+        assert c.add_bash_execution(hidden)? is .None
+        assert c.messages().is_empty()
+        assert c.add_bash_execution(shown)? is .Some(_)
+        assert c.messages().len() == 1
+        let _ = run_long_turn(mut c)?
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let done = c.compact(.None, cancel)?
+        let path = pi_blood.coding_agent.session.latest(dir.path(), dir.path())? ?? ""
+        assert pi_blood.coding_agent.session.open(path)?.context()?[1].entry_id == done.first_kept_entry_id
+
+        let resumed = start_test(dir.path(), .Resume(pi_blood.coding_agent.session.open(path)?))?
+        let _ = c.run_turn("next", cancel) { _ => () }?
+        let _ = resumed.run_turn("next", cancel) { _ => () }?
+        assert sent(3)? == sent(4)?
+    }
+}

@@ -1,0 +1,257 @@
+/// What the providers share, and the choice between them.
+namespace pi_blood.ai.provider
+
+@derive(Copy, Eq)
+pub enum Provider { Anthropic, OpenAi }
+
+/// The name used in sessions and in `provider/model-id`.
+pub fn Provider.name(p: Provider) -> str {
+    match p { .Anthropic => "anthropic", .OpenAi => "openai" }
+}
+
+/// Something the user must set right. `message` is ready to show.
+pub struct SetupError { pub message: str }
+
+/// `context_window` is the most input the model takes, `max_output` the longest reply. Both are in tokens.
+pub struct Model { pub provider: Provider, pub id: str, pub context_window: u64, pub max_output: u64 }
+
+/// Reads `provider/model-id`, or a bare id: `claude-*` is Anthropic's and `gpt-*` is OpenAI's.
+/// The id itself is not checked, so new models work before they are listed here.
+pub fn select_model(name: str) -> Model fails { SetupError } {
+    for provider in [Provider.Anthropic, Provider.OpenAi] {
+        let prefix = "${provider.name()}/"
+        if name.starts_with(prefix) && name.len() > prefix.len() { return new_model(provider, name[prefix.len()..].clone()) }
+    }
+    if !name.contains("/") {
+        if name.starts_with("claude-") { return new_model(.Anthropic, name.clone()) }
+        if name.starts_with("gpt-") { return new_model(.OpenAi, name.clone()) }
+    }
+    fail SetupError { message: "unknown model \"$name\": use anthropic/<id>, openai/<id>, or an id that starts with claude- or gpt-" }
+}
+
+/// Limits from the providers' model pages on 2026-12-24. OpenAI's window of 1,050,000 includes the
+/// reply and takes 922,000 of input. An unlisted model gets limits that every current one exceeds.
+priv fn new_model(provider: Provider, move id: str) -> Model {
+    let (context_window, max_output): (u64, u64) = match id {
+        "claude-fable-5-2" | "claude-opus-5-6" | "claude-sonnet-5-6" | "claude-haiku-5-5" => (1_000_000, 128_000),
+        "gpt-6.3-astra" | "gpt-6.2-sol" | "gpt-6.1-terra" | "gpt-6-luna" => (922_000, 128_000),
+        _ => (128_000, 16_384),
+    }
+    Model { provider, id, context_window, max_output }
+}
+
+/// The key for `provider`, from its own environment variable only.
+pub fn api_key(provider: Provider) -> str needs { std.sys.Env } fails { SetupError } {
+    let variable = match provider { .Anthropic => "ANTHROPIC_API_KEY", .OpenAi => "OPENAI_API_KEY" }
+    let .Some(key) = std.sys.Env.var_non_empty(variable) else {
+        fail SetupError { message: "$variable is not set, and ${provider.name()} models need it" }
+    }
+    key
+}
+
+/// Streams one reply from the model's provider, passing text and thinking to `on_event` as they
+/// arrive. A failure comes back in the reply's `stop` and `error`. Cancelling the task scope aborts
+/// the reply, even mid-wait.
+pub fn stream(
+    model: Model,
+    api_key: str,
+    system: str,
+    messages: Vec<pi_blood.ai.message.Message>,
+    tools: Vec<pi_blood.ai.message.ToolSpec>,
+    on_event: pi_blood.ai.message.Event -> () fails E,
+) -> pi_blood.ai.message.Assistant needs { http.Client, std.sys.Clock } fails E {
+    let key = api_key.clone()
+    let id = model.id.clone()
+    match model.provider {
+        .Anthropic => {
+            let config = pi_blood.ai.anthropic.Config { api_key: key, model: id, max_tokens: model.max_output }
+            pi_blood.ai.anthropic.stream(config, system, messages, tools, on_event)?
+        },
+        .OpenAi => {
+            let config = pi_blood.ai.openai.Config { api_key: key, model: id, max_tokens: model.max_output }
+            pi_blood.ai.openai.stream(config, system, messages, tools, on_event)?
+        },
+    }
+}
+
+/// Why a request brought no complete reply.
+pub struct Failure { pub stop: pi_blood.ai.message.StopReason, pub error: str }
+
+/// `messages` as `api` accepts them back, whatever a resumed session holds: only its own thinking and
+/// none from before index `thinking_from`, arguments that are objects, no blank text, and every call
+/// followed at once by its result. A reply that failed or was aborted keeps only its text. The same
+/// messages always give the same result, because Anthropic rejects thinking whose earlier turns changed.
+pub fn replayable(messages: [pi_blood.ai.message.Message], api: str, thinking_from: u64) -> Vec<pi_blood.ai.message.Message> {
+    let out: Vec<pi_blood.ai.message.Message> = []
+    let taken = std.Set.new<str>()
+    for i in 0..messages.len() {
+        match messages[i] {
+            .User { text, .. } => if !text.trim().is_empty() { out.push(messages[i].clone()) },
+            .Assistant(reply) => push_turn(mut out, mut taken, replay_blocks(reply, api, i >= thinking_from), reply, messages[i + 1..]),
+            // Goes in behind its call.
+            .ToolResult(_) => {},
+        }
+    }
+    out
+}
+
+/// `content` is what `reply` keeps, and `later` is where the results are. A turn
+/// with nothing left is skipped: Anthropic rejects empty messages. `taken` holds the call ids in `out`.
+priv fn push_turn(
+    mut out: Vec<pi_blood.ai.message.Message>,
+    mut taken: std.Set<str>,
+    content: Vec<pi_blood.ai.message.Block>,
+    reply: pi_blood.ai.message.Assistant,
+    later: [pi_blood.ai.message.Message],
+) {
+    if content.is_empty() { return }
+    let blocks: Vec<pi_blood.ai.message.Block> = []
+    let results: Vec<pi_blood.ai.message.Message> = []
+    for block in content {
+        if block is .Call(call) {
+            let id = replay_id(mut taken, call.id)
+            results.push(.ToolResult(pi_blood.ai.message.ToolResult { call_id: id.clone(), ..result_of(call, later) }))
+            blocks.push(.Call(pi_blood.ai.message.ToolCall { id, ..call.clone() }))
+        } else {
+            blocks.push(block.clone())
+        }
+    }
+    out.push(.Assistant(pi_blood.ai.message.Assistant { content: blocks, ..reply.clone() }))
+    out.append_move(move results)
+}
+
+priv fn replay_blocks(reply: pi_blood.ai.message.Assistant, api: str, with_thinking: bool) -> Vec<pi_blood.ai.message.Block> {
+    let whole = !(reply.stop is .Error | .Aborted)
+    let blocks: Vec<pi_blood.ai.message.Block> = []
+    for block in reply.content {
+        match block {
+            .Text { text, .. } => if !text.trim().is_empty() { blocks.push(block.clone()) },
+            .Thinking { signature, .. } => if whole && with_thinking && reply.api == api && !signature.is_empty() { blocks.push(block.clone()) },
+            .Call(call) => if whole { blocks.push(.Call(replay_call(call))) },
+        }
+    }
+    // OpenAI rejects reasoning that nothing follows.
+    while !blocks.is_empty() && blocks[blocks.len() - 1] is .Thinking { .. } { blocks.truncate(blocks.len() - 1) }
+    blocks
+}
+
+priv fn replay_call(call: pi_blood.ai.message.ToolCall) -> pi_blood.ai.message.ToolCall {
+    let arguments = if call.arguments.is_object() { call.arguments.clone() } else { std.json.object().finish() }
+    pi_blood.ai.message.ToolCall { arguments, ..call.clone() }
+}
+
+/// Another provider's call id can break the rules here: Anthropic takes only `[a-zA-Z0-9_-]`,
+/// OpenAI at most 64 characters. An id that is `taken` once it fits gets a number.
+priv fn replay_id(mut taken: std.Set<str>, id: str) -> str {
+    let bytes = std.bytes.Bytes.new()
+    for i in 0..std.num.min(id.len(), 64) {
+        let b = id.byte(i)
+        bytes.push_byte(if std.text.is_ascii_alnum(b) || b == '-' { b } else { '_' })
+    }
+    let fitting = std.text.from_utf8_lossy(bytes)
+    let out = fitting.clone()
+    let uses: u64 = 1
+    while !taken.insert(out.clone()) {
+        uses += 1
+        let suffix = "_$uses"
+        out = "${fitting[..std.num.min(fitting.len(), 64 - suffix.len())]}$suffix"
+    }
+    out
+}
+
+/// The result of `call` from before the next reply. A session that ended during the call has none.
+priv fn result_of(call: pi_blood.ai.message.ToolCall, later: [pi_blood.ai.message.Message]) -> pi_blood.ai.message.ToolResult {
+    for m in later {
+        if m is .Assistant(_) { break }
+        if m is .ToolResult(result) && result.call_id == call.id { return result.clone() }
+    }
+    pi_blood.ai.message.ToolResult {
+        call_id: call.id.clone(),
+        tool_name: call.name.clone(),
+        text: "No result was recorded for this call",
+        is_error: true,
+        timestamp: 0,
+    }
+}
+
+/// A reply that counts as failed until its stop reason arrives, so a truncated stream is an error.
+pub fn unfinished_reply(api: str, provider: str, model: str, timestamp: u64) -> pi_blood.ai.message.Assistant {
+    pi_blood.ai.message.Assistant {
+        content: [],
+        api: api.clone(),
+        provider: provider.clone(),
+        model: model.clone(),
+        usage: pi_blood.ai.message.Usage {},
+        stop: .Error,
+        error: .Some("the reply ended before it was complete"),
+        timestamp,
+    }
+}
+
+/// Posts `body` and passes each server-sent event to `on_sse` until it returns true or the stream
+/// ends. `name` is the provider as errors show it. Cancelling the task scope is an `Aborted` failure.
+pub fn exchange(
+    name: str,
+    url: str,
+    headers: Vec<(str, str)>,
+    body: str,
+    on_sse: http.SseEvent -> bool fails E,
+) needs { http.Client } fails { Failure, E } {
+    let request = http.ClientRequest.post(url).with_json_body(body).with_timeout(http.ClientTimeout.streaming())
+    for (header, value) in headers {
+        request = request.with_header(header, value) catch {
+            _ => fail Failure { stop: .Error, error: "the $name API key has a character that a header cannot carry" },
+        }
+    }
+    let opened = http.Client.open(request) catch { e => fail client_failure(e) }
+    let (status, _, handle) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move handle)
+    if status != 200 { fail Failure { stop: .Error, error: read_error(name, status, mut handle)? } }
+    let sse = http.SseParser.new()
+    let done = false
+    while !done {
+        let chunk = http.Client.read_body(mut handle, 16_384) catch { e => fail client_failure(e) }
+        done = read_events(name, mut sse, chunk.data, on_sse)? || chunk.done
+    }
+}
+
+/// Whether `on_sse` has seen enough.
+priv fn read_events(
+    name: str,
+    mut sse: http.SseParser,
+    chunk: [u8],
+    on_sse: http.SseEvent -> bool fails E,
+) -> bool fails { Failure, E } {
+    let at: u64 = 0
+    loop {
+        let next = sse.step(chunk, mut at) catch {
+            http.BadReply { .. } => fail Failure { stop: .Error, error: "$name sent a malformed event stream" },
+        }
+        let .Some(event) = next else { return false }
+        if on_sse(event)? { return true }
+    }
+}
+
+priv fn client_failure(error: http.ClientError) -> Failure {
+    if error is http.ClientError.Request { kind: .Cancelled, .. } { return Failure { stop: .Aborted, error: "cancelled" } }
+    Failure { stop: .Error, error: http.ClientError.describe(error) }
+}
+
+/// What a refused request says went wrong. A proxy's error page is not JSON, so it shows its status.
+priv fn read_error(name: str, status: u16, mut handle: http.BodyHandle) -> str needs { http.Client } fails { Failure } {
+    let data = std.bytes.Bytes.new()
+    while data.len() < 65_536 {
+        let chunk = http.Client.read_body(mut handle, 16_384) catch { e => fail client_failure(e) }
+        data.push_bytes(chunk.data)
+        if chunk.done { break }
+    }
+    error_text(name, std.json.Cursor.new(data)) ?? "$name returned HTTP $status"
+}
+
+/// Reads the `error` object that both providers send. OpenAI's `code` says more than its `type`, but
+/// can be missing or null; Anthropic has only the `type`.
+pub fn error_text(name: str, data: std.json.Cursor) -> str fails { std.json.Bad } {
+    let error = data.field("error")?
+    let kind = error.opt_str("code")? ?? error.field("type")?.as_str()?
+    "$name error: ${error.field("message")?.as_str()?} ($kind)"
+}

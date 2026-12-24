@@ -1,0 +1,487 @@
+namespace pi_blood.coding_agent.rpc
+
+priv fn decoded(line: str) -> Request fails { Rejected } {
+    decode(std.bytes.of_str(line).view_of())?
+}
+
+priv fn refusal(line: str) -> str {
+    try { decoded(line)?; "" } catch { Rejected { record } => record.clone() }
+}
+
+test "a command keeps its id and fields" {
+    let request = decoded("{\"id\":\"a\",\"type\":\"set_model\",\"provider\":\"p\",\"modelId\":\"m\"}\r")?
+    assert request.command is .SetModel { .. }
+    assert request.ok(.None) == "{\"id\":\"a\",\"type\":\"response\",\"command\":\"set_model\",\"success\":true}\n"
+    assert request.failed("no") == "{\"id\":\"a\",\"type\":\"response\",\"command\":\"set_model\",\"success\":false,\"error\":\"no\"}\n"
+}
+
+test "every supported command decodes" {
+    let lines = [
+        r#"{"type":"prompt","message":"m","streamingBehavior":"followUp"}"#,
+        r#"{"type":"steer","message":"m"}"#,
+        r#"{"type":"follow_up","message":"m"}"#,
+        r#"{"type":"abort"}"#,
+        r#"{"type":"new_session"}"#,
+        r#"{"type":"get_state"}"#,
+        r#"{"type":"get_messages"}"#,
+        r#"{"type":"set_model","provider":"p","modelId":"m"}"#,
+        r#"{"type":"compact","customInstructions":"short"}"#,
+        r#"{"type":"get_last_assistant_text"}"#,
+        r#"{"type":"set_session_name","name":"n"}"#,
+        r#"{"type":"get_session_stats"}"#,
+        r#"{"type":"bash","command":"ls","excludeFromContext":true}"#,
+        r#"{"type":"abort_bash"}"#,
+    ]
+    for line in lines {
+        assert refusal(line) == ""
+    }
+}
+
+test "a line that is not JSON gets a parse response" {
+    let record = refusal("nope")
+    assert record.starts_with(r#"{"type":"response","command":"parse","success":false,"error":"Failed to parse command: "#)
+    assert record.ends_with("}\n")
+}
+
+test "an unsupported command is refused by name" {
+    assert refusal(r#"{"id":"x","type":"cycle_model"}"#) == "{\"id\":\"x\",\"type\":\"response\",\"command\":\"cycle_model\",\"success\":false,\"error\":\"Unknown command: cycle_model\"}\n"
+    assert refusal("[1]") == "{\"type\":\"response\",\"success\":false,\"error\":\"Unknown command: undefined\"}\n"
+}
+
+test "bad arguments are refused under the command's name" {
+    assert refusal(r#"{"type":"prompt"}"#).contains("\"command\":\"prompt\",\"success\":false,\"error\":\"Missing field: message\"")
+    assert refusal(r#"{"type":"prompt","message":""}"#).contains("The message is empty")
+    assert refusal(r#"{"type":"steer","message":" \n"}"#).contains("The message is empty")
+    assert refusal(r#"{"type":"prompt","message":"m","streamingBehavior":"later"}"#).contains("Invalid streamingBehavior")
+    assert refusal(r#"{"type":"steer","message":"m","images":[{"type":"image"}]}"#).contains("Images are not supported")
+    assert refusal(r#"{"type":"set_model","provider":"p"}"#).contains("Missing field: modelId")
+    assert refusal(r#"{"type":"set_model","provider":"openai/fake","modelId":"x"}"#).contains("Invalid provider")
+}
+
+test "Unicode line separators stay inside one record" {
+    let request = decoded("{\"type\":\"steer\",\"message\":\"a\u{2028}b\u{2029}c\\nd\"}")?
+    let .Steer { message } = request.command else { fail Rejected { record: "not a steer" } }
+    assert message == "a\u{2028}b\u{2029}c\nd"
+    let record = request.failed(message)
+    assert record.lines().len() == 1
+}
+
+priv fn idle() -> State {
+    State.new(test_model("m"), SessionInfo { id: "sid", file: .Some("/s.jsonl"), name: .None }, [])
+}
+
+priv fn test_model(id: str) -> pi_blood.ai.provider.Model {
+    pi_blood.ai.provider.Model { provider: .Anthropic, id: id.clone(), context_window: 1000, max_output: 100 }
+}
+
+/// Starts a turn and reports its messages back, as `Conversation.run` does.
+priv fn start_turn(mut s: State, now: u64) -> Vec<str> {
+    let Turn { records, texts } = s.begin_turn(now)
+    for text in texts {
+        for line in s.progress(.User { message: .User { text: text.clone(), timestamp: now } }, false) { records.push(line.clone()) }
+    }
+    records
+}
+
+priv fn send(mut s: State, line: str) -> Step {
+    let step = try { s.handle(decoded(line)?) } catch { Rejected { record } => Step { records: [record.clone()], execute: false } }
+    step
+}
+
+/// Each record's type, with the role, event or command that tells two of a type apart.
+fn shape(records: Vec<str>) -> str {
+    let names: Vec<str> = []
+    for line in records { names.push(shape_of(line)) }
+    std.text.join(names, " ")
+}
+
+priv fn shape_of(line: str) -> str {
+    let value = std.json.Value.parse(line) ?? .Null
+    let kind = text_of(value, ["type"])
+    let detail = text_of(value, ["message", "role"])
+    if kind == "message_update" { detail = text_of(value, ["assistantMessageEvent", "type"]) }
+    if detail.is_empty() || kind == "turn_end" { return kind }
+    "$kind:$detail"
+}
+
+priv fn text_of(value: std.json.Value, path: Vec<str>) -> str {
+    let at = value.clone()
+    for name in path {
+        let next = at.get_view(name).map({ move found => found.to_owned() }) ?? .Null
+        at = next
+    }
+    at.as_str() ?? ""
+}
+
+priv fn reply(move content: Vec<pi_blood.ai.message.Block>, stop: pi_blood.ai.message.StopReason) -> pi_blood.ai.message.Event {
+    .AssistantEnd { message: pi_blood.ai.message.Assistant { content, api: "anthropic-messages", provider: "anthropic", model: "m", usage: pi_blood.ai.message.Usage { input: 7, output: 3 }, stop, error: .None, timestamp: 2 } }
+}
+
+priv fn call_block() -> pi_blood.ai.message.Block {
+    .Call { call: pi_blood.ai.message.ToolCall { id: "c1", name: "bash", arguments: .Null } }
+}
+
+priv fn result_event() -> pi_blood.ai.message.Event {
+    .ToolEnd { result: pi_blood.ai.message.ToolResult { call_id: "c1", tool_name: "bash", text: "x", is_error: false, timestamp: 3 } }
+}
+
+test "a prompt is accepted before any event" {
+    let s = idle()
+    let step = send(mut s, r#"{"id":"1","type":"prompt","message":"go"}"#)
+    assert step.execute
+    assert step.records == ["{\"id\":\"1\",\"type\":\"response\",\"command\":\"prompt\",\"success\":true,\"data\":{\"disposition\":\"started\"}}\n"]
+    assert s.is_busy()
+}
+
+test "a turn with a tool call is encoded in the documented order" {
+    let s = idle()
+    let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
+    assert shape(start_turn(mut s, 1)) == "agent_start turn_start message_start:user message_end:user"
+    assert shape(event(mut s, .ThinkingDelta { text: "hm" })) == "message_start:assistant message_update:thinking_start message_update:thinking_delta"
+    assert shape(event(mut s, .TextDelta { text: "o" })) == "message_update:thinking_end message_update:text_start message_update:text_delta"
+    let ended = event(mut s, reply([.Thinking { text: "hm", signature: "", redacted: false }, .Text { text: "o" }, call_block()], .ToolUse))
+    assert shape(ended) == "message_update:text_end message_update:toolcall_start message_update:toolcall_delta message_update:toolcall_end message_end:assistant"
+    assert ended[1].contains(r#""contentIndex":2,"id":"c1","toolName":"bash""#)
+    assert shape(event(mut s, .ToolStart { call: pi_blood.ai.message.ToolCall { id: "c1", name: "bash", arguments: .Null } })) == "tool_execution_start"
+    assert shape(event(mut s, result_event())) == "tool_execution_end message_start:toolResult message_end:toolResult turn_end"
+    assert shape(start_turn(mut s, 4)) == "turn_start"
+    assert shape(event(mut s, reply([.Text { text: "done" }], .Stop))) == "message_start:assistant message_end:assistant turn_end"
+    let step = s.after_run(.Stop)
+    assert !step.execute
+    assert shape(step.records) == "agent_end agent_settled"
+    assert !s.is_busy()
+    assert s.messages.len() == 4
+}
+
+test "a prompt during a run needs a streaming behaviour" {
+    let s = idle()
+    let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
+    let refused = send(mut s, r#"{"type":"prompt","message":"more"}"#)
+    assert refused.records[0].contains("\"success\":false")
+    let queued = send(mut s, r#"{"type":"prompt","message":"more","streamingBehavior":"steer"}"#)
+    assert !queued.execute
+    assert queued.records[0] == "{\"type\":\"queue_update\",\"steering\":[\"more\"],\"followUp\":[]}\n"
+    assert queued.records[1].contains("\"disposition\":\"queued\"")
+}
+
+test "steering goes one per turn and a follow-up waits for the agent to stop" {
+    let s = idle()
+    let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
+    let _ = start_turn(mut s, 1)
+    let _ = send(mut s, r#"{"type":"follow_up","message":"later"}"#)
+    let _ = send(mut s, r#"{"type":"steer","message":"one"}"#)
+    let _ = send(mut s, r#"{"type":"steer","message":"two"}"#)
+    let _ = event(mut s, reply([call_block()], .ToolUse))
+    let _ = event(mut s, result_event())
+    let second = start_turn(mut s, 2)
+    assert shape(second) == "turn_start queue_update message_start:user message_end:user"
+    assert second[2].contains("one")
+    let _ = event(mut s, reply([], .Stop))
+    let step = s.after_run(.Stop)
+    assert step.execute && step.records.is_empty()
+    assert start_turn(mut s, 4)[2].contains("two")
+    let _ = event(mut s, reply([], .Stop))
+    assert s.after_run(.Stop).execute
+    let last = start_turn(mut s, 6)
+    assert shape(last) == "turn_start queue_update message_start:user message_end:user"
+    assert last[2].contains("later")
+    let _ = event(mut s, reply([], .Stop))
+    assert shape(s.after_run(.Stop).records) == "agent_end agent_settled"
+}
+
+test "an abort leaves the queue for the next prompt, and is answered once nothing runs" {
+    let s = idle()
+    let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
+    let _ = start_turn(mut s, 1)
+    let _ = send(mut s, r#"{"type":"steer","message":"later"}"#)
+    let aborting = send(mut s, r#"{"id":"a","type":"abort"}"#)
+    assert aborting.execute && aborting.records.is_empty()
+    let _ = event(mut s, reply([], .Aborted))
+    let step = s.after_run(.Aborted)
+    assert !step.execute && shape(step.records) == "agent_end agent_settled response"
+    assert step.records[1].contains("\"aborted\":true")
+    assert step.records[2] == "{\"id\":\"a\",\"type\":\"response\",\"command\":\"abort\",\"success\":true}\n"
+    let _ = send(mut s, r#"{"type":"prompt","message":"again"}"#)
+    assert start_turn(mut s, 3)[6].contains("later")
+}
+
+test "an abort before any reply still ends the open turn" {
+    let s = idle()
+    let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
+    assert shape(start_turn(mut s, 1)) == "agent_start turn_start message_start:user message_end:user"
+    let step = s.after_run(.Aborted)
+    assert !step.execute
+    assert shape(step.records) == "message_start:assistant message_end:assistant turn_end agent_end agent_settled"
+    assert step.records[0].contains(r#""stopReason":"aborted""#)
+    assert step.records[2].contains(r#""toolResults":[]"#)
+    assert s.messages.len() == 1
+}
+
+test "a failed reply ends the run and a queued message starts another" {
+    let s = idle()
+    let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
+    let _ = start_turn(mut s, 1)
+    let _ = send(mut s, r#"{"type":"follow_up","message":"later"}"#)
+    let failed = s.run_failed("Cannot save")
+    assert shape(failed) == "message_start:assistant message_end:assistant turn_end"
+    assert failed[0].contains(r#""stopReason":"error","errorMessage":"Cannot save""#)
+    assert s.messages.len() == 1
+    let step = s.after_run(.Error)
+    assert step.execute && shape(step.records) == "agent_end"
+    assert shape(start_turn(mut s, 2)) == "agent_start turn_start queue_update message_start:user message_end:user"
+    let _ = event(mut s, reply([], .Stop))
+    let end = s.after_run(.Stop).records[0]
+    assert end.contains("later") && !end.contains("\"go\"")
+}
+
+test "state, messages and statistics describe the conversation" {
+    let s = idle()
+    let state = send(mut s, r#"{"type":"get_state"}"#).records[0]
+    assert state.contains(r#""isStreaming":false"#) && state.contains(r#""sessionFile":"/s.jsonl","sessionId":"sid""#)
+    assert state.contains(r#""model":{"id":"m","name":"m","api":"anthropic-messages""#)
+    assert send(mut s, r#"{"type":"get_last_assistant_text"}"#).records[0].contains(r#""data":{"text":null}"#)
+    let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
+    let _ = start_turn(mut s, 1)
+    let _ = event(mut s, reply([.Text { text: "hello" }, call_block()], .ToolUse))
+    let _ = event(mut s, result_event())
+    let _ = event(mut s, reply([], .Aborted))
+    assert send(mut s, r#"{"type":"get_messages"}"#).records[0].contains(r#""data":{"messages":[{"role":"user""#)
+    assert send(mut s, r#"{"type":"get_last_assistant_text"}"#).records[0].contains(r#""data":{"text":"hello"}"#)
+    let stats = send(mut s, r#"{"type":"get_session_stats"}"#).records[0]
+    assert stats.contains(r#""userMessages":1,"assistantMessages":2,"toolCalls":1,"toolResults":1,"totalMessages":4"#)
+    assert stats.contains(r#""tokens":{"input":14,"output":6,"cacheRead":0,"cacheWrite":0,"total":20}"#)
+    assert stats.contains(r#""contextUsage":{"tokens":"#)
+}
+
+test "an empty session name and compaction during a run are refused" {
+    let s = idle()
+    assert send(mut s, r#"{"type":"set_session_name","name":"  "}"#).records[0].contains("Session name cannot be empty")
+    assert send(mut s, r#"{"type":"set_session_name","name":"n"}"#).execute
+    assert send(mut s, r#"{"type":"abort"}"#).records[0].contains("\"success\":true")
+    let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
+    assert send(mut s, r#"{"type":"compact"}"#).records[0].contains("\"success\":false")
+}
+
+priv fn bash_records(mut s: State, command: str, cancelled: bool) -> Vec<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let arguments = std.json.object()
+    arguments.push("command", .Str(command.clone()))
+    let request = Request { id: .Some(.Str("b1")), name: "bash", command: .Bash { command: command.clone(), exclude: false } }
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    if cancelled { cancel.cancel() }
+    let _ = s.handle(request)
+    let outcome = pi_blood.coding_agent.bash_tool.run_outcome(pi_blood.ai.message.ToolCall { id: "c", name: "bash", arguments: arguments.finish() }, "/", cancel)
+    s.bash_ended(request, outcome)
+}
+
+test "a bash result is streamed, answered and added to the context" {
+    provide { std.sys.Host } {
+        let s = idle()
+        let records = bash_records(mut s, "echo hi", false)
+        assert records[0] == "{\"type\":\"bash_execution_update\",\"id\":\"b1\",\"delta\":\"hi\\n\"}\n"
+        assert records[1] == "{\"id\":\"b1\",\"type\":\"response\",\"command\":\"bash\",\"success\":true,\"data\":{\"output\":\"hi\\n\",\"exitCode\":0,\"cancelled\":false,\"truncated\":false}}\n"
+        assert send(mut s, r#"{"type":"get_messages"}"#).records[0].contains(r#""content":"Ran `echo hi`\n```\nhi\n\n```""#)
+    }
+}
+
+test "a bash response reports the exit code, cancellation and truncation" {
+    provide { std.sys.Host } {
+        let s = idle()
+        assert bash_records(mut s, "exit 3", false)[0].contains(r#""data":{"output":"","exitCode":3,"cancelled":false,"truncated":false}"#)
+        assert bash_records(mut s, "echo no", true)[0].contains(r#""data":{"output":"","cancelled":true,"truncated":false}"#)
+        let killed = bash_records(mut s, r#"echo out; kill -9 $$"#, false)
+        assert killed[0].contains(r#""delta":"out\n""#) && killed[1].contains(r#""success":false,"error":"out\n\nCommand killed by signal 9""#)
+        let silent = bash_records(mut s, "true", false)
+        assert silent.len() == 1 && silent[0].contains(r#""output":"","exitCode":0"#)
+        let long = bash_records(mut s, "seq 3000; exit 1", false)[1]
+        assert long.contains(r#""exitCode":1,"cancelled":false,"truncated":true,"fullOutputPath":""#)
+        assert !long.contains("Command exited") && !long.contains("[Truncated")
+        let path = text_of(std.json.Value.parse(long)?, ["data", "fullOutputPath"])
+        std.sys.Fs.remove_tree(std.path.parent(path) ?? path)?
+    }
+}
+
+test "output that only quotes the truncation note is not truncated" {
+    provide { std.sys.Host } {
+        let s = idle()
+        for note in ["[Truncated to the last 1 lines. Full output: /x]", "[Truncated to the last Full output: ", "[Truncated to the last Full output: é"] {
+            assert bash_records(mut s, "printf '$note'", false)[1].contains("\"truncated\":false")
+        }
+    }
+}
+
+test "the server's part of a command is answered from the new state" {
+    let s = idle()
+    let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
+    let _ = start_turn(mut s, 1)
+    let _ = s.after_run(.Aborted)
+    let named = s.session_named(decoded(r#"{"type":"set_session_name","name":"work"}"#)?)
+    assert named[0] == "{\"type\":\"session_info_changed\",\"name\":\"work\"}\n" && named[1].contains("\"success\":true")
+    let other = pi_blood.ai.provider.Model { provider: .OpenAi, id: "n", context_window: 5, max_output: 1 }
+    assert s.model_set(decoded(r#"{"type":"set_model","provider":"openai","modelId":"n"}"#)?, other).contains(r#""data":{"id":"n","name":"n","api":"openai-responses","provider":"openai","baseUrl":"https://api.openai.com/v1""#)
+    assert s.new_session(decoded(r#"{"type":"new_session"}"#)?, SessionInfo { id: "next", file: .None, name: .None }).contains(r#""data":{"cancelled":false}"#)
+    assert s.messages.is_empty()
+    let state = send(mut s, r#"{"type":"get_state"}"#).records[0]
+    assert state.contains(r#""sessionId":"next""#) && !state.contains("sessionName") && !state.contains("sessionFile")
+}
+
+priv fn compacted() -> Result<pi_blood.coding_agent.conversation.Compacted, str> {
+    .Ok(pi_blood.coding_agent.conversation.Compacted { summary: "S", first_kept_entry_id: "e1", tokens_before: 900, messages: [.User { text: "summary.", timestamp: 1 }] })
+}
+
+test "compaction is announced, answered and replaces the conversation" {
+    let s = idle()
+    let request = decoded(r#"{"type":"compact"}"#)?
+    assert s.handle(request).records == ["{\"type\":\"compaction_start\",\"reason\":\"manual\"}\n"]
+    assert send(mut s, r#"{"type":"get_state"}"#).records[0].contains(r#""isCompacting":true"#)
+    let records = s.compaction_ended(request, compacted(), false)
+    assert records[0].contains(r#""aborted":false,"willRetry":false,"result":{"summary":"S","firstKeptEntryId":"e1","tokensBefore":900,"estimatedTokensAfter":2,"details":{}}"#)
+    assert records[1].contains(r#""command":"compact","success":true,"data":{"summary":"S""#)
+    assert s.messages.len() == 1
+    let _ = s.handle(request)
+    let failed = s.compaction_ended(request, .Err("Nothing to compact"), false)
+    assert failed[0].contains(r#""aborted":false,"willRetry":false,"errorMessage":"Compaction failed: Nothing to compact""#)
+    assert failed[1].contains(r#""success":false,"error":"Nothing to compact""#)
+    assert send(mut s, r#"{"type":"get_state"}"#).records[0].contains(r#""isCompacting":false"#)
+}
+
+test "an aborted compaction is answered before the abort" {
+    let s = idle()
+    let request = decoded(r#"{"type":"compact"}"#)?
+    let _ = s.handle(request)
+    assert send(mut s, r#"{"type":"abort"}"#).execute
+    let records = s.compaction_ended(request, .Err("cancelled"), true)
+    assert records[0] == "{\"type\":\"compaction_end\",\"reason\":\"manual\",\"aborted\":true,\"willRetry\":false}\n"
+    assert records[1].contains(r#""success":false,"error":"Compaction cancelled""#)
+    assert records[2].contains(r#""command":"abort","success":true"#)
+}
+
+test "a compaction inside a run keeps what the run added, and one for overflow restarts it" {
+    let s = idle()
+    let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
+    let _ = start_turn(mut s, 1)
+    assert shape(s.progress(.CompactionStart { reason: .Threshold }, false)) == "compaction_start"
+    assert send(mut s, r#"{"type":"prompt","message":"m","streamingBehavior":"steer"}"#).records.len() == 2
+    assert s.progress(.CompactionEnd { reason: .Threshold, outcome: compacted() }, false)[0].contains(r#""reason":"threshold","aborted":false,"willRetry":false,"result""#)
+    assert s.messages.len() == 1
+    let ended = s.progress(.CompactionStart { reason: .Overflow }, false)
+    assert shape(ended) == "agent_end compaction_start" && ended[0].contains(r#""content":"go""#)
+    assert s.progress(.CompactionEnd { reason: .Overflow, outcome: compacted() }, false)[0].contains(r#""reason":"overflow","aborted":false,"willRetry":true"#)
+    assert shape(start_turn(mut s, 2)).starts_with("agent_start turn_start")
+}
+
+test "a prompt and a second compaction are refused while compacting" {
+    let s = idle()
+    let request = decoded(r#"{"type":"compact"}"#)?
+    let _ = send(mut s, r#"{"type":"compact"}"#)
+    let refused = send(mut s, r#"{"type":"prompt","message":"go"}"#)
+    assert !refused.execute && refused.records[0].contains("\"success\":false")
+    assert !s.running
+    assert send(mut s, r#"{"type":"compact"}"#).records[0].contains("\"success\":false")
+    let _ = s.compaction_ended(request, .Err("Nothing to compact"), false)
+    assert send(mut s, r#"{"type":"prompt","message":"go"}"#).execute
+}
+
+priv fn bash_ended(mut s: State, output: str, exclude: bool = false) {
+    let request = Request { id: .None, name: "bash", command: .Bash { command: "ls", exclude } }
+    let result = pi_blood.ai.message.ToolResult { call_id: "c", tool_name: "bash", text: output.clone(), is_error: false, timestamp: 5 }
+    let _ = s.bash_ended(request, pi_blood.coding_agent.bash_tool.Outcome { output: output.clone(), exit_code: .Some(0), cancelled: false, truncated: false, full_output_path: .None, result })
+}
+
+test "bash output during a run waits to be saved after it, without records of its own" {
+    let s = idle()
+    let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
+    let _ = start_turn(mut s, 1)
+    let _ = event(mut s, reply([call_block(), call_block()], .ToolUse))
+    let _ = send(mut s, r#"{"type":"bash","command":"ls"}"#)
+    bash_ended(mut s, "early")
+    assert !shape(event(mut s, result_event())).contains("turn_end")
+    assert shape(event(mut s, result_event())).ends_with("turn_end")
+    assert s.begin_turn(2).texts.is_empty()
+    let _ = event(mut s, reply([], .Stop))
+    assert !s.after_run(.Stop).records[0].contains("early")
+    assert s.messages.len() == 5
+    assert send(mut s, r#"{"type":"get_messages"}"#).records[0].contains("early")
+    let pending = s.take_pending_bash()
+    assert pending.len() == 1 && pending[0].output == "early"
+    let added: Vec<pi_blood.ai.message.Message> = []
+    for execution in pending {
+        if execution.to_message() is .Some(message) { added.push(message) }
+    }
+    s.bash_added(added)
+    assert s.messages.len() == 6
+    let _ = send(mut s, r#"{"type":"prompt","message":"next"}"#)
+    assert shape(start_turn(mut s, 3)) == "agent_start turn_start message_start:user message_end:user"
+    let _ = event(mut s, reply([], .Stop))
+    let end = s.after_run(.Stop).records[0]
+    assert end.contains("next") && !end.contains("early")
+    assert s.messages.len() == 8
+}
+
+test "a prompt that could not be saved does not hide the message after it" {
+    let s = idle()
+    let _ = send(mut s, r#"{"type":"bash","command":"ls"}"#)
+    bash_ended(mut s, "early")
+    let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
+    let _ = send(mut s, r#"{"type":"follow_up","message":"later"}"#)
+    let _ = s.begin_turn(1)
+    let _ = s.run_failed("Cannot save")
+    assert s.after_run(.Error).execute
+    assert shape(start_turn(mut s, 2)).ends_with("message_start:user message_end:user")
+}
+
+test "an excluded bash command stays pending for saving but out of get_messages and messageCount" {
+    let s = idle()
+    let _ = send(mut s, r#"{"type":"bash","command":"ls","excludeFromContext":true}"#)
+    bash_ended(mut s, "secret", true)
+    assert send(mut s, r#"{"type":"get_messages"}"#).records[0].contains(r#""messages":[]"#)
+    assert send(mut s, r#"{"type":"get_state"}"#).records[0].contains(r#""messageCount":0"#)
+    let pending = s.take_pending_bash()
+    assert pending.len() == 1 && pending[0].exclude_from_context && pending[0].to_message() is .None
+}
+
+/// The content index of each update, with its type.
+priv fn indexes(records: Vec<str>) -> str {
+    let found: Vec<str> = []
+    for line in records {
+        let update = (std.json.Value.parse(line) ?? .Null).get_view("assistantMessageEvent").map({ move at => at.to_owned() }) ?? .Null
+        if update.get_view("contentIndex") is .Some(index) { found.push("${text_of(update, ["type"])}:${index.encode()}") }
+    }
+    std.text.join(found, " ")
+}
+
+test "content indexes count blocks that streamed nothing" {
+    let s = idle()
+    let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
+    let _ = start_turn(mut s, 1)
+    // A redacted block, two thinking blocks, a call and text.
+    assert indexes(event(mut s, .ThinkingDelta { text: "" })) == ""
+    assert indexes(event(mut s, .ThinkingDelta { text: "a" })) == "thinking_start:1 thinking_delta:1"
+    assert indexes(event(mut s, .ThinkingDelta { text: "" })) == "thinking_end:1"
+    assert indexes(event(mut s, .ThinkingDelta { text: "b" })) == "thinking_start:2 thinking_delta:2"
+    assert indexes(event(mut s, .ThinkingDelta { text: "" })) == "thinking_end:2"
+    assert indexes(event(mut s, .ThinkingDelta { text: "" })) == ""
+    assert indexes(event(mut s, .TextDelta { text: "c" })) == "text_start:4 text_delta:4"
+    assert indexes(event(mut s, .ThinkingDelta { text: "" })) == "text_end:4"
+}
+
+priv fn user_text(message: pi_blood.ai.message.Message) -> str {
+    if message is .User { text, .. } { text.clone() } else { "" }
+}
+
+test "bash output reads the same live and from the session Pi would write" {
+    provide { std.sys.Host } {
+        let s = idle()
+        let data = std.json.Value.parse(bash_records(mut s, "echo hi; exit 3", false)[1])?.get("data")?
+        let entry = std.json.object()
+        entry.push("role", .Str("bashExecution"))
+        entry.push("command", .Str("echo hi; exit 3"))
+        for name in ["output", "exitCode", "cancelled", "truncated"] { entry.push(name, data.get(name)?) }
+        entry.push("timestamp", std.json.Value.from_u64(1))
+        let execution = s.pending_bash[0]
+        let live = execution.to_message().get()?
+        assert user_text(live).starts_with("Ran `echo hi; exit 3`")
+        assert user_text(pi_blood.coding_agent.message_json.from_value(entry.finish())?.get()?) == user_text(live)
+        assert user_text(pi_blood.coding_agent.message_json.from_value(pi_blood.coding_agent.message_json.bash_execution_value(execution))?.get()?) == user_text(live)
+    }
+}

@@ -1,0 +1,286 @@
+/// Converts between `message.Message` and Pi's message JSON (Pi's docs/message-types.md).
+namespace pi_blood.coding_agent.message_json
+
+/// A message of a known role lacks `field`, or holds the wrong type there.
+pub struct BadMessage { pub field: str }
+
+pub fn to_value(message: pi_blood.ai.message.Message) -> std.json.Value {
+    let o = std.json.object()
+    match message {
+        .User { text, timestamp } => {
+            o.push("role", .Str("user"))
+            o.push("content", .Str(text.clone()))
+            o.push("timestamp", std.json.Value.from_u64(timestamp))
+        },
+        .Assistant { message: assistant } => push_assistant(mut o, assistant),
+        .ToolResult { result } => push_tool_result(mut o, result),
+    }
+    o.finish()
+}
+
+/// `.None` for messages the model must not see and for roles this program does not know.
+pub fn from_value(v: std.json.Value) -> Option<pi_blood.ai.message.Message> fails { BadMessage } {
+    let role = str_field(v, "role")?
+    if role == "assistant" { return .Some(.Assistant { message: assistant_from(v)? }) }
+    if role == "toolResult" { return .Some(.ToolResult { result: tool_result_from(v)? }) }
+    let .Some(text) = user_text(role, v)? else { return .None }
+    .Some(.User { text, timestamp: timestamp_of(v)? })
+}
+
+/// What the model reads in place of compacted messages, in a live conversation and a resumed one alike.
+pub fn compaction_text(summary: str) -> str {
+    "Earlier messages were compacted into this summary:\n\n<summary>\n$summary\n</summary>"
+}
+
+/// A `bashExecution` message as Pi stores it (Pi's docs/message-types.md).
+pub struct BashExecution {
+    pub command: str,
+    pub output: str,
+    pub exit_code: Option<u64>,
+    pub cancelled: bool,
+    pub truncated: bool,
+    pub full_output_path: Option<str>,
+    pub exclude_from_context: bool,
+    pub timestamp: u64,
+}
+
+pub fn bash_execution_value(b: BashExecution) -> std.json.Value {
+    let o = std.json.object()
+    o.push("role", .Str("bashExecution"))
+    o.push("command", .Str(b.command.clone()))
+    o.push("output", .Str(b.output.clone()))
+    if b.exit_code is .Some(code) { o.push("exitCode", std.json.Value.from_u64(code)) }
+    o.push("cancelled", .Bool(b.cancelled))
+    o.push("truncated", .Bool(b.truncated))
+    if b.full_output_path is .Some(path) { o.push("fullOutputPath", .Str(path.clone())) }
+    if b.exclude_from_context { o.push("excludeFromContext", .Bool(true)) }
+    o.push("timestamp", std.json.Value.from_u64(b.timestamp))
+    o.finish()
+}
+
+/// What the model sees of `b`, or `.None` when it is excluded from context.
+pub fn BashExecution.to_message(b: BashExecution) -> Option<pi_blood.ai.message.Message> {
+    if b.exclude_from_context { return .None }
+    .Some(.User {
+        text: bash_text(b.command, b.output, b.exit_code, b.cancelled, b.full_output_path),
+        timestamp: b.timestamp,
+    })
+}
+
+priv fn push_assistant(mut o: std.json.ObjectBuilder, m: pi_blood.ai.message.Assistant) {
+    o.push("role", .Str("assistant"))
+    o.push("content", list([block_value(b) for b in m.content]))
+    o.push("api", .Str(m.api.clone()))
+    o.push("provider", .Str(m.provider.clone()))
+    o.push("model", .Str(m.model.clone()))
+    o.push("usage", usage_value(m.usage))
+    o.push("stopReason", .Str(stop_name(m.stop)))
+    if m.error is .Some(error) { o.push("errorMessage", .Str(error.clone())) }
+    o.push("timestamp", std.json.Value.from_u64(m.timestamp))
+}
+
+priv fn push_tool_result(mut o: std.json.ObjectBuilder, r: pi_blood.ai.message.ToolResult) {
+    o.push("role", .Str("toolResult"))
+    o.push("toolCallId", .Str(r.call_id.clone()))
+    o.push("toolName", .Str(r.tool_name.clone()))
+    o.push("content", list([block_value(.Text { text: r.text.clone() })]))
+    o.push("isError", .Bool(r.is_error))
+    o.push("timestamp", std.json.Value.from_u64(r.timestamp))
+}
+
+priv fn list(move items: Vec<std.json.Value>) -> std.json.Value {
+    .List { items: items.items }
+}
+
+priv fn block_value(block: pi_blood.ai.message.Block) -> std.json.Value {
+    let o = std.json.object()
+    match block {
+        .Text { text, signature } => {
+            o.push("type", .Str("text"))
+            o.push("text", .Str(text.clone()))
+            if !signature.is_empty() { o.push("textSignature", .Str(signature.clone())) }
+        },
+        .Thinking { text, signature, redacted } => {
+            o.push("type", .Str("thinking"))
+            o.push("thinking", .Str(text.clone()))
+            if !signature.is_empty() { o.push("thinkingSignature", .Str(signature.clone())) }
+            if redacted { o.push("redacted", .Bool(true)) }
+        },
+        .Call { call } => {
+            o.push("type", .Str("toolCall"))
+            o.push("id", .Str(call.id.clone()))
+            o.push("name", .Str(call.name.clone()))
+            o.push("arguments", call.arguments)
+        },
+    }
+    o.finish()
+}
+
+/// Pi requires `cost`; this program does not price usage, so every cost is zero.
+priv fn usage_value(u: pi_blood.ai.message.Usage) -> std.json.Value {
+    let zero = std.json.Value.from_u64(0)
+    let cost = std.json.object()
+    for name in ["input", "output", "cacheRead", "cacheWrite", "total"] { cost.push(name, zero) }
+    let o = std.json.object()
+    o.push("input", std.json.Value.from_u64(u.input))
+    o.push("output", std.json.Value.from_u64(u.output))
+    o.push("cacheRead", std.json.Value.from_u64(u.cache_read))
+    o.push("cacheWrite", std.json.Value.from_u64(u.cache_write))
+    o.push("totalTokens", std.json.Value.from_u64(u.input + u.output + u.cache_read + u.cache_write))
+    o.push("cost", cost.finish())
+    o.finish()
+}
+
+priv fn stop_name(stop: pi_blood.ai.message.StopReason) -> str {
+    match stop {
+        .Stop => "stop",
+        .Length => "length",
+        .ToolUse => "toolUse",
+        .Error => "error",
+        .Aborted => "aborted",
+    }
+}
+
+/// A reason without an equivalent here, such as `deferred`, did not produce a usable reply.
+priv fn stop_from(name: str) -> pi_blood.ai.message.StopReason {
+    match name {
+        "stop" => .Stop,
+        "length" => .Length,
+        "toolUse" => .ToolUse,
+        "aborted" => .Aborted,
+        _ => .Error,
+    }
+}
+
+priv fn assistant_from(v: std.json.Value) -> pi_blood.ai.message.Assistant fails { BadMessage } {
+    pi_blood.ai.message.Assistant {
+        content: blocks_from(field(v, "content")?)?,
+        api: str_field(v, "api")?,
+        provider: str_field(v, "provider")?,
+        model: str_field(v, "model")?,
+        usage: usage_from(field(v, "usage")?),
+        stop: stop_from(str_field(v, "stopReason")?),
+        error: opt_str(v, "errorMessage"),
+        timestamp: timestamp_of(v)?,
+    }
+}
+
+priv fn tool_result_from(v: std.json.Value) -> pi_blood.ai.message.ToolResult fails { BadMessage } {
+    pi_blood.ai.message.ToolResult {
+        call_id: str_field(v, "toolCallId")?,
+        tool_name: str_field(v, "toolName")?,
+        text: content_text(field(v, "content")?)?,
+        is_error: flag(v, "isError"),
+        timestamp: timestamp_of(v)?,
+    }
+}
+
+priv fn blocks_from(content: std.json.Value) -> Vec<pi_blood.ai.message.Block> fails { BadMessage } {
+    if content.as_str() is .Some(text) { return [.Text { text }] }
+    let blocks: Vec<pi_blood.ai.message.Block> = []
+    for i in 0..content.len() {
+        if content.at_view(i) is .Some(item) && block_from(item)? is .Some(block) { blocks.push(block) }
+    }
+    blocks
+}
+
+priv fn block_from(v: std.json.Value) -> Option<pi_blood.ai.message.Block> fails { BadMessage } {
+    match str_field(v, "type")? {
+        "text" => .Some(.Text { text: str_field(v, "text")?, signature: opt_str(v, "textSignature") ?? "" }),
+        "thinking" => .Some(.Thinking {
+            text: str_field(v, "thinking")?,
+            signature: opt_str(v, "thinkingSignature") ?? "",
+            redacted: flag(v, "redacted"),
+        }),
+        "toolCall" => .Some(.Call { call: pi_blood.ai.message.ToolCall {
+            id: str_field(v, "id")?,
+            name: str_field(v, "name")?,
+            arguments: field(v, "arguments")?.to_owned(),
+        } }),
+        _ => .None,
+    }
+}
+
+priv fn usage_from(v: std.json.Value) -> pi_blood.ai.message.Usage {
+    pi_blood.ai.message.Usage {
+        input: count(v, "input"),
+        output: count(v, "output"),
+        cache_read: count(v, "cacheRead"),
+        cache_write: count(v, "cacheWrite"),
+    }
+}
+
+/// The user-role text for `v`, or `.None` when `role` contributes nothing.
+priv fn user_text(role: str, v: std.json.Value) -> Option<str> fails { BadMessage } {
+    match role {
+        "user" | "custom" => .Some(content_text(field(v, "content")?)?),
+        "bashExecution" => if flag(v, "excludeFromContext") { .None } else { .Some(bash_execution_text(v)?) },
+        "branchSummary" => .Some("Summary of another branch of this conversation:\n\n${str_field(v, "summary")?}"),
+        "compactionSummary" => .Some(compaction_text(str_field(v, "summary")?)),
+        _ => .None,
+    }
+}
+
+priv fn bash_execution_text(v: std.json.Value) -> str fails { BadMessage } {
+    let exit_code = v.get_view("exitCode").and_then({ move code => code.as_u64() })
+    bash_text(str_field(v, "command")?, str_field(v, "output")?, exit_code, flag(v, "cancelled"), opt_str(v, "fullOutputPath"))
+}
+
+/// What the model sees of a command the user ran, whether live or read back from a session.
+pub fn bash_text(command: str, output: str, exit_code: Option<u64>, cancelled: bool, full_output_path: Option<str>) -> str {
+    let text = "Ran `$command`\n```\n$output\n```"
+    if full_output_path is .Some(path) { text.push("\nOnly the end of the output is shown. Full output: $path") }
+    if cancelled { return "$text\nCancelled" }
+    match exit_code {
+        .Some(0) => text,
+        .Some(code) => "$text\nExit code $code",
+        .None => "$text\nNo exit code",
+    }
+}
+
+/// `message.Message` holds text only, so any other part leaves a marker.
+priv fn content_text(content: std.json.Value) -> str fails { BadMessage } {
+    if content.as_str() is .Some(text) { return text }
+    let parts: Vec<str> = []
+    for i in 0..content.len() {
+        if content.at_view(i) is .Some(item) { parts.push(part_text(item)?) }
+    }
+    std.text.join(parts, "\n")
+}
+
+priv fn part_text(v: std.json.Value) -> str fails { BadMessage } {
+    match str_field(v, "type")? {
+        "text" => str_field(v, "text")?,
+        "image" => "[image omitted: ${str_field(v, "mimeType")?}]",
+        other => "[$other omitted]",
+    }
+}
+
+priv fn field(v: std.json.Value, name: str) -> view std.json.Value from { v } fails { BadMessage } {
+    let .Some(found) = v.get_view(name) else { fail BadMessage { field: name.clone() } }
+    found
+}
+
+priv fn str_field(v: std.json.Value, name: str) -> str fails { BadMessage } {
+    let .Some(text) = opt_str(v, name) else { fail BadMessage { field: name.clone() } }
+    text
+}
+
+priv fn opt_str(v: std.json.Value, name: str) -> Option<str> {
+    v.get_view(name)?.as_str()
+}
+
+priv fn flag(v: std.json.Value, name: str) -> bool {
+    let .Some(found) = v.get_view(name) else { return false }
+    found.as_bool() ?? false
+}
+
+priv fn count(v: std.json.Value, name: str) -> u64 {
+    let .Some(found) = v.get_view(name) else { return 0 }
+    found.as_u64() ?? 0
+}
+
+priv fn timestamp_of(v: std.json.Value) -> u64 fails { BadMessage } {
+    let .Some(ms) = field(v, "timestamp")?.as_u64() else { fail BadMessage { field: "timestamp" } }
+    ms
+}
