@@ -20,7 +20,8 @@ pub fn spec() -> pi_blood.message.ToolSpec {
 }
 
 /// Runs one `bash` call. Cancelling `cancel` from any thread kills the command's whole process
-/// group. Processes the command leaves in the background survive only when it exits by itself.
+/// group. The call itself cannot go inside a `fork`: Blood refuses to
+/// spawn processes there. Processes the command leaves in the background survive only when it exits by itself.
 pub fn run(call: pi_blood.message.ToolCall, cancel: std.tasks.CancelSource) -> pi_blood.message.ToolResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let report = try {
         execute(call.arguments, cancel)?
@@ -161,4 +162,29 @@ priv fn byte_limit_start(text: str) -> u64 {
     if line < text.len() { return line }
     while !text.is_char_boundary(start) { start += 1 }
     start
+}
+
+/// Runs `body`, turning Ctrl-C (SIGINT) into `cancel` until it returns. Call it before starting
+/// any other task: on Linux an already running thread would still take the signal and end the
+/// program. `watcher` only holds the signal back; the task needs its own because watchers cannot
+/// cross threads. `@inline` is what lets `body` use services that are not shareable.
+@inline
+pub fn cancel_on_interrupt<R>(cancel: std.tasks.CancelSource, body: () -> R fails E) -> R needs { std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError, E } {
+    let watcher = std.sys.Signals.open([.Int])?
+    defer std.sys.Signals.close(move watcher)?
+    let done = std.sync.Atomic.new(false)
+    scope {
+        let watching = fork { cancel_on_signal(done, cancel)? }
+        defer std.tasks.Task.cancel(move watching)
+        defer done.store(true, .Release)
+        body()?
+    }
+}
+
+priv fn cancel_on_signal(done: std.sync.Atomic<bool>, cancel: std.tasks.CancelSource) needs { std.sys.Signals } fails { std.sys.IoError } {
+    let watcher = std.sys.Signals.open([.Int])?
+    defer std.sys.Signals.close(move watcher)?
+    while !done.load(.Acquire) {
+        if std.sys.Signals.wait(watcher, .Some(POLL_NS))?.is_some() { cancel.cancel() }
+    }
 }
