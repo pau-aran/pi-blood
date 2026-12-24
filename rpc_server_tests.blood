@@ -175,6 +175,40 @@ test "SIGTERM cancels everything even if the client does not read, and a second 
     }
 }
 
+/// Cancels `cancel` when the reply has ended but its run has not.
+priv layer LateAbort(cancel: std.tasks.CancelSource): std.sys.Stdio needs { std.sys.Stdio } {
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        if std.text.from_utf8_lossy(bytes).contains("\"type\":\"turn_end\"") { cancel.cancel() }
+        std.sys.Stdio.write_out(bytes)?
+    }
+    ..
+}
+
+priv fn run_and_abort_late(state: std.sync.Mutex<pi_blood.rpc.State>, mut c: pi_blood.conversation.Conversation) -> bool
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+{
+    let cancel = std.tasks.CancelSource.new()
+    defer cancel.close()
+    provide { LateAbort(cancel) } { run_agent(state, mut c, cancel) }
+}
+
+test "an abort that comes after the last reply leaves the queue alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig { default_reply: .Some(pi_blood.conversation.says("Hello")) }) } {
+            let conversation = pi_blood.conversation.start_test("/")?
+            let state = pi_blood.rpc.State.new(conversation.model().to_owned(), session_info(conversation)?, [])
+            for line in [r#"{"type":"prompt","message":"go"}"#, r#"{"type":"follow_up","message":"later"}"#] {
+                let _ = state.handle(pi_blood.rpc.decode(line)?)
+            }
+            let shared = std.sync.Mutex.new(move state)
+            let goes_on = run_and_abort_late(shared, mut conversation)
+            let left = std.sync.Mutex.into_inner(move shared)
+            assert !goes_on
+            assert left.handle(pi_blood.rpc.decode(r#"{"type":"get_state"}"#)?).records[0].contains(r#""pendingMessageCount":1"#)
+        }
+    }
+}
+
 test "compact, set_session_name and new_session change the conversation and its session" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         provide { std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
