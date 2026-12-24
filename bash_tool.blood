@@ -267,16 +267,20 @@ pub fn cancel_on_interrupt<R>(cancel: std.tasks.CancelSource, body: () -> R fail
     needs { std.sys.Fs, std.sys.Signals, std.tasks.Tasks }
     fails { std.sys.IoError, E }
 {
-    let signals = heeded_signals(std.sys.Fs.read_text("/proc/self/status") ?? "")
-    let watcher = std.sys.Signals.open(signals)?
+    let watcher = watch_signals()?
     defer std.sys.Signals.close(move watcher)?
     let done = std.sync.Atomic.new(false)
     scope {
-        let watching = fork { cancel_on_signal(signals, done, cancel)? }
+        let watching = fork { cancel_on_signal(done, cancel)? }
         defer std.tasks.Task.cancel(move watching)
         defer done.store(true, .Release)
         body()?
     }
+}
+
+/// Watches the signals that ask the program to end. Call it before starting any other task.
+pub fn watch_signals() -> std.sys.SignalWatcher needs { std.sys.Fs, std.sys.Signals } fails { std.sys.IoError } {
+    std.sys.Signals.open(heeded_signals(std.sys.Fs.read_text("/proc/self/status") ?? ""))?
 }
 
 /// A watcher also gets signals that we were started to ignore, as `nohup` does with SIGHUP, so
@@ -290,11 +294,11 @@ priv fn heeded_signals(status: str) -> Vec<std.sys.Signal> {
     [signal for signal in signals if ignored >> (signal.number() - 1).to_u64() & 1 == 0]
 }
 
-priv fn cancel_on_signal(signals: Vec<std.sys.Signal>, done: std.sync.Atomic<bool>, cancel: std.tasks.CancelSource)
-    needs { std.sys.Signals }
+priv fn cancel_on_signal(done: std.sync.Atomic<bool>, cancel: std.tasks.CancelSource)
+    needs { std.sys.Fs, std.sys.Signals }
     fails { std.sys.IoError }
 {
-    let watcher = std.sys.Signals.open(signals)?
+    let watcher = watch_signals()?
     defer std.sys.Signals.close(move watcher)?
     while !done.load(.Acquire) {
         if std.sys.Signals.wait(watcher, .Some(POLL_NS))?.is_some() { cancel.cancel() }
