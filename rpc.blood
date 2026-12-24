@@ -525,11 +525,11 @@ pub fn State.compaction_ended(mut s: State, r: Request, move outcome: Result<Com
     }
 }
 
-/// Answers `bash` with what `bash_tool.run` returned, and adds it to the conversation unless the
-/// command excluded that: at once, or when the current run or compaction has ended. The output is
-/// streamed as one update.
-pub fn State.bash_ended(mut s: State, r: Request, result: pi_blood.message.ToolResult) -> Vec<str> {
-    let output = if result.text == "(no output)" { "" } else { result.text.clone() }
+/// Answers `bash` with what `bash_tool.run_outcome` returned, and adds it to the conversation unless
+/// the command excluded that: at once, or when the current run or compaction has ended. The output
+/// is streamed as one update.
+pub fn State.bash_ended(mut s: State, r: Request, outcome: pi_blood.bash_tool.Outcome) -> Vec<str> {
+    let output = outcome.output.clone()
     let out: Vec<str> = []
     if !output.is_empty() {
         let fields: Vec<(str, std.json.Value)> = []
@@ -537,41 +537,25 @@ pub fn State.bash_ended(mut s: State, r: Request, result: pi_blood.message.ToolR
         fields.push(("delta", .Str(output.clone())))
         out.push(record("bash_execution_update", move fields))
     }
-    out.push(r.ok(.Some(bash_data(output, result.is_error))))
+    // Only the text for the model says why a command did not start or what killed it.
+    let unexplained = outcome.exit_code.is_none() && !outcome.cancelled
+    out.push(if unexplained { r.failed(outcome.result.text) } else { r.ok(.Some(bash_data(outcome))) })
     if r.command is .Bash { command, exclude } && !exclude {
-        s.held_bash.push(.User { text: "Ran `$command`\n```\n$output\n```", timestamp: result.timestamp })
+        let exit_code = outcome.exit_code.map({ move code => code.to_u64() })
+        let text = pi_blood.message_json.bash_text(command, output, exit_code, outcome.cancelled, outcome.full_output_path)
+        s.held_bash.push(.User { text, timestamp: outcome.result.timestamp })
         if busy(s).is_none() { release_bash(mut s) }
     }
     out
 }
 
-/// `bash_tool.run` states the exit status and any truncation in the last lines of its text.
-priv fn bash_data(output: str, is_error: bool) -> std.json.Value {
-    let lines: Vec<str> = []
-    for line in output.lines() {
-        if !line.is_empty() { lines.push(line.clone()) }
-    }
-    let status = if is_error { lines.pop() ?? "" } else { "" }
-    let fields: Vec<(str, std.json.Value)> = [("output", .Str(output.clone()))]
-    if !is_error { fields.push(("exitCode", std.json.Value.from_u64(0))) }
-    if exit_code(status) is .Some(code) { fields.push(("exitCode", std.json.Value.from_u64(code))) }
-    fields.push(("cancelled", .Bool(status == "Command aborted")))
-    let path = full_output_path(lines.pop() ?? "")
-    fields.push(("truncated", .Bool(path is .Some(_))))
-    if path is .Some(found) { fields.push(("fullOutputPath", .Str(found.clone()))) }
+priv fn bash_data(outcome: pi_blood.bash_tool.Outcome) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = [("output", .Str(outcome.output.clone()))]
+    if outcome.exit_code is .Some(code) { fields.push(("exitCode", std.json.Value.from_u64(code.to_u64()))) }
+    fields.push(("cancelled", .Bool(outcome.cancelled)))
+    fields.push(("truncated", .Bool(outcome.truncated)))
+    if outcome.full_output_path is .Some(path) { fields.push(("fullOutputPath", .Str(path.clone()))) }
     object(move fields)
-}
-
-priv fn exit_code(status: str) -> Option<u64> {
-    let .Ok(code) = try std.text.strip_prefix(status, "Command exited with code ") else { return .None }
-    (try std.text.parse_u64(code)).ok()
-}
-
-priv fn full_output_path(note: str) -> Option<str> {
-    if !note.starts_with("[Truncated to the last ") { return .None }
-    let label = "Full output: "
-    let .Ok(at) = try note.find_from(label, 0) else { return .None }
-    .Some(note[at + label.len()..note.len() - 1].clone())
 }
 
 priv fn state_data(s: State) -> std.json.Value {
