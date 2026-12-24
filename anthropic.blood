@@ -4,49 +4,31 @@ namespace pi_blood.anthropic
 /// `text` also collects thinking and tool-call JSON.
 priv struct OpenBlock { kind: str = "", id: str = "", name: str = "", text: str = "", signature: str = "" }
 
-/// Turns the bytes of one Messages API event stream into a reply, in chunks of any size.
-pub struct Decoder {
-    priv sse: http.SseParser = http.SseParser.new(),
+/// Turns the events of one Messages API stream into a reply.
+priv struct Decoder {
     priv reply: pi_blood.message.Assistant,
     priv open: OpenBlock = OpenBlock {},
     priv bad_call: bool = false,
     priv done: bool = false,
 }
 
-/// The reply counts as failed until its stop reason arrives, so a truncated stream is an error.
-pub fn Decoder.new(model: str, timestamp: u64) -> Decoder {
-    Decoder {
-        reply: pi_blood.message.Assistant {
-            content: [],
-            api: "anthropic-messages",
-            provider: "anthropic",
-            model: model.clone(),
-            usage: pi_blood.message.Usage {},
-            stop: .Error,
-            error: .Some("the reply ended before it was complete"),
-            timestamp,
+priv fn Decoder.new(model: str, timestamp: u64) -> Decoder {
+    Decoder { reply: pi_blood.provider.unfinished_reply("anthropic-messages", "anthropic", model, timestamp) }
+}
+
+/// The text or thinking delta that `event` carries. Once the reply is done, events are ignored.
+priv fn Decoder.push(mut d: Decoder, event: http.SseEvent) -> Option<pi_blood.message.Event> {
+    if d.done { return .None }
+    try { d.apply(event)? } catch {
+        std.json.Bad { .. } => {
+            d.fail_reply(.Error, "Anthropic sent a malformed ${event.event} event")
+            .None
         },
     }
 }
 
-/// Reports each text and thinking delta completed by `chunk`. Bytes after the end of the reply,
-/// or after a failure, are ignored.
-pub fn Decoder.feed(mut d: Decoder, chunk: [u8], on_event: pi_blood.message.Event -> () fails E) fails E {
-    let at: u64 = 0
-    while !d.done {
-        let next = try { d.sse.step(chunk, mut at)? } catch {
-            http.BadReply { .. } => { d.fail_reply(.Error, "Anthropic sent a malformed event stream"); return }
-        }
-        let .Some(event) = next else { return }
-        let delta = try { d.apply(event)? } catch {
-            std.json.Bad { .. } => { d.fail_reply(.Error, "Anthropic sent a malformed ${event.event} event"); return }
-        }
-        if delta is .Some(e) { on_event(e)? }
-    }
-}
-
 /// The reply so far. An unfinished tool call is dropped.
-pub fn Decoder.finish(move d: Decoder) -> pi_blood.message.Assistant {
+priv fn Decoder.finish(move d: Decoder) -> pi_blood.message.Assistant {
     if d.open.kind != "tool_use" { d.close_block() }
     d.reply
 }
@@ -66,7 +48,7 @@ priv fn Decoder.apply(mut d: Decoder, event: http.SseEvent) -> Option<pi_blood.m
         "content_block_stop" => d.close_block(),
         "message_delta" => d.apply_stop(data)?,
         "message_stop" => { d.done = true },
-        "error" => d.fail_reply(.Error, error_text(data)?),
+        "error" => d.fail_reply(.Error, pi_blood.provider.error_text("Anthropic", data)?),
         _ => {},
     }
     .None
@@ -139,11 +121,6 @@ priv fn read_usage(mut u: pi_blood.message.Usage, data: std.json.Cursor) fails {
     u.output = data.opt_u64("output_tokens")? ?? u.output
     u.cache_read = data.opt_u64("cache_read_input_tokens")? ?? u.cache_read
     u.cache_write = data.opt_u64("cache_creation_input_tokens")? ?? u.cache_write
-}
-
-priv fn error_text(data: std.json.Cursor) -> str fails { std.json.Bad } {
-    let error = data.field("error")?
-    "Anthropic error: ${error.field("message")?.as_str()?} (${error.field("type")?.as_str()?})"
 }
 
 /// Which model to ask and how. `max_tokens` caps the reply, thinking included.
@@ -276,71 +253,17 @@ pub fn stream(
     on_event: pi_blood.message.Event -> () fails E,
 ) -> pi_blood.message.Assistant needs { http.Client, std.sys.Clock } fails E {
     let d = Decoder.new(config.model, (std.time.wall_ns() / 1_000_000).to_u64())
+    let headers: Vec<(str, str)> = [("x-api-key", config.api_key.clone()), ("anthropic-version", "2026-10-21")]
     try {
         let body = encode_request(config, system, messages, tools)?
-        d.exchange(new_request(config.api_key, body)?, on_event)?
+        pi_blood.provider.exchange("Anthropic", "https://api.anthropic.com/v1/messages", headers, body) { event =>
+            if d.push(event) is .Some(delta) { on_event(delta)? }
+            d.done
+        }?
     } catch {
         std.json.Bad { .. } => d.fail_reply(.Error, "a tool's parameters are not valid JSON"),
-        http.InvalidHeader.BadValueByte { .. }
-            | http.InvalidHeader.BadNameByte { .. }
-            | http.InvalidHeader.EmptyName
-            | http.InvalidHeader.EmptyBearerToken => d.fail_reply(.Error, "the Anthropic API key has a character that a header cannot carry"),
+        pi_blood.provider.Failure { stop, error } => d.fail_reply(stop, error),
         _ => ?,
     }
     Decoder.finish(move d)
-}
-
-priv fn new_request(api_key: str, body: str) -> http.ClientRequest fails { http.InvalidHeader } {
-    http.ClientRequest.post("https://api.anthropic.com/v1/messages")
-        .with_header("x-api-key", api_key)?
-        .with_header("anthropic-version", "2026-10-21")?
-        .with_json_body(body)
-        .with_timeout(http.ClientTimeout.streaming())
-}
-
-priv fn Decoder.exchange(
-    mut d: Decoder,
-    request: http.ClientRequest,
-    on_event: pi_blood.message.Event -> () fails E,
-) needs { http.Client } fails E {
-    let opened = match move (try http.Client.open(request)) {
-        .Ok(r) => r,
-        .Err(e) => { d.fail_request(e); return },
-    }
-    let (status, _, body) = http.OpenedResponse.into_parts(move opened)
-    defer http.Client.close_body_quiet(move body)
-    if status != 200 {
-        match try read_error(status, mut body) {
-            .Ok(text) => d.fail_reply(.Error, text),
-            .Err(e) => d.fail_request(e),
-        }
-    }
-    while !d.done {
-        match try http.Client.read_body(mut body, 16_384) {
-            .Ok(chunk) => {
-                d.feed(chunk.data, on_event)?
-                if chunk.done { return }
-            },
-            .Err(e) => d.fail_request(e),
-        }
-    }
-}
-
-priv fn Decoder.fail_request(mut d: Decoder, error: http.ClientError) {
-    if error is http.ClientError.Request { kind: .Cancelled, .. } {
-        d.fail_reply(.Aborted, "cancelled")
-    } else {
-        d.fail_reply(.Error, http.ClientError.describe(error))
-    }
-}
-
-/// What a failed request says went wrong. A proxy's error page is not JSON, so it shows its status.
-priv fn read_error(status: u16, mut body: http.BodyHandle) -> str needs { http.Client } fails { http.ClientError } {
-    let data = std.bytes.Bytes.new()
-    while data.len() < 65_536 {
-        let chunk = http.Client.read_body(mut body, 16_384)?
-        data.push_bytes(chunk.data)
-        if chunk.done { break }
-    }
-    error_text(std.json.Cursor.new(data)) ?? "Anthropic returned HTTP $status"
 }

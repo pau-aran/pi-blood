@@ -1,14 +1,9 @@
 namespace pi_blood.anthropic
 
-/// Decodes `chunks` and renders the deltas and the reply as text, so a test can compare all of it.
-priv fn decode(chunks: Vec<[u8]>) -> str {
-    let d = Decoder.new("claude-test", 7)
-    let log = ""
-    for chunk in chunks {
-        d.feed(chunk) { event => log.push(show_event(event)) }
-    }
-    log.push(show_reply(Decoder.finish(move d)))
-    log
+/// Streams `sse` from a scripted server, `chunk_size` bytes at a time (0 for all at once), and
+/// renders the deltas and the reply as text, so a test can compare all of it.
+priv fn decode(sse: [u8], chunk_size: u64) -> str {
+    provide { std.sys.Clock.Fixed } { stream_stub(.Ok { status: 200, body: sse.to_vec() }, chunk_size) }
 }
 
 priv fn show_event(event: pi_blood.message.Event) -> str {
@@ -41,7 +36,7 @@ const REPLY_PATH: str = "testdata/anthropic/reply.sse"
 
 test "a reply decodes to its deltas, blocks, usage and stop reason" {
     let sse = provide { std.sys.Host } { std.sys.Fs.read_text(REPLY_PATH)? }
-    assert decode([sse]) == """
+    assert decode(sse, 0) == """
         thinking+ [Lire le ]
         thinking+ [café…]
         text+ [Voilà 漢字 ]
@@ -62,11 +57,10 @@ test "a reply decodes to its deltas, blocks, usage and stop reason" {
 test "a reply split at any byte decodes the same" {
     let text = provide { std.sys.Host } { std.sys.Fs.read_text(REPLY_PATH)? }
     let sse = std.bytes.of_str(text)
-    let whole = decode([sse])
-    for i in 0..sse.len() + 1 {
-        assert decode([sse[..i], sse[i..]]) == whole
+    let whole = decode(sse, 0)
+    for size in 1..sse.len() {
+        assert decode(sse, size) == whole
     }
-    assert decode([sse[i..i + 1].clone() for i in 0..sse.len()]) == whole
 }
 
 /// One event stream of `events`, each a JSON object whose `type` names the event.
@@ -90,22 +84,22 @@ priv fn stop_event(reason: str) -> str {
 
 test "a truncated stream is an error that keeps the text and drops the unfinished call" {
     let ended = "usage 0 0 0 0\nerror the reply ended before it was complete\n"
-    assert decode([events([TEXT_START, TEXT_DELTA])?]) == "text+ [Hi]\ntext [Hi]\n$ended"
-    assert decode([events([TEXT_START, TEXT_DELTA, BLOCK_STOP, CALL_START])?]) == "text+ [Hi]\ntext [Hi]\n$ended"
-    assert decode([]) == ended
+    assert decode(events([TEXT_START, TEXT_DELTA])?, 0) == "text+ [Hi]\ntext [Hi]\n$ended"
+    assert decode(events([TEXT_START, TEXT_DELTA, BLOCK_STOP, CALL_START])?, 0) == "text+ [Hi]\ntext [Hi]\n$ended"
+    assert decode([], 0) == ended
 }
 
 test "an error event ends the reply" {
     let error = r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#
-    assert decode([events([TEXT_START, TEXT_DELTA, error, TEXT_DELTA])?])
+    assert decode(events([TEXT_START, TEXT_DELTA, error, TEXT_DELTA])?, 0)
         == "text+ [Hi]\ntext [Hi]\nusage 0 0 0 0\nerror Anthropic error: Overloaded (overloaded_error)\n"
 }
 
 test "malformed data is an error" {
     let bad_json = "event: message_start\ndata: {\n\n"
-    assert decode([bad_json]) == "usage 0 0 0 0\nerror Anthropic sent a malformed message_start event\n"
+    assert decode(bad_json, 0) == "usage 0 0 0 0\nerror Anthropic sent a malformed message_start event\n"
     let bad_utf8: Vec<u8> = b"event: ping\ndata: \xff\n\n"
-    assert decode([bad_utf8]) == "usage 0 0 0 0\nerror Anthropic sent a malformed event stream\n"
+    assert decode(bad_utf8, 0) == "usage 0 0 0 0\nerror Anthropic sent a malformed event stream\n"
 }
 
 test "stop reasons map to ours and unusable ones are errors" {
@@ -118,13 +112,13 @@ test "stop reasons map to ours and unusable ones are errors" {
         ("refusal", "error Anthropic stopped the reply: refusal"),
     ]
     for (reason, want) in cases {
-        assert decode([events([stop_event(reason)])?]) == "usage 0 0 0 0\n$want\n"
+        assert decode(events([stop_event(reason)])?, 0) == "usage 0 0 0 0\n$want\n"
     }
 }
 
 test "a call cut short is dropped at the token limit and an error when it should run" {
-    assert decode([events([CALL_START, CALL_DELTA, BLOCK_STOP, stop_event("max_tokens")])?]) == "usage 0 0 0 0\nlength -\n"
-    assert decode([events([CALL_START, CALL_DELTA, BLOCK_STOP, stop_event("tool_use")])?])
+    assert decode(events([CALL_START, CALL_DELTA, BLOCK_STOP, stop_event("max_tokens")])?, 0) == "usage 0 0 0 0\nlength -\n"
+    assert decode(events([CALL_START, CALL_DELTA, BLOCK_STOP, stop_event("tool_use")])?, 0)
         == "usage 0 0 0 0\nerror Anthropic sent a tool call whose arguments are not valid JSON\n"
 }
 
@@ -186,21 +180,14 @@ test "a tool whose parameters are not JSON is refused" {
     assert (try encode_request(CONFIG, "", [], [tool])).is_err()
 }
 
-/// Streams from a stubbed server that answers every request with `reply`, seven bytes at a time.
-priv fn stream_stub(move reply: http.StubReply) -> str needs { std.sys.Clock } {
-    provide { http.Client.Stub(http.ClientStubConfig { chunk_size: 7, default_reply: .Some(reply) }) } {
+/// Streams from a scripted server that answers every request with `reply`.
+priv fn stream_stub(move reply: http.StubReply, chunk_size: u64) -> str needs { std.sys.Clock } {
+    provide { http.Client.Stub(http.ClientStubConfig { chunk_size, default_reply: .Some(reply) }) } {
         let log = ""
         let message = stream(CONFIG, "", [user("Hi")], []) { event => log.push(show_event(event)) }
         log.push(show_reply(message))
         assert http.ClientStubCtrl.open_body_count() == 0
         log
-    }
-}
-
-test "stream sends the request and reports the reply" {
-    provide { std.sys.Host } {
-        let sse = std.sys.Fs.read_text(REPLY_PATH)?
-        assert stream_stub(.Ok { status: 200, body: std.bytes.of_str(sse) }) == decode([sse])
     }
 }
 
@@ -218,18 +205,18 @@ test "stream posts an authenticated Messages request" {
 test "a refused request reports Anthropic's error, or the status of a page that is not JSON" {
     provide { std.sys.Clock.Fixed } {
         let body = std.bytes.of_str(r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#)
-        assert stream_stub(.Ok { status: 401, body }) == "usage 0 0 0 0\nerror Anthropic error: invalid x-api-key (authentication_error)\n"
-        assert stream_stub(.Ok { status: 502, body: std.bytes.of_str("<html>") }) == "usage 0 0 0 0\nerror Anthropic returned HTTP 502\n"
+        assert stream_stub(.Ok { status: 401, body }, 7) == "usage 0 0 0 0\nerror Anthropic error: invalid x-api-key (authentication_error)\n"
+        assert stream_stub(.Ok { status: 502, body: std.bytes.of_str("<html>") }, 7) == "usage 0 0 0 0\nerror Anthropic returned HTTP 502\n"
     }
 }
 
 test "a cancelled or broken stream keeps the text it had" {
     provide { std.sys.Clock.Fixed } {
         let prefix = std.bytes.of_str(events([TEXT_START, TEXT_DELTA])?)
-        assert stream_stub(.BodyErr { prefix: prefix.clone(), kind: .Cancelled }) == "text+ [Hi]\ntext [Hi]\nusage 0 0 0 0\naborted cancelled\n"
-        assert stream_stub(.BodyErr { prefix, kind: .Transport { detail: "reset" } })
+        assert stream_stub(.BodyErr { prefix: prefix.clone(), kind: .Cancelled }, 7) == "text+ [Hi]\ntext [Hi]\nusage 0 0 0 0\naborted cancelled\n"
+        assert stream_stub(.BodyErr { prefix, kind: .Transport { detail: "reset" } }, 7)
             == "text+ [Hi]\ntext [Hi]\nusage 0 0 0 0\nerror POST https://api.anthropic.com/v1/messages: transport: reset\n"
-        assert stream_stub(.Err(.Cancelled)) == "usage 0 0 0 0\naborted cancelled\n"
+        assert stream_stub(.Err(.Cancelled), 7) == "usage 0 0 0 0\naborted cancelled\n"
     }
 }
 

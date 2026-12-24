@@ -1,0 +1,85 @@
+/// What the providers share, and the choice between them.
+namespace pi_blood.provider
+
+/// Why a request brought no complete reply.
+pub struct Failure { pub stop: pi_blood.message.StopReason, pub error: str }
+
+/// A reply that counts as failed until its stop reason arrives, so a truncated stream is an error.
+pub fn unfinished_reply(api: str, provider: str, model: str, timestamp: u64) -> pi_blood.message.Assistant {
+    pi_blood.message.Assistant {
+        content: [],
+        api: api.clone(),
+        provider: provider.clone(),
+        model: model.clone(),
+        usage: pi_blood.message.Usage {},
+        stop: .Error,
+        error: .Some("the reply ended before it was complete"),
+        timestamp,
+    }
+}
+
+/// Posts `body` and passes each server-sent event to `on_sse` until it returns true or the stream
+/// ends. `name` is the provider as errors show it. Cancelling the task scope is an `Aborted` failure.
+pub fn exchange(
+    name: str,
+    url: str,
+    headers: Vec<(str, str)>,
+    body: str,
+    on_sse: http.SseEvent -> bool fails E,
+) needs { http.Client } fails { Failure, E } {
+    let request = http.ClientRequest.post(url).with_json_body(body).with_timeout(http.ClientTimeout.streaming())
+    for (header, value) in headers {
+        request = request.with_header(header, value) catch {
+            _ => fail Failure { stop: .Error, error: "the $name API key has a character that a header cannot carry" },
+        }
+    }
+    let opened = http.Client.open(request) catch { e => fail client_failure(e) }
+    let (status, _, handle) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move handle)
+    if status != 200 { fail Failure { stop: .Error, error: read_error(name, status, mut handle)? } }
+    let sse = http.SseParser.new()
+    let done = false
+    while !done {
+        let chunk = http.Client.read_body(mut handle, 16_384) catch { e => fail client_failure(e) }
+        done = read_events(name, mut sse, chunk.data, on_sse)? || chunk.done
+    }
+}
+
+/// Whether `on_sse` has seen enough.
+priv fn read_events(
+    name: str,
+    mut sse: http.SseParser,
+    chunk: [u8],
+    on_sse: http.SseEvent -> bool fails E,
+) -> bool fails { Failure, E } {
+    let at: u64 = 0
+    loop {
+        let next = sse.step(chunk, mut at) catch {
+            http.BadReply { .. } => fail Failure { stop: .Error, error: "$name sent a malformed event stream" },
+        }
+        let .Some(event) = next else { return false }
+        if on_sse(event)? { return true }
+    }
+}
+
+priv fn client_failure(error: http.ClientError) -> Failure {
+    if error is http.ClientError.Request { kind: .Cancelled, .. } { return Failure { stop: .Aborted, error: "cancelled" } }
+    Failure { stop: .Error, error: http.ClientError.describe(error) }
+}
+
+/// What a refused request says went wrong. A proxy's error page is not JSON, so it shows its status.
+priv fn read_error(name: str, status: u16, mut handle: http.BodyHandle) -> str needs { http.Client } fails { Failure } {
+    let data = std.bytes.Bytes.new()
+    while data.len() < 65_536 {
+        let chunk = http.Client.read_body(mut handle, 16_384) catch { e => fail client_failure(e) }
+        data.push_bytes(chunk.data)
+        if chunk.done { break }
+    }
+    error_text(name, std.json.Cursor.new(data)) ?? "$name returned HTTP $status"
+}
+
+/// Reads the `error` object that both providers send.
+pub fn error_text(name: str, data: std.json.Cursor) -> str fails { std.json.Bad } {
+    let error = data.field("error")?
+    "$name error: ${error.field("message")?.as_str()?} (${error.field("type")?.as_str()?})"
+}
