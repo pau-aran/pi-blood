@@ -149,6 +149,8 @@ pub struct State {
     priv bash_count: u64,
     /// `agent_start` was written and `agent_end` was not.
     priv open: bool,
+    /// `turn_start` was written and `turn_end` was not.
+    priv turn_open: bool,
     /// What the open run has added.
     priv run_messages: Vec<pi_blood.message.Message>,
     priv prompt: Option<str>,
@@ -176,6 +178,7 @@ pub fn State.new(move model: pi_blood.provider.Model, move session: SessionInfo,
         compacting: false,
         bash_count: 0,
         open: false,
+        turn_open: false,
         run_messages: [],
         prompt: .None,
         steering: [],
@@ -293,6 +296,7 @@ pub fn State.begin_turn(mut s: State, now: u64) -> Turn {
         s.open = true
         records.push(record("agent_start", []))
     }
+    s.turn_open = true
     records.push(record("turn_start", []))
     if std.mem.replace(mut s.prompt, .None) is .Some(text) {
         for message in std.mem.take(mut s.bash_output) {
@@ -428,7 +432,10 @@ priv fn assistant_end(mut s: State, mut out: Vec<str>, message: pi_blood.message
     push_call_updates(mut out, message, value)
     out.push(record("message_end", [("message", value)]))
     add_message(mut s, .Assistant { message: message.clone() })
-    if tool_call_count(message) == 0 { out.push(turn_end(s)) }
+    if tool_call_count(message) == 0 {
+        s.turn_open = false
+        out.push(turn_end(s))
+    }
 }
 
 /// Tool calls arrive whole, so each is one start, one delta and one end.
@@ -464,6 +471,7 @@ priv fn tool_end(mut s: State, mut out: Vec<str>, result: pi_blood.message.ToolR
     push_whole(mut s, mut out, message)
     let at = turn_reply(s)
     if s.messages[at] is .Assistant { message: reply } && s.messages.len() - at - 1 == tool_call_count(reply) {
+        s.turn_open = false
         out.push(turn_end(s))
     }
 }
@@ -477,16 +485,36 @@ priv fn turn_reply(s: State) -> u64 {
 
 priv fn turn_end(s: State) -> str {
     let at = turn_reply(s)
-    record("turn_end", [
-        ("message", pi_blood.message_json.to_value(s.messages[at].clone())),
-        ("toolResults", messages_value(s.messages[at + 1..])),
-    ])
+    turn_end_record(pi_blood.message_json.to_value(s.messages[at].clone()), s.messages[at + 1..])
+}
+
+priv fn turn_end_record(move message: std.json.Value, tool_results: [pi_blood.message.Message]) -> str {
+    record("turn_end", [("message", move message), ("toolResults", messages_value(tool_results))])
+}
+
+/// Closes an open turn with a synthetic reply that the conversation does not keep.
+priv fn finish_synthetic(mut s: State, mut out: Vec<str>, reply: pi_blood.message.Assistant) {
+    let value = pi_blood.message_json.to_value(.Assistant { message: reply.clone() })
+    if std.mem.replace(mut s.streaming, .None) is .Some(streaming) {
+        let open = Streaming { index: streaming.index, kind: streaming.kind.clone(), text: streaming.text.clone() }
+        end_block(mut open, mut out)
+    } else {
+        out.push(record("message_start", [("message", value.clone())]))
+    }
+    out.push(record("message_end", [("message", value.clone())]))
+    s.run_messages.push(.Assistant { message: reply.clone() })
+    s.turn_open = false
+    out.push(turn_end_record(move value, []))
 }
 
 /// Call when `Conversation.run` returns. Queued messages continue the run, or start a new one after
 /// a failed reply. After an abort they wait for the next prompt, as in Pi.
 pub fn State.after_run(mut s: State, stop: pi_blood.message.StopReason) -> Step {
     let out: Vec<str> = []
+    if stop is .Aborted && s.turn_open {
+        let reply = pi_blood.message.Assistant { stop: .Aborted, error: .Some("cancelled"), ..pending_reply(s) }
+        finish_synthetic(mut s, mut out, reply)
+    }
     s.streaming = .None
     let goes_on = !(stop is .Aborted) && pending_count(s) > 0
     if !goes_on || stop is .Error { end_run(mut s, mut out) }
@@ -510,6 +538,7 @@ pub fn State.run_failed(mut s: State, reason: str) -> Vec<str> {
 priv fn end_run(mut s: State, mut out: Vec<str>) {
     if !s.open { return }
     s.open = false
+    s.turn_open = false
     let added = std.mem.take(mut s.run_messages)
     out.push(record("agent_end", [("messages", messages_value(added)), ("willRetry", .Bool(false))]))
 }
