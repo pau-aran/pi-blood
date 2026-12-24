@@ -4,7 +4,7 @@ namespace pi_blood.print_mode
 /// Returns the exit status: 0 only for a reply that is complete and was written out. Ctrl-C,
 /// SIGTERM and SIGHUP abort the turn, so call this before starting any task.
 pub fn run(mut conversation: pi_blood.conversation.Conversation, prompt: str) -> u8
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
+    needs { http.Client, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError, pi_blood.conversation.ConversationError }
 {
     for warning in conversation.warnings { std.sys.Stdio.eprintln(warning) }
@@ -12,12 +12,29 @@ pub fn run(mut conversation: pi_blood.conversation.Conversation, prompt: str) ->
     defer cancel.close()
     let stop = pi_blood.bash_tool.cancel_on_interrupt(cancel) {
         let prompts: Vec<str> = [prompt.clone()]
-        conversation.run(cancel, { => std.mem.take(mut prompts) }) { progress =>
-            if progress is .Agent(event) { show(event, cancel) }
-            if progress.compaction_notice() is .Some(notice) { std.sys.Stdio.eprintln(notice) }
-        }?
+        provide { InterruptibleOutput(cancel) } {
+            conversation.run(cancel, { => std.mem.take(mut prompts) }) { progress =>
+                if progress is .Agent(event) { show(event, cancel) }
+                if progress.compaction_notice() is .Some(notice) { std.sys.Stdio.eprintln(notice) }
+            }?
+        }
     }?
     if stop is .Stop && !cancel.is_cancelled() { 0 } else { 1 }
+}
+
+/// Poll before each pipe-sized write. A larger write can block even on a writable
+/// pipe. Print and RPC each have only one stdout writer at a time.
+pub layer InterruptibleOutput(cancel: std.tasks.CancelSource): std.sys.Stdio needs { std.sys.Stdio, std.os.Libc } {
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        let at: u64 = 0
+        while at < bytes.len() && !cancel.is_cancelled() {
+            if std.os.term_poll(1, std.os.POLLOUT, 50) == 0 { continue }
+            let end = if at + 4096 < bytes.len() { at + 4096 } else { bytes.len() }
+            std.sys.Stdio.write_out(bytes[at..end])?
+            at = end
+        }
+    }
+    ..
 }
 
 priv fn show(event: pi_blood.message.Event, cancel: std.tasks.CancelSource) needs { std.sys.Stdio } {
