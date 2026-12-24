@@ -68,6 +68,16 @@ happens, print mode on stderr.
 project. [Pi's page](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/mcp.md)
 describes the file.
 
+```sh
+./pi_blood mcp add files -- npx -y @modelcontextprotocol/server-filesystem .
+./pi_blood mcp add docs --url https://example.com/mcp --bearer-token-env-var DOCS_TOKEN
+./pi_blood mcp list
+./pi_blood mcp remove docs
+```
+
+`add` and `remove` take `-l` for the project's file. `list` connects to every enabled server and exits
+with 1 if one does not work or an entry is invalid; `--json` is for programs.
+
 The model sees tools with `"exposure": "direct"` at once and finds all others with `tool_search`,
 because there is no codemode here. What a server logs goes to `~/.pi/agent/mcp.log`. Not supported yet:
 signing in with OAuth, `auth`, and `/mcp`.
