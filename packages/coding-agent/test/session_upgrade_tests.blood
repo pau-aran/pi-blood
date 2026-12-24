@@ -1,0 +1,61 @@
+namespace pi_blood.coding_agent.session
+
+const V1: str = """
+    {"type":"session","id":"old","timestamp":"2024-12-03T14:00:00.000Z","cwd":"/w","provider":"anthropic"}
+    {"type":"message","timestamp":"2024-12-03T14:00:01.000Z","message":{"role":"user","content":"one","timestamp":1}}
+    {"type":"message","timestamp":"2024-12-03T14:00:02.000Z","message":{"role":"hookMessage","customType":"x","content":"hook","display":true,"timestamp":2}}
+    {"type":"compaction","timestamp":"2024-12-03T14:00:03.000Z","summary":"sum","firstKeptEntryIndex":2,"tokensBefore":9}
+    {"type":"message","timestamp":"2024-12-03T14:00:04.000Z","message":{"role":"user","content":"two","timestamp":4}}
+    """
+
+const V2: str = """
+    {"type":"session","version":2,"id":"old","timestamp":"2024-12-03T14:00:00.000Z","cwd":"/w"}
+    {"type":"message","id":"aa","parentId":null,"timestamp":"2024-12-03T14:00:01.000Z","message":{"role":"hookMessage","customType":"x","content":"hook","display":true,"timestamp":2}}
+    {"type":"message","id":"bb","parentId":"aa","timestamp":"2024-12-03T14:00:02.000Z","message":{"role":"user","content":"two","timestamp":4}}
+    """
+
+test "a version 1 file becomes a linked version 3 file" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/s.jsonl", "$V1\n")?
+        let s = open("/s.jsonl")?
+        let kept = described(s)?
+        assert kept.len() == 3
+        assert kept[0].contains("sum")
+        assert kept[1].ends_with(" user hook")
+        assert kept[2].ends_with(" user two")
+        assert s.entries[0].parent is .None && s.entries[1].parent == .Some(s.entries[0].id.clone())
+        let lines = std.sys.Fs.read_text("/s.jsonl")?.lines()
+        assert lines.len() == 5
+        assert std.json.Value.parse(lines[0])?.get("version")?.as_u64() == .Some(3)
+        assert lines[0].contains("\"provider\":\"anthropic\"")
+        assert lines[2].contains("\"role\":\"custom\"")
+        assert open("/s.jsonl")?.leaf == s.leaf
+    }
+}
+
+test "a version 2 file keeps its ids and only renames the hook role" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/s.jsonl", "$V2\n")?
+        let _ = open("/s.jsonl")?
+        let expected = V2.replace("\"version\":2", "\"version\":3").replace("hookMessage", "custom")
+        assert std.sys.Fs.read_text("/s.jsonl")? == "$expected\n"
+    }
+}
+
+test "an upgraded file can be appended to even if it lacked the last newline" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        std.sys.write_text("/s.jsonl", V1)?
+        let s = open("/s.jsonl")?
+        let last = s.append_session_info("Old")?
+        assert std.sys.Fs.read_text("/s.jsonl")?.lines().len() == 6
+        assert open("/s.jsonl")?.leaf == .Some(last)
+    }
+}
+
+test "read does not touch an old file" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/s.jsonl", V1)?
+        assert read("/s.jsonl")?.entries.len() == 4
+        assert std.sys.Fs.read_text("/s.jsonl")? == V1
+    }
+}

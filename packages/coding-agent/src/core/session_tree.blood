@@ -1,0 +1,138 @@
+/// The entries of a session as a tree: its branches, labels and the messages it can be forked from.
+namespace pi_blood.coding_agent.session
+
+pub struct Label { pub text: str, pub timestamp: str }
+
+/// The labels in force, by the id of the entry they are on. The last one in the file wins,
+/// whatever its branch.
+pub fn Session.labels(s: Session) -> Map<str, Label> {
+    let labels: Map<str, Label> = Map.new()
+    for entry in s.entries {
+        if entry.kind != "label" { continue }
+        let target = text_at(entry.value, "targetId") ?? ""
+        let text = text_at(entry.value, "label") ?? ""
+        if text.is_empty() {
+            let _ = labels.shift_remove(target)
+        } else {
+            labels.insert(target, Label { text, timestamp: text_at(entry.value, "timestamp") ?? "" })
+        }
+    }
+    labels
+}
+
+/// `nodes[i]` is for `entries[i]`; numbers are such indices.
+pub struct Tree { pub nodes: Vec<Node>, pub roots: Vec<u64> }
+
+pub struct Node { pub parent: Option<u64>, pub children: Vec<u64>, pub label: Option<Label> }
+
+/// An entry whose parent is missing is a root as well.
+pub fn Session.tree(s: Session) -> Tree {
+    let labels = s.labels()
+    let tree = Tree { nodes: [], roots: [] }
+    let seen: Map<str, u64> = Map.new()
+    for i in 0..s.entries.len() {
+        let entry = s.entries[i]
+        let parent = entry.parent.clone().and_then({ move id => seen.lookup(id) })
+        if parent is .Some(at) { tree.nodes[at].children.push(i) } else { tree.roots.push(i) }
+        tree.nodes.push(Node { parent, children: [], label: labels.lookup(entry.id) })
+        seen.insert(entry.id.clone(), i)
+    }
+    tree
+}
+
+/// The `data` of RPC's `get_tree`. It is text because `std.json.Value.encode` recurses, and a long
+/// conversation nests deeper than the stack allows.
+pub fn Session.tree_json(s: Session) -> str {
+    let tree = s.tree()
+    let out = "{\"tree\":["
+    let steps: Vec<Step> = [.Open(i) for i in tree.roots]
+    steps.reverse()
+    while (try steps.pop()).ok() is .Some(step) {
+        match step {
+            .Open(i) => {
+                if out.ends_with("}") { out.push(",") }
+                out.push("{\"entry\":${s.entries[i].value.encode()},\"children\":[")
+                steps.push(.Close(i))
+                let children = tree.nodes[i].children.clone()
+                children.reverse()
+                for child in children { steps.push(.Open(child)) }
+            },
+            .Close(i) => out.push("]${label_members(tree.nodes[i].label)}}"),
+        }
+    }
+    out.push("],\"leafId\":${id_value(s.leaf).encode()}}")
+    out
+}
+
+@derive(Copy)
+priv enum Step { Open { at: u64 }, Close { at: u64 } }
+
+priv fn label_members(label: Option<Label>) -> str {
+    let .Some(found) = label else { return "" }
+    ",\"label\":${std.json.encode(found.text)},\"labelTimestamp\":${std.json.encode(found.timestamp)}"
+}
+
+/// The `data` of RPC's `get_entries`: every entry, or those after `since`. `.None` if there is no
+/// such entry.
+pub fn Session.entries_data(s: Session, since: Option<str>) -> Option<std.json.Value> {
+    let start: u64 = 0
+    if since is .Some(id) { start = s.index_of(id)? + 1 }
+    let entries = [entry.value.clone() for entry in s.entries.view_of()[start..]]
+    let o = std.json.object()
+    o.push("entries", .List { items: entries.items })
+    o.push("leafId", id_value(s.leaf))
+    .Some(o.finish())
+}
+
+pub fn Session.index_of(s: Session, id: str) -> Option<u64> {
+    s.entries.find_index({ entry => entry.id == id })
+}
+
+pub struct UserMessage { pub entry_id: str, pub text: str }
+
+/// The messages to choose from for a fork, on every branch.
+pub fn Session.user_messages(s: Session) -> Vec<UserMessage> {
+    let found: Vec<UserMessage> = []
+    for entry in s.entries {
+        if user_text(entry) is .Some(text) { found.push(UserMessage { entry_id: entry.id.clone(), text }) }
+    }
+    found
+}
+
+/// The text of a user message; `.None` for any other entry.
+pub fn user_text(entry: Entry) -> Option<str> {
+    let message = entry.value.get_view("message")?
+    if text_at(message, "role")? != "user" { return .None }
+    let content = message.get_view("content")?
+    if content.as_str() is .Some(text) { return .Some(text) }
+    let parts: Vec<str> = []
+    for i in 0..content.len() {
+        if text_at(content.at_view(i)?, "text") is .Some(text) { parts.push(text) }
+    }
+    .Some(std.text.join(parts, "\n"))
+}
+
+/// Where the user goes by choosing an entry: a user message goes back into the editor, so the
+/// leaf becomes the entry before it. Anything else becomes the leaf itself.
+pub struct Destination { pub leaf: Option<str>, pub text: str }
+
+pub fn Session.destination(s: Session, target: str) -> Option<Destination> {
+    let entry = s.entries[s.index_of(target)?]
+    if user_text(entry) is .Some(text) { return .Some(Destination { leaf: entry.parent.clone(), text }) }
+    .Some(Destination { leaf: .Some(target.clone()), text: "" })
+}
+
+/// Indices of the entries on the current branch that the branch of `leaf` does not share.
+pub fn Session.abandoned(s: Session, leaf: Option<str>) -> Vec<u64> {
+    let kept = branch(s.entries, leaf)
+    [i for i in branch(s.entries, s.leaf) if !kept.contains(i)]
+}
+
+/// The name last given to the session.
+pub fn Session.name(s: Session) -> Option<str> {
+    let name: Option<str> = .None
+    for entry in s.entries {
+        if entry.kind == "session_info" { name = text_at(entry.value, "name") }
+    }
+    if name == .Some("") { .None } else { name }
+}

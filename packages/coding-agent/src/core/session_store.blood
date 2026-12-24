@@ -1,0 +1,107 @@
+/// Finds saved sessions.
+namespace pi_blood.coding_agent.session
+
+/// `custom` replaces the directory per working directory under `agent_dir`.
+pub struct Store { pub agent_dir: str, pub custom: Option<str> = .None }
+
+/// `modified` is in Unix nanoseconds.
+pub struct Found { pub path: str, pub id: str, pub cwd: str, pub modified: i64 }
+
+/// Where new sessions of `cwd` go.
+pub fn Store.dir(s: Store, cwd: str) -> str {
+    s.custom.clone() ?? dir_for(s.agent_dir, cwd)
+}
+
+/// The sessions of `cwd`, newest first.
+pub fn Store.sessions_of(s: Store, cwd: str) -> Vec<Found> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found = scan([s.dir(cwd)])?
+    found.retain { session => session.cwd == cwd }
+    found
+}
+
+/// The path of the newest session of `cwd` in `dir`.
+pub fn latest(dir: str, cwd: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    for session in (Store { agent_dir: "", custom: .Some(dir.clone()) }).sessions_of(cwd)? { return .Some(session.path.clone()) }
+    .None
+}
+
+/// The sessions of every directory, newest first.
+pub fn Store.all(s: Store) -> Vec<Found> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.custom is .Some(dir) { return scan([dir.clone()])? }
+    let root = std.path.join(s.agent_dir, "sessions")
+    if !std.sys.Fs.exists(root)? { return [] }
+    scan([std.path.join(root, item.name) for item in std.sys.Fs.list(root)?])?
+}
+
+/// The session whose id is `id` or starts with it. One of `cwd` goes before others, then the newest.
+pub fn Store.find(s: Store, cwd: str, id: str) -> Option<Found> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let candidates = s.sessions_of(cwd)?
+    candidates.append_move(s.all()?)
+    for candidate in candidates {
+        if candidate.id == id { return .Some(candidate.clone()) }
+    }
+    for candidate in candidates {
+        if candidate.id.starts_with(id) { return .Some(candidate.clone()) }
+    }
+    .None
+}
+
+/// What a list shows of a session.
+pub struct Preview { pub name: Option<str>, pub first_message: str, pub message_count: u64 }
+
+/// `.None` for a file that has become unreadable.
+pub fn Found.preview(f: Found) -> Option<Preview> needs { std.sys.Fs } {
+    let session = read(f.path) catch {
+        std.sys.IoError { .. } => return .None,
+        BadSession { .. } => return .None,
+    }
+    let users = session.user_messages()
+    let first_message = if users.is_empty() { "" } else { users[0].text.clone() }
+    let message_count = [i for i in 0..session.entries.len() if session.entries[i].kind == "message"].len()
+    .Some(Preview { name: session.name(), first_message, message_count })
+}
+
+/// Moves a session file to the trash with the `trash` command, or removes it where that does not work.
+pub fn delete(path: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let trash = std.sys.command("trash")
+    trash.args.push(path.clone())
+    let trashed = try { std.sys.Process.run_status(trash)?.status is .Code(0) } catch { std.sys.IoError { .. } => false }
+    if !trashed || std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+}
+
+/// Copies a session file into `dir`, keeping its name, and returns where it is now. Refuses to
+/// replace another file.
+pub fn import(path: str, dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, BadSession } {
+    let _ = read(path)?
+    let source = std.sys.Fs.resolve(path)?
+    std.sys.Fs.make_dir_all(dir)?
+    let target = std.path.join(std.sys.Fs.resolve(dir)?, std.path.file_name(source) ?? "session.jsonl")
+    if target == source { return target }
+    if std.sys.Fs.exists(target)? { fail BadSession { path: target, reason: "already exists" } }
+    let _ = std.sys.Fs.copy_file(source, target)?
+    target
+}
+
+/// The sessions in `dirs`, newest first. Skips files that are not sessions or vanish meanwhile.
+priv fn scan(dirs: Vec<str>) -> Vec<Found> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found: Vec<Found> = []
+    for dir in dirs {
+        if !std.sys.Fs.exists(dir)? { continue }
+        for item in std.sys.Fs.list(dir) ?? [] {
+            if !item.name.ends_with(".jsonl") { continue }
+            if (found_at(std.path.join(dir, item.name)) ?? .None) is .Some(session) { found.push(session) }
+        }
+    }
+    found.sort_by { a, b => b.modified.cmp(a.modified) }
+    found
+}
+
+/// Reads no more than the header.
+priv fn found_at(path: str) -> Option<Found> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let modified = std.sys.Fs.stat(path)?.modified.ns
+    let reader = std.io.FdLineReader.new(std.sys.Fs.open(path, .Read)?, path, std.io.Options {})
+    defer std.io.FdLineReader.close_quiet(move reader)
+    let first = try { reader.next_line_bytes()? } catch { std.io.TooLong { .. } => .None, _ => ? }
+    let header = header_from(first?)?
+    .Some(Found { path: path.clone(), id: header.id, cwd: header.cwd, modified })
+}

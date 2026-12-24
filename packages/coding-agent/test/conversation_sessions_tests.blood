@@ -1,0 +1,133 @@
+namespace pi_blood.coding_agent.conversation
+
+/// What the model would see, one word per message.
+priv fn seen(c: Conversation) -> str {
+    let words: Vec<str> = []
+    for message in c.messages() {
+        match message {
+            .User { content, .. } => words.push(pi_blood.ai.message.text_of(content)),
+            .Assistant { message: reply } => for block in reply.content { if block is .Text { text, .. } { words.push(text.clone()) } },
+            .ToolResult(_) => words.push("result"),
+        }
+    }
+    std.text.join(words, " ")
+}
+
+priv fn id_of(c: Conversation, text: str) -> str {
+    for message in c.history().user_messages() { if message.text == text { return message.entry_id.clone() } }
+    ""
+}
+
+test "moving to a user message takes it back, and a new prompt makes a branch" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([says("A"), says("B"), says("C")]) } {
+        let c = start_test("/")?
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let _ = c.run_turn("one", cancel) { _ => () }?
+        let _ = c.run_turn("two", cancel) { _ => () }?
+        assert c.move_to(id_of(c, "two"), .Quietly, cancel)? == "two"
+        assert seen(c) == "one A"
+        let _ = c.run_turn("three", cancel) { _ => () }?
+        assert seen(c) == "one A three C"
+        assert c.move_to(id_of(c, "one"), .Quietly, cancel)? == "one" && seen(c).is_empty()
+        let refused = try { let _ = c.move_to("gone", .Quietly, cancel)?; "" } catch { ConversationError { message } => message.clone() }
+        assert refused == "Entry not found: gone"
+    }
+}
+
+test "leaving a branch with a summary attaches it where the user goes" {
+    let script: Vec<http.StubReply> = [says("A"), calls("write", r#"{"path":"made","content":"x"}"#), says("B"), says("Learned"), says("C")]
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel(script) } {
+        let dir = std.r#test.TempDir.with_prefix("tree")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = start_test(dir.path(), .New(dir.path()))?
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let _ = c.run_turn("one", cancel) { _ => () }?
+        let branch_point = c.history().leaf.clone()
+        let _ = c.run_turn("two", cancel) { _ => () }?
+        let left = c.history().leaf.clone()
+        assert c.move_to(id_of(c, "two"), .Summarized("Mind the tests"), cancel)? == "two"
+        assert sent(3)?.contains("[User]: two") && !sent(3)?.contains("[User]: one") && sent(3)?.contains("The user adds: Mind the tests")
+        assert seen(c).starts_with("one A Summary of another branch") && seen(c).contains("Learned\n\n<modified-files>\nmade\n</modified-files>")
+        let saved = pi_blood.coding_agent.session.open(c.history().path)?
+        let entry = saved.entries[saved.entries.len() - 1].clone()
+        assert entry.kind == "branch_summary" && entry.parent == branch_point
+        assert entry.value.get("fromId")?.as_str() == left
+        assert entry.value.get("details")?.encode() == r#"{"readFiles":[],"modifiedFiles":["made"]}"#
+        assert entry.value.get("usage")?.get("input")?.is_number()
+    }
+}
+
+test "a summary that fails leaves the conversation where it was, and nothing to say asks nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([says("A"), says("", "max_tokens")]) } {
+        let c = start_test("/")?
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let _ = c.run_turn("one", cancel) { _ => () }?
+        let leaf = c.history().leaf.clone()
+        assert (c.move_to(id_of(c, "one"), .Summarized(""), cancel) ?? "failed") == "failed"
+        assert seen(c) == "one A" && c.history().leaf == leaf
+        let _ = c.move_to(leaf.clone() ?? "", .Summarized(""), cancel)?
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "fork and clone go on in new files that name their origin" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([says("A"), says("B")]) } {
+        let dir = std.r#test.TempDir.with_prefix("tree")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = start_test(dir.path(), .New(dir.path()))?
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let _ = c.run_turn("one", cancel) { _ => () }?
+        let _ = c.run_turn("two", cancel) { _ => () }?
+        c.set_label(id_of(c, "one"), .Some("start"))?
+        let origin = c.history().file()
+        let before = std.sys.Fs.read_text(c.history().path)?
+
+        c.clone_session()?
+        assert seen(c) == "one A two B" && c.history().parent == origin && c.history().file() != origin
+        assert c.history().labels().len() == 1
+
+        let cloned = c.history().file()
+        assert c.fork(id_of(c, "two"))? == "two"
+        assert seen(c) == "one A" && c.history().parent == cloned
+        assert pi_blood.coding_agent.session.open(c.history().path)?.user_messages().len() == 1
+        let answer_id = c.history().entries[(c.history().index_of(id_of(c, "one")) ?? 0) + 1].id.clone()
+        assert (c.fork("gone") ?? "refused") == "refused" && (c.fork(answer_id) ?? "refused") == "refused"
+        assert std.sys.Fs.read_text(origin.clone() ?? "")? == before
+
+        c.new_session(origin)?
+        assert seen(c).is_empty() && pi_blood.coding_agent.session.open(c.history().path)?.parent == origin
+    }
+}
+
+test "switch_session works in the directory of the session, fork_file in this one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([]) } {
+        let dir = std.r#test.TempDir.with_prefix("tree")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let other = dir.join("other")?
+        std.sys.Fs.make_dir_all(other)?
+        std.sys.Fs.make_dir_all(std.path.join(other, ".pi"))?
+        std.sys.write_text(std.path.join(other, ".pi/settings.json"), "{\"sessionDir\":\"/theirs\"}")?
+        let saved = pi_blood.coding_agent.session.create(other, other)?
+        let _ = saved.append_model_change("anthropic", "claude-haiku-5-5")?
+        let _ = saved.append_message(pi_blood.ai.message.user_message("there", 1))?
+        let c = start_test(dir.path(), .New(dir.path()))?
+
+        c.fork_file(saved.path)?
+        assert c.cwd() == dir.path() && c.history().cwd == dir.path() && c.history().parent == .Some(saved.path.clone())
+        assert std.path.parent(c.history().path)? == dir.path() && seen(c) == "there"
+
+        c.switch_session(saved.path)?
+        assert c.cwd() == other && c.history().id == saved.id && c.model().id == "claude-haiku-5-5"
+        assert c.store().dir(other) == dir.path()
+        c.session_dir = .None
+        assert c.store().dir(other) == "/theirs"
+
+        std.sys.Fs.remove(saved.path)?
+        let switched: Option<()> = try c.switch_session(saved.path)
+        assert switched.is_none() && c.history().id == saved.id
+    }
+}

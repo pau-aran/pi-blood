@@ -1,0 +1,140 @@
+namespace pi_blood.coding_agent.session
+
+fn said(text: str) -> pi_blood.ai.message.Message { pi_blood.ai.message.user_message(text, 7) }
+
+/// `copy` as its file has it.
+priv fn saved(move copy: Session) -> Session needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, BadSession } {
+    open(save_in(copy, "/copies")?.path)?
+}
+
+/// root -> left -> labelled, and root -> right, which is the leaf.
+priv fn forked() -> Session needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let s = create("/sessions", "/work")?
+    let root = s.append_message(said("root"))?
+    let _ = s.append_message(said("left"))?
+    let _ = s.append_label(root, .Some("start"))?
+    s.leaf = .Some(root)
+    let _ = s.append_message(said("right"))?
+    s
+}
+
+test "the tree has the branches, the labels in force and orphans as roots" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let s = forked()?
+        let tree = s.tree()
+        assert tree.roots == [0] && tree.nodes[0].children == [1, 3] && tree.nodes[1].children == [2]
+        assert tree.nodes[3].parent == .Some(0)
+        assert tree.nodes[0].label is .Some(label) && label.text == "start" && label.timestamp == "1970-01-01T00:00:00.000Z"
+        let _ = s.append_label(s.entries[0].id.clone(), .None)?
+        assert s.labels().len() == 0
+        s.entries[1].parent = .Some("gone")
+        assert s.tree().roots == [0, 1]
+    }
+}
+
+test "tree_json nests entries as get_tree does" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let s = forked()?
+        let data = std.json.Value.parse(s.tree_json())?
+        assert data.get("leafId")?.as_str() == s.leaf
+        let root = data.get("tree")?.at(0)?
+        assert root.get("entry")?.get("id")?.as_str() == .Some(s.entries[0].id.clone())
+        assert root.get("label")?.as_str() == .Some("start") && root.get("labelTimestamp")?.is_str()
+        let children = root.get("children")?
+        assert children.len() == 2 && children.at(1)?.get("children")?.len() == 0
+        assert children.at(1)?.get_view("label") is .None
+        assert in_memory("/work")?.tree_json() == "{\"tree\":[],\"leafId\":null}"
+    }
+}
+
+test "a long conversation does not exhaust the stack" {
+    let s = Session.default()
+    let entry = std.json.object().finish()
+    for i in 0..20000 {
+        s.entries.push(Entry { id: "$i", parent: if i == 0 { .None } else { .Some("${i - 1}") }, kind: "custom", value: entry.clone() })
+    }
+    assert s.tree_json().ends_with("]}]}],\"leafId\":null}")
+}
+
+test "entries_data starts after the cursor" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let s = forked()?
+        let .Some(all) = s.entries_data(.None) else { assert false; return }
+        assert all.get("entries")?.len() == 4
+        let .Some(rest) = s.entries_data(.Some(s.entries[2].id.clone())) else { assert false; return }
+        assert rest.get("entries")?.encode() == "[${s.entries[3].value.encode()}]" && rest.get("leafId")?.as_str() == s.leaf
+        assert s.entries_data(.Some("gone")) is .None
+    }
+}
+
+test "user messages of every branch can be forked from" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let s = forked()?
+        assert [m.text.clone() for m in s.user_messages()] == ["root", "left", "right"]
+        let parts = "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"a\"},{\"type\":\"image\"},{\"type\":\"text\",\"text\":\"b\"}]}}"
+        assert user_text(Entry { id: "x", parent: .None, kind: "message", value: std.json.Value.parse(parts)? }) == .Some("a\nb")
+    }
+}
+
+test "choosing a user message goes to the entry before it, anything else to itself" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let s = forked()?
+        let ids = [entry.id.clone() for entry in s.entries]
+        assert s.destination(ids[1]) is .Some(there) && there.leaf == .Some(ids[0].clone()) && there.text == "left"
+        assert s.destination(ids[0]) is .Some(there) && there.leaf is .None
+        assert s.destination(ids[2]) is .Some(there) && there.leaf == .Some(ids[2].clone()) && there.text.is_empty()
+        assert s.destination("gone") is .None
+        assert s.abandoned(.Some(ids[2].clone())) == [3]
+        assert s.abandoned(s.leaf).is_empty()
+        assert s.abandoned(.None) == [0, 3]
+    }
+}
+
+test "copy_branch leaves other branches out and takes labels along" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let s = forked()?
+        let copy = saved(s.copy_branch(s.leaf, "/work")?)?
+        assert copy.path.starts_with("/copies/") && copy.id != s.id && copy.cwd == "/work"
+        assert copy.parent == .Some(s.path.clone())
+        assert [entry.kind.clone() for entry in copy.entries] == ["message", "message", "label"]
+        assert copy.entries[1].id == s.entries[3].id && copy.entries[2].parent == .Some(copy.entries[1].id.clone())
+        assert copy.labels().get(copy.entries[0].id)?.text == "start"
+        let empty = s.copy_branch(.None, "/work")?
+        assert empty.path.is_empty() && empty.entries.is_empty()
+    }
+}
+
+test "a copied entry that followed a label follows the entry before it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let s = create("/sessions", "/work")?
+        let first = s.append_message(said("one"))?
+        let _ = s.append_label("elsewhere", .Some("x"))?
+        let second = s.append_message(said("two"))?
+        let copy = saved(s.copy_branch(s.leaf, "/work")?)?
+        assert copy.entries.len() == 2
+        assert copy.entries[1].id == second && copy.entries[1].parent == .Some(first)
+    }
+}
+
+test "fork copies every branch for another directory" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let s = forked()?
+        let fork = saved(s.fork("/other", .Some("chosen"))?)?
+        assert fork.path == "/copies/1970-01-01T00-00-00-000Z_chosen.jsonl"
+        assert fork.id == "chosen" && fork.cwd == "/other" && fork.parent == .Some(s.path.clone())
+        assert fork.entries.len() == 4 && fork.leaf == s.leaf
+    }
+}
+
+test "the last name counts, and a session in memory writes nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let s = in_memory("/work")?
+        assert s.name() is .None
+        let _ = s.append_session_info("First")?
+        let _ = s.append_session_info("Second")?
+        assert s.name() == .Some("Second") && s.entries.len() == 2
+        let _ = s.append_session_info("")?
+        assert s.name() is .None
+        assert !std.sys.Fs.exists("/work")? && !std.sys.Fs.exists("/sessions")?
+    }
+}

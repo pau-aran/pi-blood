@@ -1,0 +1,129 @@
+/// Turns the session flags into the working directory and the session to use.
+namespace pi_blood.coding_agent
+
+priv struct Choice { cwd: str, storage: pi_blood.coding_agent.conversation.Storage }
+
+/// `--session-dir`, or else `PI_CODING_AGENT_SESSION_DIR`.
+priv fn given_session_dir(args: Args, cwd: str) -> Option<str> needs { std.sys.Env } {
+    let given = if args.session_dir.is_some() { args.session_dir.clone() } else { std.sys.Env.var_non_empty("PI_CODING_AGENT_SESSION_DIR") }
+    given.map({ move dir => pi_blood.coding_agent.settings.resolve_path(pi_blood.coding_agent.conversation.home(), cwd, dir) })
+}
+
+/// Where to look for sessions from `cwd`. As in Pi, its `sessionDir` counts before it is trusted.
+priv fn session_store(given: Option<str>, cwd: str) -> pi_blood.coding_agent.session.Store needs { std.sys.Env, std.sys.Fs } {
+    let agent_dir = pi_blood.coding_agent.conversation.agent_dir()
+    let settings = pi_blood.coding_agent.settings.load_settings(pi_blood.coding_agent.conversation.home(), agent_dir, cwd, .None)
+    pi_blood.coding_agent.session.Store { agent_dir, custom: if given.is_some() { given.clone() } else { settings.session_dir.clone() } }
+}
+
+priv fn choose_storage(args: Args, store: pi_blood.coding_agent.session.Store, cwd: str) -> Choice
+    needs { std.sys.Fs, std.sys.Random, std.sys.Stdio }
+    fails { Refused, std.sys.IoError, pi_blood.coding_agent.session.BadSession }
+{
+    if args.session_id is .Some(id) { check_session_id(id)? }
+    if args.fork is .Some(source) {
+        let path = locate(store, cwd, source)?.path
+        return fork_choice(args, store, cwd, path)?
+    }
+    if args.session is .Some(source) { return session_choice(args, store, cwd, source)? }
+    if args.session_id is .Some(id) { return id_choice(args, store, cwd, id)? }
+    if args.no_session { return Choice { cwd: cwd.clone(), storage: .Unsaved } }
+    if args.resume && pi_blood.coding_agent.session.latest(store.dir(cwd), cwd)? is .Some(path) {
+        return Choice { cwd: cwd.clone(), storage: .Resume(pi_blood.coding_agent.session.open(path)?) }
+    }
+    Choice { cwd: cwd.clone(), storage: .New(store.dir(cwd)) }
+}
+
+priv fn check_session_id(id: str) fails { Refused } {
+    let allowed = std.bytes.of_str(id)
+    for c in allowed {
+        if !is_alphanumeric(c) && c != '.' && c != '_' && c != '-' { fail bad_session_id() }
+    }
+    if allowed.is_empty() || !is_alphanumeric(allowed[0]) || !is_alphanumeric(allowed[allowed.len() - 1]) { fail bad_session_id() }
+}
+
+priv fn is_alphanumeric(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+priv fn bad_session_id() -> Refused {
+    Refused { reason: "A session id has only letters, digits, '.', '_' and '-', and starts and ends with a letter or digit" }
+}
+
+/// `source` is a path if it looks like one, and otherwise an id or the start of one.
+priv fn locate(store: pi_blood.coding_agent.session.Store, cwd: str, source: str) -> pi_blood.coding_agent.session.Found
+    needs { std.sys.Fs }
+    fails { Refused, std.sys.IoError }
+{
+    if source.contains("/") || source.ends_with(".jsonl") {
+        let path = std.path.join(cwd, source)
+        return pi_blood.coding_agent.session.Found { path, id: "", cwd: cwd.clone(), modified: 0 }
+    }
+    let .Some(found) = store.find(cwd, source)? else { fail Refused { reason: "No session matches \"$source\"" } }
+    found
+}
+
+priv fn fork_choice(args: Args, store: pi_blood.coding_agent.session.Store, cwd: str, path: str) -> Choice
+    needs { std.sys.Fs, std.sys.Random }
+    fails { Refused, std.sys.IoError, pi_blood.coding_agent.session.BadSession }
+{
+    if args.session_id is .Some(id) && session_with_id(store, cwd, id)?.is_some() {
+        fail Refused { reason: "There is already a session with the id $id" }
+    }
+    let source = pi_blood.coding_agent.session.read(path)?
+    let copy = source.fork(cwd, args.session_id) catch { std.os.Errno { .. } => fail no_random_id() }
+    Choice { cwd: cwd.clone(), storage: .Copy { session: copy, dir: store.dir(cwd) } }
+}
+
+priv fn session_with_id(store: pi_blood.coding_agent.session.Store, cwd: str, id: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    for session in store.sessions_of(cwd)? {
+        if session.id == id { return .Some(session.path.clone()) }
+    }
+    .None
+}
+
+priv fn no_random_id() -> Refused { Refused { reason: "Cannot make an id for the session" } }
+
+/// Opens the session with this id in `cwd`, or starts it.
+priv fn id_choice(args: Args, store: pi_blood.coding_agent.session.Store, cwd: str, id: str) -> Choice
+    needs { std.sys.Fs, std.sys.Random }
+    fails { Refused, std.sys.IoError, pi_blood.coding_agent.session.BadSession }
+{
+    let session = pi_blood.coding_agent.session.in_memory(cwd, .Some(id.clone())) catch { std.os.Errno { .. } => fail no_random_id() }
+    if args.no_session { return Choice { cwd: cwd.clone(), storage: .Resume(session) } }
+    if session_with_id(store, cwd, id)? is .Some(path) {
+        return Choice { cwd: cwd.clone(), storage: .Resume(pi_blood.coding_agent.session.open(path)?) }
+    }
+    Choice { cwd: cwd.clone(), storage: .Copy { session, dir: store.dir(cwd) } }
+}
+
+/// As in Pi, the session goes on in its own directory. Where that cannot be, a terminal user decides.
+priv fn session_choice(args: Args, store: pi_blood.coding_agent.session.Store, cwd: str, source: str) -> Choice
+    needs { std.sys.Fs, std.sys.Random, std.sys.Stdio }
+    fails { Refused, std.sys.IoError, pi_blood.coding_agent.session.BadSession }
+{
+    let found = locate(store, cwd, source)?
+    if found.cwd != cwd {
+        let problem = "The session belongs to ${found.cwd}"
+        if !answer(args, "$problem. Fork it into this directory? [y/N] ")?.starts_with("y") {
+            fail Refused { reason: "$problem; --fork ${found.id} copies it into this directory" }
+        }
+        return fork_choice(args, store, cwd, found.path)?
+    }
+    let session = pi_blood.coding_agent.session.open(found.path)?
+    if std.sys.Fs.exists(session.cwd)? { return Choice { cwd: session.cwd.clone(), storage: .Resume(session) } }
+    let problem = "The session's directory ${session.cwd} no longer exists"
+    let reply = answer(args, "$problem. Continue here, fork it into this directory, or cancel? [c/f/N] ")?
+    if reply.starts_with("f") { return fork_choice(args, store, cwd, found.path)? }
+    if !reply.starts_with("c") { fail Refused { reason: problem } }
+    Choice { cwd: cwd.clone(), storage: .Resume(session) }
+}
+
+/// The reply in lower case. Empty without a terminal user to ask.
+priv fn answer(args: Args, question: str) -> str needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if args.mode.is_some() || !is_interactive(args) { return "" }
+    std.sys.Stdio.write_err_bytes(question)?
+    let line = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in(mut line)?
+    std.text.ascii_lower_str((line.to_str() ?? "").trim())
+}
