@@ -12,6 +12,7 @@ Status: interactive, print and RPC modes work in offline tests, but not yet trie
 ## Usage
 
 ```sh
+blood pkg fetch
 blood build -o pi_blood
 export ANTHROPIC_API_KEY=...
 ./pi_blood
@@ -80,6 +81,7 @@ Needs Clang 16+ and Blood; `package.blood` pins the version.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
+blood pkg fetch
 blood test
 blood check && blood lint
 blood run
