@@ -5,6 +5,7 @@ priv fn next_update(updates: std.sync.Channel<Update>) -> str fails { std.sync.C
     match updates.recv()? {
         .Agent(.TextDelta(text)) => text,
         .Agent(_) => "other",
+        .TurnFailed(reason) => reason,
         .TurnDone => "done",
     }
 }
@@ -93,5 +94,63 @@ test "a turn runs a child process and a cancel ends it" {
             sleep_until_cancelled(cancel, reporter) ?? reporter.emit(.TextDelta("spawn failed"))
         }) { prompts, latest_cancel, updates, _ => cancel_child(prompts, latest_cancel, updates) ?? 1 }
         assert status == 7
+    }
+}
+
+/// Applies what the worker sends to `screen` until it shows `text`.
+priv fn receive_until(mut screen: Screen, updates: std.sync.Channel<Update>, text: str) {
+    while !screen.app.contains(text) && (try updates.recv()).ok() is .Some(update) {
+        apply_update(mut screen.state, update)
+        redraw(mut screen)
+    }
+}
+
+/// Runs `drive` on a screen whose prompts go to a real conversation with a scripted model.
+priv fn with_conversation(
+    move script: Vec<http.StubReply>,
+    drive: (mut Screen, std.sync.Channel<str>, std.sync.Mutex<std.tasks.CancelSource>, std.sync.Channel<Update>) -> (),
+) -> str
+    needs {
+        std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks, std.os.Libc,
+        terminal.TermWakeCtlSys, terminal.TermWakeSys,
+    }
+    fails { std.Malformed, pi_blood.provider.SetupError, pi_blood.conversation.ConversationError }
+{
+    let screen = open_screen(80, 24)
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), pi_blood.conversation.ScriptedModel(script) } {
+        let shared = std.sync.Mutex.new(pi_blood.conversation.start_test("/")?)
+        let _ = with_worker({ prompt, cancel, reporter => run_prompt(shared, prompt, cancel, reporter) }) {
+            prompts, latest_cancel, updates, _ =>
+                drive(mut screen, prompts, latest_cancel, updates)
+                0
+        }
+        let _ = std.sync.Mutex.into_inner(move shared)
+    }
+    screen.app.text()
+}
+
+test "a typed prompt runs a whole turn, tool and all" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let script: Vec<http.StubReply> = [
+            pi_blood.conversation.calls("bash", r#"{"command":"echo from bash"}"#), pi_blood.conversation.says("All done"),
+        ]
+        let shown = with_conversation(script) { mut screen, prompts, latest_cancel, updates =>
+            for request in send_keys(mut screen, "go\r") { let _ = perform(request, prompts, latest_cancel) }
+            receive_until(mut screen, updates, "All done")
+        }?
+        assert shown.contains("▌ go\n\n● bash echo from bash\n  from bash\n\n  All done")
+    }
+}
+
+test "Escape ends a turn that is running a command" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let shown = with_conversation([pi_blood.conversation.calls("bash", r#"{"command":"sleep 300"}"#)]) {
+            mut screen, prompts, latest_cancel, updates =>
+                for request in send_keys(mut screen, "go\r") { let _ = perform(request, prompts, latest_cancel) }
+                receive_until(mut screen, updates, "bash sleep 300")
+                for request in send_keys(mut screen, "\u{1b}[27u") { let _ = perform(request, prompts, latest_cancel) }
+                receive_until(mut screen, updates, "Cancelled")
+        }?
+        assert shown.contains("● bash sleep 300\n  Command aborted\n\n  Cancelled")
     }
 }

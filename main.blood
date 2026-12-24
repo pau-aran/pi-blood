@@ -21,7 +21,7 @@ pub struct Args {
 priv struct Refused { reason: str }
 
 pub fn main() -> u8 {
-    provide { http.Client.Host } {
+    provide { http.Client.Host, pi_blood.interactive.Terminal } {
         try { run(cli.try_parse_env_as<Args>("pi_blood", "0.1.0")?) } catch {
             usage => cli.report(usage),
         }
@@ -29,9 +29,13 @@ pub fn main() -> u8 {
 }
 
 priv fn run(args: Args) -> u8
-    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
+    needs {
+        http.Client, pi_blood.interactive.Terminal, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random,
+        std.sys.Signals, std.sys.Stdio, std.tasks.Tasks,
+    }
 {
     try {
+        if is_interactive(args) { return run_interactive(args)? }
         let prompt = full_prompt(args)?
         let (cwd, storage) = choose_storage(args)?
         let conversation = pi_blood.conversation.start(args.model, cwd, move storage)?
@@ -43,7 +47,39 @@ priv fn run(args: Args) -> u8
         pi_blood.session.BadSession { path, reason } => complain("$path: $reason"),
         std.sys.IoError { kind, path } => complain("$path: ${kind.message()}"),
         std.Malformed { .. } => complain("stdin is not UTF-8 text"),
+        pi_blood.message_json.BadMessage { field } => complain("The session has a message with a bad $field"),
+        std.os.Errno { code } => complain("Cannot use the terminal: ${std.os.Errno { code }.message()}"),
     }
+}
+
+/// As in Pi, a redirected stdin or stdout implies `-p`.
+priv fn is_interactive(args: Args) -> bool needs { std.sys.Stdio } {
+    !args.print && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+}
+
+priv fn run_interactive(args: Args) -> u8
+    needs {
+        http.Client, pi_blood.interactive.Terminal, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random,
+        std.tasks.Tasks,
+    }
+    fails {
+        Refused, std.sys.IoError, std.os.Errno, pi_blood.session.BadSession, pi_blood.message_json.BadMessage,
+        pi_blood.provider.SetupError, pi_blood.conversation.ConversationError,
+    }
+{
+    let (cwd, storage) = choose_storage(args)?
+    let recorded: Option<str> = .None
+    let history: Vec<pi_blood.message.Message> = []
+    if storage is .Resume(session) {
+        recorded = session.model()
+        history = [item.message.clone() for item in session.context()?]
+    }
+    let name = args.model.clone() ?? recorded ?? pi_blood.conversation.DEFAULT_MODEL
+    let shown = pi_blood.provider.select_model(name)?.id
+    let conversation = pi_blood.conversation.start(.Some(name), cwd, move storage)?
+    let status = pi_blood.interactive.run(move conversation, cwd, shown, history, args.prompt.clone() ?? "")
+    if status != 0 { fail std.os.Errno { code: status } }
+    0
 }
 
 priv fn complain(reason: str) -> u8 needs { std.sys.Stdio } {
@@ -69,12 +105,9 @@ priv fn choose_storage(args: Args) -> (str, pi_blood.conversation.Storage)
     (cwd, .New(dir))
 }
 
-/// Piped stdin, then the prompt argument. As in Pi, a redirected stdin or stdout implies `-p`.
+/// Piped stdin, then the prompt argument.
 priv fn full_prompt(args: Args) -> str needs { std.sys.Stdio } fails { Refused, std.sys.IoError, std.Malformed } {
     let piped = !std.sys.Stdio.is_tty(0)
-    if !args.print && !piped && std.sys.Stdio.is_tty(1) {
-        fail Refused { reason: "There is no interactive mode yet; use -p \"prompt\"" }
-    }
     let input = std.bytes.Bytes.new()
     if piped {
         while std.sys.Stdio.read_in(mut input)? > 0 {}
@@ -84,6 +117,6 @@ priv fn full_prompt(args: Args) -> str needs { std.sys.Stdio } fails { Refused, 
         if !prompt.is_empty() && !prompt.ends_with("\n") { prompt.push("\n") }
         prompt.push(text)
     }
-    if prompt.trim().is_empty() { fail Refused { reason: "There is no prompt" } }
+    if prompt.trim().is_empty() { fail Refused { reason: "There is no prompt; to type one, use a terminal and leave out -p" } }
     prompt
 }
