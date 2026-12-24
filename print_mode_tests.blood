@@ -2,7 +2,8 @@ namespace pi_blood.print_mode
 
 priv struct Printed { status: u8, out: str, err: str }
 
-priv fn print_replies(move script: Vec<http.StubReply>) -> Printed
+/// Runs `prompts` one after another. `status` is the last one's.
+priv fn print_replies(move script: Vec<http.StubReply>, prompts: Vec<str> = ["hi"]) -> Printed
     needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
     fails { std.Malformed, std.sys.IoError, pi_blood.provider.SetupError, pi_blood.conversation.ConversationError }
 {
@@ -12,7 +13,8 @@ priv fn print_replies(move script: Vec<http.StubReply>) -> Printed
         pi_blood.conversation.ScriptedModel(script),
     } {
         let conversation = pi_blood.conversation.start_test("/")?
-        let status = run(mut conversation, "hi")?
+        let status: u8 = 0
+        for prompt in prompts { status = run(mut conversation, prompt)? }
         Printed { status, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()? }
     }
 }
@@ -44,6 +46,21 @@ test "a reply cut off at the output limit is printed but not a success" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let printed = print_replies([pi_blood.conversation.says("Hel", "max_tokens")])?
         assert printed.status == 1 && printed.out == "Hel\n" && printed.err == "The reply was cut off at the output limit\n"
+    }
+}
+
+test "compaction is reported on stderr, whether it works or not" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let prompts: Vec<str> = ["one", pi_blood.compaction.filler(25_000)]
+        for (summary, notice) in [
+            (pi_blood.conversation.says("Notes"), "Replaced older messages with a summary; the context was "),
+            (http.StubReply.Ok { status: 502, body: [] }, "Could not compact the context: Anthropic returned HTTP 502\n"),
+        ] {
+            let script: Vec<http.StubReply> = [pi_blood.conversation.says("First"), pi_blood.conversation.fills_context(), summary.clone(), pi_blood.conversation.says("Done")]
+            let printed = print_replies(script, prompts)?
+            assert printed.status == 0 && printed.out == "First\nDone\n"
+            assert printed.err.contains("\nThe context is nearly full; compacting it\n$notice")
+        }
     }
 }
 

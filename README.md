@@ -42,6 +42,9 @@ goes in front of the prompt.
 `/skill:name` loads that skill. A project's own skills are skipped, with a warning, unless you
 pass `--approve`.
 
+When the context is nearly full, a summary replaces its older messages. Both modes say when that
+happens, print mode on stderr.
+
 | Option | Meaning |
 |---|---|
 | `-p`, `--print` | Run the prompt and exit; implied when stdin or stdout is redirected |
