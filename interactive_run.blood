@@ -1,0 +1,122 @@
+/// Connects the interactive view to a terminal and to a worker task that runs the turns.
+namespace pi_blood.interactive
+
+priv const PENDING_UPDATES: u64 = 256
+
+/// Sends what a running turn reports to the view.
+pub linear struct Reporter { priv updates: std.sync.Sink<Update>, priv waker: terminal.Waker }
+
+/// Waits while the view is behind. Events sent after the view has closed are dropped.
+pub fn Reporter.emit(r: Reporter, event: pi_blood.message.Event) needs { terminal.TermWakeSys } {
+    send_update(r, .Agent(event.clone()))
+}
+
+priv fn send_update(r: Reporter, move update: Update) needs { terminal.TermWakeSys } {
+    let _ = r.updates.send(move update)
+    let _ = r.waker.wake()
+}
+
+priv fn close_reporter(move r: Reporter) {
+    let Reporter { updates, waker: _ } = move r
+    std.sync.Sink.release(move updates)
+}
+
+/// Runs the interactive view until the user exits; returns 0, or the terminal's error number.
+///
+/// `turn` runs on a worker task, one prompt at a time. It gets the prompt, a source that is
+/// cancelled when the user stops the turn or exits, and the reporter for its events.
+///
+/// Blood limits what a worker may do, so `turn` should only call a named function that:
+/// - keeps the conversation in a `Mutex`, since a worker can only read what it captures;
+/// - provides `std.sys.Env.Fixed` with a copy of the environment, since a worker cannot use the
+///   system `Env`. Child processes, files and the network work as usual.
+@inline
+pub fn run(
+    cwd: str,
+    model: str,
+    turn: (str, std.tasks.CancelSource, Reporter) -> (),
+) -> i32 needs {
+    std.tasks.Tasks, std.sys.Env, std.os.Libc, std.os.ExitCleanup,
+    terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+} {
+    with_worker({ prompt, cancel, reporter => turn(prompt, cancel, reporter) }) { prompts, cancel, updates, wake =>
+        show_view(cwd, model, prompts, cancel, updates, wake)
+    }
+}
+
+/// Runs `view` beside the worker task, then stops the running turn and waits for the worker.
+@inline
+priv fn with_worker(
+    turn: (str, std.tasks.CancelSource, Reporter) -> (),
+    view: (
+        std.sync.Channel<str>, std.sync.Mutex<std.tasks.CancelSource>, std.sync.Channel<Update>, terminal.WakeChannel,
+    ) -> i32,
+) -> i32 needs { std.tasks.Tasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+    let wake = terminal.WakeChannel.open()
+    let updates = std.sync.Channel.new<Update>(PENDING_UPDATES)
+    let prompts = std.sync.Channel.new<str>(0)
+    let latest_cancel = std.sync.Mutex.new(std.tasks.CancelSource.new())
+    let waker = wake.waker()
+    let status = 0i32
+    scope {
+        let worker = fork {
+            let reporter = Reporter { updates: updates.sink(), waker }
+            while (try prompts.recv()).ok() is .Some(prompt) {
+                let cancel = latest_cancel.with { source => source.share() }
+                turn(prompt, cancel, reporter)
+                std.tasks.CancelSource.close(move cancel)
+                send_update(reporter, .TurnDone)
+            }
+            close_reporter(move reporter)
+        }
+        status = view(prompts, latest_cancel, updates, wake)
+        latest_cancel.with { source => source.cancel() }
+        std.sync.Channel.close(prompts)
+        std.sync.Channel.close(updates)
+        std.tasks.Task.join_ok(move worker)
+    }
+    std.sync.Channel.release(move prompts)
+    std.tasks.CancelSource.close(std.sync.Mutex.into_inner(move latest_cancel))
+    std.sync.Channel.release(move updates)
+    terminal.WakeChannel.close(move wake)
+    status
+}
+
+priv fn show_view(
+    cwd: str,
+    model: str,
+    prompts: std.sync.Channel<str>,
+    latest_cancel: std.sync.Mutex<std.tasks.CancelSource>,
+    updates: std.sync.Channel<Update>,
+    wake: terminal.WakeChannel,
+) -> i32 needs { std.sys.Env, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+    let config = tui.RunConfig { title: "pi-blood" }
+    let runtime = tui.Runtime.new<Update>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let state = new_view_state(cwd, model)
+    tui.run(
+        mut runtime, mut state, config, wake, updates,
+        { mut s, mut v => draw_view(mut s, mut v) },
+        { mut s, move update => apply_update(mut s, move update); tui.Action.Redraw },
+        { mut s, event, input => perform(handle_input(mut s, event, input), prompts, latest_cancel) },
+    )
+}
+
+priv fn perform(
+    request: Request,
+    prompts: std.sync.Channel<str>,
+    latest_cancel: std.sync.Mutex<std.tasks.CancelSource>,
+) -> tui.Action {
+    match request {
+        .Exit => return .Quit,
+        .Submit(prompt) => {
+            let finished = latest_cancel.with { mut source =>
+                std.mem.replace(mut source, std.tasks.CancelSource.new())
+            }
+            std.tasks.CancelSource.close(move finished)
+            let _ = prompts.send(prompt.clone())
+        },
+        .Cancel => latest_cancel.with { source => source.cancel() },
+        .None => (),
+    }
+    .Redraw
+}
