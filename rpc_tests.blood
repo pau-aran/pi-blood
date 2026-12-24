@@ -381,13 +381,13 @@ test "a prompt and a second compaction are refused while compacting" {
     assert send(mut s, r#"{"type":"prompt","message":"go"}"#).execute
 }
 
-priv fn bash_ended(mut s: State, output: str) {
-    let request = Request { id: .None, name: "bash", command: .Bash { command: "ls", exclude: false } }
+priv fn bash_ended(mut s: State, output: str, exclude: bool = false) {
+    let request = Request { id: .None, name: "bash", command: .Bash { command: "ls", exclude } }
     let result = pi_blood.message.ToolResult { call_id: "c", tool_name: "bash", text: output.clone(), is_error: false, timestamp: 5 }
     let _ = s.bash_ended(request, pi_blood.bash_tool.Outcome { output: output.clone(), exit_code: .Some(0), cancelled: false, truncated: false, full_output_path: .None, result })
 }
 
-test "bash output joins the conversation with the next prompt, without records of its own" {
+test "bash output during a run waits to be saved after it, without records of its own" {
     let s = idle()
     let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
     let _ = start_turn(mut s, 1)
@@ -401,6 +401,14 @@ test "bash output joins the conversation with the next prompt, without records o
     assert !s.after_run(.Stop).records[0].contains("early")
     assert s.messages.len() == 5
     assert send(mut s, r#"{"type":"get_messages"}"#).records[0].contains("early")
+    let pending = s.take_pending_bash()
+    assert pending.len() == 1 && pending[0].output == "early"
+    let added: Vec<pi_blood.message.Message> = []
+    for execution in pending {
+        if execution.to_message() is .Some(message) { added.push(message) }
+    }
+    s.bash_added(added)
+    assert s.messages.len() == 6
     let _ = send(mut s, r#"{"type":"prompt","message":"next"}"#)
     assert shape(start_turn(mut s, 3)) == "agent_start turn_start message_start:user message_end:user"
     let _ = event(mut s, reply([], .Stop))
@@ -419,6 +427,16 @@ test "a prompt that could not be saved does not hide the message after it" {
     let _ = s.run_failed("Cannot save")
     assert s.after_run(.Error).execute
     assert shape(start_turn(mut s, 2)).ends_with("message_start:user message_end:user")
+}
+
+test "an excluded bash command stays pending for saving but out of get_messages and messageCount" {
+    let s = idle()
+    let _ = send(mut s, r#"{"type":"bash","command":"ls","excludeFromContext":true}"#)
+    bash_ended(mut s, "secret", true)
+    assert send(mut s, r#"{"type":"get_messages"}"#).records[0].contains(r#""messages":[]"#)
+    assert send(mut s, r#"{"type":"get_state"}"#).records[0].contains(r#""messageCount":0"#)
+    let pending = s.take_pending_bash()
+    assert pending.len() == 1 && pending[0].exclude_from_context && pending[0].to_message() is .None
 }
 
 /// The content index of each update, with its type.
@@ -459,9 +477,10 @@ test "bash output reads the same live and from the session Pi would write" {
         entry.push("command", .Str("echo hi; exit 3"))
         for name in ["output", "exitCode", "cancelled", "truncated"] { entry.push(name, data.get(name)?) }
         entry.push("timestamp", std.json.Value.from_u64(1))
-        let live = s.bash_output[0]
+        let execution = s.pending_bash[0]
+        let live = execution.to_message().get()?
         assert user_text(live).starts_with("Ran `echo hi; exit 3`")
         assert user_text(pi_blood.message_json.from_value(entry.finish())?.get()?) == user_text(live)
-        assert user_text(pi_blood.message_json.from_value(pi_blood.message_json.to_value(live))?.get()?) == user_text(live)
+        assert user_text(pi_blood.message_json.from_value(pi_blood.message_json.bash_execution_value(execution))?.get()?) == user_text(live)
     }
 }

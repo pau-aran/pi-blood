@@ -317,3 +317,68 @@ test "get_messages omits messages dropped when saving fails mid-run" {
         }
     }
 }
+
+test "bash output is saved as bashExecution even without a next prompt, and resumes the same" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let dir = std.r#test.TempDir.with_prefix("rpc")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let sessions = dir.join("sessions")?
+            let _ = serve(dir.path(), .New(sessions.clone()), [], [
+                ("", r#"{"id":"b1","type":"bash","command":"echo hi; exit 3"}"#),
+                (r#""id":"b1","type":"response""#, r#"{"id":"b2","type":"bash","command":"echo hidden","excludeFromContext":true}"#),
+                (r#""id":"b2","type":"response""#, ""),
+            ])?
+            let path = pi_blood.session.latest(sessions, dir.path())? ?? ""
+            let text = std.sys.Fs.read_text(path)?
+            assert text.contains(r#""role":"bashExecution","command":"echo hi; exit 3","output":"hi\n","exitCode":3,"cancelled":false,"truncated":false"#)
+            assert text.contains(r#""role":"bashExecution","command":"echo hidden","output":"hidden\n","exitCode":0,"cancelled":false,"truncated":false,"excludeFromContext":true"#)
+            let resumed = pi_blood.conversation.start_test(dir.path(), .Resume(pi_blood.session.open(path)?))?
+            let cancel = std.tasks.CancelSource.new()
+            defer cancel.close()
+            provide { pi_blood.conversation.ScriptedModel([pi_blood.conversation.says("Resumed")]) } {
+                let _ = resumed.run_turn("next", cancel) { _ => () }?
+            }
+            let resumed_body = asked(0)
+            provide { std.sys.Stdio.Capture } {
+                let _ = serve(dir.path(), .Unsaved, [pi_blood.conversation.says("Live")], [
+                    ("", r#"{"id":"b1","type":"bash","command":"echo hi; exit 3"}"#),
+                    (r#""id":"b1","type":"response""#, r#"{"id":"b2","type":"bash","command":"echo hidden","excludeFromContext":true}"#),
+                    (r#""id":"b2","type":"response""#, r#"{"type":"prompt","message":"next"}"#),
+                    ("agent_settled", ""),
+                ])?
+            }
+            let live_body = asked(1)
+            assert resumed_body == live_body
+            assert resumed_body.contains("Exit code 3") && !resumed_body.contains("hidden")
+        }
+    }
+}
+
+test "bash output during a run is saved as bashExecution right after the run" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let dir = std.r#test.TempDir.with_prefix("rpc")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let sessions = dir.join("sessions")?
+            let waiting = r#"{"command":"until [ -e go ]; do sleep 0.02; done"}"#
+            let replies: Vec<http.StubReply> = [pi_blood.conversation.calls("bash", waiting), pi_blood.conversation.says("Done")]
+            let _ = serve(dir.path(), .New(sessions.clone()), replies, [
+                ("", r#"{"type":"prompt","message":"start"}"#),
+                ("tool_execution_start", r#"{"id":"b","type":"bash","command":"echo during && touch go"}"#),
+                ("agent_settled", ""),
+            ])?
+            assert !asked(1).contains("during")
+            let path = pi_blood.session.latest(sessions, dir.path())? ?? ""
+            let text = std.sys.Fs.read_text(path)?
+            assert text.contains(r#""role":"bashExecution","command":"echo during && touch go","output":"during\n","exitCode":0"#)
+            let resumed = pi_blood.conversation.start_test(dir.path(), .Resume(pi_blood.session.open(path)?))?
+            let cancel = std.tasks.CancelSource.new()
+            defer cancel.close()
+            provide { pi_blood.conversation.ScriptedModel([pi_blood.conversation.says("After")]) } {
+                let _ = resumed.run_turn("after", cancel) { _ => () }?
+            }
+            assert asked(2).contains(r#"Ran `echo during && touch go`\n```\nduring\n\n```"#)
+        }
+    }
+}

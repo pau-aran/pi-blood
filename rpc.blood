@@ -159,10 +159,8 @@ pub struct State {
     /// Responses to `abort`, which wait until nothing runs.
     priv aborts: Vec<str>,
     priv streaming: Option<Streaming>,
-    /// Output of `bash` commands, which joins the conversation with the next prompt.
-    priv bash_output: Vec<pi_blood.message.Message>,
-    /// How much of `bash_output` was handed over and has not been reported back.
-    priv bash_due: u64,
+    /// Finished `bash` commands waiting to be saved to the conversation once it is free.
+    priv pending_bash: Vec<pi_blood.message_json.BashExecution>,
     priv now: u64,
 }
 
@@ -185,8 +183,7 @@ pub fn State.new(move model: pi_blood.provider.Model, move session: SessionInfo,
         follow_up: [],
         aborts: [],
         streaming: .None,
-        bash_output: [],
-        bash_due: 0,
+        pending_bash: [],
         now: 0,
     }
 }
@@ -226,10 +223,12 @@ priv fn query(s: State, command: Command) -> Option<std.json.Value> {
     }
 }
 
-/// The conversation with the `bash` output that is about to join it.
+/// The conversation with any `bash` output waiting to join it.
 priv fn all_messages(s: State) -> Vec<pi_blood.message.Message> {
     let all = s.messages.clone()
-    for message in s.bash_output { all.push(message.clone()) }
+    for execution in s.pending_bash {
+        if execution.to_message() is .Some(message) { all.push(message) }
+    }
     all
 }
 
@@ -286,8 +285,8 @@ priv fn queue_update(s: State) -> str {
 /// `texts` are the user messages for the next model request.
 pub struct Turn { pub records: Vec<str>, pub texts: Vec<str> }
 
-/// For the `incoming` of `Conversation.run`. Delivers the prompt behind any `bash` output, then at
-/// most one steering message. `now` is Unix milliseconds.
+/// For the `incoming` of `Conversation.run`. Delivers the prompt, then at most one steering
+/// message. `now` is Unix milliseconds.
 pub fn State.begin_turn(mut s: State, now: u64) -> Turn {
     s.now = now
     let records: Vec<str> = []
@@ -298,13 +297,7 @@ pub fn State.begin_turn(mut s: State, now: u64) -> Turn {
     }
     s.turn_open = true
     records.push(record("turn_start", []))
-    if std.mem.replace(mut s.prompt, .None) is .Some(text) {
-        for message in std.mem.take(mut s.bash_output) {
-            if message is .User { text: output, .. } { texts.push(output.clone()) }
-        }
-        s.bash_due = texts.len()
-        texts.push(text.clone())
-    }
+    if std.mem.replace(mut s.prompt, .None) is .Some(text) { texts.push(text.clone()) }
     if !s.steering.is_empty() {
         texts.push(s.steering.remove(0) ?? "")
         records.push(queue_update(s))
@@ -326,13 +319,7 @@ pub fn State.progress(mut s: State, progress: pi_blood.conversation.Progress, ab
     }
 }
 
-/// `bash` output was already shown when the command ended.
 priv fn user(mut s: State, message: pi_blood.message.Message) -> Vec<str> {
-    if s.bash_due > 0 {
-        s.bash_due -= 1
-        s.messages.push(message.clone())
-        return []
-    }
     let out: Vec<str> = []
     push_whole(mut s, mut out, message)
     out
@@ -530,7 +517,6 @@ pub fn State.after_run(mut s: State, stop: pi_blood.message.StopReason) -> Step 
 
 /// Call when `Conversation.run` fails, before `after_run`. The reason is shown as a failed reply.
 pub fn State.run_failed(mut s: State, reason: str) -> Vec<str> {
-    s.bash_due = 0
     let out: Vec<str> = []
     let reply = pi_blood.message.Assistant { stop: .Error, error: .Some(reason.clone()), ..pending_reply(s) }
     finish_synthetic(mut s, mut out, reply)
@@ -624,9 +610,24 @@ priv fn compaction_result(done: pi_blood.conversation.Compacted) -> std.json.Val
     ])
 }
 
-/// Answers `bash` with what `bash_tool.run_outcome` returned, and keeps it for the next prompt
-/// unless the command excluded that. The output is streamed as one update.
-pub fn State.bash_ended(mut s: State, r: Request, outcome: pi_blood.bash_tool.Outcome) -> Vec<str> {
+/// The `bashExecution` record to save for `r` and `outcome`, or `.None` if `r` is not `bash`.
+pub fn bash_execution(r: Request, outcome: pi_blood.bash_tool.Outcome) -> Option<pi_blood.message_json.BashExecution> {
+    let .Bash { command, exclude } = r.command else { return .None }
+    .Some(pi_blood.message_json.BashExecution {
+        command: command.clone(),
+        output: outcome.output.clone(),
+        exit_code: outcome.exit_code.map({ move code => code.to_u64() }),
+        cancelled: outcome.cancelled,
+        truncated: outcome.truncated,
+        full_output_path: outcome.full_output_path.clone(),
+        exclude_from_context: exclude,
+        timestamp: outcome.result.timestamp,
+    })
+}
+
+/// Answers `bash` with what `bash_tool.run_outcome` returned. Unless `saved` is true, keeps the
+/// execution until the conversation is free to save it. The output is streamed as one update.
+pub fn State.bash_ended(mut s: State, r: Request, outcome: pi_blood.bash_tool.Outcome, saved: bool = false) -> Vec<str> {
     s.bash_count -= 1
     let output = outcome.output.clone()
     let out: Vec<str> = []
@@ -639,12 +640,18 @@ pub fn State.bash_ended(mut s: State, r: Request, outcome: pi_blood.bash_tool.Ou
     // Only the text for the model says why a command did not start or what killed it.
     let unexplained = outcome.exit_code.is_none() && !outcome.cancelled
     out.push(if unexplained { r.failed(outcome.result.text) } else { r.ok(.Some(bash_data(outcome))) })
-    if r.command is .Bash { command, exclude } && !exclude {
-        let exit_code = outcome.exit_code.map({ move code => code.to_u64() })
-        let text = pi_blood.message_json.bash_text(command, output, exit_code, outcome.cancelled, outcome.full_output_path)
-        s.bash_output.push(.User { text, timestamp: outcome.result.timestamp })
-    }
+    if !saved && bash_execution(r, outcome) is .Some(execution) { s.pending_bash.push(execution) }
     out
+}
+
+/// Drains finished `bash` commands waiting to be saved to the conversation.
+pub fn State.take_pending_bash(mut s: State) -> Vec<pi_blood.message_json.BashExecution> {
+    std.mem.take(mut s.pending_bash)
+}
+
+/// Records context messages added to the conversation from saved `bash` executions.
+pub fn State.bash_added(mut s: State, messages: Vec<pi_blood.message.Message>) {
+    for message in messages { s.messages.push(message.clone()) }
 }
 
 priv fn bash_data(outcome: pi_blood.bash_tool.Outcome) -> std.json.Value {
@@ -669,7 +676,7 @@ priv fn state_data(s: State) -> std.json.Value {
     fields.push(("sessionId", .Str(s.session.id.clone())))
     if s.session.name is .Some(name) { fields.push(("sessionName", .Str(name.clone()))) }
     fields.push(("autoCompactionEnabled", .Bool(true)))
-    fields.push(("messageCount", std.json.Value.from_u64(s.messages.len() + s.bash_output.len())))
+    fields.push(("messageCount", std.json.Value.from_u64(all_messages(s).len())))
     fields.push(("pendingMessageCount", std.json.Value.from_u64(pending_count(s))))
     object(move fields)
 }

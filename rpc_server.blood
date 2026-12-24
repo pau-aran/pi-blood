@@ -47,7 +47,7 @@ pub fn run(move conversation: pi_blood.conversation.Conversation, cwd: str)
             running_tasks.count_down()
         }
         let shell = fork {
-            while (try bash_jobs.recv()).ok() is .Some(job) { run_bash(state, cwd, env, move job) }
+            while (try bash_jobs.recv()).ok() is .Some(job) { run_bash(state, shared, cwd, env, move job) }
             running_tasks.count_down()
         }
         let reader = fork {
@@ -62,8 +62,11 @@ pub fn run(move conversation: pi_blood.conversation.Conversation, cwd: str)
         std.tasks.Task.join_ok(move worker)
         std.tasks.Task.join_ok(move shell)
     }
-    let _ = std.sync.Mutex.into_inner(move shared)
-    let _ = std.sync.Mutex.into_inner(move state)
+    let final_conversation = std.sync.Mutex.into_inner(move shared)
+    let final_state = std.sync.Mutex.into_inner(move state)
+    for execution in final_state.take_pending_bash() {
+        let _ = save_bash_execution(mut final_conversation, execution)
+    }
     let Cancels { work, bash } = std.sync.Mutex.into_inner(move cancels)
     work.close()
     bash.close()
@@ -194,17 +197,75 @@ priv fn close_job(move job: Job) {
     cancel.close()
 }
 
-priv fn run_bash(state: std.sync.Mutex<pi_blood.rpc.State>, cwd: str, env: std.sys.EnvMap, move job: Job)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+priv fn run_bash(
+    state: std.sync.Mutex<pi_blood.rpc.State>,
+    conversation: std.sync.Mutex<pi_blood.conversation.Conversation>,
+    cwd: str,
+    env: std.sys.EnvMap,
+    move job: Job,
+)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio }
 {
     if job.request.command is .Bash { command, .. } {
         let arguments = std.json.object()
         arguments.push("command", .Str(command.clone()))
         let call = pi_blood.message.ToolCall { id: "", name: "bash", arguments: arguments.finish() }
         let outcome = provide { std.sys.Env.Fixed(env.clone()) } { pi_blood.bash_tool.run_outcome(call, cwd, job.cancel) }
-        state.with { mut s => write(s.bash_ended(job.request, outcome)) }
+        finish_bash(state, conversation, job.request, outcome)
     }
     close_job(move job)
+}
+
+/// Saves `bash` output at once when the conversation is free; otherwise leaves it pending for the
+/// worker to flush as soon as the active run or work item finishes. Never blocks on `conversation`.
+priv fn finish_bash(
+    state: std.sync.Mutex<pi_blood.rpc.State>,
+    conversation: std.sync.Mutex<pi_blood.conversation.Conversation>,
+    request: pi_blood.rpc.Request,
+    outcome: pi_blood.bash_tool.Outcome,
+)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+{
+    let saved = conversation.try_with { mut c =>
+        flush_bash(state, mut c)
+        let added: Option<pi_blood.message.Message> = if pi_blood.rpc.bash_execution(request, outcome) is .Some(execution) {
+            save_bash_execution(mut c, execution)
+        } else {
+            .None
+        }
+        state.with { mut s =>
+            if added is .Some(message) { s.bash_added([message]) }
+            write(s.bash_ended(request, outcome, true))
+        }
+    }
+    if saved.is_none() {
+        state.with { mut s => write(s.bash_ended(request, outcome)) }
+        let _ = conversation.try_with { mut c => flush_bash(state, mut c) }
+    }
+}
+
+priv fn flush_bash(state: std.sync.Mutex<pi_blood.rpc.State>, mut c: pi_blood.conversation.Conversation)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+{
+    let pending = state.with { mut s => s.take_pending_bash() }
+    if pending.is_empty() { return }
+    let added: Vec<pi_blood.message.Message> = []
+    for execution in pending {
+        if save_bash_execution(mut c, execution) is .Some(message) { added.push(message) }
+    }
+    if !added.is_empty() { state.with { mut s => s.bash_added(added) } }
+}
+
+priv fn save_bash_execution(mut c: pi_blood.conversation.Conversation, execution: pi_blood.message_json.BashExecution)
+    -> Option<pi_blood.message.Message>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+{
+    c.add_bash_execution(execution) catch {
+        pi_blood.conversation.ConversationError { message } => {
+            std.sys.Stdio.eprintln(message)
+            .None
+        },
+    }
 }
 
 priv fn do_work(
@@ -216,6 +277,7 @@ priv fn do_work(
     needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
 {
     conversation.with { mut c =>
+        flush_bash(state, mut c)
         match job.request.command {
             .Compact { instructions } => compact(state, mut c, job.request, instructions, job.cancel),
             .SetModel { provider, model_id } => set_model(state, mut c, job.request, "$provider/$model_id"),
@@ -226,6 +288,7 @@ priv fn do_work(
             },
             _ => while run_agent(state, mut c, job.cancel) {},
         }
+        flush_bash(state, mut c)
     }
     close_job(move job)
 }
@@ -242,6 +305,7 @@ priv fn run_agent(state: std.sync.Mutex<pi_blood.rpc.State>, mut c: pi_blood.con
             pi_blood.message.StopReason.Error
         },
     }
+    flush_bash(state, mut c)
     state.with { mut s =>
         // An abort that came too late for the reply still keeps queued messages from starting a run.
         let step = s.after_run(if cancel.is_cancelled() { .Aborted } else { stop })
@@ -306,6 +370,7 @@ priv fn new_session(state: std.sync.Mutex<pi_blood.rpc.State>, mut c: pi_blood.c
 {
     // The run before it has ended by now, but a `bash` command runs beside this task.
     wait_until_idle(state)
+    flush_bash(state, mut c)
     let outcome: Result<pi_blood.rpc.SessionInfo, str> = try {
         c.new_session()?
         .Ok(session_info(c)?)
