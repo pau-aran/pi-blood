@@ -11,8 +11,24 @@ priv fn run_once(arguments: str) -> pi_blood.message.ToolResult needs { std.sys.
     run(call, "/", cancel)
 }
 
+priv fn outcome_once(command: str, cancelled: bool) -> Outcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.json.Bad } {
+    let call = call_with("{\"command\":${std.json.encode(command)},\"timeout\":2}")?
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    if cancelled { cancel.cancel() }
+    run_outcome(call, "/", cancel)
+}
+
 priv fn alive(pid: str) -> bool needs { std.sys.Process } {
     (try std.sys.Process.kill(std.num.parse_u64(pid) ?? 0, 0)).is_ok()
+}
+
+priv fn appears(path: str) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    for _ in 0u64..500 {
+        if std.sys.Fs.exists(path) ?? false { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
 }
 
 fn cancel_when_exists(path: str, cancel: std.tasks.CancelSource) needs { std.sys.Clock, std.sys.Fs } {
@@ -58,12 +74,45 @@ test "stdout and stderr come back in order" {
     }
 }
 
+test "output written through /dev/stdout and /dev/stderr replaces nothing" {
+    provide { std.sys.Host } {
+        assert outcome_once("echo a; echo b > /dev/stderr; echo c > /dev/stdout; echo d", false)?.output == "a\nb\nc\nd\n"
+    }
+}
+
 test "a failed command reports its status" {
     provide { std.sys.Host } {
         let failed = run_once(r#"{"command":"echo oops; exit 3"}"#)?
         assert failed.is_error
         assert failed.text == "oops\n\nCommand exited with code 3"
         assert run_once(r#"{"command":"kill -9 $$"}"#)?.text == "Command killed by signal 9"
+    }
+}
+
+test "the outcome keeps the output apart from our notes" {
+    provide { std.sys.Host } {
+        let failed = outcome_once("echo oops; exit 3", false)?
+        assert failed.output == "oops\n" && failed.exit_code == .Some(3)
+        assert !failed.cancelled && !failed.truncated && failed.full_output_path.is_none()
+        assert failed.result.text == "oops\n\nCommand exited with code 3"
+        let silent = outcome_once("true", false)?
+        assert silent.output == "" && silent.exit_code == .Some(0) && silent.result.text == "(no output)"
+        assert outcome_once("kill -9 $$$$", false)?.exit_code.is_none()
+        let late = outcome_once("echo a; sleep 300", false)?
+        assert late.output == "a\n" && late.exit_code.is_none() && !late.cancelled
+        let aborted = outcome_once("echo a", true)?
+        assert aborted.cancelled && aborted.output == "" && aborted.exit_code.is_none()
+    }
+}
+
+test "the outcome of long output names the full file" {
+    provide { std.sys.Host } {
+        let long = outcome_once("seq 1 300000; exit 1", false)?
+        let path = long.full_output_path ?? ""
+        defer std.sys.Fs.remove_tree(std.path.parent(path)?)?
+        assert long.truncated && long.exit_code == .Some(1)
+        assert long.output.starts_with("298001\n") && long.output.ends_with("\n300000\n")
+        assert std.sys.Fs.read_text(path)?.lines().len() == 300000
     }
 }
 
@@ -116,6 +165,20 @@ test "a background process does not delay the result and survives it" {
         let survived = alive(pid)
         std.sys.Process.kill(std.num.parse_u64(pid)?, 9)?
         assert survived
+    }
+}
+
+test "a background process can keep writing after the result" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "wrote")
+        let started = std.sys.Clock.now()
+        // More than the pipes on the way hold, and only once nobody reads.
+        let result = outcome_once("(sleep 2; seq 1 100000 && echo done > $path) & echo $$!", false)?
+        assert std.sys.Clock.now() - started < 1_900_000_000
+        assert result.exit_code == .Some(0)
+        assert appears(path)
     }
 }
 
