@@ -27,6 +27,11 @@ pub fn from_value(v: std.json.Value) -> Option<pi_blood.message.Message> fails {
     .Some(.User { text, timestamp: timestamp_of(v)? })
 }
 
+/// What the model reads in place of compacted messages, in a live conversation and a resumed one alike.
+pub fn compaction_text(summary: str) -> str {
+    "Earlier messages were compacted into this summary:\n\n<summary>\n$summary\n</summary>"
+}
+
 priv fn push_assistant(mut o: std.json.ObjectBuilder, m: pi_blood.message.Assistant) {
     o.push("role", .Str("assistant"))
     o.push("content", list([block_value(b) for b in m.content]))
@@ -175,18 +180,24 @@ priv fn user_text(role: str, v: std.json.Value) -> Option<str> fails { BadMessag
         "user" | "custom" => .Some(content_text(field(v, "content")?)?),
         "bashExecution" => if flag(v, "excludeFromContext") { .None } else { .Some(bash_text(v)?) },
         "branchSummary" => .Some("Summary of another branch of this conversation:\n\n${str_field(v, "summary")?}"),
-        "compactionSummary" => .Some("Summary of the conversation before this point:\n\n${str_field(v, "summary")?}"),
+        "compactionSummary" => .Some(compaction_text(str_field(v, "summary")?)),
         _ => .None,
     }
 }
 
 priv fn bash_text(v: std.json.Value) -> str fails { BadMessage } {
-    let status = "cancelled"
-    if !flag(v, "cancelled") { status = "exit code ${count(v, "exitCode")}" }
+    let status = if flag(v, "cancelled") { "cancelled" } else { exit_status(v) }
     "I ran `${str_field(v, "command")?}` ($status). Output:\n${str_field(v, "output")?}"
 }
 
-/// `message.Message` holds text only, so an image leaves a marker.
+/// Pi leaves `exitCode` out when the command reported none.
+priv fn exit_status(v: std.json.Value) -> str {
+    let .Some(found) = v.get_view("exitCode") else { return "unknown exit code" }
+    let .Some(code) = found.as_u64() else { return "unknown exit code" }
+    "exit code $code"
+}
+
+/// `message.Message` holds text only, so any other part leaves a marker.
 priv fn content_text(content: std.json.Value) -> str fails { BadMessage } {
     if content.as_str() is .Some(text) { return text }
     let parts: Vec<str> = []
@@ -197,8 +208,11 @@ priv fn content_text(content: std.json.Value) -> str fails { BadMessage } {
 }
 
 priv fn part_text(v: std.json.Value) -> str fails { BadMessage } {
-    if str_field(v, "type")? == "image" { return "[image omitted: ${str_field(v, "mimeType")?}]" }
-    str_field(v, "text")?
+    match str_field(v, "type")? {
+        "text" => str_field(v, "text")?,
+        "image" => "[image omitted: ${str_field(v, "mimeType")?}]",
+        other => "[$other omitted]",
+    }
 }
 
 priv fn field(v: std.json.Value, name: str) -> view std.json.Value from { v } fails { BadMessage } {
