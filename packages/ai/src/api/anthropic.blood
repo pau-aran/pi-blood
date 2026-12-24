@@ -1,7 +1,5 @@
 namespace pi_blood.ai.anthropic
 
-const API: str = "anthropic-messages"
-
 /// The content block being streamed. `kind` is Anthropic's block type, empty between blocks;
 /// `text` also collects thinking and tool-call JSON.
 priv struct OpenBlock { kind: str = "", id: str = "", name: str = "", text: str = "", signature: str = "" }
@@ -14,10 +12,6 @@ priv struct Decoder {
     priv done: bool = false,
 }
 
-priv fn Decoder.new(model: str, timestamp: u64) -> Decoder {
-    Decoder { reply: pi_blood.ai.provider.unfinished_reply(API, "anthropic", model, timestamp) }
-}
-
 /// The text or thinking delta that `event` carries. A finished block, of any kind, is reported by a
 /// `ThinkingDelta` without text; no other delta is empty. Once the reply is done, events are ignored.
 priv fn Decoder.push(mut d: Decoder, event: http.SseEvent) -> Option<pi_blood.ai.message.Event> {
@@ -25,7 +19,7 @@ priv fn Decoder.push(mut d: Decoder, event: http.SseEvent) -> Option<pi_blood.ai
     let blocks = d.reply.content.len()
     let delta = try { d.apply(event)? } catch {
         std.json.Bad { .. } => {
-            d.fail_reply(.Error, "Anthropic sent a malformed ${event.event} event")
+            d.fail_reply(.Error, "${d.reply.provider} sent a malformed ${event.event} event")
             .None
         },
     }
@@ -55,7 +49,7 @@ priv fn Decoder.apply(mut d: Decoder, event: http.SseEvent) -> Option<pi_blood.a
         "content_block_stop" => d.close_block(),
         "message_delta" => d.apply_stop(data)?,
         "message_stop" => { d.done = true },
-        "error" => d.fail_reply(.Error, pi_blood.ai.provider.error_text("Anthropic", data)?),
+        "error" => d.fail_reply(.Error, pi_blood.ai.provider.error_text(d.reply.provider, data)?),
         _ => {},
     }
     .None
@@ -117,8 +111,8 @@ priv fn Decoder.apply_stop(mut d: Decoder, data: std.json.Cursor) fails { std.js
         "end_turn" | "stop_sequence" => { d.reply.stop = .Stop },
         "max_tokens" | "model_context_window_exceeded" => { d.reply.stop = .Length },
         "tool_use" if !d.bad_call => { d.reply.stop = .ToolUse },
-        "tool_use" => d.fail_reply(.Error, "Anthropic sent a tool call whose arguments are not valid JSON"),
-        _ => d.fail_reply(.Error, "Anthropic stopped the reply: $reason"),
+        "tool_use" => d.fail_reply(.Error, "${d.reply.provider} sent a tool call whose arguments are not valid JSON"),
+        _ => d.fail_reply(.Error, "${d.reply.provider} stopped the reply: $reason"),
     }
 }
 
@@ -128,39 +122,56 @@ priv fn read_usage(mut u: pi_blood.ai.message.Usage, data: std.json.Cursor) fail
     u.output = data.opt_u64("output_tokens")? ?? u.output
     u.cache_read = data.opt_u64("cache_read_input_tokens")? ?? u.cache_read
     u.cache_write = data.opt_u64("cache_creation_input_tokens")? ?? u.cache_write
+    if data.opt_field("cache_creation")? is .Some(kept) { u.cache_write_1h = kept.u64_or("ephemeral_1h_input_tokens", 0)? }
+    if data.opt_field("output_tokens_details")? is .Some(details) { u.reasoning = details.u64_or("thinking_tokens", 0)? }
 }
 
-/// Which model to ask and how. `max_tokens` caps the reply, thinking included.
-pub struct Config { pub api_key: str, pub model: str, pub max_tokens: u64 }
-
 /// Fails when a tool's `parameters` is not JSON.
-priv fn encode_request(
-    config: Config,
-    system: str,
-    messages: Vec<pi_blood.ai.message.Message>,
-    tools: Vec<pi_blood.ai.message.ToolSpec>,
-) -> str fails { std.json.Bad } {
+priv fn encode_request(request: pi_blood.ai.provider.Request) -> str fails { std.json.Bad } {
     let w = std.json.Writer.new()
     w.begin_object()
-    w.field_str("model", config.model)
-    w.field_u64("max_tokens", config.max_tokens)
+    w.field_str("model", request.model.id)
+    w.field_u64("max_tokens", request.model.max_output)
     w.field_bool("stream", true)
-    if !system.is_empty() { w.field_str("system", system) }
-    if !tools.is_empty() { write_tools(mut w, tools)? }
-    write_messages(mut w, pi_blood.ai.provider.replayable(messages, API, turn_start(messages)))
+    if request.model.effort(request.thinking) is .Some(effort) { write_thinking(mut w, request, effort) }
+    if !request.system.is_empty() { w.field_str("system", request.system) }
+    if !request.tools.is_empty() { write_tools(mut w, request.tools)? }
+    write_messages(mut w, pi_blood.ai.provider.replayable(request))
     w.end_object()
     std.json.Writer.finish(move w)
 }
 
-/// The index of the last prompt, or 0. Anthropic refuses thinking once anything before it changed:
-/// the system prompt, the tools or a message, as compaction and resuming do. It needs only the
-/// thinking of the turn in progress, and lets the oldest be left out, so earlier turns go without.
-priv fn turn_start(messages: Vec<pi_blood.ai.message.Message>) -> u64 {
-    loop (i: u64 = messages.len()) {
-        if i == 0 { break 0 }
-        if messages[i - 1] is .User { .. } { break i - 1 }
-        continue(i - 1)
+/// Newer models take an effort, older ones a budget; each kind refuses the other's request.
+/// https://platform.claude.com/docs/en/build-with-claude/thinking/reference/configuration
+priv fn write_thinking(mut w: std.json.Writer, request: pi_blood.ai.provider.Request, effort: pi_blood.ai.provider.Effort) {
+    let adaptive = request.model.flag("forceAdaptiveThinking")
+    let off = effort.level is .Off
+    w.key("thinking")
+    w.begin_object()
+    w.field_str("type", if off { "disabled" } else if adaptive { "adaptive" } else { "enabled" })
+    if !off && !adaptive { w.field_u64("budget_tokens", request.budget(effort.level)) }
+    if !off { w.field_str("display", "summarized") }
+    if !off && checks_thinking(request.model) {
+        w.key("block_binding")
+        w.begin_object()
+        w.field_str("prefix_mismatch_behavior", "drop_block")
+        w.end_object()
     }
+    w.end_object()
+    if !off && adaptive {
+        w.key("output_config")
+        w.begin_object()
+        w.field_str("effort", effort.value)
+        w.end_object()
+    }
+}
+
+/// Whether the model refuses thinking once anything before it changed: the system prompt, the tools
+/// or a message. Within a run nothing does, but a session can resume with another date or `AGENTS.md`.
+/// Anthropic then drops the thinking that no longer fits, if asked to, and keeps the rest:
+/// https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks
+priv fn checks_thinking(model: pi_blood.ai.provider.Model) -> bool {
+    model.flag("supportsMidConvoEffort")
 }
 
 priv fn write_tools(mut w: std.json.Writer, tools: Vec<pi_blood.ai.message.ToolSpec>) fails { std.json.Bad } {
@@ -281,17 +292,15 @@ priv fn write_result(mut w: std.json.Writer, result: pi_blood.ai.message.ToolRes
 /// without text after each finished block. A failure comes back in the reply's `stop` and `error`.
 /// Cancelling the task scope aborts the reply, even mid-wait.
 pub fn stream(
-    config: Config,
-    system: str,
-    messages: Vec<pi_blood.ai.message.Message>,
-    tools: Vec<pi_blood.ai.message.ToolSpec>,
+    request: pi_blood.ai.provider.Request,
     on_event: pi_blood.ai.message.Event -> () fails E,
 ) -> pi_blood.ai.message.Assistant needs { http.Client, std.sys.Clock } fails E {
-    let d = Decoder.new(config.model, (std.time.wall_ns() / 1_000_000).to_u64())
-    let headers: Vec<(str, str)> = [("x-api-key", config.api_key.clone()), ("anthropic-version", "2026-10-21")]
+    let d = Decoder { reply: pi_blood.ai.provider.new_reply(request) }
+    let headers: Vec<(str, str)> = [("x-api-key", request.api_key.clone()), ("anthropic-version", "2026-10-21")]
+    if checks_thinking(request.model) { headers.push(("anthropic-beta", "thinking-binding-controls-2026-08-01")) }
     try {
-        let body = encode_request(config, system, messages, tools)?
-        pi_blood.ai.provider.exchange("Anthropic", "https://api.anthropic.com/v1/messages", headers, body) { event =>
+        let body = encode_request(request)?
+        pi_blood.ai.provider.exchange(request, "/v1/messages", headers, body) { event =>
             if d.push(event) is .Some(delta) { on_event(delta)? }
             d.done
         }?

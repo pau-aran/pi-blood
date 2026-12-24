@@ -1,6 +1,10 @@
 namespace pi_blood.ai.openai
 
-const CONFIG: Config = Config { api_key: "test-key", model: "m", max_tokens: 100 }
+/// A request to a model that does not think.
+priv fn ask(messages: Vec<pi_blood.ai.message.Message>) -> pi_blood.ai.provider.Request {
+    let model = pi_blood.ai.provider.Model { provider: "openai", id: "m", api: "openai-responses", base_url: "https://api.openai.com/v1", max_output: 100, images: true }
+    pi_blood.ai.provider.Request { model, api_key: "test-key", messages: messages.clone() }
+}
 
 test "encodes the prompt, history and tools of a Responses request" {
     let reply = pi_blood.ai.message.Assistant {
@@ -19,7 +23,7 @@ test "encodes the prompt, history and tools of a Responses request" {
     ]
     let tools: Vec<pi_blood.ai.message.ToolSpec> = [pi_blood.ai.message.ToolSpec { name: "read", description: "Read", parameters: r#"{"type":"object"}"# }]
     let want: Vec<str> = [
-        r#"{"model":"m","instructions":"sys","input":["#,
+        r#"{"model":"m","input":[{"role":"developer","content":"sys"},"#,
         r#"{"role":"user","content":"say \"hi\""},"#,
         r#"{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"abc"},"#,
         r#"{"type":"message","role":"assistant","content":"Reading."},"#,
@@ -28,7 +32,7 @@ test "encodes the prompt, history and tools of a Responses request" {
         r#""tools":[{"type":"function","name":"read","description":"Read","parameters":{"type":"object"},"strict":false}],"#,
         r#""max_output_tokens":100,"stream":true,"store":false,"include":["reasoning.encrypted_content"]}"#,
     ]
-    assert encode_request(CONFIG, "sys", history, tools)? == std.text.join(want, "")
+    assert encode_request(pi_blood.ai.provider.Request { system: "sys", tools: tools, ..ask(history) })? == std.text.join(want, "")
 }
 
 /// Streams from a scripted server that answers with `reply`, `chunk_size` bytes at a time (0 for all
@@ -36,7 +40,7 @@ test "encodes the prompt, history and tools of a Responses request" {
 priv fn stream_stub(move reply: http.StubReply, chunk_size: u64) -> str {
     provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig { chunk_size, default_reply: .Some(reply) }) } {
         let log = ""
-        let message = stream(CONFIG, "", [], []) { event => log.push(show_event(event)) }
+        let message = stream(ask([])) { event => log.push(show_event(event)) }
         log.push(show_reply(message))
         assert http.ClientStubCtrl.open_body_count() == 0
         log
@@ -127,7 +131,7 @@ test "failures end the reply with their reason" {
         ("error", r#"{"type":"error","code":null,"message":"Broken","param":null}"#, "Broken"),
         ("response.failed", r#"{"response":{"status":"failed","usage":null,"error":{"code":"server_error","message":"Oops"}}}"#, "server_error: Oops"),
         ("response.incomplete", r#"{"response":{"incomplete_details":{"reason":"content_filter"}}}"#, "response incomplete: content_filter"),
-        ("response.output_text.delta", "{", "OpenAI sent a malformed response.output_text.delta event"),
+        ("response.output_text.delta", "{", "openai sent a malformed response.output_text.delta event"),
     ]
     for (name, data, want) in cases {
         assert stream_event(name, data) == "${NOTHING}error $want\n"
@@ -150,12 +154,12 @@ priv fn message_item(fields: str, text: str) -> str {
 test "a message's phase is kept as Pi keeps it, and goes back to the API" {
     let sse = std.text.join([message_item(r#","phase":"commentary""#, "Looking"), message_item(r#","phase":null"#, "Hm"), message_item("", "Done")], "")
     provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig { default_reply: .Some(.Ok { status: 200, body: std.bytes.of_str(sse) }) }) } {
-        let reply = stream(CONFIG, "", [], []) { _ => () }
+        let reply = stream(ask([])) { _ => () }
         assert reply.content.len() == 3
         assert reply.content[0] is .Text { signature, .. } && signature == r#"{"v":1,"id":"msg_1","phase":"commentary"}"#
         assert reply.content[1] is .Text { signature: "", .. } && reply.content[2] is .Text { signature: "", .. }
         reply.content.push(.Text { text: "Other", signature: r#"{"v":1,"id":"msg_2","phase":"loud"}"# })
-        let body = encode_request(CONFIG, "", [.Assistant(reply)], [])?
+        let body = encode_request(ask([.Assistant(reply)]))?
         assert body.contains(r#"{"type":"message","role":"assistant","content":"Looking","phase":"commentary"},{"type":"message","role":"assistant","content":"Hm"},"#)
         assert body.contains(r#"{"type":"message","role":"assistant","content":"Done"},{"type":"message","role":"assistant","content":"Other"}]"#)
     }
@@ -164,22 +168,22 @@ test "a message's phase is kept as Pi keeps it, and goes back to the API" {
 test "a completed refusal is an error that keeps its text" {
     let sse = "event: response.refusal.delta\ndata: {\"delta\":\"No\"}\n\nevent: response.completed\ndata: {\"response\":{}}\n\n"
     assert stream_stub(.Ok { status: 200, body: std.bytes.of_str(sse) }, 0)
-        == "text+ [No]\nopenai-responses openai m\ntext [No]\nusage 0 0 0 0\nerror OpenAI stopped the reply: refusal\n"
+        == "text+ [No]\nopenai-responses openai m\ntext [No]\nusage 0 0 0 0\nerror openai stopped the reply: refusal\n"
 }
 
 test "a refused request reports OpenAI's error" {
     let body = std.bytes.of_str(r#"{"error":{"message":"Incorrect API key provided","type":"invalid_request_error","param":null,"code":"invalid_api_key"}}"#)
-    assert stream_stub(.Ok { status: 401, body }, 7) == "${NOTHING}error OpenAI error: Incorrect API key provided (invalid_api_key)\n"
+    assert stream_stub(.Ok { status: 401, body }, 7) == "${NOTHING}error openai error: Incorrect API key provided (invalid_api_key)\n"
     let uncoded = std.bytes.of_str(r#"{"error":{"message":"No","type":"invalid_request_error","param":null,"code":null}}"#)
-    assert stream_stub(.Ok { status: 400, body: uncoded }, 0) == "${NOTHING}error OpenAI error: No (invalid_request_error)\n"
+    assert stream_stub(.Ok { status: 400, body: uncoded }, 0) == "${NOTHING}error openai error: No (invalid_request_error)\n"
 }
 
 test "stream posts an authenticated Responses request" {
     provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
-        let _ = stream(CONFIG, "sys", [], []) { _ => () }
+        let _ = stream(pi_blood.ai.provider.Request { system: "sys", ..ask([]) }) { _ => () }
         let sent = http.ClientStubCtrl.requests()
         assert sent.len() == 1 && sent[0].method is .Post && sent[0].url == "https://api.openai.com/v1/responses"
         assert sent[0].headers.get("authorization") == .Some("Bearer test-key")
-        assert sent[0].body is .Json(data) && data == encode_request(CONFIG, "sys", [], [])?
+        assert sent[0].body is .Json(data) && data == encode_request(pi_blood.ai.provider.Request { system: "sys", ..ask([]) })?
     }
 }
