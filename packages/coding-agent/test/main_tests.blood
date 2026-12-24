@@ -2,11 +2,13 @@ namespace pi_blood.coding_agent
 
 priv fn args(words: Vec<str>) -> Args fails { cli.Usage } { cli.parse<Args>(words)? }
 
-/// What `full_prompt` makes of `words` when `input` is piped in.
-priv fn prompt_of(words: Vec<str>, input: str) -> str fails { cli.Usage, Refused, std.sys.IoError, std.Malformed } {
-    provide { std.sys.Stdio.Capture } {
+/// What `print_prompts` makes of `words` when `input` is piped in.
+priv fn prompt_of(words: Vec<str>, input: str) -> str
+    fails { cli.Usage, Refused, pi_blood.coding_agent.input_args.BadInput, std.sys.IoError, std.Malformed }
+{
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.feed_text(input)
-        full_prompt(args(words)?)?
+        print_prompts("/", args(words)?)?[0].clone()
     }
 }
 
@@ -19,14 +21,14 @@ test "piped stdin goes in front of the prompt" {
 }
 
 test "only a terminal without -p is interactive, and it is not read for a prompt" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.feed_text("typed")
         assert !is_interactive(args(["hi"])?)
         std.sys.Stdio.Capture.set_tty(true)
-        assert is_interactive(args([])?) && is_interactive(args(["hi"])?)
-        assert !is_interactive(args(["-p", "hi"])?)
-        assert full_prompt(args(["-p", "hi"])?)? == "hi"
-        assert (full_prompt(args(["-p"])?) ?? "refused") == "refused"
+        assert is_interactive(args([])?) && is_interactive(args(["hi"])?) && is_interactive(args(["--mode", "text"])?)
+        assert !is_interactive(args(["-p", "hi"])?) && !is_interactive(args(["--mode", "text", "-p", "hi"])?)
+        assert print_prompts("/", args(["-p", "hi"])?)? == ["hi"]
+        assert (print_prompts("/", args(["-p"])?) ?? []).is_empty()
     }
 }
 
@@ -105,13 +107,15 @@ test "--session works in the session's directory, which must exist" {
     }
 }
 
-test "--mode rpc serves until stdin ends, and other modes are refused" {
+test "--mode rpc serves until stdin ends, and rejects prompts, @file, -p, and unknown modes" {
     provide { std.sys.Host, std.tasks.PoolTasks, pi_blood.coding_agent.interactive.Terminal } {
         let home = std.r#test.TempDir.with_prefix("home")?
         defer std.r#test.TempDir.close_quiet(move home)
         assert run_in(home.path(), ["--mode", "rpc", "--no-session"], [])? == "0 "
-        assert run_in(home.path(), ["--mode", "json"], [])?.starts_with("1 pi_blood: Unknown mode \"json\"")
-        assert (try args(["--mode", "rpc", "hi"])).is_err()
+        assert run_in(home.path(), ["--mode", "nope"], [])?.starts_with("1 pi_blood: Unknown mode \"nope\"")
+        assert run_in(home.path(), ["--mode", "rpc", "hi"], [])?.starts_with("1 pi_blood: Prompt arguments are not supported in RPC mode")
+        assert run_in(home.path(), ["--mode", "rpc", "@a.txt"], [])?.starts_with("1 pi_blood: @file arguments are not supported in RPC mode")
+        assert run_in(home.path(), ["--mode", "rpc", "-p"], [])?.starts_with("1 pi_blood: --print cannot be used with --mode rpc")
     }
 }
 
@@ -209,6 +213,28 @@ test "system prompt files obey project trust, and CLI flags override system prom
         assert overridden.contains("CLI role.") && overridden.contains("Add one.") && overridden.contains("Add two.")
         assert overridden.contains("- extra-skill: Extra skill")
         assert !overridden.contains("Global rule.") && !overridden.contains("Base skill") && !overridden.contains("Project system.")
+    }
+}
+
+test "@file, multiple messages, --, and --mode text run sequentially in print mode" {
+    provide { std.sys.Host, std.tasks.PoolTasks, pi_blood.coding_agent.interactive.Terminal } {
+        let home = std.r#test.TempDir.with_prefix("home")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let work = home.join("work")?
+        std.sys.Fs.make_dir_all(work)?
+        std.sys.write_text(std.path.join(work, "note.txt"), "hello world")?
+        let path = pi_blood.coding_agent.session.create(home.path(), work)?.path
+
+        let script: Vec<http.StubReply> = [
+            pi_blood.coding_agent.conversation.says("First reply"),
+            pi_blood.coding_agent.conversation.says("Second reply"),
+        ]
+        let ran = run_in(home.path(), ["--mode", "text", "-p", "--session", path.clone(), "--", "@note.txt", "-dash prompt", "second prompt"], script)?
+        assert ran.starts_with("0 First reply\nSecond reply\n")
+        assert ran.contains("<file name=\\\"$work/note.txt\\\">\\nhello world\\n</file>\\n-dash prompt")
+
+        let missing = run_in(home.path(), ["--session", path, "@missing.txt"], [])?
+        assert missing.starts_with("1 pi_blood: File not found: $work/missing.txt")
     }
 }
 

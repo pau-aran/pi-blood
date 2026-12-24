@@ -3,9 +3,9 @@ namespace pi_blood.coding_agent
 /// A terminal coding agent.
 @derive(cli.Command)
 pub struct Args {
-    @cli.Command(short: "p", help: "Run the prompt, write the reply to stdout and exit")
+    @cli.Command(short: "p", help: "Run the prompts, write the replies to stdout and exit")
     print: bool,
-    @cli.Command(value_name: "MODE", conflicts: "print,prompt", help: "rpc: take JSON commands on stdin and write JSON records to stdout")
+    @cli.Command(value_name: "MODE", help: "Output mode: text (default) or rpc")
     mode: Option<str>,
     @cli.Command(value_name: "ID", help: "Model to use, such as claude-sonnet-5-6 or openai/<id> [default: claude-opus-5-6]")
     model: Option<str>,
@@ -31,8 +31,8 @@ pub struct Args {
     system_prompt: Option<str>,
     @cli.Command(value_name: "TEXT_OR_PATH", help: "Append text or a file to the system prompt (repeatable)")
     append_system_prompt: Vec<str>,
-    @cli.Command(positional: true, help: "What to ask; piped stdin goes in front of it")
-    prompt: Option<str>,
+    @cli.Command(positional: true, help: "Prompts and @file attachments; piped stdin goes in front of the first")
+    messages: Vec<str>,
 }
 
 /// Why nothing was asked.
@@ -53,14 +53,19 @@ priv fn run(args: Args) -> u8
     }
 {
     try {
-        if args.mode is .Some(mode) { return run_rpc(args, mode)? }
+        match args.mode {
+            .Some("rpc") => return run_rpc(args)?,
+            .Some("text") | .None => {},
+            .Some(other) => fail Refused { reason: "Unknown mode \"$other\": expected text or rpc" },
+        }
         if is_interactive(args) { return run_interactive(args)? }
-        let prompt = full_prompt(args)?
         let (cwd, storage) = choose_storage(args)?
+        let prompts = print_prompts(cwd, args)?
         let conversation = pi_blood.coding_agent.conversation.start(args.model, cwd, move storage, args.approve, start_options(args))?
-        pi_blood.coding_agent.print_mode.run(mut conversation, prompt)?
+        pi_blood.coding_agent.print_mode.run(mut conversation, prompts)?
     } catch {
         Refused { reason } => complain(reason),
+        pi_blood.coding_agent.input_args.BadInput { reason } => complain(reason),
         pi_blood.ai.provider.SetupError { message } => complain(message),
         pi_blood.coding_agent.conversation.ConversationError { message } => complain(message),
         pi_blood.coding_agent.session.BadSession { path, reason } => complain("$path: $reason"),
@@ -87,7 +92,7 @@ priv fn is_interactive(args: Args) -> bool needs { std.sys.Stdio } {
     !args.print && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
 }
 
-priv fn run_rpc(args: Args, mode: str) -> u8
+priv fn run_rpc(args: Args) -> u8
     needs {
         http.Client, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio,
         std.tasks.Tasks,
@@ -97,7 +102,11 @@ priv fn run_rpc(args: Args, mode: str) -> u8
         pi_blood.coding_agent.conversation.ConversationError,
     }
 {
-    if mode != "rpc" { fail Refused { reason: "Unknown mode \"$mode\": only rpc is supported" } }
+    if args.print { fail Refused { reason: "--print cannot be used with --mode rpc" } }
+    if pi_blood.coding_agent.input_args.has_file_args(args.messages) {
+        fail Refused { reason: "@file arguments are not supported in RPC mode" }
+    }
+    if !args.messages.is_empty() { fail Refused { reason: "Prompt arguments are not supported in RPC mode" } }
     let (cwd, storage) = choose_storage(args)?
     let conversation = pi_blood.coding_agent.conversation.start(args.model, cwd, move storage, args.approve, start_options(args))?
     pi_blood.coding_agent.rpc_server.run(move conversation, cwd)?
@@ -110,13 +119,15 @@ priv fn run_interactive(args: Args) -> u8
         std.sys.Signals, std.tasks.Tasks,
     }
     fails {
-        Refused, std.sys.IoError, std.os.Errno, pi_blood.coding_agent.session.BadSession, pi_blood.ai.provider.SetupError,
-        pi_blood.coding_agent.conversation.ConversationError,
+        Refused, pi_blood.coding_agent.input_args.BadInput, std.sys.IoError, std.os.Errno, pi_blood.coding_agent.session.BadSession,
+        pi_blood.ai.provider.SetupError, pi_blood.coding_agent.conversation.ConversationError,
     }
 {
     let (cwd, storage) = choose_storage(args)?
+    let prompts = pi_blood.coding_agent.input_args.build_prompts(cwd, "", args.messages)?
+    let initial = if prompts.is_empty() { "" } else { prompts[0].clone() }
     let conversation = pi_blood.coding_agent.conversation.start(args.model, cwd, move storage, args.approve, start_options(args))?
-    let status = pi_blood.coding_agent.interactive.run(move conversation, cwd, args.prompt.clone() ?? "")?
+    let status = pi_blood.coding_agent.interactive.run(move conversation, cwd, initial)?
     if status == pi_blood.coding_agent.interactive.ENDED_BY_SIGNAL { return 1 }
     if status != 0 { fail std.os.Errno { code: status } }
     0
@@ -145,18 +156,21 @@ priv fn choose_storage(args: Args) -> (str, pi_blood.coding_agent.conversation.S
     (cwd, .New(dir))
 }
 
-/// Piped stdin, then the prompt argument.
-priv fn full_prompt(args: Args) -> str needs { std.sys.Stdio } fails { Refused, std.sys.IoError, std.Malformed } {
-    let piped = !std.sys.Stdio.is_tty(0)
+priv fn read_piped() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    if std.sys.Stdio.is_tty(0) { return "" }
     let input = std.bytes.Bytes.new()
-    if piped {
-        while std.sys.Stdio.read_in(mut input)? > 0 {}
+    while std.sys.Stdio.read_in(mut input)? > 0 {}
+    input.to_str()?
+}
+
+/// Piped stdin, `@file` attachments, and message arguments for print mode.
+priv fn print_prompts(cwd: str, args: Args) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { Refused, pi_blood.coding_agent.input_args.BadInput, std.sys.IoError, std.Malformed }
+{
+    let prompts = pi_blood.coding_agent.input_args.build_prompts(cwd, read_piped()?, args.messages)?
+    if prompts.is_empty() || (prompts.len() == 1 && prompts[0].trim().is_empty()) {
+        fail Refused { reason: "There is no prompt; to type one, use a terminal and leave out -p" }
     }
-    let prompt = input.to_str()?
-    if args.prompt is .Some(text) {
-        if !prompt.is_empty() && !prompt.ends_with("\n") { prompt.push("\n") }
-        prompt.push(text)
-    }
-    if prompt.trim().is_empty() { fail Refused { reason: "There is no prompt; to type one, use a terminal and leave out -p" } }
-    prompt
+    prompts
 }
