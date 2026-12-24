@@ -11,6 +11,8 @@ pub struct Conversation {
     priv skills: Vec<pi_blood.skills.Skill>,
     priv env: std.sys.EnvMap,
     priv messages: Vec<pi_blood.message.Message>,
+    /// What the last compaction wrote. If there is one, the first message holds it.
+    priv summary: Option<str>,
     priv session: Option<pi_blood.session.Session>,
     /// Context files and skills that were skipped or look wrong, ready to show.
     pub warnings: Vec<str>,
@@ -18,6 +20,29 @@ pub struct Conversation {
 
 /// Where a conversation is kept. `New` holds the directory for the session file.
 pub enum Storage { Unsaved, New { dir: str }, Resume { session: pi_blood.session.Session } }
+
+/// What `Conversation.run` reports.
+pub enum Progress {
+    Agent { event: pi_blood.message.Event },
+    /// A user message as the model gets it, with its skill expanded.
+    User { message: pi_blood.message.Message },
+    CompactionStart { reason: CompactionReason },
+    /// `Err` holds why nothing was compacted. The run goes on, except after an `Overflow`.
+    CompactionEnd { reason: CompactionReason, outcome: Result<Compacted, str> },
+}
+
+/// `Threshold`: the context is nearly full. `Overflow`: the provider refused it as too long.
+@derive(Copy, Eq)
+pub enum CompactionReason { Threshold, Overflow }
+
+/// `messages` is the whole conversation after compaction. `first_kept_entry_id` is empty for one
+/// that is not saved.
+pub struct Compacted {
+    pub summary: str,
+    pub first_kept_entry_id: str,
+    pub tokens_before: u64,
+    pub messages: Vec<pi_blood.message.Message>,
+}
 
 /// What kept a conversation from starting or going on. `message` is ready to show.
 pub struct ConversationError { pub message: str }
@@ -41,12 +66,12 @@ pub fn start(model_name: Option<str>, cwd: str, move storage: Storage) -> Conver
     let recorded: Option<str> = if storage is .Resume(session) { session.model() } else { .None }
     let model = pi_blood.provider.select_model(model_name.clone() ?? recorded.clone() ?? DEFAULT_MODEL)?
     let api_key = pi_blood.provider.api_key(model.provider)?
-    let (session, messages) = open_storage(move storage, cwd, model, recorded)?
+    let (session, messages, summary) = open_storage(move storage, cwd, model, recorded)?
     let pi_blood.context.Context { files, warnings } = pi_blood.context.load_context(agent_dir(), cwd)
     let pi_blood.skills.Skills { skills, warnings: skill_warnings } = pi_blood.skills.load_skills(home(), agent_dir(), cwd, false)
     for warning in move skill_warnings { warnings.push(warning) }
     let system = pi_blood.context.system_prompt(tools(), files, skills, today(), cwd)
-    Conversation { model, api_key, cwd: cwd.clone(), system, skills, env: std.sys.Env.snapshot(), messages, session, warnings }
+    Conversation { model, api_key, cwd: cwd.clone(), system, skills, env: std.sys.Env.snapshot(), messages, summary, session, warnings }
 }
 
 priv fn today() -> str needs { std.sys.Clock } {
@@ -56,20 +81,22 @@ priv fn today() -> str needs { std.sys.Clock } {
 
 /// Also records `model` in the session when it is not the `recorded` one.
 priv fn open_storage(move storage: Storage, cwd: str, model: pi_blood.provider.Model, recorded: Option<str>)
-    -> (Option<pi_blood.session.Session>, Vec<pi_blood.message.Message>)
+    -> (Option<pi_blood.session.Session>, Vec<pi_blood.message.Message>, Option<str>)
     needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
     fails { ConversationError }
 {
     try {
         let session = match move storage {
-            .Unsaved => return (.None, []),
+            .Unsaved => return (.None, [], .None),
             .New(dir) => pi_blood.session.create(dir, cwd)?,
             .Resume(session) => session,
         }
         let provider = model.provider.name()
         if recorded != .Some("$provider/${model.id}") { let _ = session.append_model_change(provider, model.id)? }
-        let messages = [item.message.clone() for item in session.context()?]
-        (.Some(session), messages)
+        let context = session.context()?
+        let summary: Option<str> = if context.is_empty() { .None } else { summary_of(session, context[0].entry_id) }
+        let messages = [item.message.clone() for item in context]
+        (.Some(session), messages, summary)
     } catch {
         std.sys.IoError { kind, path } => fail ConversationError { message: "Cannot use the session $path: ${kind.message()}" },
         std.os.Errno { .. } => fail ConversationError { message: "Cannot make an id for the session" },
@@ -77,12 +104,20 @@ priv fn open_storage(move storage: Storage, cwd: str, model: pi_blood.provider.M
     }
 }
 
-/// Runs one user turn, expanding `/skill:name`, until the model stops calling tools, and returns
-/// why it stopped. `cancel` ends it early, mid-reply or mid-tool. A failed request is reported by the
-/// `error` of the last `AssistantEnd`.
-/// Each message is saved before its event is sent. One that cannot be saved ends the turn by
-/// cancelling `cancel`, and is dropped along with what follows it.
-/// It can run in a `fork`; the system `Env` cannot, so tools get the copy that `start` took.
+/// The summary in entry `id`, if that is a compaction.
+priv fn summary_of(session: pi_blood.session.Session, id: str) -> Option<str> {
+    for entry in session.entries {
+        if entry.id == id && entry.kind == "compaction" { return entry.value.get_view("summary")?.as_str() }
+    }
+    .None
+}
+
+/// What the model is sent next, apart from the system prompt.
+pub fn Conversation.messages(c: Conversation) -> [pi_blood.message.Message] {
+    c.messages.view_of()
+}
+
+/// Runs `prompt` as one user turn. `run` has the details.
 pub fn Conversation.run_turn(
     mut c: Conversation,
     prompt: str,
@@ -92,27 +127,98 @@ pub fn Conversation.run_turn(
     needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
     fails { ConversationError }
 {
-    let timestamp = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+    let prompts: Vec<str> = [prompt.clone()]
+    c.run(cancel, { => std.mem.take(mut prompts) }) { progress =>
+        if progress is .Agent(event) { on_event(event) }
+    }?
+}
+
+/// Runs until the model stops calling tools, and returns why it stopped. `cancel` ends it early,
+/// mid-reply, mid-tool or mid-summary. A failed request is reported by the `error` of the last
+/// `AssistantEnd`.
+/// `incoming` is asked before every model request for the user messages to add, `/skill:name`
+/// expanded: the prompt first, then whatever is to steer the run between tool rounds.
+/// A context that is nearly full is compacted before a request. One that the provider refuses as
+/// too long is compacted and sent again, once.
+/// Each message is saved before it is reported. One that cannot be saved ends the run by
+/// cancelling `cancel`, and is dropped along with what follows it.
+/// It can run in a `fork`; the system `Env` cannot, so tools get the copy that `start` took.
+pub fn Conversation.run(
+    mut c: Conversation,
+    cancel: std.tasks.CancelSource,
+    incoming: () -> Vec<str>,
+    report: Progress -> (),
+) -> pi_blood.message.StopReason
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    fails { ConversationError }
+{
+    let recovered = false
+    loop {
+        if c.is_nearly_full() { let _ = c.auto_compact(.Threshold, cancel, report) }
+        for text in incoming() {
+            let message = c.add_user_message(text)?
+            report(.User(message))
+        }
+        let stop = c.run_round(cancel) { event => report(.Agent(event.clone())) }?
+        if stop is .Error && !recovered && c.overflowed() {
+            recovered = true
+            if !c.auto_compact(.Overflow, cancel, report) { return stop }
+        } else if !(stop is .ToolUse && c.ends_with_tool_result()) {
+            return stop
+        }
+    }
+}
+
+priv fn Conversation.add_user_message(mut c: Conversation, prompt: str) -> pi_blood.message.Message
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { ConversationError }
+{
     let text = pi_blood.skills.expand_skill(prompt, c.skills) catch {
         std.sys.IoError { path, .. } => fail ConversationError { message: "Cannot read the skill $path" },
         std.Malformed { .. } => fail ConversationError { message: "The skill is not UTF-8 text" },
     }
-    let question = pi_blood.message.Message.User { text, timestamp }
-    save(mut c.session, question)?
-    c.messages.push(question)
+    let message = pi_blood.message.Message.User { text, timestamp: now_ms() }
+    save(mut c.session, .Message(message.clone()))?
+    c.messages.push(message.clone())
+    message
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+}
+
+/// One reply and its tool calls. Returns `ToolUse` when the model has yet to see their results.
+/// `agent.run` would ask again by itself, so its second request gets an empty reply that ends it.
+priv fn Conversation.run_round(
+    mut c: Conversation,
+    cancel: std.tasks.CancelSource,
+    on_event: pi_blood.message.Event -> (),
+) -> pi_blood.message.StopReason
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    fails { ConversationError }
+{
     let messages = std.mem.take(mut c.messages)
     let session = c.session.take()
     let saved = messages.len()
     let failure: Option<ConversationError> = .None
+    let asked = false
+    let replied = false
     let stop = provide { std.sys.Env.Fixed(c.env.clone()) } {
         pi_blood.agent.run(
             mut messages,
             cancel,
-            { history, emit => ask(c, history, cancel, emit) },
+            { history, emit =>
+                if asked { end_of_round() } else {
+                    asked = true
+                    ask(c, c.system, history, tools(), cancel, emit)
+                }
+            },
             { call => execute(call, c.cwd, cancel) },
             { event =>
-                if failure.is_none() && finished_message(event) is .Some(message) {
-                    match try save(mut session, message) {
+                let ended = replied && event is .AssistantEnd(_)
+                replied = replied || event is .AssistantEnd(_)
+                if !ended && failure.is_none() && finished_message(event) is .Some(message) {
+                    match try save(mut session, .Message(message)) {
                         .Ok(_) => { saved += 1 },
                         .Err(e) => {
                             failure = .Some(e)
@@ -120,7 +226,7 @@ pub fn Conversation.run_turn(
                         },
                     }
                 }
-                on_event(event)
+                if !ended { on_event(event) }
             },
         )
     }
@@ -131,6 +237,110 @@ pub fn Conversation.run_turn(
     stop
 }
 
+priv fn end_of_round() -> pi_blood.message.Assistant {
+    pi_blood.message.Assistant { stop: .ToolUse, error: .None, ..pi_blood.provider.unfinished_reply("", "", "", 0) }
+}
+
+priv fn Conversation.ends_with_tool_result(c: Conversation) -> bool {
+    !c.messages.is_empty() && c.messages[c.messages.len() - 1] is .ToolResult(_)
+}
+
+priv fn Conversation.is_nearly_full(c: Conversation) -> bool {
+    let used = pi_blood.compaction.context_tokens(c.messages.view_of())
+    pi_blood.compaction.should_compact(used, c.model.context_window, pi_blood.compaction.DEFAULT_RESERVE_TOKENS)
+}
+
+/// Whether the last request was refused because the context is too long. The providers have no
+/// error type for that, only these words.
+priv fn Conversation.overflowed(c: Conversation) -> bool {
+    if c.messages.is_empty() { return false }
+    let .Assistant(reply) = c.messages[c.messages.len() - 1] else { return false }
+    let error = reply.error.clone() ?? ""
+    error.contains("prompt is too long") || error.contains("exceeds the context window")
+        || error.contains("maximum context length")
+}
+
+/// Compacts and reports it. Returns whether it did. With nothing to summarise it reports nothing.
+priv fn Conversation.auto_compact(
+    mut c: Conversation,
+    reason: CompactionReason,
+    cancel: std.tasks.CancelSource,
+    report: Progress -> (),
+) -> bool needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    let .Some(plan) = c.plan_compaction() else { return false }
+    report(.CompactionStart(reason))
+    let outcome: Result<Compacted, str> = try { .Ok(c.apply_plan(plan, "", cancel)?) } catch {
+        ConversationError { message } => .Err(message),
+    }
+    let done = outcome.is_ok()
+    report(.CompactionEnd { reason, outcome })
+    done
+}
+
+/// Replaces all but the recent messages with a summary from the current model, which
+/// `instructions` can direct. When it fails or is cancelled the conversation stays as it was.
+pub fn Conversation.compact(mut c: Conversation, instructions: Option<str>, cancel: std.tasks.CancelSource) -> Compacted
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+    fails { ConversationError }
+{
+    let .Some(plan) = c.plan_compaction() else { fail ConversationError { message: "There is nothing to compact" } }
+    let extra = if instructions is .Some(text) { "\n\nThe user adds: $text" } else { "" }
+    c.apply_plan(plan, extra, cancel)?
+}
+
+priv fn Conversation.plan_compaction(c: Conversation) -> Option<pi_blood.compaction.Plan> {
+    pi_blood.compaction.plan(c.messages[summary_len(c)..], c.summary, pi_blood.compaction.DEFAULT_KEEP_RECENT_TOKENS)
+}
+
+/// How many messages the last summary takes up.
+priv fn summary_len(c: Conversation) -> u64 {
+    if c.summary.is_some() { 1 } else { 0 }
+}
+
+/// `extra` goes behind the instructions of each summary request.
+priv fn Conversation.apply_plan(mut c: Conversation, plan: pi_blood.compaction.Plan, extra: str, cancel: std.tasks.CancelSource) -> Compacted
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+    fails { ConversationError }
+{
+    let tokens_before = pi_blood.compaction.context_tokens(c.messages.view_of())
+    let history = summarise(c, plan.history, extra, cancel)?
+    let turn_prefix = summarise(c, plan.turn_prefix, extra, cancel)?
+    let summary = plan.summary(history, turn_prefix)
+    let first_kept = summary_len(c) + plan.first_kept
+    let first_kept_entry_id = entry_id(c.session, first_kept)?
+    save(mut c.session, .Compaction { summary: summary.clone(), first_kept: first_kept_entry_id.clone(), tokens_before })?
+    c.messages = pi_blood.compaction.compacted(c.messages.view_of(), first_kept, summary, now_ms())
+    c.summary = .Some(summary.clone())
+    Compacted { summary, first_kept_entry_id, tokens_before, messages: c.messages.clone() }
+}
+
+/// The model's answer to `request`, or `.None` without one.
+priv fn summarise(c: Conversation, request: Option<pi_blood.message.Message>, extra: str, cancel: std.tasks.CancelSource) -> Option<str>
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks }
+    fails { ConversationError }
+{
+    let .Some(.User { text, timestamp }) = request else { return .None }
+    let question = pi_blood.message.Message.User { text: "$text$extra", timestamp }
+    let reply = ask(c, pi_blood.compaction.SYSTEM_PROMPT, [question], [], cancel) { _ => () }
+    let summary = ""
+    for block in reply.content {
+        if block is .Text { text: part } { summary.push(part) }
+    }
+    if !(reply.stop is .Stop) || summary.trim().is_empty() {
+        fail ConversationError { message: reply.error.clone() ?? "The model did not finish the summary" }
+    }
+    .Some(summary)
+}
+
+/// The session entry of message `at`. Every message has its own, in the same order.
+priv fn entry_id(session: Option<pi_blood.session.Session>, at: u64) -> str fails { ConversationError } {
+    let .Some(open) = session else { return "" }
+    let context = open.context() catch {
+        pi_blood.message_json.BadMessage { field } => fail ConversationError { message: "The session has a message with a bad $field" },
+    }
+    context[at].entry_id.clone()
+}
+
 priv fn finished_message(event: pi_blood.message.Event) -> Option<pi_blood.message.Message> {
     match event {
         .AssistantEnd(message) => .Some(.Assistant(message.clone())),
@@ -139,13 +349,23 @@ priv fn finished_message(event: pi_blood.message.Event) -> Option<pi_blood.messa
     }
 }
 
-priv fn save(mut session: Option<pi_blood.session.Session>, message: pi_blood.message.Message)
+/// What a conversation adds to its session.
+priv enum Record {
+    Message { message: pi_blood.message.Message },
+    Compaction { summary: str, first_kept: str, tokens_before: u64 },
+}
+
+/// Does nothing for a conversation that is not saved.
+priv fn save(mut session: Option<pi_blood.session.Session>, record: Record)
     needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
     fails { ConversationError }
 {
     let .Some(open) = session.take() else { return }
     let problem: Option<str> = try {
-        let _ = open.append_message(message)?
+        let _ = match record {
+            .Message(message) => open.append_message(message)?,
+            .Compaction { summary, first_kept, tokens_before } => open.append_compaction(summary, first_kept, tokens_before)?,
+        }
         .None
     } catch {
         std.sys.IoError { kind, path } => .Some("$path: ${kind.message()}"),
@@ -160,7 +380,9 @@ priv fn save(mut session: Option<pi_blood.session.Session>, message: pi_blood.me
 /// Blood does not let a task borrow the token of the scope that runs it.
 priv fn ask(
     c: Conversation,
+    system: str,
     messages: Vec<pi_blood.message.Message>,
+    tools: Vec<pi_blood.message.ToolSpec>,
     cancel: std.tasks.CancelSource,
     emit: pi_blood.message.Event -> (),
 ) -> pi_blood.message.Assistant needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
@@ -169,7 +391,7 @@ priv fn ask(
         scope {
             let watcher = fork { forward_cancel(cancel, request)? }
             defer std.tasks.Task.cancel(move watcher)
-            pi_blood.provider.stream(c.model, c.api_key, c.system, messages, tools(), emit)
+            pi_blood.provider.stream(c.model, c.api_key, system, messages, tools, emit)
         }
     }
 }
