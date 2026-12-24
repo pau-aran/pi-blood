@@ -24,6 +24,9 @@ The reply streams to stdout; tool calls and errors go to stderr. Ctrl-C aborts t
 the running command. The exit status is 0 only when the reply is complete. Piped stdin goes in
 front of the prompt.
 
+`AGENTS.md` files and skills are read from the places Pi reads them, and a prompt that starts with
+`/skill:name` loads that skill.
+
 | Option | Meaning |
 |---|---|
 | `-p`, `--print` | Run the prompt and exit; implied when stdin or stdout is redirected |

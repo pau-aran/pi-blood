@@ -7,35 +7,57 @@ pub struct Conversation {
     priv model: pi_blood.provider.Model,
     priv api_key: str,
     priv cwd: str,
+    priv system: str,
+    priv skills: Vec<pi_blood.skills.Skill>,
     priv env: std.sys.EnvMap,
     priv messages: Vec<pi_blood.message.Message>,
     priv session: Option<pi_blood.session.Session>,
+    /// Context files and skills that were skipped or look wrong, ready to show.
+    pub warnings: Vec<str>,
 }
 
 /// Where a conversation is kept. `New` holds the directory for the session file.
 pub enum Storage { Unsaved, New { dir: str }, Resume { session: pi_blood.session.Session } }
 
-/// The session could not be read or written. `message` is ready to show.
-pub struct SessionError { pub message: str }
+/// What kept a conversation from starting or going on. `message` is ready to show.
+pub struct ConversationError { pub message: str }
 
-/// Tools work in `cwd`, an absolute path. `model_name` is anything `provider.select_model` reads;
+/// Pi's directory, so that the two share sessions, context files and skills.
+pub fn agent_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("PI_CODING_AGENT_DIR") ?? std.path.join(home(), ".pi/agent")
+}
+
+priv fn home() -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("HOME") ?? "/"
+}
+
+/// Tools work in `cwd`, an absolute path. Context files and skills are read once, here. `model_name` is anything `provider.select_model` reads;
 /// without one a resumed session keeps its model. A new session file is created only when all else is in order.
 pub fn start(model_name: Option<str>, cwd: str, move storage: Storage) -> Conversation
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random }
-    fails { pi_blood.provider.SetupError, SessionError }
+    fails { pi_blood.provider.SetupError, ConversationError }
 {
     let recorded: Option<str> = if storage is .Resume(session) { session.model() } else { .None }
     let model = pi_blood.provider.select_model(model_name.clone() ?? recorded.clone() ?? DEFAULT_MODEL)?
     let api_key = pi_blood.provider.api_key(model.provider)?
     let (session, messages) = open_storage(move storage, cwd, model, recorded)?
-    Conversation { model, api_key, cwd: cwd.clone(), env: std.sys.Env.snapshot(), messages, session }
+    let pi_blood.context.Context { files, warnings } = pi_blood.context.load_context(agent_dir(), cwd)
+    let pi_blood.skills.Skills { skills, warnings: skill_warnings } = pi_blood.skills.load_skills(home(), agent_dir(), cwd)
+    for warning in move skill_warnings { warnings.push(warning) }
+    let system = pi_blood.context.system_prompt(tools(), files, skills, today(), cwd)
+    Conversation { model, api_key, cwd: cwd.clone(), system, skills, env: std.sys.Env.snapshot(), messages, session, warnings }
+}
+
+priv fn today() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    std.time.format_civil(std.time.local(now) ?? std.time.utc(now), "%F")
 }
 
 /// Also records `model` in the session when it is not the `recorded` one.
 priv fn open_storage(move storage: Storage, cwd: str, model: pi_blood.provider.Model, recorded: Option<str>)
     -> (Option<pi_blood.session.Session>, Vec<pi_blood.message.Message>)
     needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
-    fails { SessionError }
+    fails { ConversationError }
 {
     try {
         let session = match move storage {
@@ -48,13 +70,13 @@ priv fn open_storage(move storage: Storage, cwd: str, model: pi_blood.provider.M
         let messages = [item.message.clone() for item in session.context()?]
         (.Some(session), messages)
     } catch {
-        std.sys.IoError { kind, path } => fail SessionError { message: "Cannot use the session $path: ${kind.message()}" },
-        std.os.Errno { .. } => fail SessionError { message: "Cannot make an id for the session" },
-        pi_blood.message_json.BadMessage { field } => fail SessionError { message: "The session has a message with a bad $field" },
+        std.sys.IoError { kind, path } => fail ConversationError { message: "Cannot use the session $path: ${kind.message()}" },
+        std.os.Errno { .. } => fail ConversationError { message: "Cannot make an id for the session" },
+        pi_blood.message_json.BadMessage { field } => fail ConversationError { message: "The session has a message with a bad $field" },
     }
 }
 
-/// Runs one user turn until the model stops calling tools, and returns why it stopped. `cancel` ends
+/// Runs one user turn, expanding `/skill:name`, until the model stops calling tools, and returns why it stopped. `cancel` ends
 /// it early, mid-reply or mid-tool. A failed request is reported by the `error` of the last `AssistantEnd`.
 /// Each message is saved before its event is sent. One that cannot be saved ends the turn by
 /// cancelling `cancel`, and is dropped along with what follows it.
@@ -66,16 +88,20 @@ pub fn Conversation.run_turn(
     on_event: pi_blood.message.Event -> (),
 ) -> pi_blood.message.StopReason
     needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
-    fails { SessionError }
+    fails { ConversationError }
 {
     let timestamp = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
-    let question = pi_blood.message.Message.User { text: prompt.clone(), timestamp }
+    let text = pi_blood.skills.expand_skill(prompt, c.skills) catch {
+        std.sys.IoError { path, .. } => fail ConversationError { message: "Cannot read the skill $path" },
+        std.Malformed { .. } => fail ConversationError { message: "The skill is not UTF-8 text" },
+    }
+    let question = pi_blood.message.Message.User { text, timestamp }
     save(mut c.session, question)?
     c.messages.push(question)
     let messages = std.mem.take(mut c.messages)
     let session = c.session.take()
     let saved = messages.len()
-    let failure: Option<SessionError> = .None
+    let failure: Option<ConversationError> = .None
     let stop = provide { std.sys.Env.Fixed(c.env.clone()) } {
         pi_blood.agent.run(
             mut messages,
@@ -113,7 +139,7 @@ priv fn finished_message(event: pi_blood.message.Event) -> Option<pi_blood.messa
 
 priv fn save(mut session: Option<pi_blood.session.Session>, message: pi_blood.message.Message)
     needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
-    fails { SessionError }
+    fails { ConversationError }
 {
     let .Some(open) = session.take() else { return }
     let problem: Option<str> = try {
@@ -124,7 +150,7 @@ priv fn save(mut session: Option<pi_blood.session.Session>, message: pi_blood.me
         std.os.Errno { .. } => .Some("no random id"),
     }
     session = .Some(open)
-    if problem is .Some(reason) { fail SessionError { message: "Cannot save the session: $reason" } }
+    if problem is .Some(reason) { fail ConversationError { message: "Cannot save the session: $reason" } }
 }
 
 /// The one place that calls the model. `provider.stream` stops when its task scope is cancelled, so
@@ -141,7 +167,7 @@ priv fn ask(
         scope {
             let watcher = fork { forward_cancel(cancel, request)? }
             defer std.tasks.Task.cancel(move watcher)
-            pi_blood.provider.stream(c.model, c.api_key, "", messages, tools(), emit)
+            pi_blood.provider.stream(c.model, c.api_key, c.system, messages, tools(), emit)
         }
     }
 }
