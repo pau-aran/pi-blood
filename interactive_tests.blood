@@ -1,0 +1,163 @@
+namespace pi_blood.interactive
+
+priv struct Screen { priv app: tui.TestApp<Update>, priv state: ViewState }
+
+priv fn open_screen(columns: u16, rows: u16) -> Screen {
+    let screen = Screen { app: tui.TestApp.new(columns, rows), state: new_view_state("/work/demo", "test-model") }
+    redraw(mut screen)
+    screen
+}
+
+priv fn redraw(mut screen: Screen) {
+    let _ = screen.app.draw { mut v => draw_view(mut screen.state, mut v) }
+}
+
+/// Sends raw terminal input, as `tui.run` would, and returns what the view asked for.
+priv fn send_keys(mut screen: Screen, keys: str) -> Vec<Request> {
+    let requests: Vec<Request> = []
+    for event in screen.app.feed_bytes(keys) {
+        let _ = screen.app.rt.route_event(event)
+        let request = handle_input(mut screen.state, event, screen.app.rt.rx.view_of())
+        if request != .None { requests.push(move request) }
+    }
+    redraw(mut screen)
+    requests
+}
+
+priv fn receive(mut screen: Screen, move event: pi_blood.message.Event) {
+    apply_update(mut screen.state, .Agent(move event))
+    redraw(mut screen)
+}
+
+priv fn end_turn(mut screen: Screen) {
+    apply_update(mut screen.state, .TurnDone)
+    redraw(mut screen)
+}
+
+priv fn assistant_end(stop: pi_blood.message.StopReason, error: Option<str>) -> pi_blood.message.Event {
+    .AssistantEnd(pi_blood.message.Assistant {
+        content: [], api: "", provider: "", model: "test-model",
+        usage: pi_blood.message.Usage { input: 1200, output: 34, cache_read: 5000 },
+        stop, error: error.clone(), timestamp: 0,
+    })
+}
+
+priv fn bash_call(command: str) -> pi_blood.message.Event fails { std.json.Bad } {
+    let arguments = std.json.Value.parse("{\"command\":\"$command\"}")?
+    .ToolStart(pi_blood.message.ToolCall { id: "c1", name: "bash", arguments })
+}
+
+priv fn bash_result(text: str, is_error: bool) -> pi_blood.message.Event {
+    .ToolEnd(pi_blood.message.ToolResult { call_id: "c1", tool_name: "bash", text: text.clone(), is_error, timestamp: 0 })
+}
+
+test "a full turn" {
+    let screen = open_screen(80, 24)
+    assert send_keys(mut screen, "list files\r") == [Request.Submit("list files")]
+    assert screen.app.contains("▌ list files")
+    assert screen.app.contains("working")
+
+    receive(mut screen, .TextDelta("I will **lo"))
+    receive(mut screen, .TextDelta("ok** now."))
+    assert screen.app.contains("I will look now.")
+    receive(mut screen, assistant_end(.ToolUse, .None))
+    receive(mut screen, bash_call("ls")?)
+    assert screen.app.contains("◌ bash ls")
+    receive(mut screen, bash_result("a.txt\nb.txt\n", false))
+    assert screen.app.contains("● bash ls\n  a.txt\n  b.txt")
+    receive(mut screen, .TextDelta("Two files."))
+    receive(mut screen, assistant_end(.Stop, .None))
+    end_turn(mut screen)
+
+    assert screen.app.contains("Two files.")
+    assert !screen.app.contains("working")
+    let footer = screen.app.row(23)
+    assert footer.contains("/work/demo")
+    assert footer.contains("test-model · 2.4k in · 10.0k cached · 68 out")
+}
+
+test "a cancelled turn" {
+    let screen = open_screen(80, 24)
+    let _ = send_keys(mut screen, "wait\r")
+    receive(mut screen, .TextDelta("Waiting"))
+    receive(mut screen, bash_call("sleep 60")?)
+    assert send_keys(mut screen, "\u{1b}[27u") == [Request.Cancel]
+    assert screen.app.contains("cancelling")
+    assert send_keys(mut screen, "\u{1b}[27u") == []
+    receive(mut screen, bash_result("Aborted", true))
+    end_turn(mut screen)
+    assert screen.app.contains("Waiting")
+    assert screen.app.contains("Cancelled")
+    assert !screen.app.contains("cancelling")
+    assert send_keys(mut screen, "again\r") == [Request.Submit("again")]
+}
+
+test "Ctrl-C cancels, then exits" {
+    let screen = open_screen(80, 24)
+    let _ = send_keys(mut screen, "wait\r")
+    assert send_keys(mut screen, "\u{3}") == [Request.Cancel]
+    assert screen.app.contains("Ctrl-C again to exit")
+    assert send_keys(mut screen, "\u{3}") == [Request.Exit]
+}
+
+test "only Ctrl-C twice in a row exits" {
+    let screen = open_screen(80, 24)
+    assert send_keys(mut screen, "\u{3}x\u{3}") == []
+    // Kitty reports releasing C, then releasing and pressing the Ctrl key itself.
+    assert send_keys(mut screen, "\u{1b}[99;5:3u\u{1b}[57442;1:3u\u{1b}[57442;5u") == []
+    assert send_keys(mut screen, "\u{1b}[99;5u") == [Request.Exit]
+}
+
+test "Ctrl-D exits only when the editor is empty" {
+    let screen = open_screen(80, 24)
+    assert send_keys(mut screen, "x\u{4}") == []
+    assert send_keys(mut screen, "\u{7f}\u{4}") == [Request.Exit]
+}
+
+test "Shift-Enter, Alt-Enter and paste add lines" {
+    let screen = open_screen(80, 24)
+    let requests = send_keys(mut screen, "a\u{1b}[13;2ub\u{1b}\rc\u{1b}[200~\rd\re\u{1b}[201~\r")
+    assert requests == [Request.Submit("a\nb\nc\nd\ne")]
+}
+
+test "Enter keeps the draft while a turn runs" {
+    let screen = open_screen(80, 24)
+    assert send_keys(mut screen, "  \r") == []
+    let _ = send_keys(mut screen, "\u{15}one\r")
+    assert send_keys(mut screen, "two\r") == []
+    end_turn(mut screen)
+    assert send_keys(mut screen, "\r") == [Request.Submit("two")]
+}
+
+test "a failed request shows its error" {
+    let screen = open_screen(80, 24)
+    let _ = send_keys(mut screen, "hi\r")
+    receive(mut screen, assistant_end(.Error, .Some("overloaded")))
+    end_turn(mut screen)
+    assert screen.app.contains("▌ overloaded")
+}
+
+test "the transcript follows new text until scrolled up" {
+    let screen = open_screen(40, 14)
+    let _ = send_keys(mut screen, "count\r")
+    for i in 1..=30 { receive(mut screen, .TextDelta("line $i\n\n")) }
+    assert screen.app.contains("line 30")
+    let _ = send_keys(mut screen, "\u{1b}[5~")
+    assert !screen.app.contains("line 30")
+    let before = screen.app.row(0)
+    receive(mut screen, .TextDelta("line 31\n\n"))
+    assert screen.app.row(0) == before
+    let _ = send_keys(mut screen, "\u{1b}[6~\u{1b}[6~")
+    assert screen.app.contains("line 31")
+    let _ = send_keys(mut screen, "\u{1b}[<64;5;5M")
+    assert !screen.app.contains("line 31")
+}
+
+test "small screens do not trap" {
+    for size in [1u16, 2, 4] {
+        let screen = open_screen(size, size)
+        let _ = send_keys(mut screen, "hello\r")
+        receive(mut screen, .TextDelta("# Some words"))
+        assert screen.state.running
+    }
+}
