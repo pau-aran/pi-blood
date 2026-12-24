@@ -97,14 +97,14 @@ test "a truncated stream is an error that keeps the text and drops the unfinishe
 test "an error event ends the reply" {
     let error = r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#
     assert decode(events([TEXT_START, TEXT_DELTA, error, TEXT_DELTA])?, 0)
-        == "text+ [Hi]\ntext [Hi]\nusage 0 0 0 0\nerror Anthropic error: Overloaded (overloaded_error)\n"
+        == "text+ [Hi]\ntext [Hi]\nusage 0 0 0 0\nerror anthropic error: Overloaded (overloaded_error)\n"
 }
 
 test "malformed data is an error" {
     let bad_json = "event: message_start\ndata: {\n\n"
-    assert decode(bad_json, 0) == "usage 0 0 0 0\nerror Anthropic sent a malformed message_start event\n"
+    assert decode(bad_json, 0) == "usage 0 0 0 0\nerror anthropic sent a malformed message_start event\n"
     let bad_utf8: Vec<u8> = b"event: ping\ndata: \xff\n\n"
-    assert decode(bad_utf8, 0) == "usage 0 0 0 0\nerror Anthropic sent a malformed event stream\n"
+    assert decode(bad_utf8, 0) == "usage 0 0 0 0\nerror anthropic sent a malformed event stream\n"
 }
 
 test "stop reasons map to ours and unusable ones are errors" {
@@ -114,7 +114,7 @@ test "stop reasons map to ours and unusable ones are errors" {
         ("max_tokens", "length -"),
         ("model_context_window_exceeded", "length -"),
         ("tool_use", "tool_use -"),
-        ("refusal", "error Anthropic stopped the reply: refusal"),
+        ("refusal", "error anthropic stopped the reply: refusal"),
     ]
     for (reason, want) in cases {
         assert decode(events([stop_event(reason)])?, 0) == "usage 0 0 0 0\n$want\n"
@@ -124,7 +124,7 @@ test "stop reasons map to ours and unusable ones are errors" {
 test "a call cut short is dropped at the token limit and an error when it should run" {
     assert decode(events([CALL_START, CALL_DELTA, BLOCK_STOP, stop_event("max_tokens")])?, 0) == "usage 0 0 0 0\nlength -\n"
     assert decode(events([CALL_START, CALL_DELTA, BLOCK_STOP, stop_event("tool_use")])?, 0)
-        == "usage 0 0 0 0\nerror Anthropic sent a tool call whose arguments are not valid JSON\n"
+        == "usage 0 0 0 0\nerror anthropic sent a tool call whose arguments are not valid JSON\n"
 }
 
 test "a thinking delta without text is not reported" {
@@ -133,7 +133,11 @@ test "a thinking delta without text is not reported" {
     assert decode(events([start, empty, BLOCK_STOP, stop_event("end_turn")])?, 0) == "end\nthinking []  false\nusage 0 0 0 0\nstop -\n"
 }
 
-const CONFIG: Config = Config { api_key: "test-key", model: "claude-test", max_tokens: 100 }
+/// A request to a model that does not think.
+priv fn ask(messages: Vec<pi_blood.ai.message.Message>) -> pi_blood.ai.provider.Request {
+    let model = pi_blood.ai.provider.Model { provider: "anthropic", id: "claude-test", api: "anthropic-messages", base_url: "https://api.anthropic.com", max_output: 100, images: true }
+    pi_blood.ai.provider.Request { model, api_key: "test-key", messages: messages.clone() }
+}
 
 priv fn user(text: str) -> pi_blood.ai.message.Message {
     pi_blood.ai.message.user_message(text, 0)
@@ -156,14 +160,29 @@ priv fn result(id: str, is_error: bool) -> pi_blood.ai.message.Message {
 
 /// The `messages` array of the request that carries `messages`.
 priv fn encoded(messages: Vec<pi_blood.ai.message.Message>) -> str fails { std.json.Bad, NotFound } {
-    std.json.Value.parse(encode_request(CONFIG, "", messages, [])?)?.get("messages")?.encode()
+    std.json.Value.parse(encode_request(ask(messages))?)?.get("messages")?.encode()
 }
 
 test "a request carries the model, limit, system prompt and tools" {
     let tool = pi_blood.ai.message.ToolSpec { name: "read", description: "Read a file", parameters: r#"{"type":"object"}"# }
-    assert encode_request(CONFIG, "Be \"brief\"", [user("Hi\n")], [tool])?
-        == r#"{"model":"claude-test","max_tokens":100,"stream":true,"system":"Be \"brief\"","tools":[{"name":"read","description":"Read a file","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":[{"type":"text","text":"Hi\n"}]}]}"#
-    assert encode_request(CONFIG, "", [], [])? == r#"{"model":"claude-test","max_tokens":100,"stream":true,"messages":[]}"#
+    assert encode_request(pi_blood.ai.provider.Request { system: "Be \"brief\"", tools: [tool], ..ask([user("Hi\n")]) })?
+        == r#"{"model":"claude-test","max_tokens":100,"stream":true,"cache_control":{"type":"ephemeral"},"system":[{"type":"text","text":"Be \"brief\"","cache_control":{"type":"ephemeral"}}],"tools":[{"name":"read","description":"Read a file","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":[{"type":"text","text":"Hi\n"}]}]}"#
+    assert encode_request(ask([]))? == r#"{"model":"claude-test","max_tokens":100,"stream":true,"cache_control":{"type":"ephemeral"},"messages":[]}"#
+}
+
+test "a prompt is cached for an hour if asked, where the endpoint can" {
+    let long = pi_blood.ai.provider.Request { long_cache: true, ..ask([]) }
+    assert encode_request(long)?.contains(r#""cache_control":{"type":"ephemeral","ttl":"1h"}"#)
+    long.model.compat = std.json.Value.parse(r#"{"supportsLongCacheRetention":false}"#)?
+    assert encode_request(long)?.contains(r#""cache_control":{"type":"ephemeral"}"#)
+}
+
+test "usage tells how much of the prompt is cached for an hour" {
+    let start = r#"{"type":"message_start","message":{"usage":{"input_tokens":5,"cache_read_input_tokens":20,"cache_creation_input_tokens":10,"cache_creation":{"ephemeral_5m_input_tokens":3,"ephemeral_1h_input_tokens":7}}}}"#
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig { default_reply: .Some(.Ok { status: 200, body: std.bytes.of_str(events([start, stop_event("end_turn")])?) }) }) } {
+        let usage = stream(ask([])) { _ => () }.usage
+        assert usage.cache_write == 10 && usage.cache_write_1h == 7
+    }
 }
 
 test "a tool turn replays its blocks unchanged and groups its results" {
@@ -182,19 +201,20 @@ test "a turn that was cut short replays only its text" {
     let thinking = pi_blood.ai.message.Block.Thinking { text: "hm", signature: "", redacted: false }
     let cut = assistant(.Aborted, [thinking.clone(), .Text { text: "Par" }, .Text { text: "" }, call("a")?])
     let nothing_left = assistant(.Error, [thinking])
-    assert encoded([cut, nothing_left])? == r#"[{"role":"assistant","content":[{"type":"text","text":"Par"}]}]"#
+    assert encoded([cut, user("Go"), nothing_left, user("on")])?
+        == r#"[{"role":"assistant","content":[{"type":"text","text":"Par"}]},{"role":"user","content":[{"type":"text","text":"Go"}]},{"role":"user","content":[{"type":"text","text":"on"}]}]"#
 }
 
 test "a tool whose parameters are not JSON is refused" {
     let tool = pi_blood.ai.message.ToolSpec { name: "read", description: "", parameters: "{" }
-    assert (try encode_request(CONFIG, "", [], [tool])).is_err()
+    assert (try encode_request(pi_blood.ai.provider.Request { tools: [tool], ..ask([]) })).is_err()
 }
 
 /// Streams from a scripted server that answers every request with `reply`.
 priv fn stream_stub(move reply: http.StubReply, chunk_size: u64) -> str needs { std.sys.Clock } {
     provide { http.Client.Stub(http.ClientStubConfig { chunk_size, default_reply: .Some(reply) }) } {
         let log = ""
-        let message = stream(CONFIG, "", [user("Hi")], []) { event => log.push(show_event(event)) }
+        let message = stream(ask([user("Hi")])) { event => log.push(show_event(event)) }
         log.push(show_reply(message))
         assert http.ClientStubCtrl.open_body_count() == 0
         log
@@ -203,20 +223,20 @@ priv fn stream_stub(move reply: http.StubReply, chunk_size: u64) -> str needs { 
 
 test "stream posts an authenticated Messages request" {
     provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
-        let _ = stream(CONFIG, "", [user("Hi")], []) { _ => () }
+        let _ = stream(ask([user("Hi")])) { _ => () }
         let sent = http.ClientStubCtrl.requests()
         assert sent.len() == 1 && sent[0].method is .Post && sent[0].url == "https://api.anthropic.com/v1/messages"
         assert sent[0].headers.get("x-api-key") == .Some("test-key")
         assert sent[0].headers.get("anthropic-version") == .Some("2026-10-21")
-        assert sent[0].body is .Json(data) && data == encode_request(CONFIG, "", [user("Hi")], [])?
+        assert sent[0].body is .Json(data) && data == encode_request(ask([user("Hi")]))?
     }
 }
 
 test "a refused request reports Anthropic's error, or the status of a page that is not JSON" {
     provide { std.sys.Clock.Fixed } {
         let body = std.bytes.of_str(r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#)
-        assert stream_stub(.Ok { status: 401, body }, 7) == "usage 0 0 0 0\nerror Anthropic error: invalid x-api-key (authentication_error)\n"
-        assert stream_stub(.Ok { status: 502, body: std.bytes.of_str("<html>") }, 7) == "usage 0 0 0 0\nerror Anthropic returned HTTP 502\n"
+        assert stream_stub(.Ok { status: 401, body }, 7) == "usage 0 0 0 0\nerror anthropic error: invalid x-api-key (authentication_error)\n"
+        assert stream_stub(.Ok { status: 502, body: std.bytes.of_str("<html>") }, 7) == "usage 0 0 0 0\nerror anthropic returned HTTP 502\n"
     }
 }
 
@@ -232,8 +252,8 @@ test "a cancelled or broken stream keeps the text it had" {
 
 test "a bad API key is reported without showing it" {
     provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
-        let reply = stream(Config { api_key: "sk\n", ..CONFIG }, "", [], []) { _ => () }
-        assert show_reply(reply) == "usage 0 0 0 0\nerror the Anthropic API key has a character that a header cannot carry\n"
+        let reply = stream(pi_blood.ai.provider.Request { api_key: "sk\n", ..ask([]) }) { _ => () }
+        assert show_reply(reply) == "usage 0 0 0 0\nerror the x-api-key header for anthropic has a character that a header cannot carry\n"
         assert http.ClientStubCtrl.request_count() == 0
     }
 }
@@ -245,7 +265,7 @@ test "a failing callback stops the stream and closes it" {
     provide { std.sys.Clock.Fixed } {
         let body = std.bytes.of_str(events([TEXT_START, TEXT_DELTA])?)
         provide { http.Client.Stub(http.ClientStubConfig { default_reply: .Some(.Ok { status: 200, body }) }) } {
-            let got = try stream(CONFIG, "", [], []) { _ => fail Full {} }
+            let got = try stream(ask([])) { _ => fail Full {} }
             assert got is .Err(_) && http.ClientStubCtrl.open_body_count() == 0
         }
     }

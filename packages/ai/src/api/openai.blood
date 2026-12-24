@@ -1,20 +1,6 @@
 /// OpenAI's Responses API, used statelessly (`store: false`).
 namespace pi_blood.ai.openai
 
-const API: str = "openai-responses"
-
-@derive(std.Json)
-struct Request {
-    model: str,
-    instructions: str,
-    input: Vec<std.json.Value>,
-    tools: Vec<Tool>,
-    max_output_tokens: u64,
-    stream: bool,
-    store: bool,
-    include: Vec<str>,
-}
-
 @derive(std.Json)
 struct Tool { r#type: str, name: str, description: str, parameters: std.json.Value, strict: bool }
 
@@ -23,29 +9,49 @@ struct Tool { r#type: str, name: str, description: str, parameters: std.json.Val
 struct TextSignature { v: u64, id: str, phase: str }
 
 /// The JSON body for `POST /v1/responses`. Fails when a tool schema is not JSON.
-priv fn encode_request(
-    config: Config,
-    system: str,
-    messages: Vec<pi_blood.ai.message.Message>,
-    tools: Vec<pi_blood.ai.message.ToolSpec>,
-) -> str fails { std.json.Bad } {
+priv fn encode_request(request: pi_blood.ai.provider.Request) -> str fails { std.json.Bad } {
     let input: Vec<std.json.Value> = []
-    for m in pi_blood.ai.provider.replayable(messages, API, 0) { push_input(mut input, m) }
+    // Models since GPT-6.2 put `instructions` behind the input, where they are never cached.
+    if !request.system.is_empty() { input.push(item([("role", "developer"), ("content", request.system.clone())])) }
+    let messages = pi_blood.ai.provider.replayable(request)
+    let effort = request.effort_from(messages.view_of())
+    let current = effort.clone()
+    for i in 0..messages.len() {
+        if messages[i] is .User { .. } && request.effort_from(messages[i..]) is .Some(next) && current is .Some(last) && next.level != last.level {
+            input.push(effort_change(next))
+            current = .Some(next)
+        }
+        push_input(mut input, messages[i])
+    }
     let specs: Vec<Tool> = []
-    for t in tools {
+    for t in request.tools {
         let parameters = std.json.Value.parse(t.parameters)?
         specs.push(Tool { r#type: "function", name: t.name.clone(), description: t.description.clone(), parameters, strict: false })
     }
-    std.json.encode(Request {
-        model: config.model.clone(),
-        instructions: system.clone(),
-        input,
-        tools: specs,
-        max_output_tokens: config.max_tokens,
-        stream: true,
-        store: false,
-        include: ["reasoning.encrypted_content"],
-    })
+    let o = std.json.object()
+    o.push("model", .Str(request.model.id.clone()))
+    o.push("input", .List { items: input.items })
+    o.push("tools", std.json.Value.parse(std.json.encode(specs))?)
+    o.push("max_output_tokens", std.json.Value.from_u64(request.model.max_output))
+    o.push("stream", .Bool(true))
+    o.push("store", .Bool(false))
+    o.push("include", std.json.Value.parse(r#"["reasoning.encrypted_content"]"#)?)
+    if effort is .Some(first) { o.push("reasoning", reasoning(first)) }
+    o.finish().encode()
+}
+
+priv fn reasoning(effort: pi_blood.ai.provider.Effort) -> std.json.Value {
+    let fields: Vec<(str, str)> = [("effort", effort.value.clone())]
+    if effort.level != .Off { fields.push(("summary", "auto")) }
+    item(fields)
+}
+
+/// https://developers.openai.com/api/docs/guides/reasoning
+priv fn effort_change(effort: pi_blood.ai.provider.Effort) -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", .Str("configuration_update"))
+    o.push("reasoning", item([("effort", effort.value.clone())]))
+    o.finish()
 }
 
 priv fn push_input(mut input: Vec<std.json.Value>, m: pi_blood.ai.message.Message) {
@@ -133,10 +139,6 @@ priv struct Decoder {
     priv done: bool = false,
 }
 
-priv fn Decoder.new(model: str, timestamp: u64) -> Decoder {
-    Decoder { reply: pi_blood.ai.provider.unfinished_reply(API, "openai", model, timestamp) }
-}
-
 /// The text or thinking delta that `event` carries. A finished block, of any kind, is reported by a
 /// `ThinkingDelta` without text; no other delta is empty. Once the reply is done, events are ignored.
 priv fn Decoder.push(mut d: Decoder, event: http.SseEvent) -> Option<pi_blood.ai.message.Event> {
@@ -144,7 +146,7 @@ priv fn Decoder.push(mut d: Decoder, event: http.SseEvent) -> Option<pi_blood.ai
     let blocks = d.reply.content.len()
     let delta = try { d.apply(event)? } catch {
         std.json.Bad { .. } | std.Malformed { .. } => {
-            d.end(.Error, .Some("OpenAI sent a malformed ${event.event} event"))
+            d.end(.Error, .Some("${d.reply.provider} sent a malformed ${event.event} event"))
             .None
         },
     }
@@ -162,8 +164,9 @@ priv fn Decoder.finish(move d: Decoder) -> pi_blood.ai.message.Assistant {
     d.reply
 }
 
-priv fn Decoder.end(mut d: Decoder, stop: pi_blood.ai.message.StopReason, error: Option<str>) {
+priv fn Decoder.end(mut d: Decoder, stop: pi_blood.ai.message.StopReason, error: Option<str>, retryable: bool = false) {
     d.reply.stop = stop
+    d.reply.retryable = retryable
     d.reply.error = error.clone()
     d.done = true
 }
@@ -189,9 +192,9 @@ priv fn Decoder.apply(
         "response.failed" => {
             let response = data.field("response")?
             read_usage(mut d.reply.usage, response)?
-            d.end(.Error, .Some(reason(response.field("error")?)?))
+            d.fail_with(response.field("error")?)?
         },
-        "error" => d.end(.Error, .Some(reason(data)?)),
+        "error" => d.fail_with(data)?,
         _ => {},
     }
     .None
@@ -235,7 +238,7 @@ priv fn Decoder.flush_text(mut d: Decoder, move signature: str) {
 priv fn Decoder.complete(mut d: Decoder, response: std.json.Cursor) fails { std.json.Bad } {
     read_usage(mut d.reply.usage, response)?
     if d.refused {
-        d.end(.Error, .Some("OpenAI stopped the reply: refusal"))
+        d.end(.Error, .Some("${d.reply.provider} stopped the reply: refusal"))
         return
     }
     let called = d.reply.content.any { block => block is .Call(_) }
@@ -261,40 +264,35 @@ priv fn read_usage(mut u: pi_blood.ai.message.Usage, response: std.json.Cursor) 
     }
     u.input = usage.field("input_tokens")?.as_u64()?.saturating_sub(u.cache_read + u.cache_write)
     u.output = usage.field("output_tokens")?.as_u64()?
+    if usage.opt_field("output_tokens_details")? is .Some(details) { u.reasoning = details.u64_or("reasoning_tokens", 0)? }
 }
 
-priv fn reason(error: std.json.Cursor) -> str fails { std.json.Bad } {
+priv fn Decoder.fail_with(mut d: Decoder, error: std.json.Cursor) fails { std.json.Bad } {
     let message = error.field("message")?.as_str()?
     match error.opt_str("code")? {
-        .Some(code) => "$code: $message",
-        .None => message,
+        .Some(code) => d.end(.Error, .Some("$code: $message"), pi_blood.ai.provider.is_passing(code)),
+        .None => d.end(.Error, .Some(message)),
     }
 }
-
-/// Which model to ask and how. `max_tokens` caps the reply, reasoning included.
-pub struct Config { pub api_key: str, pub model: str, pub max_tokens: u64 }
 
 /// Streams one reply, passing text and thinking to `on_event` as they arrive, and a `ThinkingDelta`
 /// without text after each finished block. A failure comes back in the reply's `stop` and `error`.
 /// Cancelling the task scope aborts the reply, even mid-wait.
 pub fn stream(
-    config: Config,
-    system: str,
-    messages: Vec<pi_blood.ai.message.Message>,
-    tools: Vec<pi_blood.ai.message.ToolSpec>,
+    request: pi_blood.ai.provider.Request,
     on_event: pi_blood.ai.message.Event -> () fails E,
 ) -> pi_blood.ai.message.Assistant needs { http.Client, std.sys.Clock } fails E {
-    let d = Decoder.new(config.model, (std.time.wall_ns() / 1_000_000).to_u64())
-    let headers: Vec<(str, str)> = [("authorization", "Bearer ${config.api_key}")]
+    let d = Decoder { reply: pi_blood.ai.provider.new_reply(request) }
+    let headers: Vec<(str, str)> = [("authorization", "Bearer ${request.api_key}")]
     try {
-        let body = encode_request(config, system, messages, tools)?
-        pi_blood.ai.provider.exchange("OpenAI", "https://api.openai.com/v1/responses", headers, body) { event =>
+        let body = encode_request(request)?
+        pi_blood.ai.provider.exchange(request, "/responses", headers, body) { event =>
             if d.push(event) is .Some(delta) { on_event(delta)? }
             d.done
         }?
     } catch {
         std.json.Bad { .. } => d.end(.Error, .Some("a tool's parameters are not valid JSON")),
-        pi_blood.ai.provider.Failure { stop, error } => d.end(stop, .Some(error.clone())),
+        pi_blood.ai.provider.Failure { stop, error, retryable } => d.end(stop, .Some(error.clone()), retryable),
         _ => ?,
     }
     Decoder.finish(move d)

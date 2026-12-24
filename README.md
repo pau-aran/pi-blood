@@ -84,6 +84,9 @@ happens, print mode on stderr.
 Sessions are saved in Pi's own format and place, `~/.pi/agent/sessions/`, so Pi can continue them
 and the reverse. `PI_CODING_AGENT_DIR` replaces `~/.pi/agent`.
 
+Prompts are cached at the provider. `PI_CACHE_RETENTION=long` keeps Anthropic's for an hour instead of five
+minutes, at a higher price.
+
 ## Develop
 
 Needs Clang 16+ and Blood; `workspace.blood` pins the version. Run the commands from the repository
