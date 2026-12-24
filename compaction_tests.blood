@@ -1,0 +1,129 @@
+namespace pi_blood.compaction
+
+fn user(text: str) -> pi_blood.message.Message {
+    .User { text: text.clone(), timestamp: 1 }
+}
+
+fn reply(content: Vec<pi_blood.message.Block>, usage: pi_blood.message.Usage, stop: pi_blood.message.StopReason) -> pi_blood.message.Message {
+    .Assistant { message: pi_blood.message.Assistant { content: content.clone(), api: "a", provider: "p", model: "m", usage, stop, error: .None, timestamp: 2 } }
+}
+
+fn say(text: str) -> pi_blood.message.Message {
+    reply([pi_blood.message.Block.Text { text: text.clone() }], pi_blood.message.Usage {}, .Stop)
+}
+
+fn call(path: str) -> pi_blood.message.Message {
+    let arguments = std.json.Value.parse("{\"path\":\"$path\"}") ?? std.json.Value.Null
+    let call = pi_blood.message.ToolCall { id: "c1", name: "read", arguments }
+    reply([pi_blood.message.Block.Call { call }], pi_blood.message.Usage {}, .ToolUse)
+}
+
+fn output(text: str) -> pi_blood.message.Message {
+    .ToolResult { result: pi_blood.message.ToolResult { call_id: "c1", tool_name: "read", text: text.clone(), is_error: false, timestamp: 3 } }
+}
+
+/// `tokens` estimated tokens of filler.
+fn filler(tokens: u64) -> str {
+    let s = ""
+    for _ in 0..tokens { s.push("abcd") }
+    s
+}
+
+fn text_of(m: pi_blood.message.Message) -> str {
+    match m {
+        .User { text, .. } => text.clone(),
+        _ => "",
+    }
+}
+
+test "context tokens without usage are estimated from the text" {
+    assert context_tokens([user("abcdefgh"), say("abcde")]) == 4
+}
+
+test "context tokens take the last usage and estimate only later messages" {
+    let used = pi_blood.message.Usage { input: 100, output: 20, cache_read: 3, cache_write: 4 }
+    let messages = [user(filler(500)), reply([], used, .Stop), output(filler(10))]
+    assert context_tokens(messages) == 137
+}
+
+test "context tokens ignore the usage of failed and aborted replies" {
+    let used = pi_blood.message.Usage { input: 100 }
+    assert context_tokens([user("abcd"), reply([], used, .Error), reply([], used, .Aborted)]) == 1
+}
+
+test "compaction starts only past the window minus the reserve" {
+    assert !should_compact(800, 1000, 200)
+    assert should_compact(801, 1000, 200)
+    assert should_compact(1, 100, 200)
+}
+
+test "a short conversation is not compacted" {
+    assert plan([], .None, 10).is_none()
+    assert plan([user("hi"), say("hello")], .None, 1000).is_none()
+    assert plan([user(filler(100))], .None, 10).is_none()
+}
+
+test "the cut falls on the user message of a turn that fits the budget" {
+    let messages = [user("old"), say("ok"), user("one"), say(filler(3)), user("two"), say(filler(8))]
+    let Option.Some(p) = plan(messages, .None, 10) else { assert false; return }
+    assert p.first_kept == 2
+    assert p.turn_prefix.is_none()
+    assert p.history.is_some()
+}
+
+test "a tool result is never separated from its call" {
+    let messages = [user("one"), say("done"), user("two"), call("a.txt"), output(filler(50))]
+    let Option.Some(p) = plan(messages, .None, 10) else { assert false; return }
+    assert p.first_kept == 3
+}
+
+test "a turn over the budget is split at an assistant message" {
+    let messages = [user("old"), say("ok"), user("big"), call("a"), output(filler(50)), say(filler(10))]
+    let Option.Some(p) = plan(messages, .None, 10) else { assert false; return }
+    assert p.first_kept == 5
+    let history = text_of(p.history ?? user(""))
+    let prefix = text_of(p.turn_prefix ?? user(""))
+    assert history.contains("old") && !history.contains("big")
+    assert prefix.contains("[User]: big") && !prefix.contains("old")
+    assert p.summary(Option.Some("H"), Option.Some("P")) == "H\n\n## Current turn so far\nP"
+}
+
+test "a split first turn carries the previous summary over" {
+    let messages = [call("a"), output(filler(50)), say(filler(10))]
+    let Option.Some(p) = plan(messages, Option.Some("earlier work"), 10) else { assert false; return }
+    assert p.first_kept == 2
+    assert p.history.is_none()
+    assert p.summary(.None, Option.Some("P")) == "earlier work\n\n## Current turn so far\nP"
+}
+
+test "the request serialises the conversation and the previous summary" {
+    let thought = pi_blood.message.Block.Thinking { text: "secret", signature: "", redacted: false }
+    let hmm = reply([thought, pi_blood.message.Block.Text { text: "reading" }], pi_blood.message.Usage {}, .Stop)
+    let messages = [user("fix it"), hmm, call("a.txt"), output("x"), user("next"), say(filler(20))]
+    let Option.Some(p) = plan(messages, Option.Some("earlier work"), 10) else { assert false; return }
+    let text = text_of(p.history ?? user(""))
+    assert text.contains("[User]: fix it\n[Assistant]: reading\n[Assistant tool calls]: read({\"path\":\"a.txt\"})\n[Tool result]: x\n")
+    assert text.contains("<previous-summary>\nearlier work\n</previous-summary>")
+    assert !text.contains("secret") && !text.contains("next")
+}
+
+test "long tool results are truncated in the request" {
+    let long = filler(600)
+    long.push("tail")
+    let messages = [user("a"), call("a"), output(long), user("b"), say(filler(20))]
+    let Option.Some(p) = plan(messages, .None, 10) else { assert false; return }
+    let text = text_of(p.history ?? user(""))
+    assert text.contains("[404 characters truncated]")
+    assert !text.contains("tail")
+}
+
+test "the compacted conversation is the summary then the kept messages, without stale usage" {
+    let used = pi_blood.message.Usage { input: 9000 }
+    let messages = [user("old"), say("ok"), user("new"), reply([], used, .Stop)]
+    let next = compacted(messages, 2, "SUM", 7)
+    assert next.len() == 3
+    assert text_of(next[0]).contains("SUM")
+    assert next[0] is .User { timestamp, .. } && timestamp == 7
+    assert text_of(next[1]) == "new"
+    assert context_tokens(next.view_of()) < 100
+}
