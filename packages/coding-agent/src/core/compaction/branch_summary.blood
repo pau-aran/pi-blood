@@ -1,0 +1,77 @@
+/// The summary of a branch that the user leaves (Pi's docs/compaction.md).
+namespace pi_blood.coding_agent.compaction
+
+const BRANCH_INSTRUCTIONS: str = "The user has left this line of work for another branch of the conversation. Summarise it so that the other branch can build on what was learned. Use these headings: ## Goal, ## Constraints & Preferences, ## Progress (Done, In Progress, Blocked), ## Key Decisions, ## Next Steps. Keep exact file paths, names, commands and error messages."
+
+/// The request for the summary, with the newest of `messages` that fit in `budget` tokens.
+pub fn branch_request(messages: [pi_blood.ai.message.Message], budget: u64) -> pi_blood.ai.message.Message {
+    let first = loop (i: u64 = messages.len(), used: u64 = 0) {
+        if i == 0 { break 0 }
+        let total = used + estimate_tokens(messages[i - 1])
+        if total > budget && i < messages.len() { break i }
+        continue(i - 1, total)
+    }
+    request(transcript(messages[first..]), BRANCH_INSTRUCTIONS)
+}
+
+/// Files that a summarised conversation has read, and those it has written or edited.
+pub struct TouchedFiles { pub read: Vec<str>, pub modified: Vec<str> }
+
+/// Adds the files of the tool calls in `message`.
+pub fn TouchedFiles.add_calls(mut f: TouchedFiles, message: pi_blood.ai.message.Message) {
+    let .Assistant { message: reply } = message else { return }
+    for block in reply.content {
+        let .Call { call } = block else { continue }
+        let .Some(path) = call.arguments.get_view("path").and_then({ move path => path.as_str() }) else { continue }
+        match call.name {
+            "read" => add_once(mut f.read, path),
+            "write" | "edit" => add_once(mut f.modified, path),
+            _ => {},
+        }
+    }
+}
+
+/// Adds the files of an earlier summary of ours, from its session entry. An extension's `details`
+/// can hold anything.
+pub fn TouchedFiles.add_details(mut f: TouchedFiles, entry: std.json.Value) {
+    if entry.get_view("fromHook").and_then({ move hook => hook.as_bool() }) == .Some(true) { return }
+    let .Some(details) = entry.get_view("details") else { return }
+    for path in names(details, "readFiles") { add_once(mut f.read, path) }
+    for path in names(details, "modifiedFiles") { add_once(mut f.modified, path) }
+}
+
+/// What the session entry stores as `details`.
+pub fn TouchedFiles.details(f: TouchedFiles) -> std.json.Value {
+    let read: Vec<std.json.Value> = [.Str(path.clone()) for path in f.only_read()]
+    let modified: Vec<std.json.Value> = [.Str(path.clone()) for path in f.modified]
+    let o = std.json.object()
+    o.push("readFiles", .List { items: read.items })
+    o.push("modifiedFiles", .List { items: modified.items })
+    o.finish()
+}
+
+/// The lists as they stand behind a summary; empty without files.
+pub fn TouchedFiles.text(f: TouchedFiles) -> str {
+    "${tagged("read-files", f.only_read())}${tagged("modified-files", f.modified)}"
+}
+
+priv fn TouchedFiles.only_read(f: TouchedFiles) -> Vec<str> {
+    [path.clone() for path in f.read if !f.modified.contains(path)]
+}
+
+priv fn tagged(name: str, paths: Vec<str>) -> str {
+    if paths.is_empty() { "" } else { "\n\n<$name>\n${std.text.join(paths, "\n")}\n</$name>" }
+}
+
+priv fn names(details: std.json.Value, key: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let .Some(list) = details.get_view(key) else { return found }
+    for i in 0..list.len() {
+        if list.at_view(i).and_then({ move item => item.as_str() }) is .Some(path) { found.push(path) }
+    }
+    found
+}
+
+priv fn add_once(mut paths: Vec<str>, path: str) {
+    if !paths.contains(path) { paths.push(path.clone()) }
+}

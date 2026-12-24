@@ -1,0 +1,172 @@
+/// Moves a conversation within its session and between sessions. None of this may happen during a
+/// run. A call that fails leaves the conversation where it was.
+namespace pi_blood.coding_agent.conversation
+
+/// What happens to the branch that `move_to` leaves. `instructions` can direct its summary, or be empty.
+pub enum Leaving { Quietly, Summarized { instructions: str } }
+
+/// Continues from the entry `target`, and returns the text for the editor: a user message is taken
+/// back there, to be sent again in another form.
+pub fn Conversation.move_to(mut c: Conversation, target: str, leaving: Leaving, cancel: std.tasks.CancelSource) -> str
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+    fails { ConversationError }
+{
+    let .Some(there) = c.session.destination(target) else { fail no_entry(target) }
+    let summary: Option<Record> = if leaving is .Summarized(instructions) {
+        c.summarise_branch(there.leaf, instructions, cancel)?
+    } else {
+        .None
+    }
+    let before = c.session.leaf.clone()
+    c.session.leaf = there.leaf.clone()
+    errdefer c.session.leaf = before
+    if summary is .Some(record) { save(mut c.session, record)? }
+    c.load_messages()?
+    there.text.clone()
+}
+
+/// The summary of what the branch of `leaf` does not share, or `.None` if that says nothing.
+priv fn Conversation.summarise_branch(c: Conversation, leaf: Option<str>, instructions: str, cancel: std.tasks.CancelSource) -> Option<Record>
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks }
+    fails { ConversationError }
+{
+    let abandoned = c.session.abandoned(leaf)
+    let context = c.session.messages_of(abandoned) catch {
+        pi_blood.coding_agent.message_json.BadMessage { field } => fail bad_message(field),
+    }
+    if context.is_empty() { return .None }
+    let messages = [item.message.clone() for item in context]
+    let files = pi_blood.coding_agent.compaction.TouchedFiles { read: [], modified: [] }
+    for message in messages { files.add_calls(message) }
+    for i in abandoned {
+        if c.session.entries[i].kind == "branch_summary" { files.add_details(c.session.entries[i].value) }
+    }
+    let reserve = pi_blood.coding_agent.compaction.DEFAULT_RESERVE_TOKENS
+    let budget = c.model.context_window - std.num.min(reserve, c.model.context_window)
+    let request = pi_blood.coding_agent.compaction.branch_request(messages, budget)
+    let summary = summarise(c, request, if instructions.is_empty() { "" } else { "\n\nThe user adds: $instructions" }, cancel)?
+    .Some(.BranchSummary {
+        from: c.session.leaf.clone() ?? "",
+        summary: "${summary.text}${files.text()}",
+        details: files.details(),
+        usage: pi_blood.coding_agent.message_json.usage_value(summary.usage),
+    })
+}
+
+/// Bookmarks the entry `target`, or removes its bookmark without a `label`.
+pub fn Conversation.set_label(mut c: Conversation, target: str, label: Option<str>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { ConversationError }
+{
+    if c.session.index_of(target).is_none() { fail no_entry(target) }
+    save(mut c.session, .Label { target: target.clone(), label: label.clone() })?
+}
+
+priv fn no_entry(id: str) -> ConversationError {
+    ConversationError { message: "Entry not found: $id" }
+}
+
+/// Starts over with the same model. `parent` is the session file that the new one records as its origin.
+pub fn Conversation.new_session(mut c: Conversation, parent: Option<str> = .None)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { ConversationError }
+{
+    let session = fresh(try pi_blood.coding_agent.session.in_memory(c.cwd))?
+    session.parent = parent.clone()
+    c.adopt(move session)?
+}
+
+/// Goes on in a new session that ends just before the user message `entry_id`, and returns its text.
+pub fn Conversation.fork(mut c: Conversation, entry_id: str) -> str
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { ConversationError }
+{
+    let .Some(at) = c.session.index_of(entry_id) else { fail no_entry(entry_id) }
+    let entry = c.session.entries[at].clone()
+    let .Some(text) = pi_blood.coding_agent.session.user_text(entry) else {
+        fail ConversationError { message: "Only a user message can be forked from" }
+    }
+    let copy = fresh(try c.session.copy_branch(entry.parent, c.cwd))?
+    c.adopt(move copy)?
+    text
+}
+
+/// Goes on in a new session that holds a copy of the current branch.
+pub fn Conversation.clone_session(mut c: Conversation)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { ConversationError }
+{
+    let copy = fresh(try c.session.copy_branch(c.session.leaf, c.cwd))?
+    c.adopt(move copy)?
+}
+
+/// Goes on in a copy of the session file `path`, with all its branches, in the current directory.
+pub fn Conversation.fork_file(mut c: Conversation, path: str)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { ConversationError }
+{
+    let source = open_file(path, false)?
+    let copy = fresh(try source.fork(c.cwd))?
+    c.adopt(move copy)?
+}
+
+/// Goes on in the session file `path`, with the model it last used. It works in the session's own
+/// directory, or in `cwd` when given: that directory may be gone.
+pub fn Conversation.switch_session(mut c: Conversation, path: str, cwd: Option<str> = .None)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { pi_blood.ai.provider.SetupError, ConversationError }
+{
+    let session = open_file(path, true)?
+    let target = cwd.clone() ?? session.cwd.clone()
+    if !(std.sys.Fs.exists(target) ?? false) {
+        fail ConversationError { message: "The session's directory $target no longer exists" }
+    }
+    let model = session.model() ?? "${c.model.provider.name()}/${c.model.id}"
+    let store = c.store.clone()
+    c = provide { std.sys.Env.Fixed(c.env.clone()) } { start(.Some(model), target, .Resume(session), c.trust_project)? }
+    c.store = store
+}
+
+/// Goes on in `session`, which is still only in memory. It gets a file if the conversation has one.
+priv fn Conversation.adopt(mut c: Conversation, move session: pi_blood.coding_agent.session.Session)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { ConversationError }
+{
+    let recorded = session.model()
+    let storage: Storage = if c.session.path.is_empty() {
+        .Resume(session)
+    } else {
+        .Copy { session, dir: c.store.dir(c.cwd) }
+    }
+    let (next, messages, summary) = open_storage(move storage, c.cwd, c.model, recorded)?
+    c.session = next
+    c.messages = messages
+    c.summary = summary
+}
+
+priv fn Conversation.load_messages(mut c: Conversation) fails { ConversationError } {
+    let context = c.session.context() catch {
+        pi_blood.coding_agent.message_json.BadMessage { field } => fail bad_message(field),
+    }
+    c.summary = if context.is_empty() { .None } else { summary_of(c.session, context[0].entry_id) }
+    c.messages = [item.message.clone() for item in context]
+}
+
+priv fn fresh(move made: Result<pi_blood.coding_agent.session.Session, std.os.Errno>) -> pi_blood.coding_agent.session.Session
+    fails { ConversationError }
+{
+    match move made {
+        .Ok(session) => session,
+        .Err(_) => fail ConversationError { message: "Cannot make an id for the session" },
+    }
+}
+
+/// `upgrade` rewrites the file if it has an older version.
+priv fn open_file(path: str, upgrade: bool) -> pi_blood.coding_agent.session.Session needs { std.sys.Fs } fails { ConversationError } {
+    try {
+        if upgrade { pi_blood.coding_agent.session.open(path)? } else { pi_blood.coding_agent.session.read(path)? }
+    } catch {
+        std.sys.IoError { kind, path: at } => fail ConversationError { message: "$at: ${kind.message()}" },
+        pi_blood.coding_agent.session.BadSession { path: at, reason } => fail ConversationError { message: "$at: $reason" },
+    }
+}
