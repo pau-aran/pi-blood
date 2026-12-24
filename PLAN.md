@@ -9,8 +9,9 @@ Move that pin deliberately; Pi changes daily.
   source file by file.
 - Write our own prompts, themes, help text and artwork.
 - If a piece of Pi's source is ever copied, keep its MIT notice next to it.
-- Packages follow Pi's layout: `coding-agent` uses `agent`, which uses `ai`, never the reverse. Add a
-  package only with the code that goes in it. Add each dependency in the milestone that uses it.
+- Packages follow Pi's layout: `coding-agent` uses `agent`, which uses `ai`, never the reverse;
+  `tui` stands alone under `coding-agent`. Add a package only with the code that goes in it. Add each
+  dependency in the milestone that uses it.
 
 ## Scope
 
