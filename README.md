@@ -27,7 +27,13 @@ front of the prompt.
 | Option | Meaning |
 |---|---|
 | `-p`, `--print` | Run the prompt and exit; implied when stdin or stdout is redirected |
-| `--model <id>` | `claude-*`, `gpt-*`, `anthropic/<id>` or `openai/<id>`; the default is `claude-opus-5-6` |
+| `--model <id>` | `claude-*`, `gpt-*`, `anthropic/<id>` or `openai/<id>`; the default is the resumed session's model, or `claude-opus-5-6` |
+| `-c`, `--continue` | Continue the newest session of the current directory |
+| `--session <path>` | Continue a session file, in the directory it belongs to |
+| `--no-session` | Do not save the session |
+
+Sessions are saved in Pi's own format and place, `~/.pi/agent/sessions/`, so Pi can continue them
+and the reverse. `PI_CODING_AGENT_DIR` replaces `~/.pi/agent`.
 
 ## Develop
 

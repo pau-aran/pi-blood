@@ -7,6 +7,12 @@ pub struct Args {
     print: bool,
     @cli.Command(value_name: "ID", help: "Model to use, such as claude-sonnet-5-6 or openai/<id> [default: claude-opus-5-6]")
     model: Option<str>,
+    @cli.Command(short: "c", long: "continue", conflicts: "session,no_session", help: "Continue the newest session of this directory")
+    resume: bool,
+    @cli.Command(value_name: "PATH", conflicts: "no_session", help: "Continue a session file, in the directory it belongs to")
+    session: Option<str>,
+    @cli.Command(help: "Do not save the session")
+    no_session: bool,
     @cli.Command(positional: true, help: "What to ask; piped stdin goes in front of it")
     prompt: Option<str>,
 }
@@ -23,15 +29,18 @@ pub fn main() -> u8 {
 }
 
 priv fn run(args: Args) -> u8
-    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
 {
     try {
         let prompt = full_prompt(args)?
-        let conversation = pi_blood.conversation.start(args.model, std.sys.Fs.resolve(".")?)?
+        let (cwd, storage) = choose_storage(args)?
+        let conversation = pi_blood.conversation.start(args.model, cwd, move storage)?
         pi_blood.print_mode.run(mut conversation, prompt)?
     } catch {
         Refused { reason } => complain(reason),
         pi_blood.provider.SetupError { message } => complain(message),
+        pi_blood.conversation.SessionError { message } => complain(message),
+        pi_blood.session.BadSession { path, reason } => complain("$path: $reason"),
         std.sys.IoError { kind, path } => complain("$path: ${kind.message()}"),
         std.Malformed { .. } => complain("stdin is not UTF-8 text"),
     }
@@ -40,6 +49,29 @@ priv fn run(args: Args) -> u8
 priv fn complain(reason: str) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("pi_blood: $reason")
     1
+}
+
+/// The working directory, and the session the flags ask for. As in Pi, `--session` works in the
+/// session's own directory.
+priv fn choose_storage(args: Args) -> (str, pi_blood.conversation.Storage)
+    needs { std.sys.Env, std.sys.Fs }
+    fails { Refused, std.sys.IoError, pi_blood.session.BadSession }
+{
+    let cwd = std.sys.Fs.resolve(".")?
+    if args.no_session { return (cwd, .Unsaved) }
+    if args.session is .Some(path) {
+        let session = pi_blood.session.open(path)?
+        if !std.sys.Fs.exists(session.cwd)? { fail Refused { reason: "The session's directory ${session.cwd} no longer exists" } }
+        return (session.cwd.clone(), .Resume(session))
+    }
+    let dir = pi_blood.session.dir_for(agent_dir(), cwd)
+    if args.resume && pi_blood.session.latest(dir, cwd)? is .Some(path) { return (cwd, .Resume(pi_blood.session.open(path)?)) }
+    (cwd, .New(dir))
+}
+
+/// Pi's directory, so that the two share sessions.
+priv fn agent_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("PI_CODING_AGENT_DIR") ?? std.path.join(std.sys.Env.var_non_empty("HOME") ?? "/", ".pi/agent")
 }
 
 /// Piped stdin, then the prompt argument. As in Pi, a redirected stdin or stdout implies `-p`.

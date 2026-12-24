@@ -35,8 +35,11 @@ fn says(text: str, stop_reason: str = "end_turn") -> http.StubReply {
     reply(r#"{"type":"text","text":""}"#, "{\"type\":\"text_delta\",\"text\":${std.json.encode(text)}}", stop_reason)
 }
 
-fn start_test(cwd: str) -> Conversation fails { std.Malformed, pi_blood.provider.SetupError } {
-    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("ANTHROPIC_API_KEY", "test-key")])?) } { start(.None, cwd)? }
+fn start_test(cwd: str, move storage: Storage = .Unsaved) -> Conversation
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { std.Malformed, pi_blood.provider.SetupError, SessionError }
+{
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("ANTHROPIC_API_KEY", "test-key")])?) } { start(.None, cwd, move storage)? }
 }
 
 /// The `messages` of request number `n`.
@@ -50,8 +53,8 @@ test "a second turn sends the first one along" {
         let c = start_test("/")?
         let cancel = std.tasks.CancelSource.new()
         defer cancel.close()
-        assert c.run_turn("one", cancel) { _ => () } == .Stop
-        assert c.run_turn("two", cancel) { _ => () } == .Stop
+        assert c.run_turn("one", cancel) { _ => () }? == .Stop
+        assert c.run_turn("two", cancel) { _ => () }? == .Stop
         assert sent(1)? == r#"[{"role":"user","content":[{"type":"text","text":"one"}]},{"role":"assistant","content":[{"type":"text","text":"Hello"}]},{"role":"user","content":[{"type":"text","text":"two"}]}]"#
     }
 }
@@ -66,7 +69,7 @@ test "the model edits a file and hears how it went" {
         let c = start_test(dir.path())?
         let cancel = std.tasks.CancelSource.new()
         defer cancel.close()
-        assert c.run_turn("edit it", cancel) { _ => () } == .Stop
+        assert c.run_turn("edit it", cancel) { _ => () }? == .Stop
         assert std.sys.Fs.read_text(path)? == "two\n"
         assert sent(1)?.ends_with("{\"type\":\"tool_result\",\"tool_use_id\":\"c1\",\"content\":\"Replaced 1 block(s) in $path.\",\"is_error\":false}]}]")
     }
@@ -85,27 +88,44 @@ test "every advertised tool runs" {
     }
 }
 
-test "cancelling during bash kills its processes and answers the call" {
+test "cancelling during bash kills its processes, and the saved session resumes" {
     let bash = "{\"command\":${std.json.encode(pi_blood.bash_tool.stubborn_script("pids"))}}"
     provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([calls("bash", bash), says("Resumed")]) } {
         let dir = std.r#test.TempDir.with_prefix("conversation")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let c = start_test(dir.path())?
+        let c = start_test(dir.path(), .New(dir.join("sessions")?))?
         let cancel = std.tasks.CancelSource.new()
         defer cancel.close()
+        let ready = dir.join("pids.ready")?
         scope {
-            let ready = dir.join("pids.ready")?
             let canceller = fork { pi_blood.bash_tool.cancel_when_exists(ready, cancel) }
-            assert c.run_turn("wait", cancel) { _ => () } == .Aborted
+            let stop = try c.run_turn("wait", cancel) { _ => () }
             std.tasks.Task.join_ok(move canceller)
+            assert stop is .Ok(.Aborted)
         }
         let pids = std.sys.Fs.read_text(dir.join("pids")?)?.lines()
         assert pids.len() == 4
         assert pi_blood.bash_tool.count_survivors(pids) == 0
         let again = std.tasks.CancelSource.new()
         defer again.close()
-        assert c.run_turn("go on", again) { _ => () } == .Stop
+        let path = pi_blood.session.latest(dir.join("sessions")?, dir.path())? ?? ""
+        let resumed = start_test(dir.path(), .Resume(pi_blood.session.open(path)?))?
+        assert resumed.run_turn("go on", again) { _ => () }? == .Stop
         assert sent(1)?.contains(r#"Command aborted","is_error":true}"#)
+    }
+}
+
+test "a message that cannot be saved ends the turn and is reported" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([calls("bash", r#"{"command":"rm -r sessions"}"#), says("never")]) } {
+        let dir = std.r#test.TempDir.with_prefix("conversation")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = start_test(dir.path(), .New(dir.join("sessions")?))?
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let problem = try { let _ = c.run_turn("go", cancel) { _ => () }?; "" } catch { SessionError { message } => message }
+        assert problem.starts_with("Cannot save the session: ") && problem.contains(".jsonl")
+        assert http.ClientStubCtrl.request_count() == 1
+        assert c.messages.len() == 2
     }
 }
 
@@ -122,9 +142,9 @@ priv layer SilentModel(cancel: std.tasks.CancelSource): http.Client needs { http
 }
 
 priv fn run_shared(conversation: std.sync.Mutex<Conversation>, cancel: std.tasks.CancelSource) -> pi_blood.message.StopReason
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
 {
-    conversation.with { mut c => c.run_turn("go", cancel) { _ => () } }
+    conversation.with { mut c => c.run_turn("go", cancel) { _ => () } ?? .Error }
 }
 
 test "cancelling while the model is silent aborts the request, on the main path and in a fork" {

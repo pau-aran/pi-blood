@@ -9,17 +9,55 @@ pub struct Conversation {
     priv cwd: str,
     priv env: std.sys.EnvMap,
     priv messages: Vec<pi_blood.message.Message>,
+    priv session: Option<pi_blood.session.Session>,
 }
 
-/// Tools work in `cwd`, an absolute path. `model_name` is anything `provider.select_model` reads.
-pub fn start(model_name: Option<str>, cwd: str) -> Conversation needs { std.sys.Env } fails { pi_blood.provider.SetupError } {
-    let model = pi_blood.provider.select_model(model_name.clone() ?? DEFAULT_MODEL)?
+/// Where a conversation is kept. `New` holds the directory for the session file.
+pub enum Storage { Unsaved, New { dir: str }, Resume { session: pi_blood.session.Session } }
+
+/// The session could not be read or written. `message` is ready to show.
+pub struct SessionError { pub message: str }
+
+/// Tools work in `cwd`, an absolute path. `model_name` is anything `provider.select_model` reads;
+/// without one a resumed session keeps its model. A new session file is created only when all else is in order.
+pub fn start(model_name: Option<str>, cwd: str, move storage: Storage) -> Conversation
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random }
+    fails { pi_blood.provider.SetupError, SessionError }
+{
+    let recorded: Option<str> = if storage is .Resume(session) { session.model() } else { .None }
+    let model = pi_blood.provider.select_model(model_name.clone() ?? recorded.clone() ?? DEFAULT_MODEL)?
     let api_key = pi_blood.provider.api_key(model.provider)?
-    Conversation { model, api_key, cwd: cwd.clone(), env: std.sys.Env.snapshot(), messages: [] }
+    let (session, messages) = open_storage(move storage, cwd, model, recorded)?
+    Conversation { model, api_key, cwd: cwd.clone(), env: std.sys.Env.snapshot(), messages, session }
+}
+
+/// Also records `model` in the session when it is not the `recorded` one.
+priv fn open_storage(move storage: Storage, cwd: str, model: pi_blood.provider.Model, recorded: Option<str>)
+    -> (Option<pi_blood.session.Session>, Vec<pi_blood.message.Message>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { SessionError }
+{
+    try {
+        let session = match move storage {
+            .Unsaved => return (.None, []),
+            .New(dir) => pi_blood.session.create(dir, cwd)?,
+            .Resume(session) => session,
+        }
+        let provider = model.provider.name()
+        if recorded != .Some("$provider/${model.id}") { let _ = session.append_model_change(provider, model.id)? }
+        let messages = [item.message.clone() for item in session.context()?]
+        (.Some(session), messages)
+    } catch {
+        std.sys.IoError { kind, path } => fail SessionError { message: "Cannot use the session $path: ${kind.message()}" },
+        std.os.Errno { .. } => fail SessionError { message: "Cannot make an id for the session" },
+        pi_blood.message_json.BadMessage { field } => fail SessionError { message: "The session has a message with a bad $field" },
+    }
 }
 
 /// Runs one user turn until the model stops calling tools, and returns why it stopped. `cancel` ends
 /// it early, mid-reply or mid-tool. A failed request is reported by the `error` of the last `AssistantEnd`.
+/// Each message is saved before its event is sent. One that cannot be saved ends the turn by
+/// cancelling `cancel`, and is dropped along with what follows it.
 /// It can run in a `fork`; the system `Env` cannot, so tools get the copy that `start` took.
 pub fn Conversation.run_turn(
     mut c: Conversation,
@@ -27,22 +65,66 @@ pub fn Conversation.run_turn(
     cancel: std.tasks.CancelSource,
     on_event: pi_blood.message.Event -> (),
 ) -> pi_blood.message.StopReason
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    fails { SessionError }
 {
     let timestamp = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
-    c.messages.push(.User { text: prompt.clone(), timestamp })
+    let question = pi_blood.message.Message.User { text: prompt.clone(), timestamp }
+    save(mut c.session, question)?
+    c.messages.push(question)
     let messages = std.mem.take(mut c.messages)
+    let session = c.session.take()
+    let saved = messages.len()
+    let failure: Option<SessionError> = .None
     let stop = provide { std.sys.Env.Fixed(c.env.clone()) } {
         pi_blood.agent.run(
             mut messages,
             cancel,
             { history, emit => ask(c, history, cancel, emit) },
             { call => execute(call, c.cwd, cancel) },
-            on_event,
+            { event =>
+                if failure.is_none() && finished_message(event) is .Some(message) {
+                    match try save(mut session, message) {
+                        .Ok(_) => { saved += 1 },
+                        .Err(e) => {
+                            failure = .Some(e)
+                            cancel.cancel()
+                        },
+                    }
+                }
+                on_event(event)
+            },
         )
     }
+    messages.truncate(saved)
     c.messages = messages
+    c.session = session
+    if failure is .Some(e) { fail e }
     stop
+}
+
+priv fn finished_message(event: pi_blood.message.Event) -> Option<pi_blood.message.Message> {
+    match event {
+        .AssistantEnd(message) => .Some(.Assistant(message.clone())),
+        .ToolEnd(result) => .Some(.ToolResult(result.clone())),
+        _ => .None,
+    }
+}
+
+priv fn save(mut session: Option<pi_blood.session.Session>, message: pi_blood.message.Message)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { SessionError }
+{
+    let .Some(open) = session.take() else { return }
+    let problem: Option<str> = try {
+        let _ = open.append_message(message)?
+        .None
+    } catch {
+        std.sys.IoError { kind, path } => .Some("$path: ${kind.message()}"),
+        std.os.Errno { .. } => .Some("no random id"),
+    }
+    session = .Some(open)
+    if problem is .Some(reason) { fail SessionError { message: "Cannot save the session: $reason" } }
 }
 
 /// The one place that calls the model. `provider.stream` stops when its task scope is cancelled, so

@@ -36,3 +36,68 @@ test "a missing API key is reported before anything is asked" {
         }
     }
 }
+
+/// Runs the program with `words` in a home of its own, against a scripted model.
+priv fn run_in(home: str, words: Vec<str>, move script: Vec<http.StubReply>) -> str
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
+    fails { cli.Usage, std.Malformed }
+{
+    provide {
+        std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone()), ("ANTHROPIC_API_KEY", "test-key")])?),
+        std.sys.Stdio.Capture,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        pi_blood.conversation.ScriptedModel(script),
+    } {
+        let status = run(args(words)?)
+        let requests = http.ClientStubCtrl.requests()
+        let asked = if requests.len() > 0 && requests[0].body is .Json(body) { body } else { "" }
+        "$status ${std.sys.Stdio.Capture.stdout_text()?}${std.sys.Stdio.Capture.stderr_text()?}$asked"
+    }
+}
+
+test "a second run continues the session of the first" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let home = std.r#test.TempDir.with_prefix("home")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let _ = run_in(home.path(), ["--model", "claude-sonnet-5-6", "one"], [pi_blood.conversation.says("First")])?
+        let dir = pi_blood.session.dir_for(home.join(".pi/agent")?, std.sys.Fs.resolve(".")?)
+        assert std.sys.Fs.list(dir)?.len() == 1
+
+        let continued = run_in(home.path(), ["-c", "two"], [pi_blood.conversation.says("Second")])?
+        assert continued.starts_with("0 Second\n") && continued.contains("claude-sonnet-5-6")
+        assert continued.contains(r#""text":"one""#) && continued.contains(r#""text":"First""#)
+        assert std.sys.Fs.list(dir)?.len() == 1
+
+        let path = std.path.join(dir, std.sys.Fs.list(dir)?[0].name)
+        assert run_in(home.path(), ["--session", path, "three"], [pi_blood.conversation.says("Third")])?.contains(r#""text":"Second""#)
+        assert !run_in(home.path(), ["four"], [pi_blood.conversation.says("New")])?.contains(r#""text":"one""#)
+        assert std.sys.Fs.list(dir)?.len() == 2
+    }
+}
+
+test "--no-session writes nothing, and neither does a refused run" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let home = std.r#test.TempDir.with_prefix("home")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        assert run_in(home.path(), ["--no-session", "hi"], [pi_blood.conversation.says("Hello")])?.starts_with("0 Hello\n")
+        assert run_in(home.path(), ["--model", "nope", "hi"], [])?.starts_with("1 pi_blood: unknown model")
+        assert run_in(home.path(), ["--session", home.join("none")?, "hi"], [])?.starts_with("1 pi_blood: ")
+        assert !std.sys.Fs.exists(home.join(".pi")?)?
+        assert (try args(["-c", "--no-session"])).is_err()
+    }
+}
+
+test "--session works in the session's directory, which must exist" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let home = std.r#test.TempDir.with_prefix("home")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let work = home.join("work")?
+        std.sys.Fs.make_dir_all(work)?
+        let path = pi_blood.session.create(home.path(), work)?.path
+        let script: Vec<http.StubReply> = [pi_blood.conversation.calls("write", r#"{"path":"made","content":"x"}"#), pi_blood.conversation.says("Done")]
+        let _ = run_in(home.path(), ["--session", path.clone(), "go"], script)?
+        assert std.sys.Fs.exists(std.path.join(work, "made"))?
+        std.sys.Fs.remove_tree(work)?
+        assert run_in(home.path(), ["--session", path, "go"], [])?.starts_with("1 pi_blood: The session's directory $work no longer exists")
+    }
+}
