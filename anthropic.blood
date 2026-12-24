@@ -1,0 +1,147 @@
+namespace pi_blood.anthropic
+
+/// The content block being streamed. `kind` is Anthropic's block type, empty between blocks;
+/// `text` also collects thinking and tool-call JSON.
+priv struct OpenBlock { kind: str = "", id: str = "", name: str = "", text: str = "", signature: str = "" }
+
+/// Turns the bytes of one Messages API event stream into a reply, in chunks of any size.
+pub struct Decoder {
+    priv sse: http.SseParser = http.SseParser.new(),
+    priv reply: pi_blood.message.Assistant,
+    priv open: OpenBlock = OpenBlock {},
+    priv bad_call: bool = false,
+    priv done: bool = false,
+}
+
+/// The reply counts as failed until its stop reason arrives, so a truncated stream is an error.
+pub fn Decoder.new(model: str, timestamp: u64) -> Decoder {
+    Decoder {
+        reply: pi_blood.message.Assistant {
+            content: [],
+            api: "anthropic-messages",
+            provider: "anthropic",
+            model: model.clone(),
+            usage: pi_blood.message.Usage {},
+            stop: .Error,
+            error: .Some("the reply ended before it was complete"),
+            timestamp,
+        },
+    }
+}
+
+/// Reports each text and thinking delta completed by `chunk`. Bytes after the end of the reply,
+/// or after a failure, are ignored.
+pub fn Decoder.feed(mut d: Decoder, chunk: [u8], on_event: pi_blood.message.Event -> () fails E) fails E {
+    let at: u64 = 0
+    while !d.done {
+        let next = try { d.sse.step(chunk, mut at)? } catch {
+            http.BadReply { .. } => { d.fail_reply(.Error, "Anthropic sent a malformed event stream"); return }
+        }
+        let .Some(event) = next else { return }
+        let delta = try { d.apply(event)? } catch {
+            std.json.Bad { .. } => { d.fail_reply(.Error, "Anthropic sent a malformed ${event.event} event"); return }
+        }
+        if delta is .Some(e) { on_event(e)? }
+    }
+}
+
+/// The reply so far. An unfinished tool call is dropped.
+pub fn Decoder.finish(move d: Decoder) -> pi_blood.message.Assistant {
+    if d.open.kind != "tool_use" { d.close_block() }
+    d.reply
+}
+
+priv fn Decoder.fail_reply(mut d: Decoder, stop: pi_blood.message.StopReason, error: str) {
+    d.reply.stop = stop
+    d.reply.error = .Some(error.clone())
+    d.done = true
+}
+
+priv fn Decoder.apply(mut d: Decoder, event: http.SseEvent) -> Option<pi_blood.message.Event> fails { std.json.Bad } {
+    let data = std.json.Cursor.new(event.data)
+    match event.event {
+        "message_start" => read_usage(mut d.reply.usage, data.field("message")?.field("usage")?)?,
+        "content_block_start" => { d.open = open_block(data.field("content_block")?)? },
+        "content_block_delta" => return d.apply_delta(data.field("delta")?)?,
+        "content_block_stop" => d.close_block(),
+        "message_delta" => d.apply_stop(data)?,
+        "message_stop" => { d.done = true },
+        "error" => d.fail_reply(.Error, error_text(data)?),
+        _ => {},
+    }
+    .None
+}
+
+priv fn open_block(block: std.json.Cursor) -> OpenBlock fails { std.json.Bad } {
+    OpenBlock {
+        kind: block.field("type")?.as_str()?,
+        id: block.str_or("id", "")?,
+        name: block.str_or("name", "")?,
+        text: "",
+        signature: block.str_or("data", "")?,
+    }
+}
+
+priv fn Decoder.apply_delta(mut d: Decoder, delta: std.json.Cursor) -> Option<pi_blood.message.Event> fails { std.json.Bad } {
+    match delta.field("type")?.as_str()? {
+        "text_delta" => {
+            let text = delta.field("text")?.as_str()?
+            d.open.text.push(text)
+            return .Some(.TextDelta(text))
+        },
+        "thinking_delta" => {
+            let text = delta.field("thinking")?.as_str()?
+            d.open.text.push(text)
+            return .Some(.ThinkingDelta(text))
+        },
+        "input_json_delta" => d.open.text.push(delta.field("partial_json")?.as_str()?),
+        "signature_delta" => d.open.signature.push(delta.field("signature")?.as_str()?),
+        _ => {},
+    }
+    .None
+}
+
+priv fn Decoder.close_block(mut d: Decoder) {
+    let OpenBlock { kind, id, name, text, signature } = std.mem.replace(mut d.open, OpenBlock {})
+    match kind {
+        "text" => d.reply.content.push(.Text(text)),
+        "thinking" => d.reply.content.push(.Thinking { text, signature, redacted: false }),
+        "redacted_thinking" => d.reply.content.push(.Thinking { text, signature, redacted: true }),
+        "tool_use" => {
+            let input = if text.is_empty() { "{}" } else { text }
+            try {
+                let arguments = std.json.Value.parse(input)?
+                d.reply.content.push(.Call(pi_blood.message.ToolCall { id, name, arguments }))
+            } catch { std.json.Bad { .. } => { d.bad_call = true } }
+        },
+        _ => {},
+    }
+}
+
+/// Hitting the token limit can cut a call's JSON short; the dropped call is an error only when
+/// Anthropic says the tools should run.
+priv fn Decoder.apply_stop(mut d: Decoder, data: std.json.Cursor) fails { std.json.Bad } {
+    if data.opt_field("usage")? is .Some(usage) { read_usage(mut d.reply.usage, usage)? }
+    let reason = data.field("delta")?.field("stop_reason")?.as_str()?
+    d.reply.error = .None
+    match reason {
+        "end_turn" | "stop_sequence" => { d.reply.stop = .Stop },
+        "max_tokens" | "model_context_window_exceeded" => { d.reply.stop = .Length },
+        "tool_use" if !d.bad_call => { d.reply.stop = .ToolUse },
+        "tool_use" => d.fail_reply(.Error, "Anthropic sent a tool call whose arguments are not valid JSON"),
+        _ => d.fail_reply(.Error, "Anthropic stopped the reply: $reason"),
+    }
+}
+
+/// Counts are cumulative, and an event may leave some out.
+priv fn read_usage(mut u: pi_blood.message.Usage, data: std.json.Cursor) fails { std.json.Bad } {
+    u.input = data.opt_u64("input_tokens")? ?? u.input
+    u.output = data.opt_u64("output_tokens")? ?? u.output
+    u.cache_read = data.opt_u64("cache_read_input_tokens")? ?? u.cache_read
+    u.cache_write = data.opt_u64("cache_creation_input_tokens")? ?? u.cache_write
+}
+
+priv fn error_text(data: std.json.Cursor) -> str fails { std.json.Bad } {
+    let error = data.field("error")?
+    "Anthropic error: ${error.field("message")?.as_str()?} (${error.field("type")?.as_str()?})"
+}

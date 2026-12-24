@@ -1,0 +1,129 @@
+namespace pi_blood.anthropic
+
+/// Decodes `chunks` and renders the deltas and the reply as text, so a test can compare all of it.
+priv fn decode(chunks: Vec<[u8]>) -> str {
+    let d = Decoder.new("claude-test", 7)
+    let log = ""
+    for chunk in chunks {
+        d.feed(chunk) { event => log.push(show_event(event)) }
+    }
+    log.push(show_reply(Decoder.finish(move d)))
+    log
+}
+
+priv fn show_event(event: pi_blood.message.Event) -> str {
+    match event {
+        .TextDelta(text) => "text+ [$text]\n",
+        .ThinkingDelta(text) => "thinking+ [$text]\n",
+        _ => "unexpected event\n",
+    }
+}
+
+priv fn show_reply(reply: pi_blood.message.Assistant) -> str {
+    let out = ""
+    for block in reply.content { out.push(show_block(block)) }
+    let u = reply.usage
+    let stop = match reply.stop { .Stop => "stop", .Length => "length", .ToolUse => "tool_use", .Error => "error", .Aborted => "aborted" }
+    out.push("usage ${u.input} ${u.output} ${u.cache_read} ${u.cache_write}\n")
+    out.push("$stop ${reply.error ?? "-"}\n")
+    out
+}
+
+priv fn show_block(block: pi_blood.message.Block) -> str {
+    match block {
+        .Text(text) => "text [$text]\n",
+        .Thinking { text, signature, redacted } => "thinking [$text] $signature $redacted\n",
+        .Call(call) => "call ${call.id} ${call.name} ${call.arguments.encode()}\n",
+    }
+}
+
+const REPLY_PATH: str = "testdata/anthropic/reply.sse"
+
+test "a reply decodes to its deltas, blocks, usage and stop reason" {
+    let sse = provide { std.sys.Host } { std.sys.Fs.read_text(REPLY_PATH)? }
+    assert decode([sse]) == """
+        thinking+ [Lire le ]
+        thinking+ [café…]
+        text+ [Voilà 漢字 ]
+        text+ [🩸 🩸
+        "done"]
+        thinking [Lire le café…] EqQBCgIYAhIM+/== false
+        thinking [] EmwKAhgBEgy3 true
+        text [Voilà 漢字 🩸 🩸
+        "done"]
+        call toolu_01 read {"path":"notes/é.txt"}
+        call toolu_02 list {}
+        usage 12 89 400 30
+        tool_use -
+
+        """
+}
+
+test "a reply split at any byte decodes the same" {
+    let text = provide { std.sys.Host } { std.sys.Fs.read_text(REPLY_PATH)? }
+    let sse = std.bytes.of_str(text)
+    let whole = decode([sse])
+    for i in 0..sse.len() + 1 {
+        assert decode([sse[..i], sse[i..]]) == whole
+    }
+    assert decode([sse[i..i + 1].clone() for i in 0..sse.len()]) == whole
+}
+
+/// One event stream of `events`, each a JSON object whose `type` names the event.
+priv fn events(events: Vec<str>) -> str fails { std.json.Bad } {
+    let sse = ""
+    for data in events {
+        sse.push("event: ${std.json.Cursor.new(data).field("type")?.as_str()?}\ndata: $data\n\n")
+    }
+    sse
+}
+
+const TEXT_START: str = r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#
+const TEXT_DELTA: str = r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}"#
+const CALL_START: str = r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t1","name":"read","input":{}}}"#
+const CALL_DELTA: str = r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}"#
+const BLOCK_STOP: str = r#"{"type":"content_block_stop","index":0}"#
+
+priv fn stop_event(reason: str) -> str {
+    "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"$reason\"}}"
+}
+
+test "a truncated stream is an error that keeps the text and drops the unfinished call" {
+    let ended = "usage 0 0 0 0\nerror the reply ended before it was complete\n"
+    assert decode([events([TEXT_START, TEXT_DELTA])?]) == "text+ [Hi]\ntext [Hi]\n$ended"
+    assert decode([events([TEXT_START, TEXT_DELTA, BLOCK_STOP, CALL_START])?]) == "text+ [Hi]\ntext [Hi]\n$ended"
+    assert decode([]) == ended
+}
+
+test "an error event ends the reply" {
+    let error = r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#
+    assert decode([events([TEXT_START, TEXT_DELTA, error, TEXT_DELTA])?])
+        == "text+ [Hi]\ntext [Hi]\nusage 0 0 0 0\nerror Anthropic error: Overloaded (overloaded_error)\n"
+}
+
+test "malformed data is an error" {
+    let bad_json = "event: message_start\ndata: {\n\n"
+    assert decode([bad_json]) == "usage 0 0 0 0\nerror Anthropic sent a malformed message_start event\n"
+    let bad_utf8: Vec<u8> = b"event: ping\ndata: \xff\n\n"
+    assert decode([bad_utf8]) == "usage 0 0 0 0\nerror Anthropic sent a malformed event stream\n"
+}
+
+test "stop reasons map to ours and unusable ones are errors" {
+    let cases: Vec<(str, str)> = [
+        ("end_turn", "stop -"),
+        ("stop_sequence", "stop -"),
+        ("max_tokens", "length -"),
+        ("model_context_window_exceeded", "length -"),
+        ("tool_use", "tool_use -"),
+        ("refusal", "error Anthropic stopped the reply: refusal"),
+    ]
+    for (reason, want) in cases {
+        assert decode([events([stop_event(reason)])?]) == "usage 0 0 0 0\n$want\n"
+    }
+}
+
+test "a call cut short is dropped at the token limit and an error when it should run" {
+    assert decode([events([CALL_START, CALL_DELTA, BLOCK_STOP, stop_event("max_tokens")])?]) == "usage 0 0 0 0\nlength -\n"
+    assert decode([events([CALL_START, CALL_DELTA, BLOCK_STOP, stop_event("tool_use")])?])
+        == "usage 0 0 0 0\nerror Anthropic sent a tool call whose arguments are not valid JSON\n"
+}
