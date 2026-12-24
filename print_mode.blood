@@ -1,0 +1,52 @@
+/// `pi_blood -p`: one turn, with the reply on stdout and everything else on stderr.
+namespace pi_blood.print_mode
+
+/// Returns the exit status: 0 only for a reply that is complete and was written out. Ctrl-C,
+/// SIGTERM and SIGHUP abort the turn, so call this before starting any task.
+pub fn run(mut conversation: pi_blood.conversation.Conversation, prompt: str) -> u8
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, pi_blood.conversation.ConversationError }
+{
+    for warning in conversation.warnings { std.sys.Stdio.eprintln(warning) }
+    let cancel = std.tasks.CancelSource.new()
+    defer cancel.close()
+    let stop = pi_blood.bash_tool.cancel_on_interrupt(cancel) {
+        let prompts: Vec<str> = [prompt.clone()]
+        conversation.run(cancel, { => std.mem.take(mut prompts) }) { progress =>
+            if progress is .Agent(event) { show(event, cancel) }
+            if progress.compaction_notice() is .Some(notice) { std.sys.Stdio.eprintln(notice) }
+        }?
+    }?
+    if stop is .Stop && !cancel.is_cancelled() { 0 } else { 1 }
+}
+
+priv fn show(event: pi_blood.message.Event, cancel: std.tasks.CancelSource) needs { std.sys.Stdio } {
+    match event {
+        .TextDelta(text) => print(text, cancel),
+        .AssistantEnd(message) => finish_reply(message, cancel),
+        .ToolStart(call) => std.sys.Stdio.eprintln("${call.name} ${call.arguments.encode()}"),
+        .ToolEnd(result) if result.is_error => std.sys.Stdio.eprintln(result.text),
+        _ => {},
+    }
+}
+
+/// Nobody can read the rest of the reply once stdout fails, so that ends the turn.
+priv fn print(text: str, cancel: std.tasks.CancelSource) needs { std.sys.Stdio } {
+    if cancel.is_cancelled() { return }
+    try { std.sys.Stdio.write_out(text)? } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("Cannot write the reply: ${kind.message()}")
+            cancel.cancel()
+        },
+    }
+}
+
+priv fn finish_reply(message: pi_blood.message.Assistant, cancel: std.tasks.CancelSource) needs { std.sys.Stdio } {
+    let text = ""
+    for block in message.content {
+        if block is .Text { text: part } { text.push(part) }
+    }
+    if !text.is_empty() && !text.ends_with("\n") { print("\n", cancel) }
+    if message.error is .Some(error) { std.sys.Stdio.eprintln(error) }
+    if message.stop is .Length { std.sys.Stdio.eprintln("The reply was cut off at the output limit") }
+}

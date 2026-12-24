@@ -1,0 +1,244 @@
+/// Pi's `read`, `write` and `edit` tools.
+namespace pi_blood.file_tools
+
+const MAX_LINES: u64 = 2000
+const MAX_BYTES: u64 = 51200
+const BOM: str = "\u{FEFF}"
+const NO_EDITS: str = "edits must be a non-empty array."
+
+/// Why a tool call failed, worded for the model to act on.
+pub struct ToolError { pub message: str }
+
+pub fn read_spec() -> pi_blood.message.ToolSpec {
+    pi_blood.message.ToolSpec {
+        name: "read",
+        description: "Read a UTF-8 text file. Output stops at 2000 lines or 50KB; continue with offset.",
+        parameters: r#"{"type":"object","properties":{"path":{"type":"string","description":"File path, relative to the working directory or absolute"},"offset":{"type":"integer","description":"First line to read, counting from 1"},"limit":{"type":"integer","description":"Maximum number of lines"}},"required":["path"]}"#,
+    }
+}
+
+pub fn run_read(cwd: str, arguments: std.json.Value) -> str needs { std.sys.Fs } fails { ToolError } {
+    let path = target(cwd, arguments)?
+    let offset = count_argument(arguments, "offset", 1)?
+    let limit = count_argument(arguments, "limit", MAX_LINES)?
+    let text = load_text(path)?.replace("\r\n", "\n")
+    if text.starts_with(BOM) { text = text[BOM.len()..].clone() }
+    page(text, offset, limit)?
+}
+
+pub fn write_spec() -> pi_blood.message.ToolSpec {
+    pi_blood.message.ToolSpec {
+        name: "write",
+        description: "Create or overwrite a file with the given content, creating parent directories.",
+        parameters: r#"{"type":"object","properties":{"path":{"type":"string","description":"File path, relative to the working directory or absolute"},"content":{"type":"string","description":"The whole new content of the file"}},"required":["path","content"]}"#,
+    }
+}
+
+pub fn run_write(cwd: str, arguments: std.json.Value) -> str needs { std.sys.Fs } fails { ToolError } {
+    let path = target(cwd, arguments)?
+    let .Some(content) = string_argument(arguments, "content") else {
+        fail ToolError { message: "content must be a string." }
+    }
+    save(path, content)?
+    "Wrote ${content.len()} bytes to $path."
+}
+
+/// Writes through symlinks and keeps the mode of an existing file, which `Fs.write` does not.
+priv fn save(path: str, text: str) needs { std.sys.Fs } fails { ToolError } {
+    try {
+        require_regular(path)?
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, text)?
+    } catch {
+        std.sys.IoError { path: at, kind } => { fail ToolError { message: "$at: ${kind.message()}" } },
+        _ => ?,
+    }
+}
+
+pub fn edit_spec() -> pi_blood.message.ToolSpec {
+    pi_blood.message.ToolSpec {
+        name: "edit",
+        description: "Replace exact text in a file. Each oldText is matched against the file as it was before any edit, must occur exactly once, and must not overlap another. Either every edit applies or none does.",
+        parameters: r#"{"type":"object","properties":{"path":{"type":"string","description":"File path, relative to the working directory or absolute"},"edits":{"type":"array","items":{"type":"object","properties":{"oldText":{"type":"string","description":"Exact text to replace"},"newText":{"type":"string","description":"Replacement text"}},"required":["oldText","newText"]}}},"required":["path","edits"]}"#,
+    }
+}
+
+pub fn run_edit(cwd: str, arguments: std.json.Value) -> str needs { std.sys.Fs } fails { ToolError } {
+    let path = target(cwd, arguments)?
+    let .Some(edits) = arguments.get_view("edits") else { fail ToolError { message: NO_EDITS } }
+    let count = edits.len()
+    if !edits.is_array() || count == 0 { fail ToolError { message: NO_EDITS } }
+    let text = load_text(path)?
+    let spans: Vec<Span> = []
+    for index in 0..count {
+        if edits.at_view(index) is .Some(edit) { spans.push(locate(path, text, edit, index)?) }
+    }
+    save(path, splice(text, mut spans)?)?
+    "Replaced $count block(s) in $path."
+}
+
+/// One edit, placed as a byte range of the original file.
+struct Span { from: u64, to: u64, index: u64, replacement: str }
+
+/// Finds edit `index` in `text`, comparing with every CRLF read as LF.
+priv fn locate(path: str, text: str, edit: std.json.Value, index: u64) -> Span fails { ToolError } {
+    let old = edit_text(edit, index, "oldText")?.replace("\r\n", "\n")
+    let new = edit_text(edit, index, "newText")?.replace("\r\n", "\n")
+    if old.is_empty() { fail ToolError { message: "edits[$index].oldText must not be empty." } }
+    let normal = text.replace("\r\n", "\n")
+    let found = occurrences(normal, old)
+    if found.is_empty() {
+        fail ToolError { message: "edits[$index].oldText was not found in $path. It must match exactly, including whitespace; read the file and retry." }
+    }
+    if found.len() > 1 {
+        fail ToolError { message: "edits[$index].oldText matches ${found.len()} times in $path; add surrounding lines so it matches once." }
+    }
+    let returns = dropped_returns(text)
+    let from = original_offset(returns, found[0])
+    let to = original_offset(returns, found[0] + old.len())
+    let replaced: view str = text[from..to]
+    // The replaced text decides the line ending; if it has none, the file does.
+    let crlf = if replaced.contains("\n") { replaced.contains("\r\n") } else { !returns.is_empty() }
+    let replacement = if crlf { new.replace("\n", "\r\n") } else { new }
+    Span { from, to, index, replacement }
+}
+
+priv fn edit_text(edit: std.json.Value, index: u64, key: str) -> str fails { ToolError } {
+    let .Some(text) = string_argument(edit, key) else {
+        fail ToolError { message: "edits[$index] needs string oldText and newText." }
+    }
+    text
+}
+
+/// Where `needle` starts in `text`, overlapping occurrences included.
+priv fn occurrences(text: str, needle: str) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let from: u64 = 0
+    while (try text.find_from(needle, from)).ok() is .Some(at) {
+        found.push(at)
+        from = at + 1
+    }
+    found
+}
+
+/// The offsets, in LF-only text, of the newlines that were CRLF in `text`.
+priv fn dropped_returns(text: str) -> Vec<u64> {
+    let parts = text.split("\r\n")
+    let returns: Vec<u64> = []
+    let at: u64 = 0
+    for i in 1..parts.len() {
+        at += parts[i - 1].len()
+        returns.push(at)
+        at += 1
+    }
+    returns
+}
+
+priv fn original_offset(returns: Vec<u64>, offset: u64) -> u64 {
+    let original = offset
+    for at in returns {
+        if at < offset { original += 1 }
+    }
+    original
+}
+
+/// Applies all spans to `text`, failing if any two overlap.
+priv fn splice(text: str, mut spans: Vec<Span>) -> str fails { ToolError } {
+    spans.sort_by { a, b => a.from.cmp(b.from) }
+    let out = ""
+    let done: u64 = 0
+    for i in 0..spans.len() {
+        if spans[i].from < done {
+            fail ToolError { message: "edits[${spans[i - 1].index}] and edits[${spans[i].index}] overlap; merge them into one edit." }
+        }
+        out.push(text[done..spans[i].from])
+        out.push(spans[i].replacement)
+        done = spans[i].to
+    }
+    out.push(text[done..])
+    out
+}
+
+/// Lines `offset..offset + limit` of `text`, cut at the line and byte limits.
+priv fn page(text: str, offset: u64, limit: u64) -> str fails { ToolError } {
+    let lines = text.split("\n")
+    if text.is_empty() || text.ends_with("\n") { lines.truncate(lines.len() - 1) }
+    let total = lines.len()
+    if offset > 1 && offset > total {
+        fail ToolError { message: "offset $offset is past the end of the file ($total lines)." }
+    }
+    let end = std.num.min(total, offset - 1 + std.num.min(limit, MAX_LINES))
+    let (out, next) = fit(lines, offset - 1, end)
+    if next < end && next == offset - 1 {
+        let size = lines[next].len()
+        fail ToolError { message: "Line $offset is $size bytes, over the $MAX_BYTES-byte limit of read. Use bash to read it in pieces." }
+    }
+    if next < total {
+        out.push("\n\n[Showing lines $offset-$next of $total. Use offset=${next + 1} to continue.]")
+    } else if text.ends_with("\n") {
+        out.push("\n")
+    }
+    out
+}
+
+/// Joins `lines[from..end]` while it stays within the byte limit; also returns where it stopped.
+priv fn fit(lines: Vec<str>, from: u64, end: u64) -> (str, u64) {
+    let out = ""
+    let next = from
+    while next < end {
+        let gap = if next > from { "\n" } else { "" }
+        if out.len() + gap.len() + lines[next].len() > MAX_BYTES { break }
+        out.push(gap)
+        out.push(lines[next])
+        next += 1
+    }
+    (out, next)
+}
+
+/// The `path` argument, resolved against `cwd`.
+priv fn target(cwd: str, arguments: std.json.Value) -> str fails { ToolError } {
+    let path = string_argument(arguments, "path") ?? ""
+    if path.is_empty() { fail ToolError { message: "path must be a non-empty string." } }
+    std.path.join(cwd, path)
+}
+
+priv fn string_argument(arguments: std.json.Value, key: str) -> Option<str> {
+    let .Some(value) = arguments.get_view(key) else { return .None }
+    value.as_str()
+}
+
+/// An optional positive integer argument.
+priv fn count_argument(arguments: std.json.Value, key: str, fallback: u64) -> u64 fails { ToolError } {
+    let .Some(value) = arguments.get_view(key) else { return fallback }
+    if value.is_null() { return fallback }
+    let count = value.as_u64() ?? 0
+    if count == 0 { fail ToolError { message: "$key must be a positive integer." } }
+    count
+}
+
+/// The whole file, rejecting what is not a regular UTF-8 text file.
+priv fn load_text(path: str) -> str needs { std.sys.Fs } fails { ToolError } {
+    try {
+        require_regular(path)?
+        let text = std.sys.Fs.read_text(path)?
+        if text.contains("\0") { fail ToolError { message: "$path is not a UTF-8 text file." } }
+        text
+    } catch {
+        std.sys.IoError { path: at, kind } => { fail ToolError { message: "$at: ${kind.message()}" } },
+        std.Malformed { .. } => { fail ToolError { message: "$path is not a UTF-8 text file." } },
+        _ => ?,
+    }
+}
+
+/// Refuses pipes and devices, whose open or read can block forever, out of Ctrl-C's reach. A missing
+/// file passes.
+priv fn require_regular(path: str) needs { std.sys.Fs } fails { ToolError, std.sys.IoError } {
+    // Plain `stat` does not follow symlinks.
+    let kind = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        _ => ?,
+    }
+    if !(kind is .File) { fail ToolError { message: "$path is not a regular file." } }
+}

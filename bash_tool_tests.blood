@@ -1,0 +1,289 @@
+namespace pi_blood.bash_tool
+
+priv fn call_with(arguments: str) -> pi_blood.message.ToolCall fails { std.json.Bad } {
+    pi_blood.message.ToolCall { id: "c1", name: "bash", arguments: std.json.Value.parse(arguments)? }
+}
+
+priv fn run_once(arguments: str) -> pi_blood.message.ToolResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.json.Bad } {
+    let call = call_with(arguments)?
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    run(call, "/", cancel)
+}
+
+priv fn outcome_once(command: str, cancelled: bool) -> Outcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.json.Bad } {
+    let call = call_with("{\"command\":${std.json.encode(command)},\"timeout\":2}")?
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    if cancelled { cancel.cancel() }
+    run_outcome(call, "/", cancel)
+}
+
+priv fn alive(pid: str) -> bool needs { std.sys.Process } {
+    (try std.sys.Process.kill(std.num.parse_u64(pid) ?? 0, 0)).is_ok()
+}
+
+priv fn appears(path: str) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    for _ in 0u64..500 {
+        if std.sys.Fs.exists(path) ?? false { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+fn cancel_when_exists(path: str, cancel: std.tasks.CancelSource) needs { std.sys.Clock, std.sys.Fs } {
+    while !(std.sys.Fs.exists(path) ?? true) { std.sys.Clock.sleep(std.time.millis(10)) }
+    cancel.cancel()
+}
+
+priv fn count_alive(pids: Vec<str>) -> u64 needs { std.sys.Process } {
+    let count: u64 = 0
+    for pid in pids {
+        if alive(pid) { count += 1 }
+    }
+    count
+}
+
+/// A killed orphan stays visible until init reaps it, so allow a moment.
+fn count_survivors(pids: Vec<str>) -> u64 needs { std.sys.Clock, std.sys.Process } {
+    for _ in 0u64..200 {
+        if count_alive(pids) == 0 { return 0 }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    count_alive(pids)
+}
+
+/// Four processes: the shell, a SIGTERM-ignoring loop, a nohup job and an orphaned grandchild.
+fn stubborn_script(pids: str) -> str {
+    "(trap '' TERM; echo $$BASHPID >> $pids; while :; do sleep 0.05; done) & nohup sleep 300 & echo $$! >> $pids; (sleep 300 & echo $$! >> $pids); echo $$$$ >> $pids; sleep 0.2; kill -0 $$(cat $pids) && echo started; touch $pids.ready; wait"
+}
+
+test "spec parameters are JSON that requires a command" {
+    let parameters = std.json.Value.parse(spec().parameters)?
+    assert parameters.get("required")?.encode() == r#"["command"]"#
+}
+
+test "stdout and stderr come back in order" {
+    provide { std.sys.Host } {
+        let result = run_once(r#"{"command":"echo one; echo two >&2; echo three"}"#)?
+        assert result.text == "one\ntwo\nthree\n"
+        assert !result.is_error
+        assert result.call_id == "c1" && result.tool_name == "bash"
+        assert result.timestamp > 1_700_000_000_000
+        assert run_once(r#"{"command":"true"}"#)?.text == "(no output)"
+    }
+}
+
+test "output written through /dev/stdout and /dev/stderr replaces nothing" {
+    provide { std.sys.Host } {
+        assert outcome_once("echo a; echo b > /dev/stderr; echo c > /dev/stdout; echo d", false)?.output == "a\nb\nc\nd\n"
+    }
+}
+
+test "a failed command reports its status" {
+    provide { std.sys.Host } {
+        let failed = run_once(r#"{"command":"echo oops; exit 3"}"#)?
+        assert failed.is_error
+        assert failed.text == "oops\n\nCommand exited with code 3"
+        assert run_once(r#"{"command":"kill -9 $$"}"#)?.text == "Command killed by signal 9"
+    }
+}
+
+test "the outcome keeps the output apart from our notes" {
+    provide { std.sys.Host } {
+        let failed = outcome_once("echo oops; exit 3", false)?
+        assert failed.output == "oops\n" && failed.exit_code == .Some(3)
+        assert !failed.cancelled && !failed.truncated && failed.full_output_path.is_none()
+        assert failed.result.text == "oops\n\nCommand exited with code 3"
+        let silent = outcome_once("true", false)?
+        assert silent.output == "" && silent.exit_code == .Some(0) && silent.result.text == "(no output)"
+        assert outcome_once("kill -9 $$$$", false)?.exit_code.is_none()
+        let late = outcome_once("echo a; sleep 300", false)?
+        assert late.output == "a\n" && late.exit_code.is_none() && !late.cancelled
+        let aborted = outcome_once("echo a", true)?
+        assert aborted.cancelled && aborted.output == "" && aborted.exit_code.is_none()
+    }
+}
+
+test "the outcome of long output names the full file" {
+    provide { std.sys.Host } {
+        let long = outcome_once("seq 1 300000; exit 1", false)?
+        let path = long.full_output_path ?? ""
+        defer std.sys.Fs.remove_tree(std.path.parent(path)?)?
+        assert long.truncated && long.exit_code == .Some(1)
+        assert long.output.starts_with("298001\n") && long.output.ends_with("\n300000\n")
+        assert std.sys.Fs.read_text(path)?.lines().len() == 300000
+    }
+}
+
+test "a command runs in the given directory" {
+    provide { std.sys.Host } {
+        assert run_once(r#"{"command":"pwd"}"#)?.text == "/\n"
+    }
+}
+
+test "a command cannot reach the user's terminal" {
+    provide { std.sys.Host } {
+        // Without a terminal around the tests only the session tells: field 6 of `stat`.
+        let script = r#"(: < /dev/tty) 2>/dev/null && echo terminal; cut -d' ' -f6 /proc/$$/stat; echo $$"#
+        let ids = outcome_once(script, false)?.output.lines()
+        assert ids.len() == 2 && ids[0] == ids[1]
+    }
+}
+
+test "bad arguments are refused" {
+    provide { std.sys.Host } {
+        for arguments in ["{}", r#"{"command":1}"#, r#"{"command":"true","timeout":0}"#, r#"{"command":"true","timeout":"5"}"#] {
+            let result = run_once(arguments)?
+            assert result.is_error && result.text.contains("must be")
+        }
+    }
+}
+
+test "long output keeps its tail and the full file" {
+    provide { std.sys.Host } {
+        let result = run_once(r#"{"command":"seq 1 2500"}"#)?
+        assert !result.is_error
+        assert result.text.starts_with("501\n502\n")
+        assert result.text.contains("2500\n\n[Truncated to the last 2000 lines. Full output: ")
+        let at = result.text.find("Full output: ")? + 13
+        let path = result.text[at..result.text.len() - 1].clone()
+        assert std.sys.Fs.read_text(path)?.lines().len() == 2500
+        std.sys.Fs.remove_tree(std.path.parent(path)?)?
+    }
+}
+
+test "tail keeps 50KB of whole lines, or part of one long line" {
+    let lines = "é\n"
+    while lines.len() < 60_000 { lines.push("é23456789012345678901234567890123456789\n") }
+    let kept = tail(lines)
+    assert kept.len() <= MAX_BYTES && kept.len() > MAX_BYTES - 50
+    assert kept.starts_with("é2")
+    let long = "x"
+    while long.len() < 60_000 { long.push("é") }
+    assert tail(long).len() == MAX_BYTES
+    assert tail("a\nb") == "a\nb"
+}
+
+test "a background process does not delay the result and survives it" {
+    provide { std.sys.Host } {
+        let started = std.sys.Clock.now()
+        let result = run_once(r#"{"command":"sleep 300 & echo $!"}"#)?
+        assert std.sys.Clock.now() - started < 5_000_000_000
+        let pid = result.text.trim()
+        let survived = alive(pid)
+        std.sys.Process.kill(std.num.parse_u64(pid)?, 9)?
+        assert survived
+    }
+}
+
+test "a background process can keep writing after the result" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "wrote")
+        let started = std.sys.Clock.now()
+        // More than the pipes on the way hold, and only once nobody reads.
+        let result = outcome_once("(sleep 2; seq 1 100000 && echo done > $path) & echo $$!", false)?
+        assert std.sys.Clock.now() - started < 1_900_000_000
+        assert result.exit_code == .Some(0)
+        assert appears(path)
+    }
+}
+
+test "a timeout kills the whole process group" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "pids")
+        let script = std.json.encode(stubborn_script(path))
+        let result = run_once("{\"command\":$script,\"timeout\":1}")?
+        assert result.is_error
+        assert result.text == "started\n\nCommand timed out after 1.0 seconds"
+        let pids = std.sys.Fs.read_text(path)?.lines()
+        assert pids.len() == 4
+        assert count_survivors(pids) == 0
+    }
+}
+
+test "a timeout also kills a job in its own process group" {
+    provide { std.sys.Host } {
+        let result = outcome_once("timeout 300 sleep 300 & echo $$!; set -m; sleep 300 & echo $$!; wait", false)?
+        assert result.result.text.ends_with("timed out after 2.0 seconds")
+        let pids = result.output.lines()
+        assert pids.len() == 2
+        assert count_survivors(pids) == 0
+    }
+}
+
+test "an aborted command leaves no process behind" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "pids")
+        let script = std.json.encode(stubborn_script(path))
+        let call = call_with("{\"command\":$script}")?
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        scope {
+            let canceller = fork { cancel_when_exists("$path.ready", cancel) }
+            let result = run(call, "/", cancel)
+            std.tasks.Task.join_ok(move canceller)
+            assert result.is_error && result.text == "started\n\nCommand aborted"
+        }
+        let pids = std.sys.Fs.read_text(path)?.lines()
+        assert pids.len() == 4
+        assert count_survivors(pids) == 0
+    }
+}
+
+test "an aborted command cannot outrun the kill by starting more jobs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "pids")
+        let spawner = "for i in {1..400}; do sleep 300 & echo $$! >> $path; [ $$i = 20 ] && touch $path.ready; done"
+        let call = call_with("{\"command\":${std.json.encode("set -m; bash -mc '$spawner; wait' & wait")}}")?
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        scope {
+            let canceller = fork { cancel_when_exists("$path.ready", cancel) }
+            let _ = run(call, "/", cancel)
+            std.tasks.Task.join_ok(move canceller)
+        }
+        let pids = std.sys.Fs.read_text(path)?.lines()
+        assert pids.len() >= 20 && pids.len() < 400
+        assert count_survivors(pids) == 0
+    }
+}
+
+test "a call cancelled before it starts runs nothing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "ran")
+        let call = call_with("{\"command\":\"touch $path\"}")?
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        cancel.cancel()
+        assert run(call, "/", cancel).text == "Command aborted"
+        assert !std.sys.Fs.exists(path)?
+    }
+}
+
+test "Ctrl-C aborts the running command" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let call = call_with("{\"command\":\"kill -INT ${std.sys.Process.pid()}; sleep 300\"}")?
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        let result = cancel_on_interrupt(cancel) { run(call, "/", cancel) }?
+        assert result.text == "Command aborted"
+        assert cancel_on_interrupt(cancel) { 7u64 }? == 7
+    }
+}
+
+test "signals we were started to ignore are not watched" {
+    assert heeded_signals("Name:\tpi_blood\nSigIgn:\t0000000000000001\nSigCgt:\tffffffffffffffff\n") == [.Int, .Term]
+    assert heeded_signals("SigIgn:\t0000000000001000\n") == [.Int, .Term, .Hup]
+    assert heeded_signals("") == [.Int, .Term, .Hup]
+}

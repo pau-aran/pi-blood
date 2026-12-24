@@ -1,0 +1,81 @@
+namespace pi_blood.message_json
+
+fn parsed(json: str) -> pi_blood.message.Message fails { std.json.Bad, BadMessage, NotFound } {
+    let .Some(message) = from_value(std.json.Value.parse(json)?)? else { fail NotFound {} }
+    message
+}
+
+fn round_trip(json: str) -> str fails { std.json.Bad, BadMessage, NotFound } {
+    to_value(parsed(json)?).encode()
+}
+
+fn seen_by_model(json: str) -> str fails { std.json.Bad, BadMessage, NotFound } {
+    match parsed(json)? {
+        .User { text, .. } => text.clone(),
+        .Assistant { .. } | .ToolResult { .. } => fail NotFound {},
+    }
+}
+
+test "a user message round-trips" {
+    let json = r#"{"role":"user","content":"Hello \"you\"","timestamp":1733234401000}"#
+    assert round_trip(json)? == json
+}
+
+test "an assistant message round-trips" {
+    let json = r#"{"role":"assistant","content":[{"type":"thinking","thinking":"hm","thinkingSignature":"sig"},{"type":"thinking","thinking":"","thinkingSignature":"blob","redacted":true},{"type":"text","text":"Hi!"},{"type":"toolCall","id":"c1","name":"read","arguments":{"path":"a.txt","limit":3}}],"api":"anthropic-messages","provider":"anthropic","model":"claude-sonnet-4-5","usage":{"input":1,"output":2,"cacheRead":3,"cacheWrite":4,"totalTokens":10,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"toolUse","timestamp":1733234402000}"#
+    assert round_trip(json)? == json
+}
+
+test "a failed assistant message keeps its error" {
+    let json = r#"{"role":"assistant","content":[],"api":"a","provider":"p","model":"m","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"error","errorMessage":"overloaded","timestamp":5}"#
+    assert round_trip(json)? == json
+}
+
+test "a tool result round-trips" {
+    let json = r#"{"role":"toolResult","toolCallId":"c1","toolName":"bash","content":[{"type":"text","text":"out"}],"isError":true,"timestamp":1733234403000}"#
+    assert round_trip(json)? == json
+}
+
+test "every stop reason keeps its documented name" {
+    let names = ["stop", "length", "toolUse", "error", "aborted"]
+    for name in names {
+        assert stop_name(stop_from(name)) == name
+    }
+    assert stop_from("deferred") is .Error
+}
+
+test "content blocks become text and an image leaves a marker" {
+    let json = r#"{"role":"user","content":[{"type":"text","text":"look"},{"type":"image","data":"AAAA","mimeType":"image/png"}],"timestamp":1}"#
+    assert seen_by_model(json)? == "look\n[image omitted: image/png]"
+}
+
+test "coding-agent roles reach the model as user text" {
+    assert seen_by_model(r#"{"role":"custom","customType":"x","content":"note","display":false,"timestamp":1}"#)? == "note"
+    assert seen_by_model(r#"{"role":"bashExecution","command":"ls","output":"a.txt\n","exitCode":2,"cancelled":false,"truncated":false,"timestamp":1}"#)? == "Ran `ls`\n```\na.txt\n\n```\nExit code 2"
+    assert seen_by_model(r#"{"role":"bashExecution","command":"ls","output":"","cancelled":true,"truncated":false,"timestamp":1}"#)? == "Ran `ls`\n```\n\n```\nCancelled"
+    assert seen_by_model(r#"{"role":"bashExecution","command":"ls","output":"a","exitCode":0,"cancelled":false,"truncated":false,"timestamp":1}"#)? == "Ran `ls`\n```\na\n```"
+    assert seen_by_model(r#"{"role":"bashExecution","command":"ls","output":"a","cancelled":false,"truncated":true,"fullOutputPath":"/x","timestamp":1}"#)? == "Ran `ls`\n```\na\n```\nOnly the end of the output is shown. Full output: /x\nNo exit code"
+    assert seen_by_model(r#"{"role":"branchSummary","summary":"tried A","fromId":null,"timestamp":1}"#)?.ends_with("tried A")
+    assert seen_by_model(r#"{"role":"compactionSummary","summary":"did B","tokensBefore":9,"timestamp":1}"#)?.contains("<summary>\ndid B\n</summary>")
+}
+
+test "messages the model must not see are absent" {
+    let hidden = [
+        r#"{"role":"system","content":"","timestamp":1}"#,
+        r#"{"role":"bashExecution","command":"ls","output":"","exitCode":0,"cancelled":false,"truncated":false,"excludeFromContext":true,"timestamp":1}"#,
+        r#"{"role":"somethingNew","timestamp":1}"#,
+    ]
+    for json in hidden {
+        assert from_value(std.json.Value.parse(json)?)? is .None
+    }
+}
+
+test "a missing required field is named" {
+    let missing = try { parsed(r#"{"role":"toolResult","content":"x","timestamp":1}"#)?; "" } catch { BadMessage { field } => field.clone(), _ => ? }
+    assert missing == "toolCallId"
+}
+
+test "a content part of an unknown type leaves a marker" {
+    let json = r#"{"role":"user","content":[{"type":"text","text":"look"},{"type":"file","path":"a"}],"timestamp":1}"#
+    assert seen_by_model(json)? == "look\n[file omitted]"
+}

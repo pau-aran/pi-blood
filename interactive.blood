@@ -1,0 +1,311 @@
+/// The interactive view: what is on screen, how keys and agent events change it, how it is drawn.
+namespace pi_blood.interactive
+
+priv const MAX_EDITOR_ROWS: u64 = 8
+priv const WHEEL_ROWS: u64 = 3
+
+/// What the worker task reports to the view.
+priv enum Update {
+    Agent { event: pi_blood.message.Event },
+    Notice { text: str },
+    /// The turn broke off for a reason other than the model or a tool. `TurnDone` still follows.
+    TurnFailed { reason: str },
+    TurnDone,
+    /// A signal asks the program to end.
+    Exit,
+}
+
+/// What a key press asks the caller to do.
+@derive(Eq, Show)
+priv enum Request { None, Submit { prompt: str }, Cancel, Exit }
+
+@derive(Copy, Eq)
+priv enum EntryKind { User, Thinking, Assistant, ToolRunning, ToolOk, ToolFailed, Error, Notice }
+
+priv struct Entry {
+    priv kind: EntryKind,
+    priv text: str,
+    priv call_id: str = "",
+    priv title: str = "",
+    priv rows: Vec<Vec<StyledText>> = [],
+    /// The width `rows` was wrapped at; 0 when `rows` is out of date.
+    priv wrapped_at: u64 = 0,
+}
+
+priv struct ViewState {
+    priv cwd: str,
+    priv model: str,
+    priv editor: tui.TextInputState,
+    priv transcript: Vec<Entry> = [],
+    priv running: bool = false,
+    priv cancelling: bool = false,
+    priv exit_armed: bool = false,
+    priv usage: pi_blood.message.Usage = pi_blood.message.Usage {},
+    /// The first transcript row on screen, or none to follow the end.
+    priv top: Option<u64> = .None,
+    /// Rows above the last full screen, and rows on one screen, as last drawn.
+    priv last_top: u64 = 0,
+    priv page: u64 = 0,
+}
+
+priv fn new_view_state(cwd: str, model: str) -> ViewState {
+    ViewState { cwd: printable(cwd), model: printable(model), editor: tui.TextInputState.multiline() }
+}
+
+/// Shows the messages of a resumed session as if they had just arrived.
+priv fn show_history(mut s: ViewState, history: Vec<pi_blood.message.Message>) {
+    for message in history {
+        match message {
+            .User { text, .. } => s.transcript.push(Entry { kind: .User, text: text.clone() }),
+            .Assistant(reply) => show_reply(mut s, reply),
+            .ToolResult(result) => finish_tool(mut s, result),
+        }
+    }
+    // A session that ended during a call has no result for it.
+    for entry in mut s.transcript {
+        if entry.kind == .ToolRunning { entry.kind = .ToolFailed }
+    }
+}
+
+priv fn show_reply(mut s: ViewState, reply: pi_blood.message.Assistant) {
+    for block in reply.content {
+        match block {
+            .Text(text) => append_text(mut s, .Assistant, text),
+            .Thinking { text, .. } => append_text(mut s, .Thinking, text),
+            .Call(call) => start_tool(mut s, call),
+        }
+    }
+    finish_assistant(mut s, reply)
+}
+
+priv fn show_warnings(mut s: ViewState, warnings: Vec<str>) {
+    for warning in warnings { s.transcript.push(Entry { kind: .Notice, text: warning.clone() }) }
+}
+
+priv fn apply_update(mut s: ViewState, move update: Update) {
+    match move update {
+        .Agent(event) => apply_event(mut s, event),
+        .Notice(text) => s.transcript.push(Entry { kind: .Notice, text }),
+        .TurnFailed(reason) => s.transcript.push(Entry { kind: .Error, text: reason }),
+        .TurnDone => {
+            if s.cancelling { s.transcript.push(Entry { kind: .Notice, text: "Cancelled" }) }
+            s.running = false
+            s.cancelling = false
+        },
+        .Exit => {},
+    }
+}
+
+priv fn apply_event(mut s: ViewState, event: pi_blood.message.Event) {
+    match event {
+        .TextDelta(text) => append_text(mut s, .Assistant, text),
+        .ThinkingDelta(text) => append_text(mut s, .Thinking, text),
+        .AssistantEnd(message) => finish_assistant(mut s, message),
+        .ToolStart(call) => start_tool(mut s, call),
+        .ToolEnd(result) => finish_tool(mut s, result),
+    }
+}
+
+priv fn append_text(mut s: ViewState, kind: EntryKind, text: str) {
+    if text.is_empty() { return }
+    let n = s.transcript.len()
+    if n == 0 || s.transcript[n - 1].kind != kind {
+        s.transcript.push(Entry { kind, text: text.clone() })
+        return
+    }
+    s.transcript[n - 1].text.push(text)
+    s.transcript[n - 1].wrapped_at = 0
+}
+
+priv fn finish_assistant(mut s: ViewState, message: pi_blood.message.Assistant) {
+    s.usage.input += message.usage.input
+    s.usage.output += message.usage.output
+    s.usage.cache_read += message.usage.cache_read
+    s.usage.cache_write += message.usage.cache_write
+    if message.stop == .Error {
+        let text = message.error.clone() ?? "The request failed"
+        s.transcript.push(Entry { kind: .Error, text })
+    }
+    if message.stop == .Length {
+        s.transcript.push(Entry { kind: .Notice, text: "The reply was cut off at the output limit" })
+    }
+}
+
+priv fn start_tool(mut s: ViewState, call: pi_blood.message.ToolCall) {
+    s.transcript.push(Entry { kind: .ToolRunning, text: "", call_id: call.id.clone(), title: tool_title(call) })
+}
+
+priv fn finish_tool(mut s: ViewState, result: pi_blood.message.ToolResult) {
+    for entry in mut s.transcript {
+        if entry.kind == .ToolRunning && entry.call_id == result.call_id {
+            entry.kind = if result.is_error { .ToolFailed } else { .ToolOk }
+            entry.text = result.text.clone()
+            entry.wrapped_at = 0
+        }
+    }
+}
+
+/// The tool's name and its main argument: a command or a path.
+priv fn tool_title(call: pi_blood.message.ToolCall) -> str {
+    for key in ["command", "path"] {
+        if call.arguments.get_view(key) is .Some(value) && value.as_str() is .Some(text) {
+            return "${call.name} $text"
+        }
+    }
+    call.name.clone()
+}
+
+/// `input` holds the bytes a paste event points into.
+priv fn handle_input(mut s: ViewState, event: terminal.Event, input: [u8]) -> Request {
+    match event {
+        .Key { code, mods, kind, .. } if kind != terminal.KEY_RELEASE && !is_modifier_key(code) =>
+            press_key(mut s, event, tui.KeyEvent { code, mods, kind }),
+        .Paste(span) => {
+            let start = span.off.to_u64()
+            let text = std.text.from_utf8_lossy(input[start..start + span.len.to_u64()])
+            let _ = s.editor.paste(text.replace("\r\n", "\n").replace("\r", "\n"))
+            .None
+        },
+        .Mouse { kind, .. } if kind == terminal.MOUSE_SCROLL_UP => scroll_up(mut s, WHEEL_ROWS),
+        .Mouse { kind, .. } if kind == terminal.MOUSE_SCROLL_DOWN => scroll_down(mut s, WHEEL_ROWS),
+        _ => .None,
+    }
+}
+
+/// Kitty's keyboard protocol reports Shift, Ctrl and the other modifiers as keys of their own.
+priv fn is_modifier_key(code: u32) -> bool { code >= 57441 && code <= 57454 }
+
+priv fn press_key(mut s: ViewState, event: terminal.Event, key: tui.KeyEvent) -> Request {
+    let exit_armed = std.mem.replace(mut s.exit_armed, false)
+    if tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), event) {
+        if exit_armed { return .Exit }
+        s.exit_armed = true
+        return cancel_turn(mut s)
+    }
+    if tui.matches_chord(tui.chord('d', terminal.MOD_CTRL), event) && s.editor.is_empty() { return .Exit }
+    if key.code == terminal.KEY_PAGE_UP { return scroll_up(mut s, s.page) }
+    if key.code == terminal.KEY_PAGE_DOWN { return scroll_down(mut s, s.page) }
+    match s.editor.handle_key(key) {
+        .Submit => submit_prompt(mut s),
+        .Cancel => cancel_turn(mut s),
+        _ => .None,
+    }
+}
+
+priv fn submit_prompt(mut s: ViewState) -> Request {
+    let prompt = s.editor.text().trim()
+    if s.running || prompt.is_empty() { return .None }
+    s.editor.clear()
+    s.transcript.push(Entry { kind: .User, text: prompt.clone() })
+    s.running = true
+    s.top = .None
+    .Submit(prompt)
+}
+
+priv fn cancel_turn(mut s: ViewState) -> Request {
+    if !s.running || s.cancelling { return .None }
+    s.cancelling = true
+    .Cancel
+}
+
+priv fn scroll_up(mut s: ViewState, rows: u64) -> Request {
+    if s.last_top > 0 { s.top = .Some((s.top ?? s.last_top).saturating_sub(rows)) }
+    .None
+}
+
+priv fn scroll_down(mut s: ViewState, rows: u64) -> Request {
+    let next = (s.top ?? s.last_top) + rows
+    s.top = if next >= s.last_top { .None } else { .Some(next) }
+    .None
+}
+
+priv fn draw_view(mut s: ViewState, mut v: tui.View<Update>) {
+    let editor_rows = std.num.clamp(s.editor.line_count(), 1, MAX_EDITOR_ROWS)
+    s.page = v.height().to_u64().saturating_sub(editor_rows + 3)
+    let width = std.num.max(v.width().to_u64(), 3) - 2
+    s.editor.sync_scroll(width.to_u16(), editor_rows.to_u16())
+    let total = wrap_transcript(mut s, width)
+    s.last_top = total.saturating_sub(s.page)
+    if s.top is .Some(row) && row >= s.last_top { s.top = .None }
+    let top = s.top ?? s.last_top
+    v.col(tui.Box.fill()) { mut v =>
+        v.col(tui.Box { width: .Fill, height: .fixed(s.page.to_u16()) }) { mut v =>
+            draw_transcript(s, top, mut v)
+        }
+        tui.text_input_themed(
+            mut v, "editor", mut s.editor, "Ask for a change, or ask a question",
+            tui.TextInputOptions { border: .Rounded, height: .fixed(editor_rows.to_u16() + 2) },
+        )
+        tui.kit.status_bar(mut v, "footer", s.cwd, footer_status(s))
+    }
+}
+
+/// Brings every entry's rows up to date and returns how many there are, with a gap after each entry.
+priv fn wrap_transcript(mut s: ViewState, width: u64) -> u64 {
+    let total: u64 = 0
+    for entry in mut s.transcript {
+        if entry.wrapped_at != width {
+            entry.rows = entry_rows(entry, width)
+            entry.wrapped_at = width
+        }
+        total += entry.rows.len() + 1
+    }
+    total
+}
+
+priv fn entry_rows(entry: Entry, width: u64) -> Vec<Vec<StyledText>> {
+    let r = new_rows(width)
+    match entry.kind {
+        .User | .Error => push_plain(mut r, entry.text, .{}),
+        .Notice | .Thinking => push_plain(mut r, entry.text, .{ dim: true }),
+        .Assistant => push_markdown(mut r, entry.text),
+        .ToolRunning | .ToolOk | .ToolFailed => {
+            push_tool_title(mut r, entry.title)
+            push_tool_result(mut r, entry.text)
+        },
+    }
+    r.rows
+}
+
+priv fn draw_transcript(s: ViewState, top: u64, mut v: tui.View<Update>) {
+    let at: u64 = 0
+    for entry in s.transcript {
+        for i in 0..=entry.rows.len() {
+            if at >= top && at < top + s.page { draw_row(entry, i, mut v) }
+            at += 1
+        }
+    }
+}
+
+/// Draws row `i`, or the gap below the entry when `i` is past its rows.
+priv fn draw_row(entry: Entry, i: u64, mut v: tui.View<Update>) {
+    let theme = v.theme()
+    let (mark, pen) = match entry.kind {
+        .User => ("▌ ", theme.accent),
+        .Error => ("▌ ", theme.danger),
+        .ToolRunning => ("◌ ", theme.quiet),
+        .ToolOk => ("● ", theme.ok),
+        .ToolFailed => ("● ", theme.danger),
+        .Assistant | .Thinking | .Notice => ("  ", theme.quiet),
+    }
+    let is_tool = entry.kind is .ToolRunning | .ToolOk | .ToolFailed
+    v.rich(tui.TextOptions { height: .fixed(1) }) { mut v =>
+        if i < entry.rows.len() {
+            v.span(if is_tool && i > 0 { "  " } else { mark }, tui.Style.from_pen(pen))
+            for part in entry.rows[i] { v.span(part.text, part.style) }
+        }
+    }
+}
+
+priv fn footer_status(s: ViewState) -> str {
+    let activity = if s.cancelling { "cancelling · " } else if s.running { "working · " } else { "" }
+    let hint = if s.exit_armed { "Ctrl-C again to exit · " } else { "" }
+    let used = "${short_count(s.usage.input + s.usage.cache_write)} in · ${short_count(s.usage.cache_read)} cached"
+    "$activity$hint${s.model} · $used · ${short_count(s.usage.output)} out"
+}
+
+priv fn short_count(tokens: u64) -> str {
+    if tokens < 1000 { return "$tokens" }
+    if tokens < 1_000_000 { return "${tokens / 1000}.${tokens % 1000 / 100}k" }
+    "${tokens / 1_000_000}.${tokens % 1_000_000 / 100_000}M"
+}

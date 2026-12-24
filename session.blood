@@ -1,0 +1,328 @@
+/// Reads and appends Pi's version 3 session files (Pi's docs/session-format.md).
+/// Lines already in a file are never rewritten.
+namespace pi_blood.session
+
+pub struct Entry { pub id: str, pub parent: Option<str>, pub kind: str, pub value: std.json.Value }
+
+/// `leaf` is the entry the next one continues from. Assign an earlier entry's id to branch.
+pub struct Session {
+    pub path: str,
+    pub id: str,
+    pub cwd: str,
+    pub entries: Vec<Entry>,
+    pub leaf: Option<str>,
+    /// The file ends inside a line, so the next entry has to start a new one.
+    priv torn: bool,
+}
+
+pub struct BadSession { pub path: str, pub reason: str }
+
+priv struct Header { id: str, cwd: str, version: u64 }
+
+/// Where Pi keeps the sessions of `cwd`, an absolute path. `agent_dir` is `~/.pi/agent` by default.
+pub fn dir_for(agent_dir: str, cwd: str) -> str {
+    let name = cwd.replace("/", "-").replace("\\", "-").replace(":", "-")
+    let start = if cwd.starts_with("/") { 1 } else { 0 }
+    std.path.join(agent_dir, "sessions/--${name[start..]}--")
+}
+
+/// Starts a session file for `cwd` in `dir`.
+pub fn create(dir: str, cwd: str) -> Session
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    let id = uuid()?
+    let timestamp = iso_now()
+    let header = std.json.object()
+    header.push("type", .Str("session"))
+    header.push("version", std.json.Value.from_u64(3))
+    header.push("id", .Str(id.clone()))
+    header.push("timestamp", .Str(timestamp.clone()))
+    header.push("cwd", .Str(cwd.clone()))
+    std.sys.Fs.make_dir_all(dir)?
+    let stamp = timestamp.replace(":", "-").replace(".", "-")
+    let path = std.path.join(dir, "${stamp}_$id.jsonl")
+    std.sys.write_text(path, "${header.finish().encode()}\n")?
+    Session { path, id, cwd: cwd.clone(), entries: [], leaf: .None, torn: false }
+}
+
+/// The last entry in the file becomes the leaf. A line that is not JSON, such as one cut short by
+/// a crash, is skipped, unless the history of the leaf needs it.
+pub fn open(path: str) -> Session needs { std.sys.Fs } fails { std.sys.IoError, BadSession } {
+    let bytes = std.sys.Fs.read(path)?
+    let end = std.bytes.find_byte(bytes, 0, bytes.len(), '\n')
+    let .Some(header) = header_from(bytes[0..end]) else {
+        fail BadSession { path: path.clone(), reason: "no session header" }
+    }
+    if header.version != 3 {
+        fail BadSession { path: path.clone(), reason: "version ${header.version} is not supported" }
+    }
+    let entries = entries_from(bytes[end..])
+    let leaf: Option<str> = .None
+    if entries.len() > 0 { leaf = .Some(entries[entries.len() - 1].id.clone()) }
+    let session = Session { path: path.clone(), id: header.id, cwd: header.cwd, entries, leaf, torn: bytes[bytes.len() - 1] != '\n' }
+    let kept = branch(session)
+    if !kept.is_empty() && session.entries[kept[0]].parent is .Some(missing) {
+        fail BadSession { path: path.clone(), reason: "entry $missing is missing or unreadable" }
+    }
+    session
+}
+
+/// The most recently modified session of `cwd` in `dir`.
+pub fn latest(dir: str, cwd: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(dir)? { return .None }
+    let best: Option<str> = .None
+    let best_ns = std.i64.MIN
+    for item in std.sys.Fs.list(dir)? {
+        if !item.name.ends_with(".jsonl") { continue }
+        let path = std.path.join(dir, item.name)
+        let modified = std.sys.Fs.stat(path)?.modified.ns
+        if modified > best_ns && belongs_to(path, cwd)? {
+            best = .Some(path)
+            best_ns = modified
+        }
+    }
+    best
+}
+
+/// Appends a `kind` entry holding `fields` after the leaf, and returns its id.
+priv fn append(mut s: Session, kind: str, fields: std.json.ObjectBuilder) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    let id = fresh_id(s.entries)?
+    let entry = std.json.object()
+    entry.push("type", .Str(kind.clone()))
+    entry.push("id", .Str(id.clone()))
+    entry.push("parentId", if s.leaf is .Some(parent) { .Str(parent.clone()) } else { .Null })
+    entry.push("timestamp", .Str(iso_now()))
+    for i in 0..fields.keys.len() { entry.push(fields.keys[i], fields.values[i]) }
+    let value = entry.finish()
+    let start = if s.torn { "\n" } else { "" }
+    s.torn = true
+    append_text(s.path, "$start${value.encode()}\n")?
+    s.torn = false
+    s.entries.push(Entry { id: id.clone(), parent: s.leaf.clone(), kind: kind.clone(), value })
+    s.leaf = .Some(id.clone())
+    id
+}
+
+pub fn Session.append_message(mut s: Session, message: pi_blood.message.Message) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    let o = std.json.object()
+    o.push("message", pi_blood.message_json.to_value(message))
+    append(mut s, "message", o)?
+}
+
+/// `first_kept` is the id of the oldest entry that stays in context next to `summary`.
+pub fn Session.append_compaction(mut s: Session, summary: str, first_kept: str, tokens_before: u64) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    let o = std.json.object()
+    o.push("summary", .Str(summary.clone()))
+    o.push("firstKeptEntryId", .Str(first_kept.clone()))
+    o.push("tokensBefore", std.json.Value.from_u64(tokens_before))
+    append(mut s, "compaction", o)?
+}
+
+pub fn Session.append_model_change(mut s: Session, provider: str, model: str) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    let o = std.json.object()
+    o.push("provider", .Str(provider.clone()))
+    o.push("modelId", .Str(model.clone()))
+    append(mut s, "model_change", o)?
+}
+
+/// Names the session, as Pi's `/name` does.
+pub fn Session.append_session_info(mut s: Session, name: str) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    let o = std.json.object()
+    o.push("name", .Str(name.clone()))
+    append(mut s, "session_info", o)?
+}
+
+/// One message the model sees, and the entry it comes from.
+pub struct ContextMessage { pub entry_id: str, pub message: pi_blood.message.Message }
+
+/// The conversation from the root to the leaf. The latest compaction stands in for what it
+/// summarized, and `context_edit` entries on the branch are applied. What it kept
+/// goes through `compaction.kept_message`.
+pub fn Session.context(s: Session) -> Vec<ContextMessage> fails { pi_blood.message_json.BadMessage } {
+    let path = branch(s)
+    let edits: Map<str, u64> = Map.new()
+    for i in path {
+        if s.entries[i].kind == "context_edit" && text_at(s.entries[i].value, "targetId") is .Some(target) {
+            edits.insert(target, i)
+        }
+    }
+    let messages: Vec<ContextMessage> = []
+    let selected = uncompacted(s.entries, path)
+    for i in selected {
+        let entry = s.entries[i]
+        let edit = edits.lookup(entry.id).map({ move at => s.entries[at].value.clone() })
+        let .Some(value) = edited(entry_message(entry)?, edit) else { continue }
+        if pi_blood.message_json.from_value(value)? is .Some(message) {
+            // Only what a compaction kept sits before the first selected entry, the compaction itself.
+            let current = if i < selected[0] { pi_blood.compaction.kept_message(message.clone()) } else { message.clone() }
+            messages.push(ContextMessage { entry_id: entry.id.clone(), message: current })
+        }
+    }
+    messages
+}
+
+/// The model in use at the leaf, as `provider/model-id`: the last one chosen, or that last replied.
+pub fn Session.model(s: Session) -> Option<str> {
+    let path = branch(s)
+    path.reverse()
+    for i in path {
+        let entry = s.entries[i].value
+        if s.entries[i].kind == "model_change" { return .Some("${text_at(entry, "provider")?}/${text_at(entry, "modelId")?}") }
+        let .Some(message) = entry.get_view("message") else { continue }
+        if text_at(message, "role") == .Some("assistant") { return .Some("${text_at(message, "provider")?}/${text_at(message, "model")?}") }
+    }
+    .None
+}
+
+/// Indices of the entries from the root to the leaf. A parent always precedes its children.
+priv fn branch(s: Session) -> Vec<u64> {
+    let path: Vec<u64> = []
+    let want = s.leaf.clone()
+    let i = s.entries.len()
+    while i > 0 && want is .Some(id) {
+        i -= 1
+        if s.entries[i].id == id {
+            path.push(i)
+            want = s.entries[i].parent.clone()
+        }
+    }
+    path.reverse()
+    path
+}
+
+/// The latest compaction of `path`, then what it kept, then what follows it.
+priv fn uncompacted(entries: Vec<Entry>, path: Vec<u64>) -> Vec<u64> {
+    let at = path.len()
+    while at > 0 && entries[path[at - 1]].kind != "compaction" { at -= 1 }
+    if at == 0 { return path.clone() }
+    let compaction = path[at - 1]
+    let first_kept = text_at(entries[compaction].value, "firstKeptEntryId") ?? ""
+    let selected: Vec<u64> = [compaction]
+    let keeping = false
+    for i in path[0..at - 1] {
+        keeping = keeping || entries[i].id == first_kept
+        if keeping && entries[i].kind != "compaction" { selected.push(i) }
+    }
+    for i in path[at..] { selected.push(i) }
+    selected
+}
+
+/// The message JSON an entry stands for, or `.None` when it has no place in the context.
+priv fn entry_message(entry: Entry) -> Option<std.json.Value> fails { pi_blood.message_json.BadMessage } {
+    match entry.kind {
+        "message" => entry.value.get_view("message").map({ move m => m.to_owned() }),
+        "compaction" => .Some(as_message(entry.value, "compactionSummary")?),
+        "branch_summary" => .Some(as_message(entry.value, "branchSummary")?),
+        "custom_message" => .Some(as_message(entry.value, "custom")?),
+        _ => .None,
+    }
+}
+
+/// These entries hold their message's own fields; only `role` and a numeric `timestamp` are missing.
+priv fn as_message(entry: std.json.Value, role: str) -> std.json.Value fails { pi_blood.message_json.BadMessage } {
+    let at = try { std.time.parse_rfc3339(text_at(entry, "timestamp") ?? "")? } catch {
+        std.Malformed { .. } => fail pi_blood.message_json.BadMessage { field: "timestamp" },
+    }
+    let stamped = with_member(entry, "timestamp", std.json.Value.from_i64(at.ns / 1_000_000))
+    with_member(stamped, "role", .Str(role.clone()))
+}
+
+/// `message` after `edit`, a `context_edit` entry. A null `replacement` drops the message.
+priv fn edited(message: Option<std.json.Value>, edit: Option<std.json.Value>) -> Option<std.json.Value> {
+    let .Some(entry) = edit else { return message.clone() }
+    .Some(with_member(message?, "content", entry.get_view("replacement")?.get_view("content")?))
+}
+
+/// Reading takes the last of duplicate keys, so pushing one replaces it.
+priv fn with_member(v: std.json.Value, name: str, value: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    if v is .Object { keys, values } { o = std.json.ObjectBuilder { keys: keys.clone(), values: values.clone() } }
+    o.push(name, value)
+    o.finish()
+}
+
+priv fn append_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+priv fn belongs_to(path: str, cwd: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let reader = std.io.FdLineReader.new(std.sys.Fs.open(path, .Read)?, path, std.io.Options {})
+    defer std.io.FdLineReader.close_quiet(move reader)
+    let first = try { reader.next_line_bytes()? } catch { std.io.TooLong { .. } => .None, _ => ? }
+    let .Some(line) = first else { return false }
+    let .Some(header) = header_from(line) else { return false }
+    header.cwd == cwd
+}
+
+priv fn header_from(line: [u8]) -> Option<Header> {
+    let v = json_line(line)?
+    if text_at(v, "type")? != "session" { return .None }
+    .Some(Header { id: text_at(v, "id")?, cwd: text_at(v, "cwd")?, version: v.get_view("version")?.as_u64()? })
+}
+
+priv fn entries_from(bytes: [u8]) -> Vec<Entry> {
+    let entries: Vec<Entry> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.bytes.find_byte(bytes, at, bytes.len(), '\n')
+        if entry_from(bytes[at..end]) is .Some(entry) { entries.push(entry) }
+        at = end + 1
+    }
+    entries
+}
+
+priv fn entry_from(line: [u8]) -> Option<Entry> {
+    let value = json_line(line)?
+    let id = text_at(value, "id")?
+    let kind = text_at(value, "type")?
+    .Some(Entry { id, parent: text_at(value, "parentId"), kind, value })
+}
+
+priv fn json_line(line: [u8]) -> Option<std.json.Value> {
+    (try std.json.Value.parse_bytes(line)).ok()
+}
+
+priv fn text_at(v: std.json.Value, name: str) -> Option<str> {
+    v.get_view(name)?.as_str()
+}
+
+/// The UTC time with exactly three fraction digits, as JavaScript writes it.
+priv fn iso_now() -> str needs { std.sys.Clock } {
+    let now = std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%FT%T.%N")
+    "${now[0..now.len() - 6]}Z"
+}
+
+priv fn fresh_id(entries: Vec<Entry>) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let id = std.enc.hex_str(std.sys.Random.bytes(4)?)
+    while entries.find_index({ e => e.id == id }).is_some() {
+        id = std.enc.hex_str(std.sys.Random.bytes(4)?)
+    }
+    id
+}
+
+/// A random (version 4) UUID.
+priv fn uuid() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(16)?
+    bytes[6] = (bytes[6] & 0x0f) | 0x40
+    bytes[8] = (bytes[8] & 0x3f) | 0x80
+    let hex = std.enc.hex_str(bytes)
+    "${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}"
+}
