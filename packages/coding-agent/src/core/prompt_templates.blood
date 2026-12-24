@@ -1,0 +1,313 @@
+/// Prompt templates: discovery of Markdown templates and `/name` expansion.
+namespace pi_blood.coding_agent.prompt_templates
+
+pub struct PromptTemplate {
+    pub name: str,
+    pub description: str,
+    pub argument_hint: Option<str>,
+    pub content: str,
+    pub path: str,
+}
+
+pub struct PromptTemplates {
+    pub templates: Vec<PromptTemplate>,
+    pub warnings: Vec<str>,
+}
+
+pub struct LoadOptions {
+    pub trust_project: bool = false,
+    pub discover: bool = true,
+    pub extra_paths: Vec<str> = [],
+}
+
+/// Loads prompt templates from `<cwd>/.pi/prompts`, `<agent-dir>/prompts`, and explicit `extra_paths`.
+/// Project templates require `trust_project`; when `discover` is false (`--no-prompt-templates`),
+/// only `extra_paths` are loaded. On a name collision the first template wins with a warning.
+pub fn load_templates(agent_dir: str, cwd: str, options: LoadOptions = LoadOptions {}) -> PromptTemplates needs { std.sys.Fs } {
+    let found = PromptTemplates { templates: [], warnings: [] }
+    let seen = Set.new<str>()
+    if options.discover {
+        let user_dir = std.path.join(agent_dir, "prompts")
+        let project_dir = std.path.join(cwd, ".pi/prompts")
+        if exists(project_dir) && resolved(project_dir) != resolved(user_dir) {
+            if options.trust_project {
+                load_dir(project_dir, mut seen, mut found)
+            } else {
+                found.warnings.push("project prompt templates not loaded from $project_dir: the project is not trusted")
+            }
+        }
+        if exists(user_dir) { load_dir(user_dir, mut seen, mut found) }
+    }
+    for raw in options.extra_paths {
+        load_extra(resolve_from(cwd, raw), mut seen, mut found)
+    }
+    found
+}
+
+priv fn resolve_from(cwd: str, raw: str) -> str {
+    if std.path.is_abs(raw) { std.path.normalize(raw) } else { std.path.normalize(std.path.join(cwd, raw)) }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.exists(path)).ok().unwrap_or(false)
+}
+
+priv fn resolved(path: str) -> str needs { std.sys.Fs } {
+    (try std.sys.Fs.resolve(path)).ok().unwrap_or(path.clone())
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(meta) = try std.sys.Fs.stat(path) else { return false }
+    meta.kind is .Dir
+}
+
+priv fn load_extra(path: str, mut seen: Set<str>, mut found: PromptTemplates) needs { std.sys.Fs } {
+    let .Ok(meta) = try std.sys.Fs.stat(path) else {
+        found.warnings.push("prompt template path not found: $path")
+        return
+    }
+    if meta.kind is .Dir {
+        load_dir(path, mut seen, mut found)
+    } else {
+        add_template(path, mut found)
+    }
+}
+
+/// Loads direct `.md` children of `dir` only.
+priv fn load_dir(dir: str, mut seen: Set<str>, mut found: PromptTemplates) needs { std.sys.Fs } {
+    if !seen.insert(resolved(dir)) { return }
+    let entries = (try std.sys.Fs.list(dir)).ok().unwrap_or([])
+    let names: Vec<str> = []
+    for entry in entries {
+        if !entry.name.starts_with(".") && entry.name.ends_with(".md") && !(entry.kind is .Dir) {
+            names.push(entry.name.clone())
+        }
+    }
+    names.sort()
+    for name in names {
+        let path = std.path.join(dir, name)
+        if !is_dir(path) { add_template(path, mut found) }
+    }
+}
+
+priv fn add_template(path: str, mut found: PromptTemplates) needs { std.sys.Fs } {
+    let name = template_name(path)
+    if name.is_empty() { return }
+    for other in found.templates {
+        if other.name == name {
+            found.warnings.push("skipped $path: prompt template \"$name\" already loaded from ${other.path}")
+            return
+        }
+    }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => {
+            found.warnings.push("cannot read prompt template $path")
+            return
+        },
+        std.Malformed { .. } => {
+            found.warnings.push("prompt template $path is not UTF-8")
+            return
+        },
+    }
+    found.templates.push(parse_template(name, path, text))
+}
+
+priv fn template_name(path: str) -> str {
+    let file = std.path.file_name(path) ?? ""
+    if file.ends_with(".md") { file[0..file.len() - 3].clone() } else { file }
+}
+
+priv fn parse_template(name: str, path: str, text: str) -> PromptTemplate {
+    let (description, argument_hint, content) = match pi_blood.coding_agent.skills.split_frontmatter(text) {
+        .Some((front, body)) => {
+            let desc = pi_blood.coding_agent.skills.frontmatter_field(front, "description")
+            let raw_hint = pi_blood.coding_agent.skills.frontmatter_field(front, "argument-hint")
+            let hint: Option<str> = if raw_hint.is_empty() { .None } else { .Some(raw_hint) }
+            (desc, hint, body)
+        },
+        .None => {
+            let body = if text.starts_with("\u{FEFF}") { text["\u{FEFF}".len()..text.len()].clone() } else { text.clone() }
+            let hint: Option<str> = .None
+            ("", hint, body)
+        },
+    }
+    if description.is_empty() { description = first_non_empty_line(content) }
+    PromptTemplate { name: name.clone(), description, argument_hint, content, path: path.clone() }
+}
+
+priv fn first_non_empty_line(text: str) -> str {
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() { return trimmed }
+    }
+    ""
+}
+
+/// Expands `/name args` against `templates`; any other input is returned unchanged.
+pub fn expand(input: str, templates: [PromptTemplate]) -> str {
+    if !input.starts_with("/") { return input.clone() }
+    let end: u64 = 1
+    while end < input.len() && !is_space(input.byte(end)) { end += 1 }
+    let name: view str = input[1..end]
+    if name.is_empty() { return input.clone() }
+    for template in templates {
+        if template.name == name {
+            return substitute(template.content, parse_args(input[end..input.len()]))
+        }
+    }
+    input.clone()
+}
+
+/// Shell-like argument splitting: quotes start only at the beginning of an argument,
+/// `\` before the matching quote unescapes it, and an unclosed quote stays as text.
+pub fn parse_args(text: str) -> Vec<str> {
+    let args: Vec<str> = []
+    let i: u64 = 0
+    while i < text.len() {
+        i = skip_spaces(text, i)
+        if i >= text.len() { break }
+        let (arg, next) = read_arg(text, i)
+        args.push(arg)
+        i = next
+    }
+    args
+}
+
+priv fn read_arg(text: str, start: u64) -> (str, u64) {
+    let first = text.byte(start)
+    if first == '"' || first == '\'' {
+        if read_quoted(text, start, first) is .Some(parsed) { return parsed }
+    }
+    read_unquoted(text, start)
+}
+
+priv fn read_quoted(text: str, start: u64, quote: u8) -> Option<(str, u64)> {
+    let buf = std.bytes.Bytes.new()
+    let i = start + 1
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '\\' && i + 1 < text.len() && text.byte(i + 1) == quote {
+            buf.push_byte(quote)
+            i += 2
+        } else if b == quote {
+            let (tail, next) = read_unquoted(text, i + 1)
+            buf.push_str(tail)
+            return .Some((buf.to_str() ?? "", next))
+        } else {
+            buf.push_byte(b)
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn read_unquoted(text: str, start: u64) -> (str, u64) {
+    let i = start
+    while i < text.len() && !is_space(text.byte(i)) { i += 1 }
+    (text[start..i].clone(), i)
+}
+
+priv fn skip_spaces(text: str, start: u64) -> u64 {
+    let i = start
+    while i < text.len() && is_space(text.byte(i)) { i += 1 }
+    i
+}
+
+priv fn is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+/// Single-pass template substitution for `$1`..`$N`, `$@`, `$ARGUMENTS`,
+/// `${N:-default}`, `${@:-default}`, `${@:N}`, and `${@:N:L}`.
+pub fn substitute(content: str, args: [str]) -> str {
+    let out = std.bytes.Bytes.with_capacity(content.len())
+    let i: u64 = 0
+    while i < content.len() {
+        if content.byte(i) == '$' && try_subst(content, i, args) is .Some((value, next)) {
+            out.push_str(value)
+            i = next
+        } else {
+            out.push_byte(content.byte(i))
+            i += 1
+        }
+    }
+    out.to_str() ?? content.clone()
+}
+
+priv fn try_subst(text: str, at: u64, args: [str]) -> Option<(str, u64)> {
+    let pos = at + 1
+    if pos >= text.len() { return .None }
+    let b = text.byte(pos)
+    if b == '@' { return .Some((join_args(args), pos + 1)) }
+    if b == '{' { return try_braced(text, pos + 1, args) }
+    if text[pos..text.len()].starts_with("ARGUMENTS") { return .Some((join_args(args), pos + 9)) }
+    if is_digit(b) { return try_positional(text, pos, args) }
+    .None
+}
+
+priv fn try_positional(text: str, pos: u64, args: [str]) -> Option<(str, u64)> {
+    let end = pos
+    while end < text.len() && is_digit(text.byte(end)) { end += 1 }
+    let n = (try std.num.parse_u64(text[pos..end])).ok()?
+    if n == 0 { return .None }
+    .Some((arg_at(args, n), end))
+}
+
+priv fn try_braced(text: str, start: u64, args: [str]) -> Option<(str, u64)> {
+    let end = find_byte(text, start, '}')?
+    let expr: view str = text[start..end]
+    let next = end + 1
+    if expr.starts_with("@:-") {
+        let joined = join_args(args)
+        let value = if joined.is_empty() { expr[3..expr.len()].clone() } else { joined }
+        return .Some((value, next))
+    }
+    if expr.starts_with("@:") { return .Some((eval_slice(expr[2..expr.len()], args)?, next)) }
+    let .Ok(sep) = try expr.find(":-") else { return .None }
+    let n = (try std.num.parse_u64(expr[0..sep])).ok()?
+    if n == 0 { return .None }
+    let raw = arg_at(args, n)
+    let value = if raw.is_empty() { expr[sep + 2..expr.len()].clone() } else { raw }
+    .Some((value, next))
+}
+
+priv fn eval_slice(spec: str, args: [str]) -> Option<str> {
+    if (try spec.find(":")) is .Ok(colon) {
+        let n = (try std.num.parse_u64(spec[0..colon])).ok()?
+        let len = (try std.num.parse_u64(spec[colon + 1..spec.len()])).ok()?
+        let start = if n > 0 { n - 1 } else { 0 }
+        if len == 0 || start >= args.len() { return .Some("") }
+        let stop = std.num.min(start + len, args.len())
+        return .Some(join_args(args[start..stop]))
+    }
+    let n = (try std.num.parse_u64(spec)).ok()?
+    let start = if n > 0 { n - 1 } else { 0 }
+    if start >= args.len() { return .Some("") }
+    .Some(join_args(args[start..args.len()]))
+}
+
+priv fn arg_at(args: [str], n: u64) -> str {
+    if n <= args.len() { args[n - 1].clone() } else { "" }
+}
+
+priv fn join_args(args: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..args.len() {
+        if i > 0 { out.push_byte(' ') }
+        out.push_str(args[i])
+    }
+    out.to_str() ?? ""
+}
+
+priv fn find_byte(text: str, start: u64, target: u8) -> Option<u64> {
+    let i = start
+    while i < text.len() {
+        if text.byte(i) == target { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}

@@ -1,0 +1,82 @@
+namespace pi_blood.coding_agent.prompt_templates
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.write_text(path, text)?
+}
+
+priv fn listing(found: PromptTemplates) -> str {
+    let out: Vec<str> = []
+    for t in found.templates { out.push("${t.name}=${t.description}") }
+    std.text.join(out, ",")
+}
+
+test "templates load direct .md children only, with project precedence and collision warning" {
+    provide { std.sys.MemFs } {
+        put("/w/.pi/prompts/review.md", "---\ndescription: Project review\nargument-hint: \"[focus]\"\n---\nProject: $1\n")?
+        put("/w/.pi/prompts/sub/nested.md", "Nested ignored\n")?
+        put("/agent/prompts/review.md", "---\ndescription: User review\n---\nUser: $1\n")?
+        put("/agent/prompts/explain.md", "First non-empty line\nSecond line\n")?
+        put("/agent/prompts/notes.txt", "Not markdown\n")?
+        let found = load_templates("/agent", "/w", LoadOptions { trust_project: true })
+        assert listing(found) == "review=Project review,explain=First non-empty line"
+        assert found.templates[0].argument_hint == .Some("[focus]")
+        assert found.templates[1].argument_hint.is_none()
+        assert found.warnings.len() == 1
+        assert found.warnings[0].contains("already loaded")
+    }
+}
+
+test "untrusted project templates are skipped with one warning while user templates still load" {
+    provide { std.sys.MemFs } {
+        put("/w/.pi/prompts/proj.md", "Project prompt\n")?
+        put("/agent/prompts/user.md", "User prompt\n")?
+        let found = load_templates("/agent", "/w", LoadOptions { trust_project: false })
+        assert listing(found) == "user=User prompt"
+        assert found.warnings == ["project prompt templates not loaded from /w/.pi/prompts: the project is not trusted"]
+    }
+}
+
+test "explicit --prompt-template paths load files and directories even when discovery is disabled" {
+    provide { std.sys.MemFs } {
+        put("/agent/prompts/discovered.md", "Discovered\n")?
+        put("/w/extra/a.md", "From dir\n")?
+        put("/w/extra/sub/deep.md", "Nested ignored\n")?
+        put("/w/single/one.md", "---\ndescription: Single\n---\nOne $1\n")?
+        let found = load_templates("/agent", "/w", LoadOptions { trust_project: true, discover: false, extra_paths: ["extra", "single/one.md", "missing.md"] })
+        assert listing(found) == "a=From dir,one=Single"
+        assert found.warnings == ["prompt template path not found: /w/missing.md"]
+    }
+}
+
+test "shell-like argument quoting handles quotes, escapes, apostrophes and unclosed quotes" {
+    assert parse_args("one two") == ["one", "two"]
+    assert parse_args(r#""API compatibility" focus"#) == ["API compatibility", "focus"]
+    assert parse_args(r#""the \"fast\" path" "keep \n slash""#) == ["the \"fast\" path", "keep \\n slash"]
+    assert parse_args("doesn't 'single quoted' \"\" \"unclosed") == ["doesn't", "single quoted", "", "\"unclosed"]
+    assert parse_args("  \t\n  ") == []
+}
+
+test "substitutions support positional, defaults, slices, $@ and $ARGUMENTS in a single pass" {
+    let body = r#"p1=[$1] d1=[${1:-def}] da=[${@:-alldef}] s0=[${@:0}] s1=[${@:1}] s20=[${@:2:0}] s21=[${@:2:1}] s22=[${@:2:2}] all=[$@] args=[$ARGUMENTS] p10=[$10]"#
+    assert substitute(body, []) == "p1=[] d1=[def] da=[alldef] s0=[] s1=[] s20=[] s21=[] s22=[] all=[] args=[] p10=[]"
+    assert substitute(body, ["", "b", "c"]) == "p1=[] d1=[def] da=[ b c] s0=[ b c] s1=[ b c] s20=[] s21=[b] s22=[b c] all=[ b c] args=[ b c] p10=[]"
+    assert substitute(r#"$1 $10"#, ["1", "2", "3", "4", "5", "6", "7", "8", "9", "TEN"]) == "1 TEN"
+    // Single pass: substituted values are not re-scanned.
+    assert substitute(r#"$1 and $2"#, [r#"$2"#, "SECOND"]) == r#"$2 and SECOND"#
+    // Unknown or unclosed syntax stays literal.
+    assert substitute(r#"$0 $foo ${unclosed ${bad:-x}"#, ["a"]) == r#"$0 $foo ${unclosed ${bad:-x}"#
+}
+
+test "/name expands matching templates and leaves other input unchanged" {
+    provide { std.sys.MemFs } {
+        put("/agent/prompts/review.md", "---\ndescription: Review\n---\nFocus on $${1:-correctness}.\n")?
+        let found = load_templates("/agent", "/w", LoadOptions { trust_project: true })
+        assert expand("/review", found.templates) == "Focus on correctness."
+        assert expand("/review \"error handling\"", found.templates) == "Focus on error handling."
+        assert expand("/review\nsecurity", found.templates) == "Focus on security."
+        assert expand("/unknown arg", found.templates) == "/unknown arg"
+        assert expand("please /review", found.templates) == "please /review"
+        assert expand("/", found.templates) == "/"
+    }
+}

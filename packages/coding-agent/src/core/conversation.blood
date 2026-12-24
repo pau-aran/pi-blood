@@ -9,13 +9,20 @@ pub struct Conversation {
     priv cwd: str,
     priv system: str,
     priv skills: Vec<pi_blood.coding_agent.skills.Skill>,
+    priv templates: Vec<pi_blood.coding_agent.prompt_templates.PromptTemplate>,
     priv env: std.sys.EnvMap,
     priv messages: Vec<pi_blood.ai.message.Message>,
     /// What the last compaction wrote. If there is one, the first message holds it.
     priv summary: Option<str>,
     priv session: Option<pi_blood.coding_agent.session.Session>,
-    /// Context files and skills that were skipped or look wrong, ready to show.
+    /// Context files, skills, templates and system prompt overrides that were skipped or look wrong.
     pub warnings: Vec<str>,
+}
+
+/// Resource and prompt options passed to `start`.
+pub struct StartOptions {
+    pub no_prompt_templates: bool = false,
+    pub prompt_template_paths: Vec<str> = [],
 }
 
 /// Where a conversation is kept. `New` holds the directory for the session file.
@@ -67,11 +74,17 @@ priv fn home() -> str needs { std.sys.Env } {
     std.sys.Env.var_non_empty("HOME") ?? "/"
 }
 
-/// Tools work in `cwd`, an absolute path. Context files and skills are read once, here.
-/// `model_name` is anything `provider.select_model` reads; without one a resumed session keeps its
-/// model. A new session file is created only once the model and its key are known. Without
-/// `trust_project`, which only the user may grant, the project's own skills are skipped with a warning.
-pub fn start(model_name: Option<str>, cwd: str, move storage: Storage, trust_project: bool) -> Conversation
+/// Tools work in `cwd`, an absolute path. Context files, skills and prompt templates are read once,
+/// here. `model_name` is anything `provider.select_model` reads; without one a resumed session keeps
+/// its model. A new session file is created only once the model and its key are known. Without
+/// `trust_project`, which only the user may grant, project-local resources are skipped with warnings.
+pub fn start(
+    model_name: Option<str>,
+    cwd: str,
+    move storage: Storage,
+    trust_project: bool,
+    options: StartOptions = StartOptions {},
+) -> Conversation
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random }
     fails { pi_blood.ai.provider.SetupError, ConversationError }
 {
@@ -82,8 +95,19 @@ pub fn start(model_name: Option<str>, cwd: str, move storage: Storage, trust_pro
     let pi_blood.coding_agent.context.Context { files, warnings } = pi_blood.coding_agent.context.load_context(agent_dir(), cwd)
     let pi_blood.coding_agent.skills.Skills { skills, warnings: skill_warnings } = pi_blood.coding_agent.skills.load_skills(home(), agent_dir(), cwd, trust_project)
     for warning in move skill_warnings { warnings.push(warning) }
+    let pi_blood.coding_agent.prompt_templates.PromptTemplates { templates, warnings: template_warnings } =
+        pi_blood.coding_agent.prompt_templates.load_templates(
+            agent_dir(),
+            cwd,
+            pi_blood.coding_agent.prompt_templates.LoadOptions {
+                trust_project,
+                discover: !options.no_prompt_templates,
+                extra_paths: options.prompt_template_paths.clone(),
+            },
+        )
+    for warning in move template_warnings { warnings.push(warning) }
     let system = pi_blood.coding_agent.context.system_prompt(tools(), files, skills, today(), cwd)
-    Conversation { model, api_key, cwd: cwd.clone(), system, skills, env: std.sys.Env.snapshot(), messages, summary, session, warnings }
+    Conversation { model, api_key, cwd: cwd.clone(), system, skills, templates, env: std.sys.Env.snapshot(), messages, summary, session, warnings }
 }
 
 priv fn today() -> str needs { std.sys.Clock } {
@@ -186,6 +210,7 @@ priv fn Conversation.add_user_message(mut c: Conversation, prompt: str) -> pi_bl
         std.sys.IoError { path, .. } => fail ConversationError { message: "Cannot read the skill $path" },
         std.Malformed { .. } => fail ConversationError { message: "The skill is not UTF-8 text" },
     }
+    if text == prompt { text = pi_blood.coding_agent.prompt_templates.expand(prompt, c.templates) }
     let message = pi_blood.ai.message.Message.User { text, timestamp: now_ms() }
     save(mut c.session, .Message(message.clone()))?
     c.messages.push(message.clone())
