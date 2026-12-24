@@ -6,13 +6,15 @@ It is an independent, unofficial implementation modelled on the documented behav
 [Pi](https://github.com/earendil-works/pi) (MIT, Copyright (c) 2026 Earendil Inc.).
 The code, prompts and themes here are its own.
 
-Status: print mode works; interactive and RPC modes do not exist yet. See [PLAN.md](PLAN.md).
+Status: interactive and print modes work; RPC mode does not exist yet. See [PLAN.md](PLAN.md).
 
 ## Usage
 
 ```sh
 blood build -o pi_blood
 export ANTHROPIC_API_KEY=...
+./pi_blood
+./pi_blood "Explain this repository"
 ./pi_blood -p "Summarize this repository"
 git diff | ./pi_blood -p "Review this change"
 ```
@@ -20,9 +22,21 @@ git diff | ./pi_blood -p "Review this change"
 OpenAI models read `OPENAI_API_KEY` instead. Blood's TLS is unaudited, so use a separate key with a low spending limit.
 
 The model can use `read`, `bash`, `edit` and `write` in the current directory, without asking first.
-The reply streams to stdout; tool calls and errors go to stderr. Ctrl-C aborts the turn and kills
-the running command. The exit status is 0 only when the reply is complete. Piped stdin goes in
-front of the prompt.
+
+In a terminal, `pi_blood` opens the interactive view and asks the prompt, if there is one, at once.
+
+| Key | Action |
+|---|---|
+| Enter | Send the prompt; while a turn runs, it stays in the editor |
+| Shift-Enter, Alt-Enter | New line |
+| Escape | Cancel the turn and kill the running command |
+| Ctrl-C | The same; twice in a row exits |
+| Ctrl-D | Exit when the editor is empty |
+| Page Up, Page Down, mouse wheel | Scroll |
+
+With `-p`, the reply streams to stdout; tool calls and errors go to stderr. Ctrl-C aborts the turn
+and kills the running command. The exit status is 0 only when the reply is complete. Piped stdin
+goes in front of the prompt.
 
 `AGENTS.md` files and skills are read from the places Pi reads them, and a prompt that starts with
 `/skill:name` loads that skill.
