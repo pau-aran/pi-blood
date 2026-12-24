@@ -6,7 +6,26 @@ It is an independent, unofficial implementation modelled on the documented behav
 [Pi](https://github.com/earendil-works/pi) (MIT, Copyright (c) 2026 Earendil Inc.).
 The code, prompts and themes here are its own.
 
-Status: scaffold only. See [PLAN.md](PLAN.md).
+Status: print mode works; interactive and RPC modes do not exist yet. See [PLAN.md](PLAN.md).
+
+## Usage
+
+```sh
+blood build -o pi_blood
+export ANTHROPIC_API_KEY=...
+./pi_blood -p "Summarize this repository"
+git diff | ./pi_blood -p "Review this change"
+```
+
+Blood's TLS is unaudited, so use a separate key with a low spending limit.
+
+The reply streams to stdout and errors go to stderr. The exit status is 0 only when the reply
+is complete. Piped stdin goes in front of the prompt.
+
+| Option | Meaning |
+|---|---|
+| `-p`, `--print` | Run the prompt and exit; implied when stdin or stdout is redirected |
+| `--model <id>` | An Anthropic model ID; the default is `claude-opus-5-6` |
 
 ## Develop
 

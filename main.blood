@@ -1,13 +1,62 @@
 namespace pi_blood
 
-pub fn greet() -> str {
-    "hello from pi_blood\n"
+/// A terminal coding agent.
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(short: "p", help: "Run the prompt, write the reply to stdout and exit")
+    print: bool,
+    @cli.Command(value_name: "ID", help: "Anthropic model to use [default: claude-opus-5-6]")
+    model: Option<str>,
+    @cli.Command(positional: true, help: "What to ask; piped stdin goes in front of it")
+    prompt: Option<str>,
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(greet())?
+/// Why nothing was asked.
+priv struct Refused { reason: str }
+
+pub fn main() -> u8 {
+    provide { http.Client.Host } {
+        try { run(cli.try_parse_env_as<Args>("pi_blood", "0.1.0")?) } catch {
+            usage => cli.report(usage),
+        }
+    }
 }
 
-test "greets" {
-    assert greet() == "hello from pi_blood\n"
+priv fn run(args: Args) -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    try {
+        let .Some(api_key) = std.sys.Env.var_non_empty("ANTHROPIC_API_KEY") else {
+            fail Refused { reason: "Set ANTHROPIC_API_KEY to an Anthropic API key" }
+        }
+        let prompt = full_prompt(args)?
+        let conversation = pi_blood.conversation.start(api_key, args.model)
+        pi_blood.print_mode.run(mut conversation, prompt)
+    } catch {
+        Refused { reason } => complain(reason),
+        std.sys.IoError { kind, path } => complain("$path: ${kind.message()}"),
+        std.Malformed { .. } => complain("stdin is not UTF-8 text"),
+    }
+}
+
+priv fn complain(reason: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("pi_blood: $reason")
+    1
+}
+
+/// Piped stdin, then the prompt argument. As in Pi, a redirected stdin or stdout implies `-p`.
+priv fn full_prompt(args: Args) -> str needs { std.sys.Stdio } fails { Refused, std.sys.IoError, std.Malformed } {
+    let piped = !std.sys.Stdio.is_tty(0)
+    if !args.print && !piped && std.sys.Stdio.is_tty(1) {
+        fail Refused { reason: "There is no interactive mode yet; use -p \"prompt\"" }
+    }
+    let input = std.bytes.Bytes.new()
+    if piped {
+        while std.sys.Stdio.read_in(mut input)? > 0 {}
+    }
+    let prompt = input.to_str()?
+    if args.prompt is .Some(text) {
+        if !prompt.is_empty() && !prompt.ends_with("\n") { prompt.push("\n") }
+        prompt.push(text)
+    }
+    if prompt.trim().is_empty() { fail Refused { reason: "There is no prompt" } }
+    prompt
 }

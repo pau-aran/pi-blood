@@ -1,0 +1,43 @@
+namespace pi_blood.conversation
+
+/// Answers request number `n` with `script[n]`, a few bytes at a time.
+layer ScriptedModel(move script: Vec<http.StubReply>): http.Client needs { http.Client, http.ClientStubCtrl } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        http.ClientStubCtrl.set_default_reply(script.get_cloned(http.ClientStubCtrl.request_count()))
+        http.Client.open(req)?
+    }
+    ..
+}
+
+/// A reply of one content block, as Anthropic streams it.
+fn reply(start: str, delta: str, stop_reason: str) -> http.StubReply {
+    let events = [
+        ("content_block_start", "\"index\":0,\"content_block\":$start"),
+        ("content_block_delta", "\"index\":0,\"delta\":$delta"),
+        ("content_block_stop", "\"index\":0"),
+        ("message_delta", "\"delta\":{\"stop_reason\":\"$stop_reason\"}"),
+        ("message_stop", "\"done\":true"),
+    ]
+    let sse = ""
+    for (name, data) in events { sse.push("event: $name\ndata: {\"type\":\"$name\",$data}\n\n") }
+    .Ok { status: 200, body: std.bytes.of_str(sse) }
+}
+
+fn says(text: str, stop_reason: str = "end_turn") -> http.StubReply {
+    reply(r#"{"type":"text","text":""}"#, "{\"type\":\"text_delta\",\"text\":${std.json.encode(text)}}", stop_reason)
+}
+
+test "a second turn sends the first one along" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([says("Hello"), says("Again")]) } {
+        let c = start("test-key", .Some("claude-test"))
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        assert c.run_turn("one", cancel) { _ => () } == .Stop
+        assert c.run_turn("two", cancel) { _ => () } == .Stop
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2
+        assert sent[1].body is .Json(body) && std.json.Value.parse(body)?.get("messages")?.encode()
+            == r#"[{"role":"user","content":[{"type":"text","text":"one"}]},{"role":"assistant","content":[{"type":"text","text":"Hello"}]},{"role":"user","content":[{"type":"text","text":"two"}]}]"#
+        assert sent[1].body is .Json(body) && body.starts_with(r#"{"model":"claude-test","#)
+    }
+}
