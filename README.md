@@ -39,7 +39,8 @@ and kills the running command. The exit status is 0 only when the reply is compl
 goes in front of the prompt.
 
 `AGENTS.md` files and skills are read from the places Pi reads them, and a prompt that starts with
-`/skill:name` loads that skill.
+`/skill:name` loads that skill. A project's own skills are skipped, with a warning, unless you
+pass `--approve`.
 
 | Option | Meaning |
 |---|---|
@@ -48,6 +49,7 @@ goes in front of the prompt.
 | `-c`, `--continue` | Continue the newest session of the current directory |
 | `--session <path>` | Continue a session file, in the directory it belongs to |
 | `--no-session` | Do not save the session |
+| `-a`, `--approve` | Trust the project for this run: also load skills from its `.pi/skills` and `.agents/skills` |
 
 Sessions are saved in Pi's own format and place, `~/.pi/agent/sessions/`, so Pi can continue them
 and the reverse. `PI_CODING_AGENT_DIR` replaces `~/.pi/agent`.
