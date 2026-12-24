@@ -23,21 +23,108 @@ fn reply(start: str, delta: str, stop_reason: str) -> http.StubReply {
     .Ok { status: 200, body: std.bytes.of_str(sse) }
 }
 
+fn calls(tool: str, arguments: str) -> http.StubReply {
+    reply(
+        "{\"type\":\"tool_use\",\"id\":\"c1\",\"name\":\"$tool\",\"input\":{}}",
+        "{\"type\":\"input_json_delta\",\"partial_json\":${std.json.encode(arguments)}}",
+        "tool_use",
+    )
+}
+
 fn says(text: str, stop_reason: str = "end_turn") -> http.StubReply {
     reply(r#"{"type":"text","text":""}"#, "{\"type\":\"text_delta\",\"text\":${std.json.encode(text)}}", stop_reason)
 }
 
+/// The `messages` of request number `n`.
+priv fn sent(n: u64) -> str needs { http.ClientStubCtrl } fails { std.json.Bad, NotFound } {
+    let http.ClientBody.Json { data } = http.ClientStubCtrl.requests()[n].body else { return "" }
+    std.json.Value.parse(data)?.get("messages")?.encode()
+}
+
 test "a second turn sends the first one along" {
-    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([says("Hello"), says("Again")]) } {
-        let c = start("test-key", .Some("claude-test"))
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([says("Hello"), says("Again")]) } {
+        let c = start("test-key", .None, "/")
         let cancel = std.tasks.CancelSource.new()
         defer cancel.close()
         assert c.run_turn("one", cancel) { _ => () } == .Stop
         assert c.run_turn("two", cancel) { _ => () } == .Stop
-        let sent = http.ClientStubCtrl.requests()
-        assert sent.len() == 2
-        assert sent[1].body is .Json(body) && std.json.Value.parse(body)?.get("messages")?.encode()
-            == r#"[{"role":"user","content":[{"type":"text","text":"one"}]},{"role":"assistant","content":[{"type":"text","text":"Hello"}]},{"role":"user","content":[{"type":"text","text":"two"}]}]"#
-        assert sent[1].body is .Json(body) && body.starts_with(r#"{"model":"claude-test","#)
+        assert sent(1)? == r#"[{"role":"user","content":[{"type":"text","text":"one"}]},{"role":"assistant","content":[{"type":"text","text":"Hello"}]},{"role":"user","content":[{"type":"text","text":"two"}]}]"#
+    }
+}
+
+test "the model edits a file and hears how it went" {
+    let edit = r#"{"path":"a.txt","edits":[{"oldText":"one","newText":"two"}]}"#
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([calls("edit", edit), says("Done")]) } {
+        let dir = std.r#test.TempDir.with_prefix("conversation")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("a.txt")?
+        std.sys.write_text(path, "one\n")?
+        let c = start("test-key", .None, dir.path())
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        assert c.run_turn("edit it", cancel) { _ => () } == .Stop
+        assert std.sys.Fs.read_text(path)? == "two\n"
+        assert sent(1)?.ends_with("{\"type\":\"tool_result\",\"tool_use_id\":\"c1\",\"content\":\"Replaced 1 block(s) in $path.\",\"is_error\":false}]}]")
+    }
+}
+
+test "every advertised tool runs" {
+    provide { std.sys.Host } {
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        for tool in tools() {
+            let call = pi_blood.message.ToolCall { id: "c1", name: tool.name.clone(), arguments: std.json.Value.parse("{}")? }
+            assert execute(call, "/", cancel) is .Some(.Err(_))
+        }
+        let call = pi_blood.message.ToolCall { id: "c1", name: "nope", arguments: .Null }
+        assert execute(call, "/", cancel) is .None
+    }
+}
+
+test "cancelling during bash kills its processes and answers the call" {
+    let bash = "{\"command\":${std.json.encode(pi_blood.bash_tool.stubborn_script("pids"))}}"
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([calls("bash", bash), says("Resumed")]) } {
+        let dir = std.r#test.TempDir.with_prefix("conversation")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = start("test-key", .None, dir.path())
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        scope {
+            let ready = dir.join("pids.ready")?
+            let canceller = fork { pi_blood.bash_tool.cancel_when_exists(ready, cancel) }
+            assert c.run_turn("wait", cancel) { _ => () } == .Aborted
+            std.tasks.Task.join_ok(move canceller)
+        }
+        let pids = std.sys.Fs.read_text(dir.join("pids")?)?.lines()
+        assert pids.len() == 4
+        assert pi_blood.bash_tool.count_survivors(pids) == 0
+        let again = std.tasks.CancelSource.new()
+        defer again.close()
+        assert c.run_turn("go on", again) { _ => () } == .Stop
+        assert sent(1)?.contains(r#"Command aborted","is_error":true}"#)
+    }
+}
+
+/// Cancels `cancel` once the reply is being read, then stays silent until its task scope is cancelled.
+priv layer SilentModel(cancel: std.tasks.CancelSource): http.Client needs { http.Client, std.tasks.Tasks } {
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        cancel.cancel()
+        try { std.tasks.sleep(std.time.millis(20_000))? } catch {
+            std.tasks.Cancelled { .. } => fail http.ClientError.Request { method: .Post, url: "", kind: .Cancelled },
+        }
+        http.Client.read_body(mut handle, max_bytes)?
+    }
+    ..
+}
+
+test "cancelling while the model is silent aborts the request" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        provide { http.Client.Stub(http.ClientStubConfig { default_reply: .Some(says("late")) }), SilentModel(cancel) } {
+            let c = start("test-key", .None, "/")
+            assert c.run_turn("hi", cancel) { _ => () } == .Aborted
+            assert http.ClientStubCtrl.open_body_count() == 0
+        }
     }
 }

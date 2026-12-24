@@ -2,41 +2,67 @@ namespace pi_blood.print_mode
 
 priv struct Printed { status: u8, out: str, err: str }
 
-priv fn print_reply(move reply: http.StubReply) -> Printed fails { std.Malformed } {
+priv fn print_replies(move script: Vec<http.StubReply>) -> Printed
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.tasks.Tasks }
+    fails { std.Malformed, std.sys.IoError }
+{
     provide {
-        std.sys.Clock.Fixed,
         std.sys.Stdio.Capture,
-        http.Client.Stub(http.ClientStubConfig { chunk_size: 7, default_reply: .Some(reply) }),
+        http.Client.Stub(http.ClientStubConfig { chunk_size: 7 }),
+        pi_blood.conversation.ScriptedModel(script),
     } {
-        let conversation = pi_blood.conversation.start("test-key", .None)
-        let status = run(mut conversation, "hi")
+        let conversation = pi_blood.conversation.start("test-key", .None, "/")
+        let status = run(mut conversation, "hi")?
         Printed { status, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()? }
     }
 }
 
 test "a reply goes to stdout and ends its line" {
-    let printed = print_reply(pi_blood.conversation.says("Hello"))?
-    assert printed.status == 0 && printed.out == "Hello\n" && printed.err == ""
-    assert print_reply(pi_blood.conversation.says("Hello\n"))?.out == "Hello\n"
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let printed = print_replies([pi_blood.conversation.says("Hello")])?
+        assert printed.status == 0 && printed.out == "Hello\n" && printed.err == ""
+        assert print_replies([pi_blood.conversation.says("Hello\n")])?.out == "Hello\n"
+    }
+}
+
+test "tool calls and their errors go to stderr" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let printed = print_replies([pi_blood.conversation.calls("read", r#"{"path":""}"#), pi_blood.conversation.says("Sorry")])?
+        assert printed.status == 0 && printed.out == "Sorry\n"
+        assert printed.err == "read {\"path\":\"\"}\npath must be a non-empty string.\n"
+    }
 }
 
 test "a failed request goes to stderr" {
-    let printed = print_reply(.Ok { status: 502, body: [] })?
-    assert printed.status == 1 && printed.out == "" && printed.err == "Anthropic returned HTTP 502\n"
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let printed = print_replies([.Ok { status: 502, body: [] }])?
+        assert printed.status == 1 && printed.out == "" && printed.err == "Anthropic returned HTTP 502\n"
+    }
 }
 
 test "a reply cut off at the output limit is printed but not a success" {
-    let printed = print_reply(pi_blood.conversation.says("Hel", "max_tokens"))?
-    assert printed.status == 1 && printed.out == "Hel\n" && printed.err == "The reply was cut off at the output limit\n"
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let printed = print_replies([pi_blood.conversation.says("Hel", "max_tokens")])?
+        assert printed.status == 1 && printed.out == "Hel\n" && printed.err == "The reply was cut off at the output limit\n"
+    }
+}
+
+test "Ctrl-C aborts the turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let interrupt = "{\"command\":\"kill -INT ${std.sys.Process.pid()}; sleep 300\"}"
+        let printed = print_replies([pi_blood.conversation.calls("bash", interrupt)])?
+        assert printed.status == 1 && printed.err.ends_with("Command aborted\n")
+    }
 }
 
 test "a closed stdout ends the run without success" {
-    provide {
-        std.sys.Clock.Fixed,
-        std.sys.Stdio.BrokenPipe,
-        http.Client.Stub(http.ClientStubConfig { default_reply: .Some(pi_blood.conversation.says("Hello")) }),
-    } {
-        let conversation = pi_blood.conversation.start("test-key", .None)
-        assert run(mut conversation, "hi") == 1
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide {
+            std.sys.Stdio.BrokenPipe,
+            http.Client.Stub(http.ClientStubConfig { default_reply: .Some(pi_blood.conversation.says("Hello")) }),
+        } {
+            let conversation = pi_blood.conversation.start("test-key", .None, "/")
+            assert run(mut conversation, "hi")? == 1
+        }
     }
 }

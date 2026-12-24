@@ -19,8 +19,9 @@ git diff | ./pi_blood -p "Review this change"
 
 Blood's TLS is unaudited, so use a separate key with a low spending limit.
 
-The reply streams to stdout and errors go to stderr. The exit status is 0 only when the reply
-is complete. Piped stdin goes in front of the prompt.
+The model can use `read`, `bash`, `edit` and `write` in the current directory, without asking first.
+The reply streams to stdout; tool calls and errors go to stderr. Ctrl-C aborts the turn and kills
+the running command. The exit status is 0 only when the reply is complete. Piped stdin goes in front of the prompt.
 
 | Option | Meaning |
 |---|---|
