@@ -209,7 +209,7 @@ priv fn Conversation.add_user_message(mut c: Conversation, prompt: str) -> pi_bl
         std.sys.IoError { path, .. } => fail ConversationError { message: "Cannot read the skill $path" },
         std.Malformed { .. } => fail ConversationError { message: "The skill is not UTF-8 text" },
     }
-    let message = pi_blood.ai.message.Message.User { text, timestamp: now_ms() }
+    let message = pi_blood.ai.message.user_message(text, now_ms())
     save(mut c.session, .Message(message.clone()))?
     c.messages.push(message.clone())
     message
@@ -356,8 +356,8 @@ priv fn summarise(c: Conversation, request: pi_blood.ai.message.Message, extra: 
     needs { http.Client, std.sys.Clock, std.tasks.Tasks }
     fails { ConversationError }
 {
-    let .User { text, timestamp } = request else { fail ConversationError { message: "There is nothing to summarise" } }
-    let question = pi_blood.ai.message.Message.User { text: "$text$extra", timestamp }
+    let .User { content, timestamp } = request else { fail ConversationError { message: "There is nothing to summarise" } }
+    let question = pi_blood.ai.message.user_message("${pi_blood.ai.message.text_of(content)}$extra", timestamp)
     let reply = ask(c, pi_blood.coding_agent.compaction.SYSTEM_PROMPT, [question], [], cancel) { _ => () }
     let summary = ""
     for block in reply.content {
@@ -481,21 +481,18 @@ priv fn tools() -> Vec<pi_blood.ai.message.ToolSpec> {
     [pi_blood.coding_agent.file_tools.read_spec(), pi_blood.coding_agent.bash_tool.spec(), pi_blood.coding_agent.file_tools.edit_spec(), pi_blood.coding_agent.file_tools.write_spec()]
 }
 
-priv fn execute(call: pi_blood.ai.message.ToolCall, cwd: str, cancel: std.tasks.CancelSource) -> Option<Result<str, str>>
+priv fn execute(call: pi_blood.ai.message.ToolCall, cwd: str, cancel: std.tasks.CancelSource) -> Option<pi_blood.ai.message.ToolResult>
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
 {
     let outcome = match call.name {
-        "bash" => {
-            let result = pi_blood.coding_agent.bash_tool.run(call, cwd, cancel)
-            return .Some(if result.is_error { .Err(result.text) } else { .Ok(result.text) })
-        },
+        "bash" => return .Some(pi_blood.coding_agent.bash_tool.run(call, cwd, cancel)),
         "read" => try pi_blood.coding_agent.file_tools.run_read(cwd, call.arguments),
         "edit" => try pi_blood.coding_agent.file_tools.run_edit(cwd, call.arguments),
         "write" => try pi_blood.coding_agent.file_tools.run_write(cwd, call.arguments),
         _ => return .None,
     }
-    match outcome {
-        .Ok(text) => .Some(.Ok(text)),
-        .Err(e) => .Some(.Err(e.message)),
-    }
+    .Some(match outcome {
+        .Ok(text) => call.text_result(text, false, now_ms()),
+        .Err(e) => call.text_result(e.message, true, now_ms()),
+    })
 }

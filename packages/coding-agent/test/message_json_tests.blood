@@ -11,7 +11,7 @@ fn round_trip(json: str) -> str fails { std.json.Bad, BadMessage, NotFound } {
 
 fn seen_by_model(json: str) -> str fails { std.json.Bad, BadMessage, NotFound } {
     match parsed(json)? {
-        .User { text, .. } => text.clone(),
+        .User { content, .. } => pi_blood.ai.message.text_of(content),
         .Assistant { .. } | .ToolResult { .. } => fail NotFound {},
     }
 }
@@ -24,6 +24,16 @@ test "a user message round-trips" {
 test "an assistant message round-trips" {
     let json = r#"{"role":"assistant","content":[{"type":"thinking","thinking":"hm","thinkingSignature":"sig"},{"type":"thinking","thinking":"","thinkingSignature":"blob","redacted":true},{"type":"text","text":"Hi!"},{"type":"toolCall","id":"c1","name":"read","arguments":{"path":"a.txt","limit":3}}],"api":"anthropic-messages","provider":"anthropic","model":"claude-sonnet-4-5","usage":{"input":1,"output":2,"cacheRead":3,"cacheWrite":4,"totalTokens":10,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"toolUse","timestamp":1733234402000}"#
     assert round_trip(json)? == json
+}
+
+test "usage keeps its costs, and a reply the thinking level asked for" {
+    let json = r#"{"role":"assistant","content":[],"api":"a","provider":"p","model":"m","thinkingLevel":"xhigh","usage":{"input":1,"output":20,"cacheRead":3,"cacheWrite":4,"cacheWrite1h":2,"reasoning":15,"totalTokens":28,"cost":{"input":0.000005,"output":0.0005,"cacheRead":0.0000015,"cacheWrite":0.000025,"total":0.0005315}},"stopReason":"stop","timestamp":5}"#
+    let .Assistant(reply) = parsed(json)? else { fail NotFound {} }
+    let u = reply.usage
+    assert reply.thinking == .Some(.XHigh) && u.cache_write_1h == 2 && u.reasoning == 15
+    assert u.cost.input == 0.000005 && u.cost.output == 0.0005 && u.cost.cache_read == 0.0000015 && u.cost.cache_write == 0.000025
+    assert parsed(round_trip(json)?)? is .Assistant(again) && again.usage.cost.total == 0.0005315
+    assert round_trip(json)?.contains("\"thinkingLevel\":\"xhigh\"") && round_trip(json)?.contains("\"cacheWrite1h\":2,\"reasoning\":15,")
 }
 
 test "text keeps the signature that Pi gives it" {
@@ -41,17 +51,19 @@ test "a tool result round-trips" {
     assert round_trip(json)? == json
 }
 
+test "images and a tool's details round-trip" {
+    let result = r#"{"role":"toolResult","toolCallId":"c1","toolName":"read","content":[{"type":"text","text":"a.png"},{"type":"image","data":"AAAA","mimeType":"image/png"}],"details":{"lines":[1,2]},"isError":false,"timestamp":1}"#
+    assert round_trip(result)? == result
+    let prompt = r#"{"role":"user","content":[{"type":"text","text":"look"},{"type":"image","data":"AAAA","mimeType":"image/png"}],"timestamp":1}"#
+    assert round_trip(prompt)? == prompt
+}
+
 test "every stop reason keeps its documented name" {
     let names = ["stop", "length", "toolUse", "error", "aborted"]
     for name in names {
         assert stop_name(stop_from(name)) == name
     }
     assert stop_from("deferred") is .Error
-}
-
-test "content blocks become text and an image leaves a marker" {
-    let json = r#"{"role":"user","content":[{"type":"text","text":"look"},{"type":"image","data":"AAAA","mimeType":"image/png"}],"timestamp":1}"#
-    assert seen_by_model(json)? == "look\n[image omitted: image/png]"
 }
 
 test "coding-agent roles reach the model as user text" {
