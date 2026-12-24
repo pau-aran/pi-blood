@@ -44,3 +44,84 @@ test "replays no reasoning from another API and nothing from a failed reply" {
     let body = request("sys", history, [], "m", 16)?
     assert body.contains(r#""input":[{"type":"message","role":"assistant","content":"kept"}],"tools":[]"#)
 }
+
+/// Feeds a recorded stream, one `event:`/`data:` pair at a time, and returns what the decoder reported.
+priv fn replay(mut decoder: Decoder, path: str) -> Vec<pi_blood.message.Event> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let events: Vec<pi_blood.message.Event> = []
+    let name = ""
+    for line in std.sys.Fs.read_text(path)?.lines() {
+        if line.starts_with("event: ") { name = line[7..].clone() }
+        if line.starts_with("data: ") { events.append_move(decoder.push(name, line[6..])) }
+    }
+    events.append_move(decoder.finish())
+    events
+}
+
+/// Joins the deltas into a readable trace and hands back the final message.
+priv fn split(move events: Vec<pi_blood.message.Event>) -> (str, Vec<pi_blood.message.Assistant>) {
+    let trace = ""
+    let ends: Vec<pi_blood.message.Assistant> = []
+    for event in move events {
+        match move event {
+            .TextDelta { text } => trace.push("text($text)"),
+            .ThinkingDelta { text } => trace.push("think($text)"),
+            .AssistantEnd { message } => ends.push(move message),
+            _ => trace.push("unexpected"),
+        }
+    }
+    (trace, ends)
+}
+
+test "streams reasoning, text and a tool call, then the whole message" {
+    provide { std.sys.Host } {
+        let decoder = Decoder.new("m", 7)
+        let (trace, ends) = split(replay(mut decoder, "testdata/openai/tool_call.sse")?)
+        assert trace == "think(Look first.)think(\n\n)think(Then read.)text(Read)text(ing é.)"
+        assert ends.len() == 1
+        assert ends[0].content.len() == 3
+        assert ends[0].content[0] is .Thinking { text, signature, .. } && text == "Look first.\n\nThen read." && signature.starts_with(r#"{"type":"reasoning","id":"rs_1""#) && signature.contains(r#""encrypted_content":"gAAA""#)
+        assert ends[0].content[1] is .Text { text } && text == "Reading é."
+        assert ends[0].content[2] is .Call(call) && call.id == "call_1" && call.name == "read" && call.arguments.encode() == r#"{"path":"a"}"#
+        assert ends[0].stop == .ToolUse && ends[0].error.is_none()
+        assert ends[0].usage.input == 30 && ends[0].usage.cache_read == 60 && ends[0].usage.cache_write == 10 && ends[0].usage.output == 20
+        assert ends[0].api == "openai-responses" && ends[0].provider == "openai" && ends[0].model == "m" && ends[0].timestamp == 7
+    }
+}
+
+test "an incomplete response keeps its text and drops the cut-off call" {
+    provide { std.sys.Host } {
+        let decoder = Decoder.new("m", 1)
+        let (_, ends) = split(replay(mut decoder, "testdata/openai/incomplete.sse")?)
+        assert ends.len() == 1
+        assert ends[0].stop == .Length && ends[0].content.len() == 1
+        assert ends[0].content[0] is .Text { text } && text == "Once"
+        assert ends[0].usage.input == 5 && ends[0].usage.output == 16
+    }
+}
+
+priv fn failure(name: str, data: str) -> str {
+    let decoder = Decoder.new("m", 1)
+    let (_, ends) = split(decoder.push(name, data))
+    let (_, after) = split(decoder.finish())
+    assert ends.len() == 1 && after.is_empty() && ends[0].stop == .Error
+    ends[0].error.clone() ?? ""
+}
+
+test "failures end the reply with their reason" {
+    assert failure("error", r#"{"type":"error","code":"rate_limit_exceeded","message":"Slow down","param":null}"#) == "rate_limit_exceeded: Slow down"
+    assert failure("error", r#"{"type":"error","code":null,"message":"Broken","param":null}"#) == "Broken"
+    assert failure("response.failed", r#"{"response":{"status":"failed","usage":null,"error":{"code":"server_error","message":"Oops"}}}"#) == "server_error: Oops"
+    assert failure("response.incomplete", r#"{"response":{"incomplete_details":{"reason":"content_filter"}}}"#) == "response incomplete: content_filter"
+    assert failure("response.output_text.delta", "{").starts_with("unreadable response.output_text.delta event")
+}
+
+test "a truncated stream is an error that keeps the partial reply" {
+    let decoder = Decoder.new("m", 1)
+    let events = decoder.push("response.reasoning_text.delta", r#"{"delta":"hm"}"#)
+    events.append_move(decoder.push("response.refusal.delta", r#"{"delta":"No"}"#))
+    events.append_move(decoder.finish())
+    let (trace, ends) = split(move events)
+    assert trace == "think(hm)text(No)"
+    assert ends[0].stop == .Error && (ends[0].error.clone() ?? "") == "stream ended before the response finished"
+    assert ends[0].content.len() == 2
+}
