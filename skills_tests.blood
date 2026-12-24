@@ -1,0 +1,125 @@
+namespace pi_blood.skills
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.write_text(path, text)?
+}
+
+priv fn skill(dir: str, name: str, description: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put(std.path.join(dir, "SKILL.md"), "---\nname: $name\ndescription: $description\n---\n\nDo $name.\n")?
+}
+
+priv fn listing(found: Skills) -> str {
+    let out: Vec<str> = []
+    for s in found.skills { out.push("${s.name}=${s.description}") }
+    std.text.join(out, ",")
+}
+
+test "a name collision keeps the first location and warns" {
+    provide { std.sys.MemFs } {
+        put("/repo/.git/HEAD", "")?
+        skill("/repo/w/.pi/skills/x", "dup", "1-pi")?
+        skill("/repo/w/.agents/skills/x", "dup", "2-cwd")?
+        skill("/repo/.agents/skills/x", "dup", "3-root")?
+        skill("/h/agent/skills/x", "dup", "4-agent")?
+        skill("/h/.agents/skills/x", "dup", "5-home")?
+        skill("/.agents/skills/x", "above", "outside the repository")?
+        let found = load_skills("/h", "/h/agent", "/repo/w")
+        assert listing(found) == "dup=1-pi"
+        assert found.warnings.len() == 4
+        std.sys.Fs.remove_tree("/repo/w/.pi")?
+        assert listing(load_skills("/h", "/h/agent", "/repo/w")) == "dup=2-cwd"
+        std.sys.Fs.remove_tree("/repo/w/.agents")?
+        assert listing(load_skills("/h", "/h/agent", "/repo/w")) == "dup=3-root"
+        std.sys.Fs.remove_tree("/repo/.agents")?
+        assert listing(load_skills("/h", "/h/agent", "/repo/w")) == "dup=4-agent"
+        std.sys.Fs.remove_tree("/h/agent")?
+        assert listing(load_skills("/h", "/h/agent", "/repo/w")) == "dup=5-home"
+    }
+}
+
+test "skills are found recursively, but not inside a skill, hidden or node_modules directories" {
+    provide { std.sys.MemFs } {
+        skill("/h/agent/skills/group/deep", "deep", "d")?
+        skill("/h/agent/skills/top", "top", "t")?
+        skill("/h/agent/skills/top/child", "child", "c")?
+        skill("/h/agent/skills/.hidden", "hidden", "h")?
+        skill("/h/agent/skills/node_modules/m", "module", "m")?
+        assert listing(load_skills("/h", "/h/agent", "/w")) == "deep=d,top=t"
+    }
+}
+
+test "a directory reached twice is scanned once" {
+    provide { std.sys.MemFs } {
+        skill("/h/.agents/skills/a", "a", "d")?
+        let found = load_skills("/h", "/h/agent", "/h/w")
+        assert listing(found) == "a=d"
+        assert found.warnings.is_empty()
+    }
+}
+
+test "frontmatter accepts quoted, block and continued values" {
+    provide { std.sys.MemFs } {
+        put("/h/agent/skills/a/SKILL.md", "---\r\nname: \"a\"\r\ndescription: 'it''s quoted'\r\ndisable-model-invocation: true\r\n---\r\n")?
+        put("/h/agent/skills/b/SKILL.md", "---\ndescription: >-\n  folded\n  text\nmetadata:\n  name: nested\n---\n")?
+        put("/h/agent/skills/c/SKILL.md", "---\ndescription: |\n  two\n  lines\n---\n")?
+        put("/h/agent/skills/d/SKILL.md", "---\ndescription: plain\n  continued\n---\n")?
+        let found = load_skills("/h", "/h/agent", "/w")
+        assert listing(found) == "a=it's quoted,b=folded text,c=two\nlines,d=plain continued"
+        assert found.skills[0].disable_model_invocation
+        assert !found.skills[1].disable_model_invocation
+    }
+}
+
+test "a skill without a description or frontmatter is skipped with a warning" {
+    provide { std.sys.MemFs } {
+        put("/h/agent/skills/a/SKILL.md", "---\nname: a\n---\n")?
+        put("/h/agent/skills/b/SKILL.md", "description: no fence\n")?
+        put("/h/agent/skills/c/SKILL.md", "---\ndescription: never closed\n")?
+        let found = load_skills("/h", "/h/agent", "/w")
+        assert found.skills.is_empty()
+        assert found.warnings.len() == 3
+    }
+}
+
+test "invalid names and long descriptions load with a warning" {
+    provide { std.sys.MemFs } {
+        let long = "n".repeat(65)
+        for name in ["Upper", "under_score", "-lead", "trail-", "dou--ble", long.clone()] {
+            skill("/h/agent/skills/$name", name, "d")?
+        }
+        skill("/h/agent/skills/wordy", "wordy", "é".repeat(1025))?
+        skill("/h/agent/skills/fits", "fits-64", "é".repeat(1024))?
+        let found = load_skills("/h", "/h/agent", "/w")
+        assert found.skills.len() == 8
+        assert found.warnings.len() == 7
+    }
+}
+
+test "a skill command expands to the instructions and arguments" {
+    provide { std.sys.MemFs } {
+        skill("/h/agent/skills/pdf", "pdf", "d")?
+        let found = load_skills("/h", "/h/agent", "/w")
+        let header = "Follow the \"pdf\" skill. Its files are in /h/agent/skills/pdf; resolve relative paths against that directory.\n\nDo pdf."
+        assert expand_skill("/skill:pdf", found.skills)? == header
+        assert expand_skill("/skill:pdf  extract a.pdf", found.skills)? == "$header\n\nextract a.pdf"
+        assert expand_skill("/skill:pdf\nline", found.skills)? == "$header\n\nline"
+        assert expand_skill("/skill:nope x", found.skills)? == "/skill:nope x"
+        assert expand_skill("say /skill:pdf", found.skills)? == "say /skill:pdf"
+    }
+}
+
+test "symlinked skill directories are followed, without looping" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("skills")?
+        let root = tmp.path()
+        defer { let _ = try { tmp.close()? } }
+        skill(std.path.join(root, "store/linked"), "linked", "d")?
+        std.sys.Fs.make_dir_all(std.path.join(root, "agent/skills"))?
+        std.sys.Fs.symlink(std.path.join(root, "store/linked"), std.path.join(root, "agent/skills/linked"))?
+        std.sys.Fs.symlink(std.path.join(root, "agent/skills"), std.path.join(root, "agent/skills/loop"))?
+        let found = load_skills(std.path.join(root, "home"), std.path.join(root, "agent"), root)
+        assert listing(found) == "linked=d"
+        assert found.warnings.is_empty()
+    }
+}
