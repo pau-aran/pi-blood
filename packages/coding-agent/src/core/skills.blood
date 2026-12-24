@@ -12,25 +12,57 @@ pub struct Skill {
 
 pub struct Skills { pub skills: Vec<Skill>, pub warnings: Vec<str> }
 
+pub struct LoadOptions {
+    pub discover: bool = true,
+    pub extra_paths: Vec<str> = [],
+}
+
 /// Loads every skill visible from `cwd`. On a name collision the earlier location wins:
-/// `cwd/.pi/skills`, `.agents/skills` from `cwd` up to the repository root, then the user's.
+/// `cwd/.pi/skills`, `.agents/skills` from `cwd` up to the repository root, then the user's,
+/// then explicit `extra_paths`. When `discover` is false (`--no-skills`), only `extra_paths` load.
 /// The first two belong to the project and are read only with `trust_project` (Pi's
-/// docs/security.md). Pi does not document the format of its saved trust decisions, so the
-/// caller decides, and passes `false` unless the user has approved.
-pub fn load_skills(home: str, agent_dir: str, cwd: str, trust_project: bool) -> Skills needs { std.sys.Fs } {
+/// docs/security.md).
+pub fn load_skills(
+    home: str,
+    agent_dir: str,
+    cwd: str,
+    trust_project: bool,
+    options: LoadOptions = LoadOptions {},
+) -> Skills needs { std.sys.Fs } {
     let found = Skills { skills: [], warnings: [] }
-    let user: Vec<str> = [std.path.join(agent_dir, "skills"), std.path.join(home, ".agents/skills")]
-    let roots = project_roots(cwd, [resolved(root) for root in user])
-    if !trust_project && !roots.is_empty() {
-        found.warnings.push("project skills not loaded from ${std.text.join(roots, ", ")}: the project is not trusted")
-        roots = []
-    }
-    for root in user { roots.push(root.clone()) }
     let seen = Set.new<str>()
-    for root in roots {
-        scan(root, mut seen, mut found)
+    if options.discover {
+        let user: Vec<str> = [std.path.join(agent_dir, "skills"), std.path.join(home, ".agents/skills")]
+        let roots = project_roots(cwd, [resolved(root) for root in user])
+        if !trust_project && !roots.is_empty() {
+            found.warnings.push("project skills not loaded from ${std.text.join(roots, ", ")}: the project is not trusted")
+            roots = []
+        }
+        for root in user { roots.push(root.clone()) }
+        for root in roots {
+            scan(root, mut seen, mut found)
+        }
+    }
+    for raw in options.extra_paths {
+        load_extra(resolve_from(cwd, raw), mut seen, mut found)
     }
     found
+}
+
+priv fn resolve_from(cwd: str, raw: str) -> str {
+    if std.path.is_abs(raw) { std.path.normalize(raw) } else { std.path.normalize(std.path.join(cwd, raw)) }
+}
+
+priv fn load_extra(path: str, mut seen: Set<str>, mut found: Skills) needs { std.sys.Fs } {
+    let .Ok(meta) = try std.sys.Fs.stat(path) else {
+        found.warnings.push("skill path not found: $path")
+        return
+    }
+    if meta.kind is .Dir {
+        scan(path, mut seen, mut found)
+    } else {
+        add_skill(path, mut found)
+    }
 }
 
 /// The project's skill directories that exist. Those of the user, which the walk up from a
@@ -82,7 +114,7 @@ priv fn add_skill(path: str, mut found: Skills) needs { std.sys.Fs } {
         return
     }
     let name = frontmatter_field(front, "name")
-    if name.is_empty() { name = dir_name(path) }
+    if name.is_empty() { name = fallback_name(path) }
     for other in found.skills {
         if other.name == name {
             found.warnings.push("skipped $path: skill \"$name\" already loaded from ${other.path}")
@@ -95,9 +127,13 @@ priv fn add_skill(path: str, mut found: Skills) needs { std.sys.Fs } {
     found.skills.push(Skill { name, description, path: path.clone(), disable_model_invocation: manual })
 }
 
-priv fn dir_name(path: str) -> str {
+priv fn fallback_name(path: str) -> str {
+    let base = std.path.file_name(path) ?? ""
+    if !base.is_empty() && base != "SKILL.md" {
+        return if base.ends_with(".md") { base[0..base.len() - 3].clone() } else { base }
+    }
     let parts = path.split("/")
-    parts[parts.len() - 2].clone()
+    if parts.len() >= 2 { parts[parts.len() - 2].clone() } else { base }
 }
 
 priv fn valid_name(name: str) -> bool {
