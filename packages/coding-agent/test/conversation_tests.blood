@@ -1,4 +1,4 @@
-namespace pi_blood.conversation
+namespace pi_blood.coding_agent.conversation
 
 /// Answers request number `n` with `script[n]`, a few bytes at a time.
 layer ScriptedModel(move script: Vec<http.StubReply>): http.Client needs { http.Client, http.ClientStubCtrl } {
@@ -43,7 +43,7 @@ fn says(text: str, stop_reason: str = "end_turn") -> http.StubReply {
 
 fn start_test(cwd: str, move storage: Storage = .Unsaved) -> Conversation
     needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
-    fails { std.Malformed, pi_blood.provider.SetupError, ConversationError }
+    fails { std.Malformed, pi_blood.ai.provider.SetupError, ConversationError }
 {
     provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("ANTHROPIC_API_KEY", "test-key")])?) } { start(.None, cwd, move storage, false)? }
 }
@@ -53,8 +53,8 @@ fn Conversation.run_turn(
     mut c: Conversation,
     prompt: str,
     cancel: std.tasks.CancelSource,
-    on_event: pi_blood.message.Event -> (),
-) -> pi_blood.message.StopReason
+    on_event: pi_blood.ai.message.Event -> (),
+) -> pi_blood.ai.message.StopReason
     needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
     fails { ConversationError }
 {
@@ -102,16 +102,16 @@ test "every advertised tool runs" {
         let cancel = std.tasks.CancelSource.new()
         defer cancel.close()
         for tool in tools() {
-            let call = pi_blood.message.ToolCall { id: "c1", name: tool.name.clone(), arguments: std.json.Value.parse("{}")? }
+            let call = pi_blood.ai.message.ToolCall { id: "c1", name: tool.name.clone(), arguments: std.json.Value.parse("{}")? }
             assert execute(call, "/", cancel) is .Some(.Err(_))
         }
-        let call = pi_blood.message.ToolCall { id: "c1", name: "nope", arguments: .Null }
+        let call = pi_blood.ai.message.ToolCall { id: "c1", name: "nope", arguments: .Null }
         assert execute(call, "/", cancel) is .None
     }
 }
 
 test "cancelling during bash kills its processes, and the saved session resumes" {
-    let bash = "{\"command\":${std.json.encode(pi_blood.bash_tool.stubborn_script("pids"))}}"
+    let bash = "{\"command\":${std.json.encode(pi_blood.coding_agent.bash_tool.stubborn_script("pids"))}}"
     provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([calls("bash", bash), says("Resumed")]) } {
         let dir = std.r#test.TempDir.with_prefix("conversation")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -120,18 +120,18 @@ test "cancelling during bash kills its processes, and the saved session resumes"
         defer cancel.close()
         let ready = dir.join("pids.ready")?
         scope {
-            let canceller = fork { pi_blood.bash_tool.cancel_when_exists(ready, cancel) }
+            let canceller = fork { pi_blood.coding_agent.bash_tool.cancel_when_exists(ready, cancel) }
             let stop = try c.run_turn("wait", cancel) { _ => () }
             std.tasks.Task.join_ok(move canceller)
             assert stop is .Ok(.Aborted)
         }
         let pids = std.sys.Fs.read_text(dir.join("pids")?)?.lines()
         assert pids.len() == 4
-        assert pi_blood.bash_tool.count_survivors(pids) == 0
+        assert pi_blood.coding_agent.bash_tool.count_survivors(pids) == 0
         let again = std.tasks.CancelSource.new()
         defer again.close()
-        let path = pi_blood.session.latest(dir.join("sessions")?, dir.path())? ?? ""
-        let resumed = start_test(dir.path(), .Resume(pi_blood.session.open(path)?))?
+        let path = pi_blood.coding_agent.session.latest(dir.join("sessions")?, dir.path())? ?? ""
+        let resumed = start_test(dir.path(), .Resume(pi_blood.coding_agent.session.open(path)?))?
         assert resumed.run_turn("go on", again) { _ => () }? == .Stop
         assert sent(1)?.contains(r#"Command aborted","is_error":true}"#)
     }
@@ -171,7 +171,7 @@ priv layer SilentModel(cancel: std.tasks.CancelSource): http.Client needs { http
     ..
 }
 
-priv fn run_shared(conversation: std.sync.Mutex<Conversation>, cancel: std.tasks.CancelSource) -> pi_blood.message.StopReason
+priv fn run_shared(conversation: std.sync.Mutex<Conversation>, cancel: std.tasks.CancelSource) -> pi_blood.ai.message.StopReason
     needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
 {
     conversation.with { mut c => c.run_turn("go", cancel) { _ => () } ?? .Error }
@@ -229,7 +229,7 @@ priv fn too_long() -> http.StubReply {
 
 priv fn overflowed_after(model: str, move reply: http.StubReply) -> bool
     needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
-    fails { std.Malformed, pi_blood.provider.SetupError, ConversationError }
+    fails { std.Malformed, pi_blood.ai.provider.SetupError, ConversationError }
 {
     let keys = std.sys.EnvMap.from([("ANTHROPIC_API_KEY", "test-key"), ("OPENAI_API_KEY", "test-key")])?
     provide { std.sys.Env.Fixed(keys), http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([reply]) } {
@@ -268,20 +268,20 @@ priv fn describe(progress: Progress) -> str {
 
 /// Runs a short turn, then one whose prompt fills what compaction keeps. Returns why the second
 /// stopped and what it reported.
-priv fn run_long_turn(mut c: Conversation) -> (pi_blood.message.StopReason, str)
+priv fn run_long_turn(mut c: Conversation) -> (pi_blood.ai.message.StopReason, str)
     needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
     fails { ConversationError }
 {
     let cancel = std.tasks.CancelSource.new()
     defer cancel.close()
     let _ = c.run_turn("one", cancel) { _ => () }?
-    let prompts: Vec<str> = [pi_blood.compaction.filler(25_000)]
+    let prompts: Vec<str> = [pi_blood.coding_agent.compaction.filler(25_000)]
     let reports = ""
     let stop = c.run(cancel, { => std.mem.take(mut prompts) }) { progress => reports.push(describe(progress)) }?
     (stop, reports)
 }
 
-priv fn has_thinking(messages: [pi_blood.message.Message]) -> bool {
+priv fn has_thinking(messages: [pi_blood.ai.message.Message]) -> bool {
     for m in messages {
         if m is .Assistant(reply) {
             for block in reply.content { if block is .Thinking { .. } { return true } }
@@ -302,7 +302,7 @@ test "a context that fills up between tool rounds is compacted, live and resumed
         let after = sent(3)?
         assert after.contains("Notes") && !after.contains("First") && after.contains("abcd") && after.contains("tool_result")
 
-        let session = pi_blood.session.open(pi_blood.session.latest(dir.join("sessions")?, dir.path())? ?? "")?
+        let session = pi_blood.coding_agent.session.open(pi_blood.coding_agent.session.latest(dir.join("sessions")?, dir.path())? ?? "")?
         let resumed = start_test(dir.path(), .Resume(session))?
         assert !has_thinking(c.messages()) && !has_thinking(resumed.messages())
         assert resumed.summary == .Some("Notes")
@@ -345,7 +345,7 @@ test "a refusal to summarise leaves the conversation whole" {
 
 test "a request that is too long is compacted and sent again once" {
     for (last, stop, reports) in [
-        (says("Done"), pi_blood.message.StopReason.Stop, "user reply overflow compacted reply "),
+        (says("Done"), pi_blood.ai.message.StopReason.Stop, "user reply overflow compacted reply "),
         (too_long(), .Error, "user reply overflow compacted reply "),
     ] {
         provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([says("First"), too_long(), says("Notes"), last.clone()]) } {
@@ -384,7 +384,7 @@ test "a cancel between tool rounds leaves waiting messages where they are" {
         let cancel = std.tasks.CancelSource.new()
         defer cancel.close()
         let _ = c.run_turn("one", cancel) { _ => () }?
-        let waiting: Vec<str> = ["steer", pi_blood.compaction.filler(25_000)]
+        let waiting: Vec<str> = ["steer", pi_blood.coding_agent.compaction.filler(25_000)]
         let stop = c.run(cancel, { => [waiting.pop() ?? ""] }) { progress =>
             if progress is .CompactionStart(_) { cancel.cancel() }
         }?
@@ -405,13 +405,13 @@ test "compact follows its instructions, builds on the last summary and is saved"
         let done = c.compact(.Some("keep the port number"), cancel)?
         assert sent(2)?.contains("keep the port number")
         assert done.summary == "Notes" && done.messages.len() == 3
-        let path = pi_blood.session.latest(dir.path(), dir.path())? ?? ""
-        assert pi_blood.session.open(path)?.context()?[1].entry_id == done.first_kept_entry_id
+        let path = pi_blood.coding_agent.session.latest(dir.path(), dir.path())? ?? ""
+        assert pi_blood.coding_agent.session.open(path)?.context()?[1].entry_id == done.first_kept_entry_id
 
-        let _ = c.run_turn(pi_blood.compaction.filler(25_000), cancel) { _ => () }?
+        let _ = c.run_turn(pi_blood.coding_agent.compaction.filler(25_000), cancel) { _ => () }?
         assert c.compact(.None, cancel)?.summary == "More notes"
         assert sent(4)?.contains("<previous-summary>\\nNotes\\n") && !sent(4)?.contains("compacted into")
-        let resumed = start_test(dir.path(), .Resume(pi_blood.session.open(path)?))?
+        let resumed = start_test(dir.path(), .Resume(pi_blood.coding_agent.session.open(path)?))?
         assert resumed.messages().len() == 3 && resumed.summary == .Some("More notes")
     }
 }
@@ -434,16 +434,16 @@ test "a session from Pi goes on here, and its entries stay as they were" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel(script) } {
         let dir = std.r#test.TempDir.with_prefix("conversation")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let path = pi_blood.session.copy_of_tree(dir, "")?
-        let c = start_test(dir.path(), .Resume(pi_blood.session.open(path)?))?
+        let path = pi_blood.coding_agent.session.copy_of_tree(dir, "")?
+        let c = start_test(dir.path(), .Resume(pi_blood.coding_agent.session.open(path)?))?
         let cancel = std.tasks.CancelSource.new()
         defer cancel.close()
-        let _ = c.run_turn(pi_blood.compaction.filler(25_000), cancel) { _ => () }?
+        let _ = c.run_turn(pi_blood.coding_agent.compaction.filler(25_000), cancel) { _ => () }?
         assert sent(0)?.contains("newer summary") && sent(0)?.contains("last question") && !sent(0)?.contains("dropped question")
         let _ = c.compact(.None, cancel)?
-        assert std.sys.Fs.read_text(path)?.starts_with(std.sys.Fs.read_text(pi_blood.session.TREE)?)
+        assert std.sys.Fs.read_text(path)?.starts_with(std.sys.Fs.read_text(pi_blood.coding_agent.session.TREE)?)
 
-        let resumed = start_test(dir.path(), .Resume(pi_blood.session.open(path)?))?
+        let resumed = start_test(dir.path(), .Resume(pi_blood.coding_agent.session.open(path)?))?
         let _ = c.run_turn("next", cancel) { _ => () }?
         let _ = resumed.run_turn("next", cancel) { _ => () }?
         assert sent(2)?.contains("Notes") && sent(2)? == sent(3)?
@@ -454,9 +454,9 @@ test "a session that fails to resume stays as it was" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("conversation")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let path = pi_blood.session.copy_of_tree(dir, "{\"type\":\"message\",\"id\":\"bad\",\"parentId\":null,\"message\":{\"role\":\"user\"}}\n")?
+        let path = pi_blood.coding_agent.session.copy_of_tree(dir, "{\"type\":\"message\",\"id\":\"bad\",\"parentId\":null,\"message\":{\"role\":\"user\"}}\n")?
         let before = std.sys.Fs.read_text(path)?
-        let problem = try { let _ = start_test(dir.path(), .Resume(pi_blood.session.open(path)?))?; "" } catch { ConversationError { message } => message, _ => ? }
+        let problem = try { let _ = start_test(dir.path(), .Resume(pi_blood.coding_agent.session.open(path)?))?; "" } catch { ConversationError { message } => message, _ => ? }
         assert problem == "The session has a message with a bad content"
         assert std.sys.Fs.read_text(path)? == before
     }
@@ -475,7 +475,7 @@ test "the model, the name and a new session are saved" {
         defer cancel.close()
         let _ = c.run_turn("hi", cancel) { _ => () }?
         let .Some(first) = c.session().map({ move s => s.path.clone() }) else { assert false; return }
-        let saved = pi_blood.session.open(first)?
+        let saved = pi_blood.coding_agent.session.open(first)?
         assert saved.model() == .Some("anthropic/claude-haiku-5-5")
         assert saved.entries[2].kind == "session_info" && saved.entries[2].value.get("name")?.encode() == "\"port hunt\""
 
@@ -483,7 +483,7 @@ test "the model, the name and a new session are saved" {
         assert c.messages().is_empty()
         let .Some(second) = c.session().map({ move s => s.path.clone() }) else { assert false; return }
         assert second != first && std.path.parent(second)? == dir.path()
-        assert pi_blood.session.open(second)?.model() == .Some("anthropic/claude-haiku-5-5")
+        assert pi_blood.coding_agent.session.open(second)?.model() == .Some("anthropic/claude-haiku-5-5")
     }
 }
 
@@ -493,11 +493,11 @@ test "add_bash_execution saves bashExecution, respects excludeFromContext, and s
         let dir = std.r#test.TempDir.with_prefix("conversation")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let c = start_test(dir.path(), .New(dir.path()))?
-        let hidden = pi_blood.message_json.BashExecution {
+        let hidden = pi_blood.coding_agent.message_json.BashExecution {
             command: "echo secret", output: "secret\n", exit_code: .Some(0), cancelled: false, truncated: false,
             full_output_path: .None, exclude_from_context: true, timestamp: 1,
         }
-        let shown = pi_blood.message_json.BashExecution {
+        let shown = pi_blood.coding_agent.message_json.BashExecution {
             command: "echo hi", output: "hi\n", exit_code: .Some(2), cancelled: false, truncated: false,
             full_output_path: .None, exclude_from_context: false, timestamp: 2,
         }
@@ -509,10 +509,10 @@ test "add_bash_execution saves bashExecution, respects excludeFromContext, and s
         let cancel = std.tasks.CancelSource.new()
         defer cancel.close()
         let done = c.compact(.None, cancel)?
-        let path = pi_blood.session.latest(dir.path(), dir.path())? ?? ""
-        assert pi_blood.session.open(path)?.context()?[1].entry_id == done.first_kept_entry_id
+        let path = pi_blood.coding_agent.session.latest(dir.path(), dir.path())? ?? ""
+        assert pi_blood.coding_agent.session.open(path)?.context()?[1].entry_id == done.first_kept_entry_id
 
-        let resumed = start_test(dir.path(), .Resume(pi_blood.session.open(path)?))?
+        let resumed = start_test(dir.path(), .Resume(pi_blood.coding_agent.session.open(path)?))?
         let _ = c.run_turn("next", cancel) { _ => () }?
         let _ = resumed.run_turn("next", cancel) { _ => () }?
         assert sent(3)? == sent(4)?

@@ -13,7 +13,7 @@ Status: interactive, print and RPC modes work in offline tests, but not yet trie
 
 ```sh
 blood pkg fetch
-blood build pi_blood.main -o pi_blood
+blood build pi_blood.coding_agent.main -o pi_blood
 export ANTHROPIC_API_KEY=...
 ./pi_blood
 ./pi_blood "Explain this repository"
@@ -93,5 +93,5 @@ export PATH="$HOME/.blood/bin:$PATH"
 blood pkg fetch
 blood test
 blood check && blood lint
-blood run pi_blood.main
+blood run pi_blood.coding_agent.main
 ```

@@ -1,6 +1,6 @@
 /// Context compaction: when to do it, where to cut, what to ask the model and what
 /// the conversation becomes. The model call and session writes belong to the caller.
-namespace pi_blood.compaction
+namespace pi_blood.coding_agent.compaction
 
 pub const DEFAULT_RESERVE_TOKENS: u64 = 16384
 pub const DEFAULT_KEEP_RECENT_TOKENS: u64 = 20000
@@ -20,9 +20,9 @@ pub struct Plan {
     /// Index of the first message kept verbatim.
     pub first_kept: u64,
     /// Request for the summary of the finished turns; `None` when there are none.
-    pub history: Option<pi_blood.message.Message>,
+    pub history: Option<pi_blood.ai.message.Message>,
     /// Request for the summary of the start of a turn that had to be split.
-    pub turn_prefix: Option<pi_blood.message.Message>,
+    pub turn_prefix: Option<pi_blood.ai.message.Message>,
     pub previous_summary: Option<str>,
 }
 
@@ -37,7 +37,7 @@ pub fn Plan.summary(p: Plan, history: Option<str>, turn_prefix: Option<str>) -> 
 }
 
 /// The last reported usage plus an estimate for the messages after it.
-pub fn context_tokens(messages: [pi_blood.message.Message]) -> u64 {
+pub fn context_tokens(messages: [pi_blood.ai.message.Message]) -> u64 {
     loop (i: u64 = messages.len(), later: u64 = 0) {
         if i == 0 { break later }
         let used = reported_tokens(messages[i - 1])
@@ -52,18 +52,18 @@ pub fn should_compact(context_tokens: u64, context_window: u64, reserve_tokens: 
 
 /// `messages` are those since the last compaction's first kept message, without its
 /// summary message. `None` when there is nothing to summarise.
-pub fn plan(messages: [pi_blood.message.Message], previous_summary: Option<str>, keep_recent_tokens: u64) -> Option<Plan> {
+pub fn plan(messages: [pi_blood.ai.message.Message], previous_summary: Option<str>, keep_recent_tokens: u64) -> Option<Plan> {
     let cut = budget_cut(messages, keep_recent_tokens)
     let start = turn_start(messages, cut)
     let split = turn_tokens(messages, start) > keep_recent_tokens
     let first_kept = if split { cut } else { start }
     if first_kept == 0 { return .None }
-    let history: Option<pi_blood.message.Message> = if start == 0 {
+    let history: Option<pi_blood.ai.message.Message> = if start == 0 {
         .None
     } else {
         .Some(history_request(messages[0..start], previous_summary))
     }
-    let turn_prefix: Option<pi_blood.message.Message> = if start == first_kept {
+    let turn_prefix: Option<pi_blood.ai.message.Message> = if start == first_kept {
         .None
     } else {
         .Some(request(transcript(messages[start..first_kept]), TURN_PREFIX_INSTRUCTIONS))
@@ -72,8 +72,8 @@ pub fn plan(messages: [pi_blood.message.Message], previous_summary: Option<str>,
 }
 
 /// The summary followed by the kept messages.
-pub fn compacted(messages: [pi_blood.message.Message], first_kept: u64, summary: str, timestamp: u64) -> Vec<pi_blood.message.Message> {
-    let next: Vec<pi_blood.message.Message> = [.User { text: pi_blood.message_json.compaction_text(summary), timestamp }]
+pub fn compacted(messages: [pi_blood.ai.message.Message], first_kept: u64, summary: str, timestamp: u64) -> Vec<pi_blood.ai.message.Message> {
+    let next: Vec<pi_blood.ai.message.Message> = [.User { text: pi_blood.coding_agent.message_json.compaction_text(summary), timestamp }]
     for i in first_kept..messages.len() {
         next.push(kept_message(messages[i].clone()))
     }
@@ -82,10 +82,10 @@ pub fn compacted(messages: [pi_blood.message.Message], first_kept: u64, summary:
 
 /// `m` as it stands behind a summary. Usage goes because it counted what the summary replaces, and
 /// thinking because Anthropic refuses it once the messages before it have changed.
-pub fn kept_message(move m: pi_blood.message.Message) -> pi_blood.message.Message {
+pub fn kept_message(move m: pi_blood.ai.message.Message) -> pi_blood.ai.message.Message {
     match move m {
         .Assistant { message } => {
-            message.usage = pi_blood.message.Usage {}
+            message.usage = pi_blood.ai.message.Usage {}
             message.content.retain { block => !(block is .Thinking { .. }) }
             .Assistant { message }
         },
@@ -94,7 +94,7 @@ pub fn kept_message(move m: pi_blood.message.Message) -> pi_blood.message.Messag
 }
 
 /// Zero for anything but a completed reply that reported usage.
-fn reported_tokens(m: pi_blood.message.Message) -> u64 {
+fn reported_tokens(m: pi_blood.ai.message.Message) -> u64 {
     let .Assistant { message } = m else { return 0 }
     if message.stop is .Error | .Aborted { return 0 }
     let u = message.usage
@@ -102,7 +102,7 @@ fn reported_tokens(m: pi_blood.message.Message) -> u64 {
 }
 
 /// About four bytes per token.
-fn estimate_tokens(m: pi_blood.message.Message) -> u64 {
+fn estimate_tokens(m: pi_blood.ai.message.Message) -> u64 {
     let bytes = match m {
         .User { text, .. } => text.len(),
         .ToolResult { result } => result.text.len(),
@@ -111,7 +111,7 @@ fn estimate_tokens(m: pi_blood.message.Message) -> u64 {
     (bytes + 3) / 4
 }
 
-fn content_bytes(content: [pi_blood.message.Block]) -> u64 {
+fn content_bytes(content: [pi_blood.ai.message.Block]) -> u64 {
     let bytes: u64 = 0
     for block in content {
         bytes = bytes + match block {
@@ -124,7 +124,7 @@ fn content_bytes(content: [pi_blood.message.Block]) -> u64 {
 }
 
 /// Where to cut so that about `keep` tokens remain, or 0.
-fn budget_cut(messages: [pi_blood.message.Message], keep: u64) -> u64 {
+fn budget_cut(messages: [pi_blood.ai.message.Message], keep: u64) -> u64 {
     loop (i: u64 = messages.len(), kept: u64 = 0) {
         if i == 0 { break 0 }
         let total = kept + estimate_tokens(messages[i - 1])
@@ -135,7 +135,7 @@ fn budget_cut(messages: [pi_blood.message.Message], keep: u64) -> u64 {
 
 /// A tool result cannot start the kept part. The first later message that can is taken, so that a
 /// large batch of results gets summarised; when there is none, the call before `at` is.
-fn cut_near(messages: [pi_blood.message.Message], at: u64) -> u64 {
+fn cut_near(messages: [pi_blood.ai.message.Message], at: u64) -> u64 {
     for i in at..messages.len() {
         if !(messages[i] is .ToolResult { .. }) { return i }
     }
@@ -146,14 +146,14 @@ fn cut_near(messages: [pi_blood.message.Message], at: u64) -> u64 {
 }
 
 /// The user message that opens the turn holding `at`, or 0.
-fn turn_start(messages: [pi_blood.message.Message], at: u64) -> u64 {
+fn turn_start(messages: [pi_blood.ai.message.Message], at: u64) -> u64 {
     loop (i: u64 = at) {
         if i == 0 || messages[i] is .User { .. } { break i }
         continue(i - 1)
     }
 }
 
-fn turn_tokens(messages: [pi_blood.message.Message], start: u64) -> u64 {
+fn turn_tokens(messages: [pi_blood.ai.message.Message], start: u64) -> u64 {
     let total: u64 = 0
     for i in start..messages.len() {
         if i > start && messages[i] is .User { .. } { break }
@@ -162,18 +162,18 @@ fn turn_tokens(messages: [pi_blood.message.Message], start: u64) -> u64 {
     total
 }
 
-fn history_request(messages: [pi_blood.message.Message], previous_summary: Option<str>) -> pi_blood.message.Message {
+fn history_request(messages: [pi_blood.ai.message.Message], previous_summary: Option<str>) -> pi_blood.ai.message.Message {
     let text = transcript(messages)
     let Option.Some(previous) = previous_summary else { return request(text, HISTORY_INSTRUCTIONS) }
     text.push("\n<previous-summary>\n$previous\n</previous-summary>\n")
     request(text, "$HISTORY_INSTRUCTIONS\n\n$UPDATE_INSTRUCTIONS")
 }
 
-fn request(body: str, instructions: str) -> pi_blood.message.Message {
+fn request(body: str, instructions: str) -> pi_blood.ai.message.Message {
     .User { text: "$body\n$instructions", timestamp: 0 }
 }
 
-fn transcript(messages: [pi_blood.message.Message]) -> str {
+fn transcript(messages: [pi_blood.ai.message.Message]) -> str {
     let out = "<transcript>\n"
     for m in messages {
         match m {
@@ -187,7 +187,7 @@ fn transcript(messages: [pi_blood.message.Message]) -> str {
 }
 
 /// Thinking is left out: it is often not part of the model's live context.
-fn push_reply(mut out: str, content: [pi_blood.message.Block]) {
+fn push_reply(mut out: str, content: [pi_blood.ai.message.Block]) {
     for block in content {
         match block {
             .Text { text, .. } => out.push("[Assistant]: $text\n"),
