@@ -1,6 +1,77 @@
 /// What the providers share, and the choice between them.
 namespace pi_blood.provider
 
+@derive(Copy, Eq)
+pub enum Provider { Anthropic, OpenAi }
+
+/// The name used in sessions and in `provider/model-id`.
+pub fn Provider.name(p: Provider) -> str {
+    match p { .Anthropic => "anthropic", .OpenAi => "openai" }
+}
+
+/// Something the user must set right. `message` is ready to show.
+pub struct SetupError { pub message: str }
+
+/// `context_window` is the most input the model takes, `max_output` the longest reply. Both are in tokens.
+pub struct Model { pub provider: Provider, pub id: str, pub context_window: u64, pub max_output: u64 }
+
+/// Reads `provider/model-id`, or a bare id: `claude-*` is Anthropic's and `gpt-*` is OpenAI's.
+/// The id itself is not checked, so new models work before they are listed here.
+pub fn select_model(name: str) -> Model fails { SetupError } {
+    for provider in [Provider.Anthropic, Provider.OpenAi] {
+        let prefix = "${provider.name()}/"
+        if name.starts_with(prefix) && name.len() > prefix.len() { return new_model(provider, name[prefix.len()..].clone()) }
+    }
+    if name.starts_with("claude-") { return new_model(.Anthropic, name.clone()) }
+    if name.starts_with("gpt-") { return new_model(.OpenAi, name.clone()) }
+    fail SetupError { message: "unknown model \"$name\": use anthropic/<id>, openai/<id>, or an id that starts with claude- or gpt-" }
+}
+
+/// Limits from the providers' model pages on 2026-12-24. OpenAI's window of 1,050,000 includes the
+/// reply and takes 922,000 of input. An unlisted model gets limits that every current one exceeds.
+priv fn new_model(provider: Provider, move id: str) -> Model {
+    let (context_window, max_output): (u64, u64) = match id {
+        "claude-fable-5-2" | "claude-opus-5-6" | "claude-sonnet-5-6" | "claude-haiku-5-5" => (1_000_000, 128_000),
+        "gpt-6.3-astra" | "gpt-6.2-sol" | "gpt-6.1-terra" | "gpt-6-luna" => (922_000, 128_000),
+        _ => (128_000, 16_384),
+    }
+    Model { provider, id, context_window, max_output }
+}
+
+/// The key for `provider`, from its own environment variable only.
+pub fn api_key(provider: Provider) -> str needs { std.sys.Env } fails { SetupError } {
+    let variable = match provider { .Anthropic => "ANTHROPIC_API_KEY", .OpenAi => "OPENAI_API_KEY" }
+    let .Some(key) = std.sys.Env.var_non_empty(variable) else {
+        fail SetupError { message: "$variable is not set, and ${provider.name()} models need it" }
+    }
+    key
+}
+
+/// Streams one reply from the model's provider, passing text and thinking to `on_event` as they
+/// arrive. A failure comes back in the reply's `stop` and `error`. Cancelling the task scope aborts
+/// the reply, even mid-wait.
+pub fn stream(
+    model: Model,
+    api_key: str,
+    system: str,
+    messages: Vec<pi_blood.message.Message>,
+    tools: Vec<pi_blood.message.ToolSpec>,
+    on_event: pi_blood.message.Event -> () fails E,
+) -> pi_blood.message.Assistant needs { http.Client, std.sys.Clock } fails E {
+    let key = api_key.clone()
+    let id = model.id.clone()
+    match model.provider {
+        .Anthropic => {
+            let config = pi_blood.anthropic.Config { api_key: key, model: id, max_tokens: model.max_output }
+            pi_blood.anthropic.stream(config, system, messages, tools, on_event)?
+        },
+        .OpenAi => {
+            let config = pi_blood.openai.Config { api_key: key, model: id, max_tokens: model.max_output }
+            pi_blood.openai.stream(config, system, messages, tools, on_event)?
+        },
+    }
+}
+
 /// Why a request brought no complete reply.
 pub struct Failure { pub stop: pi_blood.message.StopReason, pub error: str }
 

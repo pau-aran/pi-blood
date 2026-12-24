@@ -1,0 +1,61 @@
+namespace pi_blood.provider
+
+priv fn describe_model(name: str) -> str {
+    try {
+        let m = select_model(name)?
+        "${m.provider.name()} ${m.id} ${m.context_window} ${m.max_output}"
+    } catch { SetupError { message } => message.clone() }
+}
+
+test "a model is named with its provider or by a bare id" {
+    let cases: Vec<(str, str)> = [
+        ("anthropic/claude-opus-5-6", "anthropic claude-opus-5-6 1000000 128000"),
+        ("claude-haiku-5-5", "anthropic claude-haiku-5-5 1000000 128000"),
+        ("openai/gpt-6.3-astra", "openai gpt-6.3-astra 922000 128000"),
+        ("gpt-6-luna", "openai gpt-6-luna 922000 128000"),
+        ("claude-next", "anthropic claude-next 128000 16384"),
+        ("openai/ft:gpt/claude-x", "openai ft:gpt/claude-x 128000 16384"),
+    ]
+    for (name, want) in cases { assert describe_model(name) == want }
+    for name in ["", "o3", "openai/", "google/gpt-6-luna"] {
+        assert describe_model(name) == "unknown model \"$name\": use anthropic/<id>, openai/<id>, or an id that starts with claude- or gpt-"
+    }
+}
+
+priv fn describe_key(provider: Provider) -> str needs { std.sys.Env } {
+    api_key(provider) catch { SetupError { message } => message.clone() }
+}
+
+test "each provider reads only its own key" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("ANTHROPIC_API_KEY", "a-key"), ("OPENAI_API_KEY", "")])?) } {
+        assert describe_key(.Anthropic) == "a-key"
+        assert describe_key(.OpenAi) == "OPENAI_API_KEY is not set, and openai models need it"
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("OPENAI_API_KEY", "o-key")])?) } {
+        assert describe_key(.OpenAi) == "o-key"
+        assert describe_key(.Anthropic) == "ANTHROPIC_API_KEY is not set, and anthropic models need it"
+    }
+}
+
+/// The URL, body and reply when a scripted server answers `model` with `sse`.
+priv fn ask(model: str, sse: str) -> (str, std.json.Value, pi_blood.message.Assistant) fails { SetupError, std.json.Bad } {
+    let reply = http.StubReply.Ok { status: 200, body: std.bytes.of_str(sse) }
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig { default_reply: .Some(reply) }) } {
+        let answer = stream(select_model(model)?, "test-key", "Be brief", [.User { text: "Hi", timestamp: 0 }], []) { _ => () }
+        let sent = http.ClientStubCtrl.requests()
+        let body = if sent[0].body is .Json(data) { data.clone() } else { "" }
+        (sent[0].url.clone(), std.json.Value.parse(body)?, answer)
+    }
+}
+
+test "stream asks the model's own provider with its limits" {
+    let (url, body, reply) = ask("claude-opus-5-6", "event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n")?
+    assert url == "https://api.anthropic.com/v1/messages"
+    assert body.get("model")?.encode() == "\"claude-opus-5-6\"" && body.get("max_tokens")?.encode() == "128000"
+    assert reply.stop is .Stop && reply.provider == "anthropic" && reply.model == "claude-opus-5-6"
+
+    let (url, body, reply) = ask("openai/gpt-next", "event: response.completed\ndata: {\"response\":{}}\n\n")?
+    assert url == "https://api.openai.com/v1/responses"
+    assert body.get("model")?.encode() == "\"gpt-next\"" && body.get("max_output_tokens")?.encode() == "16384"
+    assert reply.stop is .Stop && reply.provider == "openai" && reply.model == "gpt-next"
+}
