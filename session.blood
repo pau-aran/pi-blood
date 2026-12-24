@@ -143,6 +143,98 @@ pub fn Session.append_session_info(mut s: Session, name: str) -> str
     append(mut s, "session_info", o)?
 }
 
+/// One message the model sees, and the entry it comes from.
+pub struct ContextMessage { pub entry_id: str, pub message: pi_blood.message.Message }
+
+/// The conversation from the root to the leaf. The latest compaction stands in for what it
+/// summarized, and `context_edit` entries on the branch are applied.
+pub fn Session.context(s: Session) -> Vec<ContextMessage> fails { pi_blood.message_json.BadMessage } {
+    let path = branch(s)
+    let edits: Map<str, u64> = Map.new()
+    for i in path {
+        if s.entries[i].kind == "context_edit" && text_at(s.entries[i].value, "targetId") is .Some(target) {
+            edits.insert(target, i)
+        }
+    }
+    let messages: Vec<ContextMessage> = []
+    for i in uncompacted(s.entries, path) {
+        let entry = s.entries[i]
+        let edit = edits.lookup(entry.id).map({ move at => s.entries[at].value.clone() })
+        let .Some(value) = edited(entry_message(entry)?, edit) else { continue }
+        if pi_blood.message_json.from_value(value)? is .Some(message) {
+            messages.push(ContextMessage { entry_id: entry.id.clone(), message: message.clone() })
+        }
+    }
+    messages
+}
+
+/// Indices of the entries from the root to the leaf. A parent always precedes its children.
+priv fn branch(s: Session) -> Vec<u64> {
+    let path: Vec<u64> = []
+    let want = s.leaf.clone()
+    let i = s.entries.len()
+    while i > 0 && want is .Some(id) {
+        i -= 1
+        if s.entries[i].id == id {
+            path.push(i)
+            want = s.entries[i].parent.clone()
+        }
+    }
+    path.reverse()
+    path
+}
+
+/// The latest compaction of `path`, then what it kept, then what follows it.
+priv fn uncompacted(entries: Vec<Entry>, path: Vec<u64>) -> Vec<u64> {
+    let at = path.len()
+    while at > 0 && entries[path[at - 1]].kind != "compaction" { at -= 1 }
+    if at == 0 { return path.clone() }
+    let compaction = path[at - 1]
+    let first_kept = text_at(entries[compaction].value, "firstKeptEntryId") ?? ""
+    let selected: Vec<u64> = [compaction]
+    let keeping = false
+    for i in path[0..at - 1] {
+        keeping = keeping || entries[i].id == first_kept
+        if keeping && entries[i].kind != "compaction" { selected.push(i) }
+    }
+    for i in path[at..] { selected.push(i) }
+    selected
+}
+
+/// The message JSON an entry stands for, or `.None` when it has no place in the context.
+priv fn entry_message(entry: Entry) -> Option<std.json.Value> fails { pi_blood.message_json.BadMessage } {
+    match entry.kind {
+        "message" => entry.value.get_view("message").map({ move m => m.to_owned() }),
+        "compaction" => .Some(as_message(entry.value, "compactionSummary")?),
+        "branch_summary" => .Some(as_message(entry.value, "branchSummary")?),
+        "custom_message" => .Some(as_message(entry.value, "custom")?),
+        _ => .None,
+    }
+}
+
+/// These entries hold their message's own fields; only `role` and a numeric `timestamp` are missing.
+priv fn as_message(entry: std.json.Value, role: str) -> std.json.Value fails { pi_blood.message_json.BadMessage } {
+    let at = try { std.time.parse_rfc3339(text_at(entry, "timestamp") ?? "")? } catch {
+        std.Malformed { .. } => fail pi_blood.message_json.BadMessage { field: "timestamp" },
+    }
+    let stamped = with_member(entry, "timestamp", std.json.Value.from_i64(at.ns / 1_000_000))
+    with_member(stamped, "role", .Str(role.clone()))
+}
+
+/// `message` after `edit`, a `context_edit` entry. A null `replacement` drops the message.
+priv fn edited(message: Option<std.json.Value>, edit: Option<std.json.Value>) -> Option<std.json.Value> {
+    let .Some(entry) = edit else { return message.clone() }
+    .Some(with_member(message?, "content", entry.get_view("replacement")?.get_view("content")?))
+}
+
+/// Reading takes the last of duplicate keys, so pushing one replaces it.
+priv fn with_member(v: std.json.Value, name: str, value: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    if v is .Object { keys, values } { o = std.json.ObjectBuilder { keys: keys.clone(), values: values.clone() } }
+    o.push(name, value)
+    o.finish()
+}
+
 priv fn append_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .Append)?
     defer std.sys.Fs.close_quiet(move fd)
