@@ -1,0 +1,209 @@
+namespace pi_blood.agent
+
+priv fn reply(move content: Vec<pi_blood.message.Block>, stop: pi_blood.message.StopReason) -> pi_blood.message.Assistant {
+    pi_blood.message.Assistant { content, api: "test", provider: "test", model: "scripted", usage: pi_blood.message.Usage {}, stop, error: .None, timestamp: 1 }
+}
+
+priv fn call(id: str, name: str, arguments: str) -> pi_blood.message.Block fails { std.json.Bad } {
+    .Call(pi_blood.message.ToolCall { id: id.clone(), name: name.clone(), arguments: std.json.Value.parse(arguments)? })
+}
+
+/// Streams each text block as one delta, and stops with what it has once cancelled.
+priv fn stream(move scripted: pi_blood.message.Assistant, cancel: std.tasks.CancelSource, emit: pi_blood.message.Event -> ()) -> pi_blood.message.Assistant {
+    for i in 0..scripted.content.len() {
+        if scripted.content[i] is .Text(text) { emit(.TextDelta(text.clone())) }
+        if cancel.is_cancelled() {
+            scripted.content.truncate(i + 1)
+            scripted.stop = .Aborted
+            return scripted
+        }
+    }
+    scripted
+}
+
+priv fn execute(call: pi_blood.message.ToolCall, cancel: std.tasks.CancelSource) -> Option<Result<str, str>> {
+    match call.name {
+        "echo" => .Some(.Ok(call.arguments.encode())),
+        "fail" => .Some(.Err("no such file")),
+        "interrupted" => {
+            cancel.cancel()
+            .Some(.Err("killed"))
+        }
+        _ => .None,
+    }
+}
+
+priv fn describe_result(result: pi_blood.message.ToolResult) -> str {
+    let status = if result.is_error { "error" } else { "ok" }
+    "${result.call_id} ${result.tool_name} $status: ${result.text}"
+}
+
+priv fn describe_reply(reply: pi_blood.message.Assistant) -> str {
+    let stop = match reply.stop {
+        .Stop => "stop",
+        .Length => "length",
+        .ToolUse => "tool use",
+        .Error => "error",
+        .Aborted => "aborted",
+    }
+    "reply of ${reply.content.len()}, $stop"
+}
+
+priv fn describe_event(event: pi_blood.message.Event) -> str {
+    match event {
+        .TextDelta(text) => "text $text",
+        .ThinkingDelta(text) => "thinking $text",
+        .AssistantEnd(message) => describe_reply(message),
+        .ToolStart(call) => "start ${call.id}",
+        .ToolEnd(result) => describe_result(result),
+    }
+}
+
+priv fn describe_message(message: pi_blood.message.Message) -> str {
+    match message {
+        .User { text, .. } => "user $text",
+        .Assistant(reply) => describe_reply(reply),
+        .ToolResult(result) => describe_result(result),
+    }
+}
+
+priv struct Played { stop: pi_blood.message.StopReason, events: Vec<str>, messages: Vec<str>, persisted: Vec<str>, asked: Vec<str> }
+
+/// Runs the script from one user message. The delta "^C" cancels, as Ctrl-C would.
+priv fn play(move script: Vec<pi_blood.message.Assistant>) -> Played {
+    provide { std.sys.Clock.Fixed } {
+        let messages: Vec<pi_blood.message.Message> = [.User { text: "hi", timestamp: 1 }]
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let events: Vec<str> = []
+        let persisted: Vec<str> = ["user hi"]
+        let asked: Vec<str> = []
+        script.reverse()
+        let stop = run(
+            mut messages,
+            cancel,
+            { seen, emit =>
+                asked.push(describe_message(seen[seen.len() - 1]))
+                let scripted = script.pop() ?? reply([.Text("script ran out")], .Error)
+                stream(move scripted, cancel, emit)
+            },
+            { call => execute(call, cancel) },
+            { event =>
+                events.push(describe_event(event))
+                if event is .AssistantEnd(_) | .ToolEnd(_) { persisted.push(describe_event(event)) }
+                if event is .TextDelta(text) && text == "^C" { cancel.cancel() }
+            },
+        )
+        Played { stop, events, messages: messages.map { m => describe_message(m) }, persisted, asked }
+    }
+}
+
+test "a reply without tool calls ends the run" {
+    let played = play([reply([.Text("hello")], .Stop)])
+    assert played.stop == .Stop
+    assert played.events == ["text hello", "reply of 1, stop"]
+    assert played.messages == ["user hi", "reply of 1, stop"]
+}
+
+test "several tool calls run in order and their results reach the model" {
+    let played = play([
+        reply([.Text("on it"), call("c1", "echo", r#"{"n":1}"#)?, call("c2", "echo", r#"{"n":2}"#)?], .ToolUse),
+        reply([.Text("done")], .Stop),
+    ])
+    assert played.stop == .Stop
+    assert played.events == [
+        "text on it",
+        "reply of 3, tool use",
+        "start c1",
+        r#"c1 echo ok: {"n":1}"#,
+        "start c2",
+        r#"c2 echo ok: {"n":2}"#,
+        "text done",
+        "reply of 1, stop",
+    ]
+    assert played.asked == ["user hi", r#"c2 echo ok: {"n":2}"#]
+    assert played.messages == [
+        "user hi",
+        "reply of 3, tool use",
+        r#"c1 echo ok: {"n":1}"#,
+        r#"c2 echo ok: {"n":2}"#,
+        "reply of 1, stop",
+    ]
+    assert played.persisted == played.messages
+}
+
+test "calls that cannot succeed go back to the model as errors" {
+    let played = play([
+        reply([call("c1", "fail", "{}")?, call("c2", "nope", "{}")?, call("c3", "echo", r#""{\"path\":""#)?], .ToolUse),
+        reply([.Text("sorry")], .Stop),
+    ])
+    assert played.stop == .Stop
+    assert played.messages == [
+        "user hi",
+        "reply of 3, tool use",
+        "c1 fail error: no such file",
+        "c2 nope error: Unknown tool: nope",
+        "c3 echo error: Tool arguments must be a JSON object",
+        "reply of 1, stop",
+    ]
+}
+
+test "a model error ends the run and drops its unfinished calls" {
+    let played = play([reply([.Text("let me"), call("c1", "echo", "{}")?], .Error)])
+    assert played.stop == .Error
+    assert played.events == ["text let me", "reply of 1, error"]
+    assert played.messages == ["user hi", "reply of 1, error"]
+}
+
+test "cancelling while the model streams keeps the partial text and runs nothing" {
+    let played = play([reply([.Text("one"), .Text("^C"), .Text("three"), call("c1", "echo", "{}")?], .ToolUse)])
+    assert played.stop == .Aborted
+    assert played.messages == ["user hi", "reply of 2, aborted"]
+    assert played.persisted == played.messages
+}
+
+test "a cancel the model missed still answers its calls without running them" {
+    provide { std.sys.Clock.Fixed } {
+        let messages: Vec<pi_blood.message.Message> = []
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let requested = reply([call("c1", "echo", "{}")?], .ToolUse)
+        let stop = run(
+            mut messages,
+            cancel,
+            { _, _ =>
+                cancel.cancel()
+                requested.clone()
+            },
+            { call => execute(call, cancel) },
+            { _ => () },
+        )
+        assert stop == .Aborted
+        assert describe_message(messages[1]) == "c1 echo error: Cancelled before the tool ran"
+    }
+}
+
+test "tool results are stamped in Unix milliseconds" {
+    provide { std.sys.Clock.Live } {
+        let before = std.sys.Clock.wall().ns / 1_000_000
+        let result = tool_result(pi_blood.message.ToolCall { id: "c1", name: "echo", arguments: .Null }, .Ok(""))
+        let after = std.sys.Clock.wall().ns / 1_000_000
+        assert result.timestamp >= before.to_u64() && result.timestamp <= after.to_u64()
+    }
+}
+
+test "cancelling while a tool runs answers the remaining calls and does not ask again" {
+    let played = play([
+        reply([call("c1", "interrupted", "{}")?, call("c2", "echo", "{}")?], .ToolUse),
+        reply([.Text("never")], .Stop),
+    ])
+    assert played.stop == .Aborted
+    assert played.asked.len() == 1
+    assert played.messages == [
+        "user hi",
+        "reply of 2, tool use",
+        "c1 interrupted error: killed",
+        "c2 echo error: Cancelled before the tool ran",
+    ]
+    assert played.persisted == played.messages
+}
