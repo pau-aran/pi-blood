@@ -21,7 +21,7 @@ test "every supported command decodes" {
         r#"{"type":"steer","message":"m"}"#,
         r#"{"type":"follow_up","message":"m"}"#,
         r#"{"type":"abort"}"#,
-        r#"{"type":"new_session","parentSession":"/s.jsonl"}"#,
+        r#"{"type":"new_session"}"#,
         r#"{"type":"get_state"}"#,
         r#"{"type":"get_messages"}"#,
         r#"{"type":"set_model","provider":"p","modelId":"m"}"#,
@@ -66,16 +66,29 @@ test "Unicode line separators stay inside one record" {
 }
 
 priv fn idle() -> State {
-    State.new(Model { id: "m", api: "anthropic-messages", provider: "anthropic", base_url: "https://api.anthropic.com", context_window: 1000, max_tokens: 100 }, "sid", .Some("/s.jsonl"), [])
+    State.new(test_model("m"), SessionInfo { id: "sid", file: .Some("/s.jsonl"), name: .None }, [])
+}
+
+priv fn test_model(id: str) -> pi_blood.provider.Model {
+    pi_blood.provider.Model { provider: .Anthropic, id: id.clone(), context_window: 1000, max_output: 100 }
+}
+
+/// Starts a turn and reports its messages back, as `Conversation.run` does.
+priv fn start_turn(mut s: State, now: u64) -> Vec<str> {
+    let Turn { records, texts } = s.begin_turn(now)
+    for text in texts {
+        for line in s.progress(.User { message: .User { text: text.clone(), timestamp: now } }, false) { records.push(line.clone()) }
+    }
+    records
 }
 
 priv fn send(mut s: State, line: str) -> Step {
-    let step = try { s.handle(decoded(line)?) } catch { Rejected { record } => Step { records: [record.clone()], todo: .Nothing } }
+    let step = try { s.handle(decoded(line)?) } catch { Rejected { record } => Step { records: [record.clone()], execute: false } }
     step
 }
 
 /// Each record's type, with the role, event or command that tells two of a type apart.
-priv fn shape(records: Vec<str>) -> str {
+fn shape(records: Vec<str>) -> str {
     let names: Vec<str> = []
     for line in records { names.push(shape_of(line)) }
     std.text.join(names, " ")
@@ -114,28 +127,28 @@ priv fn result_event() -> pi_blood.message.Event {
 test "a prompt is accepted before any event" {
     let s = idle()
     let step = send(mut s, r#"{"id":"1","type":"prompt","message":"go"}"#)
-    assert step.todo is .StartRun
+    assert step.execute
     assert step.records == ["{\"id\":\"1\",\"type\":\"response\",\"command\":\"prompt\",\"success\":true,\"data\":{\"disposition\":\"started\"}}\n"]
-    assert s.is_running()
+    assert s.is_busy()
 }
 
 test "a turn with a tool call is encoded in the documented order" {
     let s = idle()
     let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
-    assert shape(s.begin_turn(1)) == "agent_start turn_start message_start:user message_end:user"
-    assert shape(s.event(.ThinkingDelta { text: "hm" })) == "message_start:assistant message_update:thinking_start message_update:thinking_delta"
-    assert shape(s.event(.TextDelta { text: "o" })) == "message_update:thinking_end message_update:text_start message_update:text_delta"
-    let ended = s.event(reply([.Thinking { text: "hm", signature: "", redacted: false }, .Text { text: "o" }, call_block()], .ToolUse))
+    assert shape(start_turn(mut s, 1)) == "agent_start turn_start message_start:user message_end:user"
+    assert shape(event(mut s, .ThinkingDelta { text: "hm" })) == "message_start:assistant message_update:thinking_start message_update:thinking_delta"
+    assert shape(event(mut s, .TextDelta { text: "o" })) == "message_update:thinking_end message_update:text_start message_update:text_delta"
+    let ended = event(mut s, reply([.Thinking { text: "hm", signature: "", redacted: false }, .Text { text: "o" }, call_block()], .ToolUse))
     assert shape(ended) == "message_update:text_end message_update:toolcall_start message_update:toolcall_delta message_update:toolcall_end message_end:assistant"
     assert ended[1].contains(r#""contentIndex":2,"id":"c1","toolName":"bash""#)
-    assert shape(s.event(.ToolStart { call: pi_blood.message.ToolCall { id: "c1", name: "bash", arguments: .Null } })) == "tool_execution_start"
-    assert shape(s.event(result_event())) == "tool_execution_end message_start:toolResult message_end:toolResult turn_end"
-    assert shape(s.begin_turn(4)) == "turn_start"
-    assert shape(s.event(reply([.Text { text: "done" }], .Stop))) == "message_start:assistant message_end:assistant turn_end"
-    let step = s.after_run(.Stop, 5)
-    assert step.todo is .Nothing
+    assert shape(event(mut s, .ToolStart { call: pi_blood.message.ToolCall { id: "c1", name: "bash", arguments: .Null } })) == "tool_execution_start"
+    assert shape(event(mut s, result_event())) == "tool_execution_end message_start:toolResult message_end:toolResult turn_end"
+    assert shape(start_turn(mut s, 4)) == "turn_start"
+    assert shape(event(mut s, reply([.Text { text: "done" }], .Stop))) == "message_start:assistant message_end:assistant turn_end"
+    let step = s.after_run(.Stop)
+    assert !step.execute
     assert shape(step.records) == "agent_end agent_settled"
-    assert !s.is_running()
+    assert !s.is_busy()
     assert s.messages.len() == 4
 }
 
@@ -145,7 +158,7 @@ test "a prompt during a run needs a streaming behaviour" {
     let refused = send(mut s, r#"{"type":"prompt","message":"more"}"#)
     assert refused.records[0].contains("\"success\":false")
     let queued = send(mut s, r#"{"type":"prompt","message":"more","streamingBehavior":"steer"}"#)
-    assert queued.todo is .Nothing
+    assert !queued.execute
     assert queued.records[0] == "{\"type\":\"queue_update\",\"steering\":[\"more\"],\"followUp\":[]}\n"
     assert queued.records[1].contains("\"disposition\":\"queued\"")
 }
@@ -153,47 +166,58 @@ test "a prompt during a run needs a streaming behaviour" {
 test "steering goes one per turn and a follow-up waits for the agent to stop" {
     let s = idle()
     let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
-    let _ = s.begin_turn(1)
+    let _ = start_turn(mut s, 1)
     let _ = send(mut s, r#"{"type":"follow_up","message":"later"}"#)
     let _ = send(mut s, r#"{"type":"steer","message":"one"}"#)
     let _ = send(mut s, r#"{"type":"steer","message":"two"}"#)
-    let _ = s.event(reply([call_block()], .ToolUse))
-    let _ = s.event(result_event())
-    let second = s.begin_turn(2)
+    let _ = event(mut s, reply([call_block()], .ToolUse))
+    let _ = event(mut s, result_event())
+    let second = start_turn(mut s, 2)
     assert shape(second) == "turn_start queue_update message_start:user message_end:user"
     assert second[2].contains("one")
-    let _ = s.event(reply([], .Stop))
-    let step = s.after_run(.Stop, 3)
-    assert step.todo is .StartRun && step.records.is_empty()
-    assert s.begin_turn(4)[2].contains("two")
-    let _ = s.event(reply([], .Stop))
-    assert s.after_run(.Stop, 5).todo is .StartRun
-    let last = s.begin_turn(6)
+    let _ = event(mut s, reply([], .Stop))
+    let step = s.after_run(.Stop)
+    assert step.execute && step.records.is_empty()
+    assert start_turn(mut s, 4)[2].contains("two")
+    let _ = event(mut s, reply([], .Stop))
+    assert s.after_run(.Stop).execute
+    let last = start_turn(mut s, 6)
     assert shape(last) == "turn_start queue_update message_start:user message_end:user"
     assert last[2].contains("later")
-    let _ = s.event(reply([], .Stop))
-    assert shape(s.after_run(.Stop, 7).records) == "agent_end agent_settled"
+    let _ = event(mut s, reply([], .Stop))
+    assert shape(s.after_run(.Stop).records) == "agent_end agent_settled"
 }
 
-test "queued messages survive an abort and start a new run" {
+test "an abort leaves the queue for the next prompt, and is answered once nothing runs" {
     let s = idle()
     let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
-    let _ = s.begin_turn(1)
+    let _ = start_turn(mut s, 1)
+    let _ = send(mut s, r#"{"type":"steer","message":"later"}"#)
+    let aborting = send(mut s, r#"{"id":"a","type":"abort"}"#)
+    assert aborting.execute && aborting.records.is_empty()
+    let _ = event(mut s, reply([], .Aborted))
+    let step = s.after_run(.Aborted)
+    assert !step.execute && shape(step.records) == "agent_end agent_settled response"
+    assert step.records[1].contains("\"aborted\":true")
+    assert step.records[2] == "{\"id\":\"a\",\"type\":\"response\",\"command\":\"abort\",\"success\":true}\n"
+    let _ = send(mut s, r#"{"type":"prompt","message":"again"}"#)
+    assert start_turn(mut s, 3)[6].contains("later")
+}
+
+test "a failed reply ends the run and a queued message starts another" {
+    let s = idle()
+    let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
+    let _ = start_turn(mut s, 1)
     let _ = send(mut s, r#"{"type":"follow_up","message":"later"}"#)
-    assert send(mut s, r#"{"type":"abort"}"#).todo is .Execute
-    let _ = s.event(reply([], .Aborted))
-    let step = s.after_run(.Aborted, 2)
-    assert step.todo is .StartRun
-    assert shape(step.records) == "agent_end"
-    assert shape(s.begin_turn(3)) == "agent_start turn_start queue_update message_start:user message_end:user"
-}
-
-test "an abort before the first model call still shows the prompt" {
-    let s = idle()
-    let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
-    let step = s.after_run(.Aborted, 1)
-    assert shape(step.records) == "agent_start turn_start message_start:user message_end:user agent_end agent_settled"
-    assert step.records[5].contains("\"aborted\":true")
+    let failed = s.run_failed("Cannot save")
+    assert shape(failed) == "message_start:assistant message_end:assistant turn_end"
+    assert failed[0].contains(r#""stopReason":"error","errorMessage":"Cannot save""#)
+    let step = s.after_run(.Error)
+    assert step.execute && shape(step.records) == "agent_end"
+    assert shape(start_turn(mut s, 2)) == "agent_start turn_start queue_update message_start:user message_end:user"
+    let _ = event(mut s, reply([], .Stop))
+    let end = s.after_run(.Stop).records[0]
+    assert end.contains("later") && !end.contains("\"go\"")
 }
 
 test "state, messages and statistics describe the conversation" {
@@ -203,10 +227,10 @@ test "state, messages and statistics describe the conversation" {
     assert state.contains(r#""model":{"id":"m","name":"m","api":"anthropic-messages""#)
     assert send(mut s, r#"{"type":"get_last_assistant_text"}"#).records[0].contains(r#""data":{"text":null}"#)
     let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
-    let _ = s.begin_turn(1)
-    let _ = s.event(reply([.Text { text: "hello" }, call_block()], .ToolUse))
-    let _ = s.event(result_event())
-    let _ = s.event(reply([], .Aborted))
+    let _ = start_turn(mut s, 1)
+    let _ = event(mut s, reply([.Text { text: "hello" }, call_block()], .ToolUse))
+    let _ = event(mut s, result_event())
+    let _ = event(mut s, reply([], .Aborted))
     assert send(mut s, r#"{"type":"get_messages"}"#).records[0].contains(r#""data":{"messages":[{"role":"user""#)
     assert send(mut s, r#"{"type":"get_last_assistant_text"}"#).records[0].contains(r#""data":{"text":"hello"}"#)
     let stats = send(mut s, r#"{"type":"get_session_stats"}"#).records[0]
@@ -218,51 +242,10 @@ test "state, messages and statistics describe the conversation" {
 test "an empty session name and compaction during a run are refused" {
     let s = idle()
     assert send(mut s, r#"{"type":"set_session_name","name":"  "}"#).records[0].contains("Session name cannot be empty")
-    assert send(mut s, r#"{"type":"set_session_name","name":"n"}"#).todo is .Execute
+    assert send(mut s, r#"{"type":"set_session_name","name":"n"}"#).execute
     assert send(mut s, r#"{"type":"abort"}"#).records[0].contains("\"success\":true")
     let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
     assert send(mut s, r#"{"type":"compact"}"#).records[0].contains("\"success\":false")
-}
-
-priv fn scripted(turn: u64, emit: pi_blood.message.Event -> ()) -> pi_blood.message.Assistant {
-    emit(.TextDelta { text: "t" })
-    let content: Vec<pi_blood.message.Block> = [.Text { text: "t" }]
-    if turn == 0 { content.push(.Call { call: pi_blood.message.ToolCall { id: "c1", name: "bash", arguments: std.json.object().finish() } }) }
-    pi_blood.message.Assistant { content, api: "a", provider: "p", model: "m", usage: pi_blood.message.Usage {}, stop: if turn == 0 { .ToolUse } else { .Stop }, error: .None, timestamp: 2 }
-}
-
-test "agent.run drives the protocol through one shared state" {
-    provide { std.sys.Host } {
-        let shared = std.sync.Mutex.new(idle())
-        let out = std.sync.Mutex.new(Vec.new<str>())
-        let _ = std.sync.Mutex.with(shared) { s => send(mut s, r#"{"type":"prompt","message":"go"}"#) }
-        let turn = std.sync.Atomic.new(0u64)
-        let cancel = std.tasks.CancelSource.new()
-        defer std.tasks.CancelSource.close(move cancel)
-        let scratch: Vec<pi_blood.message.Message> = []
-        let stop = pi_blood.agent.run(
-            mut scratch,
-            cancel,
-            { _, emit =>
-                write(out, std.sync.Mutex.with(shared) { s => s.begin_turn(1) })
-                scripted(turn.fetch_add(1, .Relaxed), emit)
-            },
-            { _ => .Some(.Ok("x")) },
-            { event => on_event(shared, out, event) },
-        )
-        write(out, std.sync.Mutex.with(shared) { s => s.after_run(stop, 9).records })
-        let _ = std.sync.Mutex.into_inner(move shared)
-        let records = std.sync.Mutex.into_inner(move out)
-        assert shape(records) == "agent_start turn_start message_start:user message_end:user message_start:assistant message_update:text_start message_update:text_delta message_update:text_end message_update:toolcall_start message_update:toolcall_delta message_update:toolcall_end message_end:assistant tool_execution_start tool_execution_end message_start:toolResult message_end:toolResult turn_end turn_start message_start:assistant message_update:text_start message_update:text_delta message_update:text_end message_end:assistant turn_end agent_end agent_settled"
-    }
-}
-
-priv fn on_event(shared: std.sync.Mutex<State>, out: std.sync.Mutex<Vec<str>>, event: pi_blood.message.Event) {
-    write(out, std.sync.Mutex.with(shared) { s => s.event(event.clone()) })
-}
-
-priv fn write(out: std.sync.Mutex<Vec<str>>, records: Vec<str>) {
-    std.sync.Mutex.with(out) { all => for line in records { all.push(line.clone()) } }
 }
 
 priv fn bash_records(mut s: State, command: str, cancelled: bool) -> Vec<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
@@ -272,6 +255,7 @@ priv fn bash_records(mut s: State, command: str, cancelled: bool) -> Vec<str> ne
     let cancel = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move cancel)
     if cancelled { cancel.cancel() }
+    let _ = s.handle(request)
     let outcome = pi_blood.bash_tool.run_outcome(pi_blood.message.ToolCall { id: "c", name: "bash", arguments: arguments.finish() }, "/", cancel)
     s.bash_ended(request, outcome)
 }
@@ -315,55 +299,73 @@ test "output that only quotes the truncation note is not truncated" {
 test "the server's part of a command is answered from the new state" {
     let s = idle()
     let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
-    let _ = s.after_run(.Aborted, 1)
+    let _ = start_turn(mut s, 1)
+    let _ = s.after_run(.Aborted)
     let named = s.session_named(decoded(r#"{"type":"set_session_name","name":"work"}"#)?)
     assert named[0] == "{\"type\":\"session_info_changed\",\"name\":\"work\"}\n" && named[1].contains("\"success\":true")
-    let other = Model { id: "n", api: "openai-responses", provider: "openai", base_url: "u", context_window: 0, max_tokens: 1 }
-    assert s.model_set(decoded(r#"{"type":"set_model","provider":"openai","modelId":"n"}"#)?, other).contains(r#""data":{"id":"n","name":"n","api":"openai-responses""#)
-    assert s.new_session(decoded(r#"{"type":"new_session"}"#)?, "next", .None).contains(r#""data":{"cancelled":false}"#)
+    let other = pi_blood.provider.Model { provider: .OpenAi, id: "n", context_window: 5, max_output: 1 }
+    assert s.model_set(decoded(r#"{"type":"set_model","provider":"openai","modelId":"n"}"#)?, other).contains(r#""data":{"id":"n","name":"n","api":"openai-responses","provider":"openai","baseUrl":"https://api.openai.com/v1""#)
+    assert s.new_session(decoded(r#"{"type":"new_session"}"#)?, SessionInfo { id: "next", file: .None, name: .None }).contains(r#""data":{"cancelled":false}"#)
     assert s.messages.is_empty()
     let state = send(mut s, r#"{"type":"get_state"}"#).records[0]
     assert state.contains(r#""sessionId":"next""#) && !state.contains("sessionName") && !state.contains("sessionFile")
 }
 
+priv fn compacted() -> Result<pi_blood.conversation.Compacted, str> {
+    .Ok(pi_blood.conversation.Compacted { summary: "S", first_kept_entry_id: "e1", tokens_before: 900, messages: [.User { text: "summary.", timestamp: 1 }] })
+}
+
 test "compaction is announced, answered and replaces the conversation" {
     let s = idle()
     let request = decoded(r#"{"type":"compact"}"#)?
-    assert s.compaction_started() == "{\"type\":\"compaction_start\",\"reason\":\"manual\"}\n"
+    assert s.handle(request).records == ["{\"type\":\"compaction_start\",\"reason\":\"manual\"}\n"]
     assert send(mut s, r#"{"type":"get_state"}"#).records[0].contains(r#""isCompacting":true"#)
-    let messages: Vec<pi_blood.message.Message> = [.User { text: "summary.", timestamp: 1 }]
-    let records = s.compaction_ended(request, .Ok(Compacted { summary: "S", first_kept_entry_id: "e1", tokens_before: 900, messages }))
+    let records = s.compaction_ended(request, compacted(), false)
     assert records[0].contains(r#""aborted":false,"willRetry":false,"result":{"summary":"S","firstKeptEntryId":"e1","tokensBefore":900,"estimatedTokensAfter":2,"details":{}}"#)
     assert records[1].contains(r#""command":"compact","success":true,"data":{"summary":"S""#)
     assert s.messages.len() == 1
-    let _ = s.compaction_started()
-    let failed = s.compaction_ended(request, .Err("Nothing to compact"))
+    let _ = s.handle(request)
+    let failed = s.compaction_ended(request, .Err("Nothing to compact"), false)
     assert failed[0].contains(r#""aborted":false,"willRetry":false,"errorMessage":"Compaction failed: Nothing to compact""#)
     assert failed[1].contains(r#""success":false,"error":"Nothing to compact""#)
     assert send(mut s, r#"{"type":"get_state"}"#).records[0].contains(r#""isCompacting":false"#)
 }
 
+test "an aborted compaction is answered before the abort" {
+    let s = idle()
+    let request = decoded(r#"{"type":"compact"}"#)?
+    let _ = s.handle(request)
+    assert send(mut s, r#"{"type":"abort"}"#).execute
+    let records = s.compaction_ended(request, .Err("cancelled"), true)
+    assert records[0] == "{\"type\":\"compaction_end\",\"reason\":\"manual\",\"aborted\":true,\"willRetry\":false}\n"
+    assert records[1].contains(r#""success":false,"error":"Compaction cancelled""#)
+    assert records[2].contains(r#""command":"abort","success":true"#)
+}
+
+test "a compaction inside a run keeps what the run added, and one for overflow restarts it" {
+    let s = idle()
+    let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
+    let _ = start_turn(mut s, 1)
+    assert shape(s.progress(.CompactionStart { reason: .Threshold }, false)) == "compaction_start"
+    assert send(mut s, r#"{"type":"prompt","message":"m","streamingBehavior":"steer"}"#).records.len() == 2
+    assert s.progress(.CompactionEnd { reason: .Threshold, outcome: compacted() }, false)[0].contains(r#""reason":"threshold","aborted":false,"willRetry":false,"result""#)
+    assert s.messages.len() == 1
+    let ended = s.progress(.CompactionStart { reason: .Overflow }, false)
+    assert shape(ended) == "agent_end compaction_start" && ended[0].contains(r#""content":"go""#)
+    assert s.progress(.CompactionEnd { reason: .Overflow, outcome: compacted() }, false)[0].contains(r#""reason":"overflow","aborted":false,"willRetry":true"#)
+    assert shape(start_turn(mut s, 2)).starts_with("agent_start turn_start")
+}
+
 test "a prompt and a second compaction are refused while compacting" {
     let s = idle()
     let request = decoded(r#"{"type":"compact"}"#)?
-    let _ = s.compaction_started()
+    let _ = send(mut s, r#"{"type":"compact"}"#)
     let refused = send(mut s, r#"{"type":"prompt","message":"go"}"#)
-    assert refused.todo is .Nothing && refused.records[0].contains("\"success\":false")
-    assert !s.is_running()
+    assert !refused.execute && refused.records[0].contains("\"success\":false")
+    assert !s.running
     assert send(mut s, r#"{"type":"compact"}"#).records[0].contains("\"success\":false")
-    let _ = s.compaction_ended(request, .Err("Nothing to compact"))
-    assert send(mut s, r#"{"type":"prompt","message":"go"}"#).todo is .StartRun
-}
-
-test "a new session is refused until the run or compaction has ended" {
-    let s = idle()
-    let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
-    let refused = send(mut s, r#"{"type":"new_session"}"#)
-    assert refused.todo is .Nothing && refused.records[0].contains("\"success\":false")
-    let _ = s.after_run(.Aborted, 1)
-    assert send(mut s, r#"{"type":"new_session"}"#).todo is .Execute
-    let _ = s.compaction_started()
-    assert send(mut s, r#"{"type":"new_session"}"#).todo is .Nothing
+    let _ = s.compaction_ended(request, .Err("Nothing to compact"), false)
+    assert send(mut s, r#"{"type":"prompt","message":"go"}"#).execute
 }
 
 priv fn bash_ended(mut s: State, output: str) {
@@ -372,26 +374,26 @@ priv fn bash_ended(mut s: State, output: str) {
     let _ = s.bash_ended(request, pi_blood.bash_tool.Outcome { output: output.clone(), exit_code: .Some(0), cancelled: false, truncated: false, full_output_path: .None, result })
 }
 
-test "bash output that arrives during a run joins the context after it" {
+test "bash output joins the conversation with the next prompt, without records of its own" {
     let s = idle()
     let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
-    let _ = s.begin_turn(1)
-    let _ = s.event(reply([call_block(), call_block()], .ToolUse))
+    let _ = start_turn(mut s, 1)
+    let _ = event(mut s, reply([call_block(), call_block()], .ToolUse))
+    let _ = send(mut s, r#"{"type":"bash","command":"ls"}"#)
     bash_ended(mut s, "early")
-    assert !shape(s.event(result_event())).contains("turn_end")
-    assert shape(s.event(result_event())).ends_with("turn_end")
-    let _ = s.event(reply([], .Stop))
+    assert !shape(event(mut s, result_event())).contains("turn_end")
+    assert shape(event(mut s, result_event())).ends_with("turn_end")
+    assert s.begin_turn(2).texts.is_empty()
+    let _ = event(mut s, reply([], .Stop))
+    assert !s.after_run(.Stop).records[0].contains("early")
     assert s.messages.len() == 5
-    assert !s.after_run(.Stop, 6).records[0].contains("early")
-    assert s.messages.len() == 6 && s.messages[5] is .User { .. }
-}
-
-test "bash output that arrives during compaction is kept" {
-    let s = idle()
-    let _ = s.compaction_started()
-    bash_ended(mut s, "early")
-    let _ = s.compaction_ended(decoded(r#"{"type":"compact"}"#)?, .Ok(Compacted { summary: "S", first_kept_entry_id: "e1", tokens_before: 900, messages: [] }))
-    assert s.messages.len() == 1
+    assert send(mut s, r#"{"type":"get_messages"}"#).records[0].contains("early")
+    let _ = send(mut s, r#"{"type":"prompt","message":"next"}"#)
+    assert shape(start_turn(mut s, 3)) == "agent_start turn_start message_start:user message_end:user"
+    let _ = event(mut s, reply([], .Stop))
+    let end = s.after_run(.Stop).records[0]
+    assert end.contains("next") && !end.contains("early")
+    assert s.messages.len() == 8
 }
 
 /// The content index of each update, with its type.
@@ -407,16 +409,16 @@ priv fn indexes(records: Vec<str>) -> str {
 test "content indexes count blocks that streamed nothing" {
     let s = idle()
     let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
-    let _ = s.begin_turn(1)
+    let _ = start_turn(mut s, 1)
     // A redacted block, two thinking blocks, a call and text.
-    assert indexes(s.event(.ThinkingDelta { text: "" })) == ""
-    assert indexes(s.event(.ThinkingDelta { text: "a" })) == "thinking_start:1 thinking_delta:1"
-    assert indexes(s.event(.ThinkingDelta { text: "" })) == "thinking_end:1"
-    assert indexes(s.event(.ThinkingDelta { text: "b" })) == "thinking_start:2 thinking_delta:2"
-    assert indexes(s.event(.ThinkingDelta { text: "" })) == "thinking_end:2"
-    assert indexes(s.event(.ThinkingDelta { text: "" })) == ""
-    assert indexes(s.event(.TextDelta { text: "c" })) == "text_start:4 text_delta:4"
-    assert indexes(s.event(.ThinkingDelta { text: "" })) == "text_end:4"
+    assert indexes(event(mut s, .ThinkingDelta { text: "" })) == ""
+    assert indexes(event(mut s, .ThinkingDelta { text: "a" })) == "thinking_start:1 thinking_delta:1"
+    assert indexes(event(mut s, .ThinkingDelta { text: "" })) == "thinking_end:1"
+    assert indexes(event(mut s, .ThinkingDelta { text: "b" })) == "thinking_start:2 thinking_delta:2"
+    assert indexes(event(mut s, .ThinkingDelta { text: "" })) == "thinking_end:2"
+    assert indexes(event(mut s, .ThinkingDelta { text: "" })) == ""
+    assert indexes(event(mut s, .TextDelta { text: "c" })) == "text_start:4 text_delta:4"
+    assert indexes(event(mut s, .ThinkingDelta { text: "" })) == "text_end:4"
 }
 
 priv fn user_text(message: pi_blood.message.Message) -> str {
@@ -432,7 +434,7 @@ test "bash output reads the same live and from the session Pi would write" {
         entry.push("command", .Str("echo hi; exit 3"))
         for name in ["output", "exitCode", "cancelled", "truncated"] { entry.push(name, data.get(name)?) }
         entry.push("timestamp", std.json.Value.from_u64(1))
-        let live = s.messages[0]
+        let live = s.bash_output[0]
         assert user_text(live).starts_with("Ran `echo hi; exit 3`")
         assert user_text(pi_blood.message_json.from_value(entry.finish())?.get()?) == user_text(live)
         assert user_text(pi_blood.message_json.from_value(pi_blood.message_json.to_value(live))?.get()?) == user_text(live)

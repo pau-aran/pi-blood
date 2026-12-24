@@ -12,7 +12,7 @@ pub enum Command {
     Steer { message: str },
     FollowUp { message: str },
     Abort,
-    NewSession { parent: Option<str> },
+    NewSession,
     GetState,
     GetMessages,
     SetModel { provider: str, model_id: str },
@@ -73,7 +73,6 @@ priv fn command_from(name: str, v: std.json.Value) -> Command fails { BadCommand
         "prompt" => .Prompt { message: message_of(v)?, behavior: behavior_of(v)? },
         "steer" => .Steer { message: message_of(v)? },
         "follow_up" => .FollowUp { message: message_of(v)? },
-        "new_session" => .NewSession { parent: opt_str(v, "parentSession") },
         "set_model" => .SetModel { provider: required(v, "provider")?, model_id: required(v, "modelId")? },
         "compact" => .Compact { instructions: opt_str(v, "customInstructions") },
         "set_session_name" => .SetSessionName { name: required(v, "name")? },
@@ -86,6 +85,7 @@ priv fn command_from(name: str, v: std.json.Value) -> Command fails { BadCommand
 priv fn bare_command(name: str) -> Option<Command> {
     match name {
         "abort" => .Some(.Abort),
+        "new_session" => .Some(.NewSession),
         "get_state" => .Some(.GetState),
         "get_messages" => .Some(.GetMessages),
         "get_last_assistant_text" => .Some(.GetLastAssistantText),
@@ -129,69 +129,68 @@ priv fn opt_bool(v: std.json.Value, name: str) -> bool {
     found.as_bool() ?? false
 }
 
-/// A model as Pi describes one. This program does not price usage, so costs are zero.
-pub struct Model { pub id: str, pub api: str, pub provider: str, pub base_url: str, pub context_window: u64, pub max_tokens: u64 }
+/// `execute` is whether the server still has to do something once `records` are written: carry out
+/// the request, or run the agent again after `State.after_run`.
+pub struct Step { pub records: Vec<str>, pub execute: bool }
 
-/// What the server does after writing `records`.
-@derive(Copy)
-pub enum Todo {
-    /// The request is answered.
-    Nothing,
-    /// Call `agent.run` with a new cancel source, then `State.after_run`.
-    StartRun,
-    /// Carry out the request's command; it has no response yet.
-    Execute,
-}
+/// `file` is absent for a conversation that is not saved.
+pub struct SessionInfo { pub id: str, pub file: Option<str>, pub name: Option<str> }
 
-pub struct Step { pub records: Vec<str>, pub todo: Todo }
-
-/// The conversation and what the protocol tracks about it. `messages` is what the model is sent.
+/// What the protocol tracks about a `Conversation`, which another task may hold for a long time.
+/// `messages` is a copy for answering queries, filled from what the conversation reports.
 pub struct State {
-    pub model: Model,
-    pub session_id: str,
-    pub session_file: Option<str>,
-    pub session_name: Option<str>,
-    pub messages: Vec<pi_blood.message.Message>,
+    priv model: pi_blood.provider.Model,
+    priv session: SessionInfo,
+    priv messages: Vec<pi_blood.message.Message>,
     /// A prompt was accepted and `agent_settled` has not been written.
     priv running: bool,
     priv compacting: bool,
+    /// Accepted `bash` commands that have not ended.
+    priv bash_count: u64,
     /// `agent_start` was written and `agent_end` was not.
     priv open: bool,
-    priv run_start: u64,
+    /// What the open run has added.
+    priv run_messages: Vec<pi_blood.message.Message>,
     priv prompt: Option<str>,
     priv steering: Vec<str>,
     priv follow_up: Vec<str>,
+    /// Responses to `abort`, which wait until nothing runs.
+    priv aborts: Vec<str>,
     priv streaming: Option<Streaming>,
-    /// Output of `bash` commands that ended while `messages` was in use.
-    priv held_bash: Vec<pi_blood.message.Message>,
+    /// Output of `bash` commands, which joins the conversation with the next prompt.
+    priv bash_output: Vec<pi_blood.message.Message>,
+    /// How much of `bash_output` was handed over and has not been reported back.
+    priv bash_due: u64,
     priv now: u64,
 }
 
 /// The assistant message being streamed: its open block is `kind` (empty when none) at `index`.
 priv struct Streaming { index: u64, kind: str, text: str }
 
-pub fn State.new(move model: Model, session_id: str, session_file: Option<str>, move messages: Vec<pi_blood.message.Message>) -> State {
+pub fn State.new(move model: pi_blood.provider.Model, move session: SessionInfo, move messages: Vec<pi_blood.message.Message>) -> State {
     State {
         model,
-        session_id: session_id.clone(),
-        session_file: session_file.clone(),
-        session_name: .None,
+        session,
         messages,
         running: false,
         compacting: false,
+        bash_count: 0,
         open: false,
-        run_start: 0,
+        run_messages: [],
         prompt: .None,
         steering: [],
         follow_up: [],
+        aborts: [],
         streaming: .None,
-        held_bash: [],
+        bash_output: [],
+        bash_due: 0,
         now: 0,
     }
 }
 
-pub fn State.is_running(s: State) -> bool {
-    s.running
+/// Whether a run, a compaction or a `bash` command has yet to end.
+pub fn State.is_busy(s: State) -> bool {
+    s.running || s.compacting || s.bash_count > 0
 }
 
 /// Answers what the state alone can answer, and queues prompts.
@@ -201,45 +200,62 @@ pub fn State.handle(mut s: State, r: Request) -> Step {
         .Prompt { message, behavior } => prompt(mut s, r, message, behavior),
         .Steer { message } => queue(mut s, r, message, .Steer),
         .FollowUp { message } => queue(mut s, r, message, .FollowUp),
-        .Abort => if s.running { execute() } else { answered(r.ok(.None)) },
-        .Compact { .. } | .NewSession { .. } => if busy(s) is .Some(reason) { answered(r.failed("${r.name} is refused: $reason")) } else { execute() },
-        .SetSessionName { name } => if name.trim().is_empty() { answered(r.failed("Session name cannot be empty")) } else { execute() },
-        _ => execute(),
+        .Abort => abort(mut s, r),
+        .Compact { .. } => compact(mut s, r),
+        .SetSessionName { name } => if name.trim().is_empty() { answered(r.failed("Session name cannot be empty")) } else { execute([]) },
+        .Bash { .. } => {
+            s.bash_count += 1
+            execute([])
+        },
+        .AbortBash => execute([r.ok(.None)]),
+        _ => execute([]),
     }
-}
-
-/// Why the conversation cannot be replaced now.
-priv fn busy(s: State) -> Option<str> {
-    if s.running { return .Some("the agent is running") }
-    if s.compacting { return .Some("a compaction is running") }
-    .None
 }
 
 /// The response data of a command that only reads the state.
 priv fn query(s: State, command: Command) -> Option<std.json.Value> {
     match command {
         .GetState => .Some(state_data(s)),
-        .GetMessages => .Some(object([("messages", messages_value(s.messages.view_of()))])),
+        .GetMessages => .Some(object([("messages", messages_value(all_messages(s)))])),
         .GetLastAssistantText => .Some(object([("text", last_assistant_text(s.messages.view_of()))])),
         .GetSessionStats => .Some(stats_data(s)),
         _ => .None,
     }
 }
 
-priv fn answered(record: str) -> Step {
-    Step { records: [record.clone()], todo: .Nothing }
+/// The conversation with the `bash` output that is about to join it.
+priv fn all_messages(s: State) -> Vec<pi_blood.message.Message> {
+    let all = s.messages.clone()
+    for message in s.bash_output { all.push(message.clone()) }
+    all
 }
 
-priv fn execute() -> Step {
-    Step { records: [], todo: .Execute }
+priv fn answered(record: str) -> Step {
+    Step { records: [record.clone()], execute: false }
+}
+
+priv fn execute(records: Vec<str>) -> Step {
+    Step { records: records.clone(), execute: true }
+}
+
+priv fn abort(mut s: State, r: Request) -> Step {
+    if !s.running && !s.compacting { return answered(r.ok(.None)) }
+    s.aborts.push(r.ok(.None))
+    execute([])
+}
+
+priv fn compact(mut s: State, r: Request) -> Step {
+    if s.running || s.compacting { return answered(r.failed("Cannot compact while the agent or a compaction is running")) }
+    s.compacting = true
+    execute([compaction_start("manual")])
 }
 
 priv fn prompt(mut s: State, r: Request, message: str, behavior: Option<Behavior>) -> Step {
-    if s.compacting { return answered(r.failed("Cannot prompt: a compaction is running")) }
     if !s.running {
+        if s.compacting { return answered(r.failed("Cannot prompt: a compaction is running")) }
         s.running = true
         s.prompt = .Some(message.clone())
-        return Step { records: [r.ok(.Some(disposition("started")))], todo: .StartRun }
+        return execute([r.ok(.Some(disposition("started")))])
     }
     let .Some(queued_as) = behavior else {
         return answered(r.failed("The agent is running: set streamingBehavior to \"steer\" or \"followUp\""))
@@ -253,7 +269,7 @@ priv fn queue(mut s: State, r: Request, message: str, behavior: Behavior) -> Ste
         .Steer => s.steering.push(message.clone()),
         .FollowUp => s.follow_up.push(message.clone()),
     }
-    Step { records: [queue_update(s), r.ok(.Some(disposition("queued")))], todo: .Nothing }
+    Step { records: [queue_update(s), r.ok(.Some(disposition("queued")))], execute: false }
 }
 
 priv fn disposition(name: str) -> std.json.Value {
@@ -264,41 +280,76 @@ priv fn queue_update(s: State) -> str {
     record("queue_update", [("steering", strings(s.steering.view_of())), ("followUp", strings(s.follow_up.view_of()))])
 }
 
-/// Call before every model request, then send `s.messages`. `now` is Unix milliseconds.
-/// Delivers the prompt, then at most one steering message.
-pub fn State.begin_turn(mut s: State, now: u64) -> Vec<str> {
+/// `texts` are the user messages for the next model request.
+pub struct Turn { pub records: Vec<str>, pub texts: Vec<str> }
+
+/// For the `incoming` of `Conversation.run`. Delivers the prompt behind any `bash` output, then at
+/// most one steering message. `now` is Unix milliseconds.
+pub fn State.begin_turn(mut s: State, now: u64) -> Turn {
     s.now = now
-    let out: Vec<str> = []
+    let records: Vec<str> = []
+    let texts: Vec<str> = []
     if !s.open {
         s.open = true
-        s.run_start = s.messages.len()
-        out.push(record("agent_start", []))
+        records.push(record("agent_start", []))
     }
-    out.push(record("turn_start", []))
-    if std.mem.replace(mut s.prompt, .None) is .Some(text) { deliver(mut s, mut out, text) }
+    records.push(record("turn_start", []))
+    if std.mem.replace(mut s.prompt, .None) is .Some(text) {
+        for message in std.mem.take(mut s.bash_output) {
+            if message is .User { text: output, .. } { texts.push(output.clone()) }
+        }
+        s.bash_due = texts.len()
+        texts.push(text.clone())
+    }
     if !s.steering.is_empty() {
-        let text = s.steering.remove(0) ?? ""
-        out.push(queue_update(s))
-        deliver(mut s, mut out, text)
+        texts.push(s.steering.remove(0) ?? "")
+        records.push(queue_update(s))
     }
+    Turn { records, texts }
+}
+
+/// The records for one report of `Conversation.run`. `aborted` is whether the run was cancelled.
+pub fn State.progress(mut s: State, progress: pi_blood.conversation.Progress, aborted: bool) -> Vec<str> {
+    match progress {
+        .Agent { event: reported } => event(mut s, reported),
+        .User { message } => user(mut s, message),
+        .CompactionStart { reason } => auto_compaction_start(mut s, reason),
+        .CompactionEnd { reason, outcome } => {
+            s.compacting = false
+            let retry = reason is .Overflow && outcome.is_ok()
+            [compaction_end(mut s, reason_name(reason), outcome, aborted, retry)]
+        },
+    }
+}
+
+/// `bash` output was already shown when the command ended.
+priv fn user(mut s: State, message: pi_blood.message.Message) -> Vec<str> {
+    if s.bash_due > 0 {
+        s.bash_due -= 1
+        s.messages.push(message.clone())
+        return []
+    }
+    let out: Vec<str> = []
+    push_whole(mut s, mut out, message)
     out
 }
 
-priv fn deliver(mut s: State, mut out: Vec<str>, text: str) {
-    push_message(mut s, mut out, .User { text: text.clone(), timestamp: s.now })
-}
-
 /// Records a message that arrives whole.
-priv fn push_message(mut s: State, mut out: Vec<str>, move message: pi_blood.message.Message) {
+priv fn push_whole(mut s: State, mut out: Vec<str>, message: pi_blood.message.Message) {
     let value = pi_blood.message_json.to_value(message)
     out.push(record("message_start", [("message", value.clone())]))
     out.push(record("message_end", [("message", value)]))
-    s.messages.push(message)
+    add_message(mut s, message)
 }
 
-/// The records for one event of `agent.run`. A delta without text ends a content block, as the
+priv fn add_message(mut s: State, message: pi_blood.message.Message) {
+    s.messages.push(message.clone())
+    s.run_messages.push(message.clone())
+}
+
+/// A delta without text ends a content block, as the
 /// providers report it; a block that streamed nothing still takes up a content index.
-pub fn State.event(mut s: State, event: pi_blood.message.Event) -> Vec<str> {
+priv fn event(mut s: State, event: pi_blood.message.Event) -> Vec<str> {
     let out: Vec<str> = []
     match event {
         .TextDelta { text } => delta(mut s, mut out, "text", text),
@@ -318,21 +369,14 @@ pub fn State.event(mut s: State, event: pi_blood.message.Event) -> Vec<str> {
 priv fn start_reply(mut s: State, mut out: Vec<str>) {
     if s.streaming is .Some(_) { return }
     s.streaming = .Some(Streaming { index: 0, kind: "", text: "" })
-    let pending = with_member(pi_blood.message_json.to_value(pending_message(s)), "stopReason", .Str("pending"))
+    let pending = with_member(pi_blood.message_json.to_value(.Assistant { message: pending_reply(s) }), "stopReason", .Str("pending"))
     out.push(record("message_start", [("message", pending)]))
 }
 
-priv fn pending_message(s: State) -> pi_blood.message.Message {
-    .Assistant { message: pi_blood.message.Assistant {
-        content: [],
-        api: s.model.api.clone(),
-        provider: s.model.provider.clone(),
-        model: s.model.id.clone(),
-        usage: pi_blood.message.Usage {},
-        stop: .Stop,
-        error: .None,
-        timestamp: s.now,
-    } }
+/// An empty reply from the current model.
+priv fn pending_reply(s: State) -> pi_blood.message.Assistant {
+    let empty = pi_blood.provider.unfinished_reply(api_name(s.model.provider), s.model.provider.name(), s.model.id, s.now)
+    pi_blood.message.Assistant { error: .None, ..empty }
 }
 
 priv fn delta(mut s: State, mut out: Vec<str>, kind: str, text: str) {
@@ -372,16 +416,18 @@ priv fn update(kind: str, index: u64, move rest: Vec<(str, std.json.Value)>) -> 
     record("message_update", [("usage", usage.finish()), ("assistantMessageEvent", object(move fields))])
 }
 
+/// A reply that failed before it streamed anything starts and ends as the same message.
 priv fn assistant_end(mut s: State, mut out: Vec<str>, message: pi_blood.message.Assistant) {
-    start_reply(mut s, mut out)
+    let value = pi_blood.message_json.to_value(.Assistant { message: message.clone() })
     if std.mem.replace(mut s.streaming, .None) is .Some(streaming) {
         let open = Streaming { index: streaming.index, kind: streaming.kind.clone(), text: streaming.text.clone() }
         end_block(mut open, mut out)
+    } else {
+        out.push(record("message_start", [("message", value.clone())]))
     }
-    let value = pi_blood.message_json.to_value(.Assistant { message: message.clone() })
     push_call_updates(mut out, message, value)
     out.push(record("message_end", [("message", value)]))
-    s.messages.push(.Assistant { message: message.clone() })
+    add_message(mut s, .Assistant { message: message.clone() })
     if tool_call_count(message) == 0 { out.push(turn_end(s)) }
 }
 
@@ -415,7 +461,7 @@ priv fn tool_end(mut s: State, mut out: Vec<str>, result: pi_blood.message.ToolR
         ("result", object([("content", content), ("details", object([]))])),
         ("isError", .Bool(result.is_error)),
     ]))
-    push_message(mut s, mut out, message)
+    push_whole(mut s, mut out, message)
     let at = turn_reply(s)
     if s.messages[at] is .Assistant { message: reply } && s.messages.len() - at - 1 == tool_call_count(reply) {
         out.push(turn_end(s))
@@ -437,44 +483,52 @@ priv fn turn_end(s: State) -> str {
     ])
 }
 
-/// Call when `agent.run` returns. Queued messages continue the run, or start a new one after an
-/// abort or a failed reply; `StartRun` asks for another `agent.run`.
-pub fn State.after_run(mut s: State, stop: pi_blood.message.StopReason, now: u64) -> Step {
+/// Call when `Conversation.run` returns. Queued messages continue the run, or start a new one after
+/// a failed reply. After an abort they wait for the next prompt, as in Pi.
+pub fn State.after_run(mut s: State, stop: pi_blood.message.StopReason) -> Step {
     let out: Vec<str> = []
-    if s.prompt is .Some(_) { out = s.begin_turn(now) }
     s.streaming = .None
-    let finished = stop is .Error | .Aborted
-    if finished || pending_count(s) == 0 {
-        out.push(record("agent_end", [("messages", messages_value(s.messages[s.run_start..])), ("willRetry", .Bool(false))]))
-        s.open = false
+    let goes_on = !(stop is .Aborted) && pending_count(s) > 0
+    if !goes_on || stop is .Error { end_run(mut s, mut out) }
+    if goes_on {
+        if s.steering.is_empty() { s.steering.push(s.follow_up.remove(0) ?? "") }
+        return execute(out)
     }
-    if pending_count(s) == 0 {
-        s.running = false
-        release_bash(mut s)
-        out.push(record("agent_settled", [("aborted", .Bool(stop == .Aborted))]))
-        return Step { records: out, todo: .Nothing }
-    }
-    if s.steering.is_empty() { s.steering.push(s.follow_up.remove(0) ?? "") }
-    Step { records: out, todo: .StartRun }
+    s.running = false
+    out.push(record("agent_settled", [("aborted", .Bool(stop is .Aborted))]))
+    answer_aborts(mut s, mut out)
+    Step { records: out, execute: false }
+}
+
+/// Call when `Conversation.run` fails, before `after_run`. The reason is shown as a failed reply.
+pub fn State.run_failed(mut s: State, reason: str) -> Vec<str> {
+    let reply = pi_blood.message.Assistant { stop: .Error, error: .Some(reason.clone()), ..pending_reply(s) }
+    event(mut s, .AssistantEnd { message: reply })
+}
+
+priv fn end_run(mut s: State, mut out: Vec<str>) {
+    if !s.open { return }
+    s.open = false
+    let added = std.mem.take(mut s.run_messages)
+    out.push(record("agent_end", [("messages", messages_value(added)), ("willRetry", .Bool(false))]))
+}
+
+priv fn answer_aborts(mut s: State, mut out: Vec<str>) {
+    for response in std.mem.take(mut s.aborts) { out.push(response.clone()) }
 }
 
 priv fn pending_count(s: State) -> u64 {
     s.steering.len() + s.follow_up.len()
 }
 
-priv fn release_bash(mut s: State) {
-    for message in std.mem.take(mut s.held_bash) { s.messages.push(message.clone()) }
-}
-
-/// Answers `new_session` with an empty conversation under the same model.
-pub fn State.new_session(mut s: State, r: Request, session_id: str, session_file: Option<str>) -> str {
-    let model = Model { id: s.model.id.clone(), api: s.model.api.clone(), provider: s.model.provider.clone(), base_url: s.model.base_url.clone(), context_window: s.model.context_window, max_tokens: s.model.max_tokens }
-    s = State.new(move model, session_id, session_file, [])
+/// Answers `new_session` with an empty conversation under the same model. Nothing may be running.
+pub fn State.new_session(mut s: State, r: Request, move session: SessionInfo) -> str {
+    s = State.new(s.model.clone(), move session, [])
     r.ok(.Some(object([("cancelled", .Bool(false))])))
 }
 
 /// Answers `set_model` once the server has switched to `model`.
-pub fn State.model_set(mut s: State, r: Request, move model: Model) -> str {
+pub fn State.model_set(mut s: State, r: Request, move model: pi_blood.provider.Model) -> str {
     s.model = model
     r.ok(.Some(model_value(s.model)))
 }
@@ -482,53 +536,66 @@ pub fn State.model_set(mut s: State, r: Request, move model: Model) -> str {
 /// Answers `set_session_name`, whose name is in `r`.
 pub fn State.session_named(mut s: State, r: Request) -> Vec<str> {
     let name = if r.command is .SetSessionName { name } { name.clone() } else { "" }
-    s.session_name = .Some(name.clone())
+    s.session.name = .Some(name.clone())
     [record("session_info_changed", [("name", .Str(name.clone()))]), r.ok(.None)]
 }
 
-pub fn State.compaction_started(mut s: State) -> str {
+priv fn reason_name(reason: pi_blood.conversation.CompactionReason) -> str {
+    match reason { .Threshold => "threshold", .Overflow => "overflow" }
+}
+
+/// An overflow ends the agent run, and the retry is a new one.
+priv fn auto_compaction_start(mut s: State, reason: pi_blood.conversation.CompactionReason) -> Vec<str> {
+    let out: Vec<str> = []
     s.compacting = true
-    record("compaction_start", [("reason", .Str("manual"))])
+    if reason is .Overflow { end_run(mut s, mut out) }
+    out.push(compaction_start(reason_name(reason)))
+    out
 }
 
-/// `messages` is the conversation after compaction.
-pub struct Compacted {
-    pub summary: str,
-    pub first_kept_entry_id: str,
-    pub tokens_before: u64,
-    pub messages: Vec<pi_blood.message.Message>,
+priv fn compaction_start(reason: str) -> str {
+    record("compaction_start", [("reason", .Str(reason.clone()))])
 }
 
-/// Answers `compact`.
-pub fn State.compaction_ended(mut s: State, r: Request, move outcome: Result<Compacted, str>) -> Vec<str> {
+/// Answers `compact`. `aborted` is whether it was cancelled.
+pub fn State.compaction_ended(mut s: State, r: Request, outcome: Result<pi_blood.conversation.Compacted, str>, aborted: bool) -> Vec<str> {
     s.compacting = false
-    let fields: Vec<(str, std.json.Value)> = [("reason", .Str("manual")), ("aborted", .Bool(false)), ("willRetry", .Bool(false))]
-    match move outcome {
-        .Ok(done) => {
-            let result = object([
-                ("summary", .Str(done.summary.clone())),
-                ("firstKeptEntryId", .Str(done.first_kept_entry_id.clone())),
-                ("tokensBefore", std.json.Value.from_u64(done.tokens_before)),
-                ("estimatedTokensAfter", std.json.Value.from_u64(pi_blood.compaction.context_tokens(done.messages.view_of()))),
-                ("details", object([])),
-            ])
-            s.messages = done.messages.clone()
-            release_bash(mut s)
-            fields.push(("result", result.clone()))
-            [record("compaction_end", move fields), r.ok(.Some(result))]
-        },
-        .Err(error) => {
-            release_bash(mut s)
-            fields.push(("errorMessage", .Str("Compaction failed: $error")))
-            [record("compaction_end", move fields), r.failed(error)]
-        },
+    let out: Vec<str> = [compaction_end(mut s, "manual", outcome, aborted, false)]
+    match outcome {
+        .Ok(done) => out.push(r.ok(.Some(compaction_result(done)))),
+        .Err(error) => out.push(r.failed(if aborted { "Compaction cancelled" } else { error })),
     }
+    answer_aborts(mut s, mut out)
+    out
 }
 
-/// Answers `bash` with what `bash_tool.run_outcome` returned, and adds it to the conversation unless
-/// the command excluded that: at once, or when the current run or compaction has ended. The output
-/// is streamed as one update.
+priv fn compaction_end(mut s: State, reason: str, outcome: Result<pi_blood.conversation.Compacted, str>, aborted: bool, retry: bool) -> str {
+    let failed = outcome.is_err()
+    let fields: Vec<(str, std.json.Value)> = [("reason", .Str(reason.clone())), ("aborted", .Bool(failed && aborted)), ("willRetry", .Bool(retry))]
+    match outcome {
+        .Ok(done) => {
+            s.messages = done.messages.clone()
+            fields.push(("result", compaction_result(done)))
+        },
+        .Err(error) => if !aborted { fields.push(("errorMessage", .Str("Compaction failed: $error"))) },
+    }
+    record("compaction_end", move fields)
+}
+
+priv fn compaction_result(done: pi_blood.conversation.Compacted) -> std.json.Value {
+    object([
+        ("summary", .Str(done.summary.clone())),
+        ("firstKeptEntryId", .Str(done.first_kept_entry_id.clone())),
+        ("tokensBefore", std.json.Value.from_u64(done.tokens_before)),
+        ("estimatedTokensAfter", std.json.Value.from_u64(pi_blood.compaction.context_tokens(done.messages.view_of()))),
+        ("details", object([])),
+    ])
+}
+
+/// Answers `bash` with what `bash_tool.run_outcome` returned, and keeps it for the next prompt
+/// unless the command excluded that. The output is streamed as one update.
 pub fn State.bash_ended(mut s: State, r: Request, outcome: pi_blood.bash_tool.Outcome) -> Vec<str> {
+    s.bash_count -= 1
     let output = outcome.output.clone()
     let out: Vec<str> = []
     if !output.is_empty() {
@@ -543,8 +610,7 @@ pub fn State.bash_ended(mut s: State, r: Request, outcome: pi_blood.bash_tool.Ou
     if r.command is .Bash { command, exclude } && !exclude {
         let exit_code = outcome.exit_code.map({ move code => code.to_u64() })
         let text = pi_blood.message_json.bash_text(command, output, exit_code, outcome.cancelled, outcome.full_output_path)
-        s.held_bash.push(.User { text, timestamp: outcome.result.timestamp })
-        if busy(s).is_none() { release_bash(mut s) }
+        s.bash_output.push(.User { text, timestamp: outcome.result.timestamp })
     }
     out
 }
@@ -567,28 +633,33 @@ priv fn state_data(s: State) -> std.json.Value {
         ("steeringMode", .Str("one-at-a-time")),
         ("followUpMode", .Str("one-at-a-time")),
     ]
-    if s.session_file is .Some(path) { fields.push(("sessionFile", .Str(path.clone()))) }
-    fields.push(("sessionId", .Str(s.session_id.clone())))
-    if s.session_name is .Some(name) { fields.push(("sessionName", .Str(name.clone()))) }
-    fields.push(("autoCompactionEnabled", .Bool(false)))
-    fields.push(("messageCount", std.json.Value.from_u64(s.messages.len())))
+    if s.session.file is .Some(path) { fields.push(("sessionFile", .Str(path.clone()))) }
+    fields.push(("sessionId", .Str(s.session.id.clone())))
+    if s.session.name is .Some(name) { fields.push(("sessionName", .Str(name.clone()))) }
+    fields.push(("autoCompactionEnabled", .Bool(true)))
+    fields.push(("messageCount", std.json.Value.from_u64(s.messages.len() + s.bash_output.len())))
     fields.push(("pendingMessageCount", std.json.Value.from_u64(pending_count(s))))
     object(move fields)
 }
 
-priv fn model_value(m: Model) -> std.json.Value {
+/// This program does not price usage, so costs are zero.
+priv fn model_value(m: pi_blood.provider.Model) -> std.json.Value {
     object([
         ("id", .Str(m.id.clone())),
         ("name", .Str(m.id.clone())),
-        ("api", .Str(m.api.clone())),
-        ("provider", .Str(m.provider.clone())),
-        ("baseUrl", .Str(m.base_url.clone())),
+        ("api", .Str(api_name(m.provider))),
+        ("provider", .Str(m.provider.name())),
+        ("baseUrl", .Str(match m.provider { .Anthropic => "https://api.anthropic.com", .OpenAi => "https://api.openai.com/v1" })),
         ("reasoning", .Bool(false)),
         ("input", strings(["text"])),
         ("contextWindow", std.json.Value.from_u64(m.context_window)),
-        ("maxTokens", std.json.Value.from_u64(m.max_tokens)),
+        ("maxTokens", std.json.Value.from_u64(m.max_output)),
         ("cost", zeros(["input", "output", "cacheRead", "cacheWrite"]).finish()),
     ])
+}
+
+priv fn api_name(provider: pi_blood.provider.Provider) -> str {
+    match provider { .Anthropic => pi_blood.anthropic.API, .OpenAi => pi_blood.openai.API }
 }
 
 /// The text of the newest reply that has any.
@@ -637,7 +708,8 @@ priv fn add_usage(a: pi_blood.message.Usage, b: pi_blood.message.Usage) -> pi_bl
 }
 
 priv fn stats_data(s: State) -> std.json.Value {
-    let t = tally(s.messages.view_of())
+    let messages = all_messages(s)
+    let t = tally(messages)
     let u = t.usage
     let tokens = object([
         ("input", std.json.Value.from_u64(u.input)),
@@ -647,16 +719,16 @@ priv fn stats_data(s: State) -> std.json.Value {
         ("total", std.json.Value.from_u64(u.input + u.output + u.cache_read + u.cache_write)),
     ])
     let fields: Vec<(str, std.json.Value)> = []
-    if s.session_file is .Some(path) { fields.push(("sessionFile", .Str(path.clone()))) }
-    fields.push(("sessionId", .Str(s.session_id.clone())))
+    if s.session.file is .Some(path) { fields.push(("sessionFile", .Str(path.clone()))) }
+    fields.push(("sessionId", .Str(s.session.id.clone())))
     fields.push(("userMessages", std.json.Value.from_u64(t.users)))
     fields.push(("assistantMessages", std.json.Value.from_u64(t.assistants)))
     fields.push(("toolCalls", std.json.Value.from_u64(t.calls)))
     fields.push(("toolResults", std.json.Value.from_u64(t.results)))
-    fields.push(("totalMessages", std.json.Value.from_u64(s.messages.len())))
+    fields.push(("totalMessages", std.json.Value.from_u64(messages.len())))
     fields.push(("tokens", tokens))
     fields.push(("cost", std.json.Value.from_u64(0)))
-    if s.model.context_window > 0 { fields.push(("contextUsage", context_usage(s))) }
+    fields.push(("contextUsage", context_usage(s)))
     object(move fields)
 }
 
