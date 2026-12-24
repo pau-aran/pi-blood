@@ -1,14 +1,18 @@
-/// Reads and appends Pi's version 3 session files (Pi's docs/session-format.md).
-/// Lines already in a file are never rewritten.
+/// Reads and appends Pi's session files (Pi's docs/session-format.md). Lines already in a version 3
+/// file are never rewritten.
 namespace pi_blood.coding_agent.session
 
 pub struct Entry { pub id: str, pub parent: Option<str>, pub kind: str, pub value: std.json.Value }
 
 /// `leaf` is the entry the next one continues from. Assign an earlier entry's id to branch.
+@derive(Default)
 pub struct Session {
+    /// Empty for a session that is only in memory.
     pub path: str,
     pub id: str,
     pub cwd: str,
+    /// The file this session was forked from.
+    pub parent: Option<str>,
     pub entries: Vec<Entry>,
     pub leaf: Option<str>,
     /// The file ends inside a line, so the next entry has to start a new one.
@@ -17,7 +21,7 @@ pub struct Session {
 
 pub struct BadSession { pub path: str, pub reason: str }
 
-priv struct Header { id: str, cwd: str, version: u64 }
+priv struct Header { id: str, cwd: str, version: u64, parent: Option<str> }
 
 /// Where Pi keeps the sessions of `cwd`, an absolute path. `agent_dir` is `~/.pi/agent` by default.
 pub fn dir_for(agent_dir: str, cwd: str) -> str {
@@ -31,58 +35,118 @@ pub fn create(dir: str, cwd: str) -> Session
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError, std.os.Errno }
 {
-    let id = uuid()?
+    save_in(in_memory(cwd)?, dir)?
+}
+
+/// A session without a file. Without an `id` it gets a random one.
+pub fn in_memory(cwd: str, id: Option<str> = .None) -> Session needs { std.sys.Random } fails { std.os.Errno } {
+    Session { id: id.clone() ?? uuid()?, cwd: cwd.clone(), ..Session.default() }
+}
+
+/// A copy of every branch of `s`, in memory, as a new session of `cwd`.
+pub fn Session.fork(s: Session, cwd: str, id: Option<str> = .None) -> Session needs { std.sys.Random } fails { std.os.Errno } {
+    Session { entries: s.entries.clone(), leaf: s.leaf.clone(), parent: s.file(), ..in_memory(cwd, id)? }
+}
+
+/// A copy of the branch that ends in `leaf`, in memory, as a new session of `cwd`.
+/// Labels move behind the copied entries, so that those on other branches come along.
+pub fn Session.copy_branch(s: Session, leaf: Option<str>, cwd: str) -> Session needs { std.sys.Random } fails { std.os.Errno } {
+    let copy = Session { parent: s.file(), ..in_memory(cwd)? }
+    let path = branch(s.entries, leaf)
+    for i in path {
+        let entry = s.entries[i].clone()
+        if entry.kind == "label" { continue }
+        if entry.parent != copy.leaf {
+            entry.parent = copy.leaf.clone()
+            entry.value = with_member(entry.value, "parentId", id_value(copy.leaf))
+        }
+        add(mut copy, entry)
+    }
+    let labels = s.labels()
+    for i in path {
+        let target = s.entries[i].id.clone()
+        let .Some(label) = labels.lookup(target) else { continue }
+        let entry = new_entry(copy, "label", label_fields(target, .Some(label.text.clone())), label.timestamp)?
+        add(mut copy, entry)
+    }
+    copy
+}
+
+/// The file of `s`, if it has one.
+pub fn Session.file(s: Session) -> Option<str> {
+    if s.path.is_empty() { .None } else { .Some(s.path.clone()) }
+}
+
+/// Writes a session from memory to a new file in `dir`, where it continues.
+pub fn save_in(move s: Session, dir: str) -> Session needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
     let timestamp = iso_now()
+    let stamp = timestamp.replace(":", "-").replace(".", "-")
+    s.path = std.path.join(dir, "${stamp}_${s.id}.jsonl")
+    std.sys.write_text(s.path, file_text(s, timestamp, s.entries))?
+    s
+}
+
+priv fn file_text(s: Session, timestamp: str, entries: Vec<Entry>) -> str {
     let header = std.json.object()
     header.push("type", .Str("session"))
     header.push("version", std.json.Value.from_u64(3))
-    header.push("id", .Str(id.clone()))
+    header.push("id", .Str(s.id.clone()))
     header.push("timestamp", .Str(timestamp.clone()))
-    header.push("cwd", .Str(cwd.clone()))
-    std.sys.Fs.make_dir_all(dir)?
-    let stamp = timestamp.replace(":", "-").replace(".", "-")
-    let path = std.path.join(dir, "${stamp}_$id.jsonl")
-    std.sys.write_text(path, "${header.finish().encode()}\n")?
-    Session { path, id, cwd: cwd.clone(), entries: [], leaf: .None, torn: false }
+    header.push("cwd", .Str(s.cwd.clone()))
+    if s.parent is .Some(path) { header.push("parentSession", .Str(path.clone())) }
+    let text = "${header.finish().encode()}\n"
+    for entry in entries { text.push("${entry.value.encode()}\n") }
+    text
 }
 
+/// Opens a session to continue it. A version 1 or 2 file is rewritten as version 3.
 /// The last entry in the file becomes the leaf. A line that is not JSON, such as one cut short by
 /// a crash, is skipped, unless the history of the leaf needs it.
 pub fn open(path: str) -> Session needs { std.sys.Fs } fails { std.sys.IoError, BadSession } {
+    let (session, upgraded) = load(path)?
+    if upgraded is .Some(text) {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+        session.torn = false
+    }
+    session
+}
+
+/// Like `open`, but leaves the file as it is.
+pub fn read(path: str) -> Session needs { std.sys.Fs } fails { std.sys.IoError, BadSession } {
+    let (session, _) = load(path)?
+    session
+}
+
+/// The session, and the new text of a file that has an older version.
+priv fn load(path: str) -> (Session, Option<str>) needs { std.sys.Fs } fails { std.sys.IoError, BadSession } {
     let bytes = std.sys.Fs.read(path)?
     let end = std.bytes.find_byte(bytes, 0, bytes.len(), '\n')
     let .Some(header) = header_from(bytes[0..end]) else {
         fail BadSession { path: path.clone(), reason: "no session header" }
     }
-    if header.version != 3 {
+    if header.version == 0 || header.version > 3 {
         fail BadSession { path: path.clone(), reason: "version ${header.version} is not supported" }
     }
-    let entries = entries_from(bytes[end..])
+    let lines = json_lines(bytes)
+    let upgraded: Option<str> = .None
+    if header.version < 3 {
+        lines = upgrade(lines, header.version)
+        let texts = [line.encode() for line in lines]
+        upgraded = .Some("${std.text.join(texts, "\n")}\n")
+    }
+    let entries: Vec<Entry> = []
+    for line in lines {
+        if entry_from(line) is .Some(entry) { entries.push(entry) }
+    }
     let leaf: Option<str> = .None
     if entries.len() > 0 { leaf = .Some(entries[entries.len() - 1].id.clone()) }
-    let session = Session { path: path.clone(), id: header.id, cwd: header.cwd, entries, leaf, torn: bytes[bytes.len() - 1] != '\n' }
-    let kept = branch(session)
-    if !kept.is_empty() && session.entries[kept[0]].parent is .Some(missing) {
+    let kept = branch(entries, leaf)
+    if !kept.is_empty() && entries[kept[0]].parent is .Some(missing) {
         fail BadSession { path: path.clone(), reason: "entry $missing is missing or unreadable" }
     }
-    session
-}
-
-/// The most recently modified session of `cwd` in `dir`.
-pub fn latest(dir: str, cwd: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
-    if !std.sys.Fs.exists(dir)? { return .None }
-    let best: Option<str> = .None
-    let best_ns = std.i64.MIN
-    for item in std.sys.Fs.list(dir)? {
-        if !item.name.ends_with(".jsonl") { continue }
-        let path = std.path.join(dir, item.name)
-        let modified = std.sys.Fs.stat(path)?.modified.ns
-        if modified > best_ns && belongs_to(path, cwd)? {
-            best = .Some(path)
-            best_ns = modified
-        }
-    }
-    best
+    let torn = bytes[bytes.len() - 1] != '\n'
+    (Session { path: path.clone(), id: header.id, cwd: header.cwd, parent: header.parent, entries, leaf, torn }, upgraded)
 }
 
 /// Appends a `kind` entry holding `fields` after the leaf, and returns its id.
@@ -90,21 +154,40 @@ priv fn append(mut s: Session, kind: str, fields: std.json.ObjectBuilder) -> str
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError, std.os.Errno }
 {
+    let entry = new_entry(s, kind, fields, iso_now())?
+    let id = entry.id.clone()
+    if !s.path.is_empty() {
+        let start = if s.torn { "\n" } else { "" }
+        s.torn = true
+        append_text(s.path, "$start${entry.value.encode()}\n")?
+        s.torn = false
+    }
+    add(mut s, entry)
+    id
+}
+
+priv fn add(mut s: Session, move entry: Entry) {
+    s.leaf = .Some(entry.id.clone())
+    s.entries.push(entry)
+}
+
+/// The `kind` entry that would follow the leaf.
+priv fn new_entry(s: Session, kind: str, fields: std.json.ObjectBuilder, timestamp: str) -> Entry
+    needs { std.sys.Random }
+    fails { std.os.Errno }
+{
     let id = fresh_id(s.entries)?
     let entry = std.json.object()
     entry.push("type", .Str(kind.clone()))
     entry.push("id", .Str(id.clone()))
-    entry.push("parentId", if s.leaf is .Some(parent) { .Str(parent.clone()) } else { .Null })
-    entry.push("timestamp", .Str(iso_now()))
+    entry.push("parentId", id_value(s.leaf))
+    entry.push("timestamp", .Str(timestamp.clone()))
     for i in 0..fields.keys.len() { entry.push(fields.keys[i], fields.values[i]) }
-    let value = entry.finish()
-    let start = if s.torn { "\n" } else { "" }
-    s.torn = true
-    append_text(s.path, "$start${value.encode()}\n")?
-    s.torn = false
-    s.entries.push(Entry { id: id.clone(), parent: s.leaf.clone(), kind: kind.clone(), value })
-    s.leaf = .Some(id.clone())
-    id
+    Entry { id, parent: s.leaf.clone(), kind: kind.clone(), value: entry.finish() }
+}
+
+priv fn id_value(id: Option<str>) -> std.json.Value {
+    if id is .Some(text) { .Str(text.clone()) } else { .Null }
 }
 
 pub fn Session.append_message(mut s: Session, message: pi_blood.ai.message.Message) -> str
@@ -136,6 +219,19 @@ pub fn Session.append_compaction(mut s: Session, summary: str, first_kept: str, 
     append(mut s, "compaction", o)?
 }
 
+/// `from` is the leaf of the branch that `summary` is about. `details` lists the files it touched.
+pub fn Session.append_branch_summary(mut s: Session, from: str, summary: str, details: std.json.Value, usage: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    let o = std.json.object()
+    o.push("fromId", .Str(from.clone()))
+    o.push("summary", .Str(summary.clone()))
+    o.push("details", details)
+    o.push("usage", usage)
+    append(mut s, "branch_summary", o)?
+}
+
 pub fn Session.append_model_change(mut s: Session, provider: str, model: str) -> str
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError, std.os.Errno }
@@ -156,6 +252,21 @@ pub fn Session.append_session_info(mut s: Session, name: str) -> str
     append(mut s, "session_info", o)?
 }
 
+/// Bookmarks the entry `target`, or removes its bookmark without a `label`.
+pub fn Session.append_label(mut s: Session, target: str, label: Option<str>) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    append(mut s, "label", label_fields(target, label))?
+}
+
+priv fn label_fields(target: str, label: Option<str>) -> std.json.ObjectBuilder {
+    let o = std.json.object()
+    o.push("targetId", .Str(target.clone()))
+    if label is .Some(text) { o.push("label", .Str(text.clone())) }
+    o
+}
+
 /// One message the model sees, and the entry it comes from.
 pub struct ContextMessage { pub entry_id: str, pub message: pi_blood.ai.message.Message }
 
@@ -163,23 +274,36 @@ pub struct ContextMessage { pub entry_id: str, pub message: pi_blood.ai.message.
 /// summarized, and `context_edit` entries on the branch are applied. What it kept
 /// goes through `compaction.kept_message`.
 pub fn Session.context(s: Session) -> Vec<ContextMessage> fails { pi_blood.coding_agent.message_json.BadMessage } {
-    let path = branch(s)
+    let selected = uncompacted(s.entries, branch(s.entries, s.leaf))
+    let kept: Set<str> = Set.new()
+    for i in selected {
+        // Only what a compaction kept sits before the first selected entry, the compaction itself.
+        if i < selected[0] { let _ = kept.insert(s.entries[i].id.clone()) }
+    }
+    let messages = s.messages_of(selected)?
+    for item in mut messages {
+        if kept.contains(item.entry_id) {
+            item.message = pi_blood.coding_agent.compaction.kept_message(item.message.clone())
+        }
+    }
+    messages
+}
+
+/// What the entries `selected` say to the model, with the `context_edit` entries of the branch applied.
+pub fn Session.messages_of(s: Session, selected: Vec<u64>) -> Vec<ContextMessage> fails { pi_blood.coding_agent.message_json.BadMessage } {
     let edits: Map<str, u64> = Map.new()
-    for i in path {
+    for i in branch(s.entries, s.leaf) {
         if s.entries[i].kind == "context_edit" && text_at(s.entries[i].value, "targetId") is .Some(target) {
             edits.insert(target, i)
         }
     }
     let messages: Vec<ContextMessage> = []
-    let selected = uncompacted(s.entries, path)
     for i in selected {
         let entry = s.entries[i]
         let edit = edits.lookup(entry.id).map({ move at => s.entries[at].value.clone() })
         let .Some(value) = edited(entry_message(entry)?, edit) else { continue }
         if pi_blood.coding_agent.message_json.from_value(value)? is .Some(message) {
-            // Only what a compaction kept sits before the first selected entry, the compaction itself.
-            let current = if i < selected[0] { pi_blood.coding_agent.compaction.kept_message(message.clone()) } else { message.clone() }
-            messages.push(ContextMessage { entry_id: entry.id.clone(), message: current })
+            messages.push(ContextMessage { entry_id: entry.id.clone(), message })
         }
     }
     messages
@@ -187,7 +311,7 @@ pub fn Session.context(s: Session) -> Vec<ContextMessage> fails { pi_blood.codin
 
 /// The model in use at the leaf, as `provider/model-id`: the last one chosen, or that last replied.
 pub fn Session.model(s: Session) -> Option<str> {
-    let path = branch(s)
+    let path = branch(s.entries, s.leaf)
     path.reverse()
     for i in path {
         let entry = s.entries[i].value
@@ -198,16 +322,16 @@ pub fn Session.model(s: Session) -> Option<str> {
     .None
 }
 
-/// Indices of the entries from the root to the leaf. A parent always precedes its children.
-priv fn branch(s: Session) -> Vec<u64> {
+/// Indices of the entries from the root to `leaf`. A parent always precedes its children.
+priv fn branch(entries: Vec<Entry>, leaf: Option<str>) -> Vec<u64> {
     let path: Vec<u64> = []
-    let want = s.leaf.clone()
-    let i = s.entries.len()
+    let want = leaf.clone()
+    let i = entries.len()
     while i > 0 && want is .Some(id) {
         i -= 1
-        if s.entries[i].id == id {
+        if entries[i].id == id {
             path.push(i)
-            want = s.entries[i].parent.clone()
+            want = entries[i].parent.clone()
         }
     }
     path.reverse()
@@ -257,11 +381,18 @@ priv fn edited(message: Option<std.json.Value>, edit: Option<std.json.Value>) ->
     .Some(with_member(message?, "content", entry.get_view("replacement")?.get_view("content")?))
 }
 
-/// Reading takes the last of duplicate keys, so pushing one replaces it.
+/// `v` with its member `name` replaced, or added at the end.
 priv fn with_member(v: std.json.Value, name: str, value: std.json.Value) -> std.json.Value {
     let o = std.json.object()
-    if v is .Object { keys, values } { o = std.json.ObjectBuilder { keys: keys.clone(), values: values.clone() } }
-    o.push(name, value)
+    let found = false
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let same = keys[i] == name
+            o.push(keys[i], if same { value } else { values[i] })
+            found = found || same
+        }
+    }
+    if !found { o.push(name, value) }
     o.finish()
 }
 
@@ -271,37 +402,30 @@ priv fn append_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.I
     std.sys.Fs.write_all(fd, text)?
 }
 
-priv fn belongs_to(path: str, cwd: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    let reader = std.io.FdLineReader.new(std.sys.Fs.open(path, .Read)?, path, std.io.Options {})
-    defer std.io.FdLineReader.close_quiet(move reader)
-    let first = try { reader.next_line_bytes()? } catch { std.io.TooLong { .. } => .None, _ => ? }
-    let .Some(line) = first else { return false }
-    let .Some(header) = header_from(line) else { return false }
-    header.cwd == cwd
-}
-
 priv fn header_from(line: [u8]) -> Option<Header> {
     let v = json_line(line)?
     if text_at(v, "type")? != "session" { return .None }
-    .Some(Header { id: text_at(v, "id")?, cwd: text_at(v, "cwd")?, version: v.get_view("version")?.as_u64()? })
+    // Version 1 files do not say so.
+    let version = if v.get_view("version") is .Some(number) { number.as_u64()? } else { 1 }
+    .Some(Header { id: text_at(v, "id")?, cwd: text_at(v, "cwd")?, version, parent: text_at(v, "parentSession") })
 }
 
-priv fn entries_from(bytes: [u8]) -> Vec<Entry> {
-    let entries: Vec<Entry> = []
+priv fn json_lines(bytes: [u8]) -> Vec<std.json.Value> {
+    let lines: Vec<std.json.Value> = []
     let at: u64 = 0
     while at < bytes.len() {
         let end = std.bytes.find_byte(bytes, at, bytes.len(), '\n')
-        if entry_from(bytes[at..end]) is .Some(entry) { entries.push(entry) }
+        if json_line(bytes[at..end]) is .Some(line) { lines.push(line) }
         at = end + 1
     }
-    entries
+    lines
 }
 
-priv fn entry_from(line: [u8]) -> Option<Entry> {
-    let value = json_line(line)?
-    let id = text_at(value, "id")?
+/// `.None` for the header.
+priv fn entry_from(value: std.json.Value) -> Option<Entry> {
     let kind = text_at(value, "type")?
-    .Some(Entry { id, parent: text_at(value, "parentId"), kind, value })
+    if kind == "session" { return .None }
+    .Some(Entry { id: text_at(value, "id")?, parent: text_at(value, "parentId"), kind, value: value.clone() })
 }
 
 priv fn json_line(line: [u8]) -> Option<std.json.Value> {

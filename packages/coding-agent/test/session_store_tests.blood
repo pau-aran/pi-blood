@@ -1,0 +1,96 @@
+namespace pi_blood.coding_agent.session
+
+/// A session of `cwd` in `dir`, last modified at `second`.
+priv fn saved_at(dir: str, cwd: str, id: str, second: i64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let path = save_in(in_memory(cwd, .Some(id.clone()))?, dir)?.path
+    touch(path, second)?
+    path
+}
+
+priv fn ids(found: Vec<Found>) -> Vec<str> { [session.id.clone() for session in found] }
+
+test "sessions are listed newest first, those of one directory or all" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let store = Store { agent_dir: home.path().clone() }
+        assert store.all()?.is_empty() && store.sessions_of("/work")?.is_empty()
+        let _ = saved_at(store.dir("/work"), "/work", "old", 10)?
+        let _ = saved_at(store.dir("/work"), "/work", "new", 30)?
+        // Pi gives both directories the same name.
+        let _ = saved_at(store.dir("/work"), "/wo/rk", "clash", 40)?
+        let _ = saved_at(store.dir("/other"), "/other", "other", 20)?
+        std.sys.write_text(std.path.join(store.dir("/work"), "junk.jsonl"), "junk")?
+        assert ids(store.sessions_of("/work")?) == ["new", "old"]
+        assert ids(store.all()?) == ["clash", "new", "other", "old"]
+        let custom = Store { agent_dir: "/none", custom: .Some(store.dir("/work")) }
+        assert ids(custom.sessions_of("/work")?) == ["new", "old"] && ids(custom.all()?) == ["clash", "new", "old"]
+    }
+}
+
+test "an id is found by its start, in this directory first" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let store = Store { agent_dir: home.path().clone() }
+        for (cwd, id, second) in [("/work", "ab1", 10i64), ("/work", "ab2", 20), ("/work", "ab", 5), ("/other", "ab3", 30), ("/other", "cd", 1)] {
+            let _ = saved_at(store.dir(cwd), cwd, id, second)?
+        }
+        for (asked, expected) in [("ab1", "ab1"), ("ab", "ab"), ("a", "ab2"), ("ab3", "ab3"), ("c", "cd")] {
+            let .Some(found) = store.find("/work", asked)? else { assert false; return }
+            assert found.id == expected
+        }
+        assert store.find("/work", "b1")? is .None && store.find("/work", "AB")? is .None
+    }
+}
+
+test "a preview has the name, the first message and the number of messages" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = Store { agent_dir: "", custom: .Some(dir.path().clone()) }
+        let s = create(dir.path(), "/work")?
+        let _ = s.append_message(user("first"))?
+        let _ = s.append_message(user("second"))?
+        let _ = s.append_session_info("Named")?
+        let .Some(shown) = store.all()?[0].preview() else { assert false; return }
+        assert shown.name == .Some("Named") && shown.first_message == "first" && shown.message_count == 2
+        let gone = Found { path: "/none.jsonl", id: "", cwd: "", modified: 0 }
+        assert gone.preview() is .None
+    }
+}
+
+test "delete leaves no file behind" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = create(dir.path(), "/work")?.path
+        provide { std.sys.Process.Refused } { delete(path)? }
+        assert !std.sys.Fs.exists(path)?
+    }
+}
+
+/// A system without a `trash` command.
+layer std.sys.Process.Refused: std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        fail std.sys.IoError { path: cmd.program.clone(), kind: .NotFound }
+    }
+    ..
+}
+
+test "import copies a session under its own name and replaces nothing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = create(dir.path(), "/work")?.path
+        let target = import(path, dir.join("sessions")?)?
+        assert std.path.parent(target)? == std.sys.Fs.resolve(dir.join("sessions")?)?
+        assert std.path.file_name(target)? == std.path.file_name(path)?
+        assert std.sys.Fs.read_text(target)? == std.sys.Fs.read_text(path)?
+        assert import(target, dir.join("sessions")?)? == target
+        let refused = try { let _ = import(path, dir.join("sessions")?)?; "" } catch { BadSession { reason, .. } => reason.clone(), _ => ? }
+        assert refused == "already exists"
+        std.sys.write_text(dir.join("junk.jsonl")?, "junk")?
+        assert (import(dir.join("junk.jsonl")?, dir.join("sessions")?) ?? "refused") == "refused"
+    }
+}
