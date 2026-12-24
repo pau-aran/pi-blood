@@ -50,6 +50,8 @@ test "an unsupported command is refused by name" {
 
 test "bad arguments are refused under the command's name" {
     assert refusal(r#"{"type":"prompt"}"#).contains("\"command\":\"prompt\",\"success\":false,\"error\":\"Missing field: message\"")
+    assert refusal(r#"{"type":"prompt","message":""}"#).contains("The message is empty")
+    assert refusal(r#"{"type":"steer","message":" \n"}"#).contains("The message is empty")
     assert refusal(r#"{"type":"prompt","message":"m","streamingBehavior":"later"}"#).contains("Invalid streamingBehavior")
     assert refusal(r#"{"type":"steer","message":"m","images":[{"type":"image"}]}"#).contains("Images are not supported")
     assert refusal(r#"{"type":"set_model","provider":"p"}"#).contains("Missing field: modelId")
@@ -270,8 +272,8 @@ priv fn bash_records(mut s: State, command: str, cancelled: bool) -> Vec<str> ne
     let cancel = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move cancel)
     if cancelled { cancel.cancel() }
-    let result = pi_blood.bash_tool.run(pi_blood.message.ToolCall { id: "c", name: "bash", arguments: arguments.finish() }, "/", cancel)
-    s.bash_ended(request, result)
+    let outcome = pi_blood.bash_tool.run_outcome(pi_blood.message.ToolCall { id: "c", name: "bash", arguments: arguments.finish() }, "/", cancel)
+    s.bash_ended(request, outcome)
 }
 
 test "a bash result is streamed, answered and added to the context" {
@@ -287,12 +289,15 @@ test "a bash result is streamed, answered and added to the context" {
 test "a bash response reports the exit code, cancellation and truncation" {
     provide { std.sys.Host } {
         let s = idle()
-        assert bash_records(mut s, "exit 3", false)[1].contains(r#""exitCode":3,"cancelled":false,"truncated":false"#)
-        assert bash_records(mut s, "echo no", true)[1].contains(r#""cancelled":true,"truncated":false"#)
+        assert bash_records(mut s, "exit 3", false)[0].contains(r#""data":{"output":"","exitCode":3,"cancelled":false,"truncated":false}"#)
+        assert bash_records(mut s, "echo no", true)[0].contains(r#""data":{"output":"","cancelled":true,"truncated":false}"#)
+        let killed = bash_records(mut s, r#"echo out; kill -9 $$"#, false)
+        assert killed[0].contains(r#""delta":"out\n""#) && killed[1].contains(r#""success":false,"error":"out\n\nCommand killed by signal 9""#)
         let silent = bash_records(mut s, "true", false)
         assert silent.len() == 1 && silent[0].contains(r#""output":"","exitCode":0"#)
         let long = bash_records(mut s, "seq 3000; exit 1", false)[1]
         assert long.contains(r#""exitCode":1,"cancelled":false,"truncated":true,"fullOutputPath":""#)
+        assert !long.contains("Command exited") && !long.contains("[Truncated")
         let path = text_of(std.json.Value.parse(long)?, ["data", "fullOutputPath"])
         std.sys.Fs.remove_tree(std.path.parent(path) ?? path)?
     }
@@ -301,20 +306,22 @@ test "a bash response reports the exit code, cancellation and truncation" {
 test "output that only quotes the truncation note is not truncated" {
     provide { std.sys.Host } {
         let s = idle()
-        assert bash_records(mut s, "echo '[Truncated to the last 1 lines. Full output: /x]'; echo end", false)[1].contains("\"truncated\":false")
+        for note in ["[Truncated to the last 1 lines. Full output: /x]", "[Truncated to the last Full output: ", "[Truncated to the last Full output: é"] {
+            assert bash_records(mut s, "printf '$note'", false)[1].contains("\"truncated\":false")
+        }
     }
 }
 
 test "the server's part of a command is answered from the new state" {
     let s = idle()
     let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
-    let _ = s.begin_turn(1)
+    let _ = s.after_run(.Aborted, 1)
     let named = s.session_named(decoded(r#"{"type":"set_session_name","name":"work"}"#)?)
     assert named[0] == "{\"type\":\"session_info_changed\",\"name\":\"work\"}\n" && named[1].contains("\"success\":true")
     let other = Model { id: "n", api: "openai-responses", provider: "openai", base_url: "u", context_window: 0, max_tokens: 1 }
     assert s.model_set(decoded(r#"{"type":"set_model","provider":"openai","modelId":"n"}"#)?, other).contains(r#""data":{"id":"n","name":"n","api":"openai-responses""#)
     assert s.new_session(decoded(r#"{"type":"new_session"}"#)?, "next", .None).contains(r#""data":{"cancelled":false}"#)
-    assert !s.is_running() && s.messages.is_empty()
+    assert s.messages.is_empty()
     let state = send(mut s, r#"{"type":"get_state"}"#).records[0]
     assert state.contains(r#""sessionId":"next""#) && !state.contains("sessionName") && !state.contains("sessionFile")
 }
@@ -334,4 +341,100 @@ test "compaction is announced, answered and replaces the conversation" {
     assert failed[0].contains(r#""aborted":false,"willRetry":false,"errorMessage":"Compaction failed: Nothing to compact""#)
     assert failed[1].contains(r#""success":false,"error":"Nothing to compact""#)
     assert send(mut s, r#"{"type":"get_state"}"#).records[0].contains(r#""isCompacting":false"#)
+}
+
+test "a prompt and a second compaction are refused while compacting" {
+    let s = idle()
+    let request = decoded(r#"{"type":"compact"}"#)?
+    let _ = s.compaction_started()
+    let refused = send(mut s, r#"{"type":"prompt","message":"go"}"#)
+    assert refused.todo is .Nothing && refused.records[0].contains("\"success\":false")
+    assert !s.is_running()
+    assert send(mut s, r#"{"type":"compact"}"#).records[0].contains("\"success\":false")
+    let _ = s.compaction_ended(request, .Err("Nothing to compact"))
+    assert send(mut s, r#"{"type":"prompt","message":"go"}"#).todo is .StartRun
+}
+
+test "a new session is refused until the run or compaction has ended" {
+    let s = idle()
+    let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
+    let refused = send(mut s, r#"{"type":"new_session"}"#)
+    assert refused.todo is .Nothing && refused.records[0].contains("\"success\":false")
+    let _ = s.after_run(.Aborted, 1)
+    assert send(mut s, r#"{"type":"new_session"}"#).todo is .Execute
+    let _ = s.compaction_started()
+    assert send(mut s, r#"{"type":"new_session"}"#).todo is .Nothing
+}
+
+priv fn bash_ended(mut s: State, output: str) {
+    let request = Request { id: .None, name: "bash", command: .Bash { command: "ls", exclude: false } }
+    let result = pi_blood.message.ToolResult { call_id: "c", tool_name: "bash", text: output.clone(), is_error: false, timestamp: 5 }
+    let _ = s.bash_ended(request, pi_blood.bash_tool.Outcome { output: output.clone(), exit_code: .Some(0), cancelled: false, truncated: false, full_output_path: .None, result })
+}
+
+test "bash output that arrives during a run joins the context after it" {
+    let s = idle()
+    let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
+    let _ = s.begin_turn(1)
+    let _ = s.event(reply([call_block(), call_block()], .ToolUse))
+    bash_ended(mut s, "early")
+    assert !shape(s.event(result_event())).contains("turn_end")
+    assert shape(s.event(result_event())).ends_with("turn_end")
+    let _ = s.event(reply([], .Stop))
+    assert s.messages.len() == 5
+    assert !s.after_run(.Stop, 6).records[0].contains("early")
+    assert s.messages.len() == 6 && s.messages[5] is .User { .. }
+}
+
+test "bash output that arrives during compaction is kept" {
+    let s = idle()
+    let _ = s.compaction_started()
+    bash_ended(mut s, "early")
+    let _ = s.compaction_ended(decoded(r#"{"type":"compact"}"#)?, .Ok(Compacted { summary: "S", first_kept_entry_id: "e1", tokens_before: 900, messages: [] }))
+    assert s.messages.len() == 1
+}
+
+/// The content index of each update, with its type.
+priv fn indexes(records: Vec<str>) -> str {
+    let found: Vec<str> = []
+    for line in records {
+        let update = (std.json.Value.parse(line) ?? .Null).get_view("assistantMessageEvent").map({ move at => at.to_owned() }) ?? .Null
+        if update.get_view("contentIndex") is .Some(index) { found.push("${text_of(update, ["type"])}:${index.encode()}") }
+    }
+    std.text.join(found, " ")
+}
+
+test "content indexes count blocks that streamed nothing" {
+    let s = idle()
+    let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
+    let _ = s.begin_turn(1)
+    // A redacted block, two thinking blocks, a call and text.
+    assert indexes(s.event(.ThinkingDelta { text: "" })) == ""
+    assert indexes(s.event(.ThinkingDelta { text: "a" })) == "thinking_start:1 thinking_delta:1"
+    assert indexes(s.event(.ThinkingDelta { text: "" })) == "thinking_end:1"
+    assert indexes(s.event(.ThinkingDelta { text: "b" })) == "thinking_start:2 thinking_delta:2"
+    assert indexes(s.event(.ThinkingDelta { text: "" })) == "thinking_end:2"
+    assert indexes(s.event(.ThinkingDelta { text: "" })) == ""
+    assert indexes(s.event(.TextDelta { text: "c" })) == "text_start:4 text_delta:4"
+    assert indexes(s.event(.ThinkingDelta { text: "" })) == "text_end:4"
+}
+
+priv fn user_text(message: pi_blood.message.Message) -> str {
+    if message is .User { text, .. } { text.clone() } else { "" }
+}
+
+test "bash output reads the same live and from the session Pi would write" {
+    provide { std.sys.Host } {
+        let s = idle()
+        let data = std.json.Value.parse(bash_records(mut s, "echo hi; exit 3", false)[1])?.get("data")?
+        let entry = std.json.object()
+        entry.push("role", .Str("bashExecution"))
+        entry.push("command", .Str("echo hi; exit 3"))
+        for name in ["output", "exitCode", "cancelled", "truncated"] { entry.push(name, data.get(name)?) }
+        entry.push("timestamp", std.json.Value.from_u64(1))
+        let live = s.messages[0]
+        assert user_text(live).starts_with("Ran `echo hi; exit 3`")
+        assert user_text(pi_blood.message_json.from_value(entry.finish())?.get()?) == user_text(live)
+        assert user_text(pi_blood.message_json.from_value(pi_blood.message_json.to_value(live))?.get()?) == user_text(live)
+    }
 }

@@ -95,12 +95,15 @@ priv fn bare_command(name: str) -> Option<Command> {
     }
 }
 
-/// `message.Message` holds text only, so a prompt with images is refused rather than cut.
+/// `message.Message` holds text only, so a prompt with images is refused rather than cut. So is a
+/// blank one: Anthropic rejects every request whose history has one.
 priv fn message_of(v: std.json.Value) -> str fails { BadCommand } {
     if v.get_view("images") is .Some(images) && images.len() > 0 {
         fail BadCommand { error: "Images are not supported" }
     }
-    required(v, "message")?
+    let message = required(v, "message")?
+    if message.trim().is_empty() { fail BadCommand { error: "The message is empty" } }
+    message
 }
 
 priv fn behavior_of(v: std.json.Value) -> Option<Behavior> fails { BadCommand } {
@@ -159,6 +162,8 @@ pub struct State {
     priv steering: Vec<str>,
     priv follow_up: Vec<str>,
     priv streaming: Option<Streaming>,
+    /// Output of `bash` commands that ended while `messages` was in use.
+    priv held_bash: Vec<pi_blood.message.Message>,
     priv now: u64,
 }
 
@@ -180,6 +185,7 @@ pub fn State.new(move model: Model, session_id: str, session_file: Option<str>, 
         steering: [],
         follow_up: [],
         streaming: .None,
+        held_bash: [],
         now: 0,
     }
 }
@@ -196,10 +202,17 @@ pub fn State.handle(mut s: State, r: Request) -> Step {
         .Steer { message } => queue(mut s, r, message, .Steer),
         .FollowUp { message } => queue(mut s, r, message, .FollowUp),
         .Abort => if s.running { execute() } else { answered(r.ok(.None)) },
-        .Compact { .. } => if s.running { answered(r.failed("Cannot compact while the agent is running")) } else { execute() },
+        .Compact { .. } | .NewSession { .. } => if busy(s) is .Some(reason) { answered(r.failed("${r.name} is refused: $reason")) } else { execute() },
         .SetSessionName { name } => if name.trim().is_empty() { answered(r.failed("Session name cannot be empty")) } else { execute() },
         _ => execute(),
     }
+}
+
+/// Why the conversation cannot be replaced now.
+priv fn busy(s: State) -> Option<str> {
+    if s.running { return .Some("the agent is running") }
+    if s.compacting { return .Some("a compaction is running") }
+    .None
 }
 
 /// The response data of a command that only reads the state.
@@ -222,6 +235,7 @@ priv fn execute() -> Step {
 }
 
 priv fn prompt(mut s: State, r: Request, message: str, behavior: Option<Behavior>) -> Step {
+    if s.compacting { return answered(r.failed("Cannot prompt: a compaction is running")) }
     if !s.running {
         s.running = true
         s.prompt = .Some(message.clone())
@@ -282,7 +296,8 @@ priv fn push_message(mut s: State, mut out: Vec<str>, move message: pi_blood.mes
     s.messages.push(message)
 }
 
-/// The records for one event of `agent.run`.
+/// The records for one event of `agent.run`. A delta without text ends a content block, as the
+/// providers report it; a block that streamed nothing still takes up a content index.
 pub fn State.event(mut s: State, event: pi_blood.message.Event) -> Vec<str> {
     let out: Vec<str> = []
     match event {
@@ -324,19 +339,25 @@ priv fn delta(mut s: State, mut out: Vec<str>, kind: str, text: str) {
     start_reply(mut s, mut out)
     let .Some(open) = s.streaming else { return }
     let streaming = Streaming { index: open.index, kind: open.kind.clone(), text: open.text.clone() }
-    if streaming.kind != kind {
-        end_block(mut streaming, mut out)
+    let ended = text.is_empty()
+    if ended || !(streaming.kind.is_empty() || streaming.kind == kind) { end_block(mut streaming, mut out) }
+    if !ended { extend_block(mut streaming, mut out, kind, text) }
+    s.streaming = .Some(streaming)
+}
+
+priv fn extend_block(mut streaming: Streaming, mut out: Vec<str>, kind: str, text: str) {
+    if streaming.kind.is_empty() {
         streaming.kind = kind.clone()
         out.push(update("${kind}_start", streaming.index, []))
     }
     streaming.text.push(text)
     out.push(update("${kind}_delta", streaming.index, [("delta", .Str(text.clone()))]))
-    s.streaming = .Some(streaming)
 }
 
 priv fn end_block(mut streaming: Streaming, mut out: Vec<str>) {
-    if streaming.kind.is_empty() { return }
-    out.push(update("${streaming.kind}_end", streaming.index, [("content", .Str(streaming.text.clone()))]))
+    if !streaming.kind.is_empty() {
+        out.push(update("${streaming.kind}_end", streaming.index, [("content", .Str(streaming.text.clone()))]))
+    }
     streaming.index += 1
     streaming.kind = ""
     streaming.text = ""
@@ -429,6 +450,7 @@ pub fn State.after_run(mut s: State, stop: pi_blood.message.StopReason, now: u64
     }
     if pending_count(s) == 0 {
         s.running = false
+        release_bash(mut s)
         out.push(record("agent_settled", [("aborted", .Bool(stop == .Aborted))]))
         return Step { records: out, todo: .Nothing }
     }
@@ -438,6 +460,10 @@ pub fn State.after_run(mut s: State, stop: pi_blood.message.StopReason, now: u64
 
 priv fn pending_count(s: State) -> u64 {
     s.steering.len() + s.follow_up.len()
+}
+
+priv fn release_bash(mut s: State) {
+    for message in std.mem.take(mut s.held_bash) { s.messages.push(message.clone()) }
 }
 
 /// Answers `new_session` with an empty conversation under the same model.
@@ -487,20 +513,23 @@ pub fn State.compaction_ended(mut s: State, r: Request, move outcome: Result<Com
                 ("details", object([])),
             ])
             s.messages = done.messages.clone()
+            release_bash(mut s)
             fields.push(("result", result.clone()))
             [record("compaction_end", move fields), r.ok(.Some(result))]
         },
         .Err(error) => {
+            release_bash(mut s)
             fields.push(("errorMessage", .Str("Compaction failed: $error")))
             [record("compaction_end", move fields), r.failed(error)]
         },
     }
 }
 
-/// Answers `bash` with what `bash_tool.run` returned, and adds it to the conversation unless the
-/// command excluded that. The output is streamed as one update.
-pub fn State.bash_ended(mut s: State, r: Request, result: pi_blood.message.ToolResult) -> Vec<str> {
-    let output = if result.text == "(no output)" { "" } else { result.text.clone() }
+/// Answers `bash` with what `bash_tool.run_outcome` returned, and adds it to the conversation unless
+/// the command excluded that: at once, or when the current run or compaction has ended. The output
+/// is streamed as one update.
+pub fn State.bash_ended(mut s: State, r: Request, outcome: pi_blood.bash_tool.Outcome) -> Vec<str> {
+    let output = outcome.output.clone()
     let out: Vec<str> = []
     if !output.is_empty() {
         let fields: Vec<(str, std.json.Value)> = []
@@ -508,40 +537,25 @@ pub fn State.bash_ended(mut s: State, r: Request, result: pi_blood.message.ToolR
         fields.push(("delta", .Str(output.clone())))
         out.push(record("bash_execution_update", move fields))
     }
-    out.push(r.ok(.Some(bash_data(output, result.is_error))))
+    // Only the text for the model says why a command did not start or what killed it.
+    let unexplained = outcome.exit_code.is_none() && !outcome.cancelled
+    out.push(if unexplained { r.failed(outcome.result.text) } else { r.ok(.Some(bash_data(outcome))) })
     if r.command is .Bash { command, exclude } && !exclude {
-        s.messages.push(.User { text: "Ran `$command`\n```\n$output\n```", timestamp: result.timestamp })
+        let exit_code = outcome.exit_code.map({ move code => code.to_u64() })
+        let text = pi_blood.message_json.bash_text(command, output, exit_code, outcome.cancelled, outcome.full_output_path)
+        s.held_bash.push(.User { text, timestamp: outcome.result.timestamp })
+        if busy(s).is_none() { release_bash(mut s) }
     }
     out
 }
 
-/// `bash_tool.run` states the exit status and any truncation in the last lines of its text.
-priv fn bash_data(output: str, is_error: bool) -> std.json.Value {
-    let lines: Vec<str> = []
-    for line in output.lines() {
-        if !line.is_empty() { lines.push(line.clone()) }
-    }
-    let status = if is_error { lines.pop() ?? "" } else { "" }
-    let fields: Vec<(str, std.json.Value)> = [("output", .Str(output.clone()))]
-    if !is_error { fields.push(("exitCode", std.json.Value.from_u64(0))) }
-    if exit_code(status) is .Some(code) { fields.push(("exitCode", std.json.Value.from_u64(code))) }
-    fields.push(("cancelled", .Bool(status == "Command aborted")))
-    let path = full_output_path(lines.pop() ?? "")
-    fields.push(("truncated", .Bool(path is .Some(_))))
-    if path is .Some(found) { fields.push(("fullOutputPath", .Str(found.clone()))) }
+priv fn bash_data(outcome: pi_blood.bash_tool.Outcome) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = [("output", .Str(outcome.output.clone()))]
+    if outcome.exit_code is .Some(code) { fields.push(("exitCode", std.json.Value.from_u64(code.to_u64()))) }
+    fields.push(("cancelled", .Bool(outcome.cancelled)))
+    fields.push(("truncated", .Bool(outcome.truncated)))
+    if outcome.full_output_path is .Some(path) { fields.push(("fullOutputPath", .Str(path.clone()))) }
     object(move fields)
-}
-
-priv fn exit_code(status: str) -> Option<u64> {
-    let .Ok(code) = try std.text.strip_prefix(status, "Command exited with code ") else { return .None }
-    (try std.text.parse_u64(code)).ok()
-}
-
-priv fn full_output_path(note: str) -> Option<str> {
-    if !note.starts_with("[Truncated to the last ") { return .None }
-    let label = "Full output: "
-    let .Ok(at) = try note.find_from(label, 0) else { return .None }
-    .Some(note[at + label.len()..note.len() - 1].clone())
 }
 
 priv fn state_data(s: State) -> std.json.Value {
