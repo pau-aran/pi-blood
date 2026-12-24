@@ -11,6 +11,14 @@ priv fn run_once(arguments: str) -> pi_blood.message.ToolResult needs { std.sys.
     run(call, "/", cancel)
 }
 
+priv fn outcome_once(command: str, cancelled: bool) -> Outcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.json.Bad } {
+    let call = call_with("{\"command\":${std.json.encode(command)},\"timeout\":2}")?
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    if cancelled { cancel.cancel() }
+    run_outcome(call, "/", cancel)
+}
+
 priv fn alive(pid: str) -> bool needs { std.sys.Process } {
     (try std.sys.Process.kill(std.num.parse_u64(pid) ?? 0, 0)).is_ok()
 }
@@ -64,6 +72,33 @@ test "a failed command reports its status" {
         assert failed.is_error
         assert failed.text == "oops\n\nCommand exited with code 3"
         assert run_once(r#"{"command":"kill -9 $$"}"#)?.text == "Command killed by signal 9"
+    }
+}
+
+test "the outcome keeps the output apart from our notes" {
+    provide { std.sys.Host } {
+        let failed = outcome_once("echo oops; exit 3", false)?
+        assert failed.output == "oops\n" && failed.exit_code == .Some(3)
+        assert !failed.cancelled && !failed.truncated && failed.full_output_path.is_none()
+        assert failed.result.text == "oops\n\nCommand exited with code 3"
+        let silent = outcome_once("true", false)?
+        assert silent.output == "" && silent.exit_code == .Some(0) && silent.result.text == "(no output)"
+        assert outcome_once("kill -9 $$$$", false)?.exit_code.is_none()
+        let late = outcome_once("echo a; sleep 300", false)?
+        assert late.output == "a\n" && late.exit_code.is_none() && !late.cancelled
+        let aborted = outcome_once("echo a", true)?
+        assert aborted.cancelled && aborted.output == "" && aborted.exit_code.is_none()
+    }
+}
+
+test "the outcome of long output names the full file" {
+    provide { std.sys.Host } {
+        let long = outcome_once("seq 1 2500; exit 1", false)?
+        let path = long.full_output_path ?? ""
+        defer std.sys.Fs.remove_tree(std.path.parent(path)?)?
+        assert long.truncated && long.exit_code == .Some(1)
+        assert long.output.starts_with("501\n") && long.output.ends_with("\n2500\n")
+        assert std.sys.Fs.read_text(path)?.lines().len() == 2500
     }
 }
 

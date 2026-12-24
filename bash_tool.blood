@@ -9,7 +9,20 @@ priv struct BadArguments { reason: str }
 @derive(Copy)
 priv enum End { Exited { exit: std.sys.Exit }, TimedOut { seconds: f64 }, Aborted }
 
-priv struct Report { text: str, is_error: bool, truncated: bool }
+/// What one `bash` call did. `output` is the shown tail alone; `result` adds our notes for the model.
+/// `exit_code` is `None` when a signal ended the command, or it did not finish or start.
+/// `full_output_path` is set when `truncated`.
+pub struct Outcome {
+    pub output: str,
+    pub exit_code: Option<u8>,
+    pub cancelled: bool,
+    pub truncated: bool,
+    pub full_output_path: Option<str>,
+    pub result: pi_blood.message.ToolResult,
+}
+
+/// `problem` is why the call counts as failed.
+priv struct Report { output: str, exit_code: Option<u8>, cancelled: bool, log: Option<str>, problem: Option<str> }
 
 pub fn spec() -> pi_blood.message.ToolSpec {
     pi_blood.message.ToolSpec {
@@ -22,19 +35,38 @@ pub fn spec() -> pi_blood.message.ToolSpec {
 /// Runs one `bash` call in `cwd`. Cancelling `cancel` from any thread kills the command's whole process
 /// group. Inside a `fork`, provide `std.sys.Env.Fixed`: the system `Env` is out of reach there. Processes the command leaves in the background survive only when it exits by itself.
 pub fn run(call: pi_blood.message.ToolCall, cwd: str, cancel: std.tasks.CancelSource) -> pi_blood.message.ToolResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    run_outcome(call, cwd, cancel).result
+}
+
+/// `run`, for callers that need more than the model does.
+pub fn run_outcome(call: pi_blood.message.ToolCall, cwd: str, cancel: std.tasks.CancelSource) -> Outcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let report = try {
         execute(call.arguments, cwd, cancel)?
     } catch {
-        BadArguments { reason } => Report { text: reason, is_error: true, truncated: false },
-        std.sys.IoError { kind, path } => Report { text: "Could not run the command: ${kind.message()}: $path", is_error: true, truncated: false },
+        BadArguments { reason } => not_run(reason, false),
+        std.sys.IoError { kind, path } => not_run("Could not run the command: ${kind.message()}: $path", false),
     }
-    pi_blood.message.ToolResult {
+    let result = pi_blood.message.ToolResult {
         call_id: call.id.clone(),
         tool_name: call.name.clone(),
-        text: report.text,
-        is_error: report.is_error,
+        text: model_text(report),
+        is_error: report.problem.is_some(),
         timestamp: (std.sys.Clock.wall().ns / 1_000_000).to_u64(),
     }
+    let Report { output, exit_code, cancelled, log, problem: _ } = move report
+    Outcome { output, exit_code, cancelled, truncated: log.is_some(), full_output_path: log, result }
+}
+
+priv fn not_run(problem: str, cancelled: bool) -> Report {
+    Report { output: "", exit_code: .None, cancelled, log: .None, problem: .Some(problem.clone()) }
+}
+
+priv fn model_text(report: Report) -> str {
+    let text = report.output.clone()
+    if report.log is .Some(log) { add_note(mut text, "[Truncated to the last ${text.lines().len()} lines. Full output: $log]") }
+    if report.problem is .Some(problem) { add_note(mut text, problem) }
+    if text.is_empty() { text.push("(no output)") }
+    text
 }
 
 priv fn execute(arguments: std.json.Value, cwd: str, cancel: std.tasks.CancelSource) -> Report needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { BadArguments, std.sys.IoError } {
@@ -43,12 +75,12 @@ priv fn execute(arguments: std.json.Value, cwd: str, cancel: std.tasks.CancelSou
     }
     let timeout = timeout_argument(arguments)?
     if cancel.is_cancelled() {
-        return Report { text: "Command aborted", is_error: true, truncated: false }
+        return not_run("Command aborted", true)
     }
     let dir = std.r#test.TempDir.with_prefix("pi-bash")?
     let log = std.path.join(dir.path(), "output.log")
     let result = try run_logged(command, cwd, timeout, log, cancel)
-    if result is .Ok(report) && report.truncated {
+    if result is .Ok(report) && report.log.is_some() {
         let _ = std.r#test.TempDir.keep(move dir)
     } else {
         std.r#test.TempDir.close_quiet(move dir)
@@ -90,15 +122,13 @@ priv fn run_logged(command: str, cwd: str, timeout: Option<f64>, log: str, cance
     let end = waited?
     let output = read_end(log)?
     let shown = tail(output)
-    let truncated = shown.len() < output.len()
-    let text = shown.to_owned()
-    if truncated { add_note(mut text, "[Truncated to the last ${shown.lines().len()} lines. Full output: $log]") }
-    if status_note(end) is .Some(note) {
-        add_note(mut text, note)
-        return Report { text, is_error: true, truncated }
+    Report {
+        output: shown.to_owned(),
+        exit_code: if end is .Exited(.Code(code)) { .Some(code) } else { .None },
+        cancelled: end is .Aborted,
+        log: if shown.len() < output.len() { .Some(log.clone()) } else { .None },
+        problem: status_note(end),
     }
-    if text.is_empty() { text.push("(no output)") }
-    Report { text, is_error: false, truncated }
 }
 
 priv fn supervise(mut child: std.sys.IoChild, timeout: Option<f64>, cancel: std.tasks.CancelSource) -> End needs { std.sys.Clock } fails { std.sys.IoError } {
