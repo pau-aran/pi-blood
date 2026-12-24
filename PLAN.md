@@ -28,9 +28,12 @@ Target the core workflow, not parity.
 
 Each one ends with a program that runs and tests that need no network or API key.
 
+Status on 2026-12-24: all six are implemented and tested offline. No reply from a live model has been
+received yet; that needs a real API key.
+
 1. **Print mode.** `pi_blood -p "..."` streams one Anthropic reply to stdout.
    Done when a recorded SSE stream split at every byte offset decodes to the same message.
-   Adds `http` and `http.tls`.
+   Adds `http`, which brings TLS with it.
 2. **Agent loop and tools.** Tool calls run until the model stops; Ctrl-C cancels and kills
    child processes. Done when a scripted model edits a file in a temp directory and an
    aborted `bash` leaves no process behind.
@@ -47,8 +50,9 @@ Each one ends with a program that runs and tests that need no network or API key
 - `http` over Blood's TLS completes requests to `api.anthropic.com` and `api.openai.com`.
 - `tui`'s counter example builds and its test passes.
 
-Not yet tested: live SSE streaming, and cancelling a child process group.
-Test both at the start of milestones 1 and 2.
+- SSE events arrive one by one while the response is still open, from a local server.
+- Cancelling kills a command's whole session. A process that calls `setsid` itself escapes.
+- Pi 1.11.0 resumes our sessions and we resume Pi's. The Pi side is a manual check.
 
 ## Risks
 

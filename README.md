@@ -6,7 +6,8 @@ It is an independent, unofficial implementation modelled on the documented behav
 [Pi](https://github.com/earendil-works/pi) (MIT, Copyright (c) 2026 Earendil Inc.).
 The code, prompts and themes here are its own.
 
-Status: interactive, print and RPC modes work. See [PLAN.md](PLAN.md).
+Status: interactive, print and RPC modes work in offline tests, but not yet tried with a live model. See
+[PLAN.md](PLAN.md).
 
 ## Usage
 
@@ -51,7 +52,7 @@ It serves `prompt`, `steer`, `follow_up`, `abort`, `new_session`, `compact`, `se
 `set_session_name`, `get_state`, `get_messages`, `get_last_assistant_text`, `get_session_stats`, `bash` and
 `abort_bash`. Any other command is answered with an error, and so is a prompt with images. During a run,
 `set_model` and `set_session_name` take effect when it ends. Closing stdin, or SIGTERM, cancels
-what is running, kills its processes and exits.
+what is running, kills its processes and exits. A second signal exits at once.
 
 `AGENTS.md` files and skills are read from the places Pi reads them, and a prompt that starts with
 `/skill:name` loads that skill. A project's own skills are skipped, with a warning, unless you
