@@ -1,0 +1,268 @@
+/// Codec for OpenAI's Responses API, used statelessly (`store: false`).
+namespace pi_blood.openai
+
+const API: str = "openai-responses"
+
+@derive(std.Json)
+struct Request {
+    model: str,
+    instructions: str,
+    input: Vec<std.json.Value>,
+    tools: Vec<Tool>,
+    max_output_tokens: u64,
+    stream: bool,
+    store: bool,
+    include: Vec<str>,
+}
+
+@derive(std.Json)
+struct Tool { r#type: str, name: str, description: str, parameters: std.json.Value, strict: bool }
+
+/// The JSON body for `POST /v1/responses`. Fails when a tool schema or replayed reasoning item is not JSON.
+pub fn request(
+    system: str,
+    messages: Vec<pi_blood.message.Message>,
+    tools: Vec<pi_blood.message.ToolSpec>,
+    model: str,
+    max_tokens: u64,
+) -> str fails { std.json.Bad } {
+    let input: Vec<std.json.Value> = []
+    for m in messages {
+        push_input(mut input, m)?
+    }
+    let specs: Vec<Tool> = []
+    for t in tools {
+        let parameters = std.json.Value.parse(t.parameters)?
+        specs.push(Tool { r#type: "function", name: t.name.clone(), description: t.description.clone(), parameters, strict: false })
+    }
+    std.json.encode(Request {
+        model: model.clone(),
+        instructions: system.clone(),
+        input,
+        tools: specs,
+        max_output_tokens: max_tokens,
+        stream: true,
+        store: false,
+        include: ["reasoning.encrypted_content"],
+    })
+}
+
+priv fn push_input(mut input: Vec<std.json.Value>, m: pi_blood.message.Message) fails { std.json.Bad } {
+    match m {
+        .User { text, .. } => input.push(item([("role", "user"), ("content", text.clone())])),
+        .Assistant { message } => push_reply(mut input, message)?,
+        .ToolResult { result } => input.push(item([
+            ("type", "function_call_output"),
+            ("call_id", result.call_id.clone()),
+            ("output", result.text.clone()),
+        ])),
+    }
+}
+
+/// A failed or aborted reply is left out: the API refuses a call without its output.
+priv fn push_reply(mut input: Vec<std.json.Value>, reply: pi_blood.message.Assistant) fails { std.json.Bad } {
+    if reply.stop == .Error || reply.stop == .Aborted { return }
+    for block in reply.content {
+        match block {
+            .Text { text } => input.push(item([("type", "message"), ("role", "assistant"), ("content", text.clone())])),
+            .Thinking { signature, .. } => if reply.api == API && !signature.is_empty() {
+                input.push(std.json.Value.parse(signature)?)
+            },
+            .Call { call } => input.push(item([
+                ("type", "function_call"),
+                ("call_id", call.id.clone()),
+                ("name", call.name.clone()),
+                ("arguments", call.arguments.encode()),
+            ])),
+        }
+    }
+}
+
+/// A JSON object whose values are all strings.
+priv fn item(fields: Vec<(str, str)>) -> std.json.Value {
+    let object = std.json.object()
+    for field in fields {
+        object.push(field.0, std.json.Value.Str { value: field.1.clone() })
+    }
+    object.finish()
+}
+
+/// Turns the SSE events of one streamed response into `pi_blood.message.Event`s.
+/// Exactly one `AssistantEnd` comes out: from a terminal event, or from `finish`.
+pub struct Decoder {
+    priv reply: pi_blood.message.Assistant,
+    priv text: str,
+    priv thinking: str,
+    priv ended: bool,
+}
+
+pub fn Decoder.new(model: str, timestamp: u64) -> Decoder {
+    Decoder {
+        reply: pi_blood.message.Assistant {
+            content: [],
+            api: API,
+            provider: "openai",
+            model: model.clone(),
+            usage: pi_blood.message.Usage {},
+            stop: .Stop,
+            error: .None,
+            timestamp,
+        },
+        text: "",
+        thinking: "",
+        ended: false,
+    }
+}
+
+/// `name` is the SSE event name and `data` its JSON payload. Unknown events are ignored.
+pub fn Decoder.push(mut d: Decoder, name: str, data: str) -> Vec<pi_blood.message.Event> {
+    let out: Vec<pi_blood.message.Event> = []
+    if d.ended { return out }
+    try { apply(mut d, mut out, name, data)? } catch {
+        std.json.Bad { .. } | std.Malformed { .. } => end(mut d, mut out, .Error, .Some("unreadable $name event: $data")),
+    }
+    out
+}
+
+/// Call when the stream closes.
+pub fn Decoder.finish(mut d: Decoder) -> Vec<pi_blood.message.Event> {
+    let out: Vec<pi_blood.message.Event> = []
+    if !d.ended { end(mut d, mut out, .Error, .Some("stream ended before the response finished")) }
+    out
+}
+
+priv fn apply(
+    mut d: Decoder,
+    mut out: Vec<pi_blood.message.Event>,
+    name: str,
+    data: str,
+) fails { std.json.Bad, std.Malformed } {
+    let bytes = std.bytes.of_str(data)
+    let event = std.json.Cursor.new(bytes)
+    match name {
+        "response.output_text.delta" | "response.refusal.delta" => {
+            let text = event.field("delta")?.as_str()?
+            d.text.push(text)
+            out.push(.TextDelta { text })
+        },
+        "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" =>
+            think(mut d, mut out, event.field("delta")?.as_str()?),
+        "response.reasoning_summary_part.added" => if !d.thinking.is_empty() { think(mut d, mut out, "\n\n") },
+        "response.output_item.done" => close_item(mut d, event.field("item")?)?,
+        "response.completed" => completed(mut d, mut out, event.field("response")?)?,
+        "response.incomplete" => incomplete(mut d, mut out, event.field("response")?)?,
+        "response.failed" => {
+            let response = event.field("response")?
+            read_usage(mut d, response)?
+            end(mut d, mut out, .Error, .Some(reason(response.field("error")?)?))
+        },
+        "error" => end(mut d, mut out, .Error, .Some(reason(event)?)),
+        _ => {},
+    }
+}
+
+priv fn think(mut d: Decoder, mut out: Vec<pi_blood.message.Event>, text: str) {
+    d.thinking.push(text)
+    out.push(.ThinkingDelta { text: text.clone() })
+}
+
+/// A finished output item becomes a block. A call cut off by the token limit is dropped.
+priv fn close_item(mut d: Decoder, item: std.json.Cursor) fails { std.json.Bad, std.Malformed } {
+    match item.field("type")?.as_str()? {
+        "reasoning" => {
+            let signature = std.text.from_utf8_slice(item.raw()?)?
+            d.reply.content.push(.Thinking { text: std.mem.take(mut d.thinking), signature, redacted: false })
+        },
+        "message" => flush_text(mut d),
+        "function_call" => if item.str_or("status", "")? != "incomplete" {
+            let raw = item.field("arguments")?.as_str()?
+            // Arguments that are not JSON go through as a string, for the tool to reject.
+            let arguments = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => .Str { value: raw.clone() } }
+            let id = item.field("call_id")?.as_str()?
+            let name = item.field("name")?.as_str()?
+            d.reply.content.push(.Call { call: pi_blood.message.ToolCall { id, name, arguments } })
+        },
+        _ => {},
+    }
+}
+
+priv fn flush_text(mut d: Decoder) {
+    if !d.text.is_empty() { d.reply.content.push(.Text { text: std.mem.take(mut d.text) }) }
+}
+
+priv fn completed(
+    mut d: Decoder,
+    mut out: Vec<pi_blood.message.Event>,
+    response: std.json.Cursor,
+) fails { std.json.Bad } {
+    read_usage(mut d, response)?
+    let called = false
+    for block in d.reply.content {
+        if block is .Call(_) { called = true }
+    }
+    end(mut d, mut out, if called { .ToolUse } else { .Stop }, .None)
+}
+
+priv fn incomplete(
+    mut d: Decoder,
+    mut out: Vec<pi_blood.message.Event>,
+    response: std.json.Cursor,
+) fails { std.json.Bad } {
+    read_usage(mut d, response)?
+    let why = response.field("incomplete_details")?.field("reason")?.as_str()?
+    if why == "max_output_tokens" {
+        end(mut d, mut out, .Length, .None)
+    } else {
+        end(mut d, mut out, .Error, .Some("response incomplete: $why"))
+    }
+}
+
+/// The API counts cache reads and writes inside `input_tokens`; `Usage` keeps them apart.
+priv fn read_usage(mut d: Decoder, response: std.json.Cursor) fails { std.json.Bad } {
+    let .Some(usage) = response.opt_field("usage")? else { return }
+    let cache_read: u64 = 0
+    let cache_write: u64 = 0
+    if usage.opt_field("input_tokens_details")? is .Some(details) {
+        cache_read = details.u64_or("cached_tokens", 0)?
+        cache_write = details.u64_or("cache_write_tokens", 0)?
+    }
+    d.reply.usage = pi_blood.message.Usage {
+        input: usage.field("input_tokens")?.as_u64()?.saturating_sub(cache_read + cache_write),
+        output: usage.field("output_tokens")?.as_u64()?,
+        cache_read,
+        cache_write,
+    }
+}
+
+priv fn reason(error: std.json.Cursor) -> str fails { std.json.Bad } {
+    let message = error.field("message")?.as_str()?
+    match error.opt_str("code")? {
+        .Some(code) => "$code: $message",
+        .None => message,
+    }
+}
+
+/// Keeps whatever streamed before an item could finish.
+priv fn end(
+    mut d: Decoder,
+    mut out: Vec<pi_blood.message.Event>,
+    stop: pi_blood.message.StopReason,
+    error: Option<str>,
+) {
+    d.ended = true
+    if !d.thinking.is_empty() {
+        d.reply.content.push(.Thinking { text: std.mem.take(mut d.thinking), signature: "", redacted: false })
+    }
+    flush_text(mut d)
+    let content = std.mem.take(mut d.reply.content)
+    out.push(.AssistantEnd { message: pi_blood.message.Assistant {
+        content,
+        api: d.reply.api.clone(),
+        provider: d.reply.provider.clone(),
+        model: d.reply.model.clone(),
+        usage: d.reply.usage,
+        stop,
+        error: error.clone(),
+        timestamp: d.reply.timestamp,
+    } })
+}
