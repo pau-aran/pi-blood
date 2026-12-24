@@ -1,0 +1,193 @@
+/// Writes a session out for others: as HTML to read, or as JSONL to import elsewhere.
+namespace pi_blood.coding_agent.session
+
+/// Writes the current branch as a session file of its own, under the same id.
+pub fn export_jsonl(s: Session, path: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, BadSession } {
+    refuse_own_file(s, path)?
+    let entries = [s.entries[i].clone() for i in branch(s.entries, s.leaf)]
+    let alone = Session { parent: .None, ..s.clone() }
+    std.sys.write_text(path, file_text(alone, iso_now(), entries))?
+}
+
+/// Writes one HTML page that needs no other file, and returns its path. Without an `output` that is
+/// `pi-session-<name of the session file>.html` in the current directory.
+pub fn export_html(s: Session, output: Option<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError, BadSession } {
+    let file = std.path.file_name(s.path) ?? s.id
+    let stem = if file.ends_with(".jsonl") { file[0..file.len() - 6].clone() } else { file }
+    let path = output.clone() ?? "pi-session-$stem.html"
+    refuse_own_file(s, path)?
+    std.sys.write_text(path, html(s))?
+    path
+}
+
+/// An export has less in it than the session, so it must not take its place.
+priv fn refuse_own_file(s: Session, path: str) needs { std.sys.Fs } fails { std.sys.IoError, BadSession } {
+    if s.path.is_empty() || !std.sys.Fs.exists(path)? { return }
+    if std.sys.Fs.resolve(path)? == std.sys.Fs.resolve(s.path)? {
+        fail BadSession { path: path.clone(), reason: "is the session itself" }
+    }
+}
+
+const STYLE: str = """
+    :root { color-scheme: light dark; --line: #8885; --soft: #8881; --accent: #2a7f62; }
+    body { font: 16px/1.5 system-ui, sans-serif; max-width: 54rem; margin: 2rem auto; padding: 0 1rem; }
+    header { border-bottom: 1px solid var(--line); margin-bottom: 1.5rem; }
+    article, .branch { border-left: 3px solid var(--line); margin: 1rem 0; padding: .25rem 1rem; }
+    article.user { border-color: var(--accent); background: var(--soft); }
+    article.failed { border-color: #c0392b; }
+    h2 { font-size: .8rem; margin: .25rem 0; opacity: .7; }
+    pre { font: .85rem/1.45 ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+    pre.text { font: inherit; margin: .5rem 0; }
+    summary { cursor: pointer; }
+    img { max-width: 100%; }
+    .label { background: var(--accent); color: #fff; border-radius: .25rem; padding: 0 .4rem; }
+    """
+
+/// The current branch, then every branch that leaves it, folded. Everything from the session is
+/// escaped, and the page may run no script and load nothing.
+priv fn html(s: Session) -> str {
+    let (main, sides) = branches_html(s)
+    let title = escape(s.name() ?? "Session ${s.id}")
+    let policy = "default-src 'none'; style-src 'unsafe-inline'; img-src data:"
+    let out = "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n"
+    out.push("<meta http-equiv=\"Content-Security-Policy\" content=\"$policy\">\n")
+    out.push("<meta name=\"viewport\" content=\"width=device-width\">\n<title>$title</title>\n<style>\n$STYLE\n</style>\n</head>\n<body>\n")
+    out.push("<header><h1>$title</h1><p>${escape(s.cwd)}<br>${escape(s.id)}</p></header>\n<main>\n$main</main>\n")
+    if !sides.is_empty() { out.push("<section><h2>Other branches</h2>\n$sides</section>\n") }
+    out.push("</body>\n</html>\n")
+    out
+}
+
+priv fn branches_html(s: Session) -> (str, str) {
+    let tree = s.tree()
+    let current: Set<u64> = Set.new()
+    for i in branch(s.entries, s.leaf) { let _ = current.insert(i) }
+    // Side branches collect in the entry they start with; `starts` says which that is.
+    let starts: Vec<Option<u64>> = []
+    let bodies: Vec<str> = []
+    let main = ""
+    for i in 0..s.entries.len() {
+        let entry = entry_html(s.entries[i], tree.nodes[i].label)
+        bodies.push("")
+        if current.contains(i) {
+            main.push(entry)
+            starts.push(.None)
+        } else {
+            let start = tree.nodes[i].parent.and_then({ move parent => starts[parent] }) ?? i
+            starts.push(.Some(start))
+            bodies[start].push(entry)
+        }
+    }
+    let sides = ""
+    for i in 0..bodies.len() {
+        if !bodies[i].is_empty() {
+            sides.push("<details class=\"branch\"><summary>${origin_html(s.entries[i])}</summary>\n${bodies[i]}</details>\n")
+        }
+    }
+    (main, sides)
+}
+
+priv fn origin_html(entry: Entry) -> str {
+    let .Some(parent) = entry.parent else { return "From the start" }
+    "After <a href=\"#entry-${escape(parent)}\">${escape(parent)}</a>"
+}
+
+/// Empty for an entry that is only bookkeeping.
+priv fn entry_html(entry: Entry, label: Option<Label>) -> str {
+    let v = entry.value
+    let (class, title, body) = match entry.kind {
+        "message" => message_html(v.get_view("message") ?? v),
+        "compaction" => ("note", "Compaction", text_html(field_text(v, "summary"))),
+        "branch_summary" => ("note", "Summary of another branch", text_html(field_text(v, "summary"))),
+        "custom_message" => ("note", field_text(v, "customType"), if is_shown(v) { content_html(v) } else { "" }),
+        "model_change" => ("note", "Model", text_html("${field_text(v, "provider")}/${field_text(v, "modelId")}")),
+        "thinking_level_change" => ("note", "Thinking level", text_html(field_text(v, "thinkingLevel"))),
+        _ => ("", "", ""),
+    }
+    if body.is_empty() { return "" }
+    let mark = if label is .Some(found) { " <span class=\"label\">${escape(found.text)}</span>" } else { "" }
+    "<article class=\"$class\" id=\"entry-${escape(entry.id)}\"><h2>${escape(title)}$mark</h2>\n$body</article>\n"
+}
+
+/// The class, title and body of a message.
+priv fn message_html(m: std.json.Value) -> (str, str, str) {
+    match field_text(m, "role") {
+        "user" => ("user", "User", content_html(m)),
+        "assistant" => {
+            let error = field_text(m, "errorMessage")
+            (if error.is_empty() { "assistant" } else { "failed" }, field_text(m, "model"), "${content_html(m)}${text_html(error)}")
+        },
+        "toolResult" => {
+            let failed = m.get_view("isError").and_then({ move flag => flag.as_bool() }) ?? false
+            (if failed { "failed" } else { "tool" }, "Result", folded(field_text(m, "toolName"), content_html(m)))
+        },
+        "bashExecution" => ("tool", "Command", "${code_html("$$ ${field_text(m, "command")}")}${code_html(field_text(m, "output"))}"),
+        "system" => ("note", "System", folded("Prompt", system_html(m))),
+        "custom" => ("note", field_text(m, "customType"), if is_shown(m) { content_html(m) } else { "" }),
+        _ => ("", "", ""),
+    }
+}
+
+priv fn is_shown(v: std.json.Value) -> bool {
+    v.get_view("display").and_then({ move shown => shown.as_bool() }) ?? false
+}
+
+priv fn system_html(m: std.json.Value) -> str {
+    let out = content_html(m)
+    if m.get_view("sections") is .Some(sections) && sections is .Object { values, .. } {
+        for i in 0..values.len() { out.push(text_html(values[i].as_str() ?? "")) }
+    }
+    out
+}
+
+/// The `content` of a message: text, or a list of blocks.
+priv fn content_html(m: std.json.Value) -> str {
+    let .Some(content) = m.get_view("content") else { return "" }
+    if content.as_str() is .Some(text) { return text_html(text) }
+    let out = ""
+    for i in 0..content.len() {
+        if content.at_view(i) is .Some(block) { out.push(block_html(block)) }
+    }
+    out
+}
+
+priv fn block_html(block: std.json.Value) -> str {
+    match field_text(block, "type") {
+        "text" => text_html(field_text(block, "text")),
+        "thinking" => folded("Thinking", text_html(field_text(block, "thinking"))),
+        "toolCall" => call_html(block),
+        "image" => image_html(field_text(block, "mimeType"), field_text(block, "data")),
+        _ => "",
+    }
+}
+
+priv fn call_html(call: std.json.Value) -> str {
+    let arguments = if call.get_view("arguments") is .Some(value) { value.encode() } else { "{}" }
+    code_html("${field_text(call, "name")} ${std.json.format_pretty(arguments) ?? arguments}")
+}
+
+/// Only formats that cannot hold a script.
+priv fn image_html(kind: str, data: str) -> str {
+    match kind {
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" => "<img alt=\"\" src=\"data:$kind;base64,${escape(data)}\">\n",
+        _ => text_html("[$kind]"),
+    }
+}
+
+priv fn folded(title: str, body: str) -> str {
+    if body.is_empty() { "" } else { "<details><summary>${escape(title)}</summary>\n$body</details>\n" }
+}
+
+priv fn text_html(text: str) -> str {
+    if text.is_empty() { "" } else { "<pre class=\"text\">${escape(text)}</pre>\n" }
+}
+
+priv fn code_html(text: str) -> str { "<pre>${escape(text)}</pre>\n" }
+
+priv fn escape(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+priv fn field_text(v: std.json.Value, name: str) -> str {
+    text_at(v, name) ?? ""
+}

@@ -68,12 +68,23 @@ happens, print mode on stderr.
 | `--mode rpc` | Serve JSON commands on stdin; takes no prompt |
 | `--model <id>` | `claude-*`, `gpt-*`, `anthropic/<id>` or `openai/<id>`; the default is the resumed session's model, or `claude-opus-5-6` |
 | `-c`, `--continue` | Continue the newest session of the current directory |
-| `--session <path>` | Continue a session file, in the directory it belongs to |
+| `--session <path or id>` | Continue a session in the directory it belongs to. The start of an id is enough |
+| `--session-id <id>` | Continue the session of the current directory with this id, or start it |
+| `--fork <path or id>` | Copy a session into a new one in the current directory; `--session-id` can choose its id |
+| `--session-dir <dir>` | Keep and look for sessions here; also `PI_CODING_AGENT_SESSION_DIR` |
+| `-n`, `--name <name>` | Name the session |
 | `--no-session` | Do not save the session |
+| `--export <file> [output]` | Write a session file as one HTML page and exit; the default is `pi-session-<file>.html` |
 | `-a`, `--approve` | Trust the project for this run: also load skills from its `.pi/skills` and `.agents/skills` |
 
 Sessions are saved in Pi's own format and place, `~/.pi/agent/sessions/`, so Pi can continue them
-and the reverse. `PI_CODING_AGENT_DIR` replaces `~/.pi/agent`.
+and the reverse. `PI_CODING_AGENT_DIR` replaces `~/.pi/agent`. Files in Pi's older formats, versions 1
+and 2, are rewritten as version 3 when a session continues, but not by `--fork` or `--export`.
+
+In a terminal, `--session` asks before it forks a session of another directory, and what to do when the
+session's directory is gone. Elsewhere it refuses.
+
+An exported page holds the whole session, with its other branches folded. Read it before you share it.
 
 ## Develop
 

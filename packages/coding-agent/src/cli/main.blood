@@ -11,8 +11,18 @@ pub struct Args {
     model: Option<str>,
     @cli.Command(short: "c", long: "continue", conflicts: "session,no_session", help: "Continue the newest session of this directory")
     resume: bool,
-    @cli.Command(value_name: "PATH", conflicts: "no_session", help: "Continue a session file, in the directory it belongs to")
+    @cli.Command(value_name: "PATH|ID", conflicts: "no_session", help: "Continue a session in the directory it belongs to; the start of an id is enough")
     session: Option<str>,
+    @cli.Command(value_name: "ID", conflicts: "session,resume", help: "Continue the session of this directory with this id, or start it")
+    session_id: Option<str>,
+    @cli.Command(value_name: "PATH|ID", conflicts: "session,resume,no_session", help: "Copy a session into a new one in this directory")
+    fork: Option<str>,
+    @cli.Command(value_name: "DIR", help: "Where to keep and look for sessions")
+    session_dir: Option<str>,
+    @cli.Command(short: "n", value_name: "NAME", help: "Name the session")
+    name: Option<str>,
+    @cli.Command(value_name: "FILE", help: "Write a session file as HTML to the path given as PROMPT, and exit")
+    export: Option<str>,
     @cli.Command(help: "Do not save the session")
     no_session: bool,
     @cli.Command(short: "a", help: "Trust the skills of this project for this run")
@@ -39,11 +49,15 @@ priv fn run(args: Args) -> u8
     }
 {
     try {
+        if args.export is .Some(path) {
+            let output = pi_blood.coding_agent.session.export_html(pi_blood.coding_agent.session.read(path)?, args.prompt)?
+            std.sys.Stdio.write_out("$output\n")?
+            return 0
+        }
         if args.mode is .Some(mode) { return run_rpc(args, mode)? }
         if is_interactive(args) { return run_interactive(args)? }
         let prompt = full_prompt(args)?
-        let (cwd, storage) = choose_storage(args)?
-        let conversation = pi_blood.coding_agent.conversation.start(args.model, cwd, move storage, args.approve)?
+        let conversation = open_conversation(args)?
         pi_blood.coding_agent.print_mode.run(mut conversation, prompt)?
     } catch {
         Refused { reason } => complain(reason),
@@ -72,8 +86,8 @@ priv fn run_rpc(args: Args, mode: str) -> u8
     }
 {
     if mode != "rpc" { fail Refused { reason: "Unknown mode \"$mode\": only rpc is supported" } }
-    let (cwd, storage) = choose_storage(args)?
-    let conversation = pi_blood.coding_agent.conversation.start(args.model, cwd, move storage, args.approve)?
+    let conversation = open_conversation(args)?
+    let cwd = conversation.cwd()
     pi_blood.coding_agent.rpc_server.run(move conversation, cwd)?
     0
 }
@@ -81,15 +95,15 @@ priv fn run_rpc(args: Args, mode: str) -> u8
 priv fn run_interactive(args: Args) -> u8
     needs {
         http.Client, pi_blood.coding_agent.interactive.Terminal, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random,
-        std.sys.Signals, std.tasks.Tasks,
+        std.sys.Signals, std.sys.Stdio, std.tasks.Tasks,
     }
     fails {
         Refused, std.sys.IoError, std.os.Errno, pi_blood.coding_agent.session.BadSession, pi_blood.ai.provider.SetupError,
         pi_blood.coding_agent.conversation.ConversationError,
     }
 {
-    let (cwd, storage) = choose_storage(args)?
-    let conversation = pi_blood.coding_agent.conversation.start(args.model, cwd, move storage, args.approve)?
+    let conversation = open_conversation(args)?
+    let cwd = conversation.cwd()
     let status = pi_blood.coding_agent.interactive.run(move conversation, cwd, args.prompt.clone() ?? "")?
     if status == pi_blood.coding_agent.interactive.ENDED_BY_SIGNAL { return 1 }
     if status != 0 { fail std.os.Errno { code: status } }
@@ -101,22 +115,23 @@ priv fn complain(reason: str) -> u8 needs { std.sys.Stdio } {
     1
 }
 
-/// The working directory, and the session the flags ask for. As in Pi, `--session` works in the
-/// session's own directory.
-priv fn choose_storage(args: Args) -> (str, pi_blood.coding_agent.conversation.Storage)
-    needs { std.sys.Env, std.sys.Fs }
-    fails { Refused, std.sys.IoError, pi_blood.coding_agent.session.BadSession }
-{
-    let cwd = std.sys.Fs.resolve(".")?
-    if args.no_session { return (cwd, .Unsaved) }
-    if args.session is .Some(path) {
-        let session = pi_blood.coding_agent.session.open(path)?
-        if !std.sys.Fs.exists(session.cwd)? { fail Refused { reason: "The session's directory ${session.cwd} no longer exists" } }
-        return (session.cwd.clone(), .Resume(session))
+/// The conversation that the session flags ask for.
+priv fn open_conversation(args: Args) -> pi_blood.coding_agent.conversation.Conversation
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+    fails {
+        Refused, std.sys.IoError, pi_blood.coding_agent.session.BadSession, pi_blood.ai.provider.SetupError,
+        pi_blood.coding_agent.conversation.ConversationError,
     }
-    let dir = pi_blood.coding_agent.session.dir_for(pi_blood.coding_agent.conversation.agent_dir(), cwd)
-    if args.resume && pi_blood.coding_agent.session.latest(dir, cwd)? is .Some(path) { return (cwd, .Resume(pi_blood.coding_agent.session.open(path)?)) }
-    (cwd, .New(dir))
+{
+    let name = (args.name.clone() ?? "").replace("\n", " ").trim()
+    if args.name.is_some() && name.is_empty() { fail Refused { reason: "--name needs a name" } }
+    let here = std.sys.Fs.resolve(".")?
+    let store = session_store(args, here)
+    let Choice { cwd, storage } = choose_storage(args, store, here)?
+    let conversation = pi_blood.coding_agent.conversation.start(args.model, cwd, move storage, args.approve)?
+    conversation.store = store
+    if !name.is_empty() { conversation.set_session_name(name)? }
+    conversation
 }
 
 /// Piped stdin, then the prompt argument.

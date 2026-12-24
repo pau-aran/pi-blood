@@ -1,0 +1,81 @@
+namespace pi_blood.coding_agent.session
+
+priv fn with_entry(mut s: Session, kind: str, json: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.json.Bad, std.sys.IoError, std.os.Errno } {
+    let o = std.json.object()
+    if std.json.Value.parse(json)? is .Object { keys, values } { o = std.json.ObjectBuilder { keys: keys.clone(), values: values.clone() } }
+    let _ = append(mut s, kind, o)?
+}
+
+test "the JSONL export has the current branch, and imports again" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let s = forked()?
+        export_jsonl(s, "/out.jsonl")?
+        let copy = open("/out.jsonl")?
+        assert copy.id == s.id && copy.cwd == s.cwd && copy.parent is .None
+        assert [m.text.clone() for m in copy.user_messages()] == ["root", "right"]
+    }
+}
+
+test "no export replaces the session itself" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("export")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let s = create(dir.path(), "/work")?
+        let before = std.sys.Fs.read_text(s.path)?
+        assert (export_html(s, .Some(s.path.clone())) ?? "refused") == "refused"
+        let refused = try { export_jsonl(s, s.path)?; false } catch { BadSession { .. } => true, _ => ? }
+        assert refused && std.sys.Fs.read_text(s.path)? == before
+        let page = dir.join("page.html")?
+        assert export_html(s, .Some(page.clone()))? == page && std.sys.Fs.read_text(page)?.starts_with("<!doctype html>")
+    }
+}
+
+test "the HTML export is named after the session file" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let s = in_memory("/work", .Some("abc"))?
+        s.path = "/deep/run.jsonl"
+        assert export_html(s, .None)? == "pi-session-run.html"
+        assert export_html(in_memory("/work", .Some("abc"))?, .None)? == "pi-session-abc.html"
+    }
+}
+
+test "nothing from a session is markup" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let evil = "\"><script>'&"
+        let quoted = std.json.encode(evil)
+        let s = in_memory(evil, .Some(evil.clone()))?
+        let _ = s.append_session_info(evil)?
+        let content = "[{\"type\":\"text\",\"text\":$quoted},{\"type\":\"thinking\",\"thinking\":$quoted},{\"type\":\"toolCall\",\"name\":$quoted,\"arguments\":{$quoted:$quoted}},{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":$quoted},{\"type\":\"image\",\"mimeType\":$quoted,\"data\":$quoted}]"
+        for role in ["user", "assistant", "toolResult", "system", "custom"] {
+            with_entry(mut s, "message", "{\"message\":{\"role\":\"$role\",\"model\":$quoted,\"toolName\":$quoted,\"customType\":$quoted,\"display\":true,\"errorMessage\":$quoted,\"sections\":{$quoted:$quoted},\"content\":$content}}")?
+        }
+        with_entry(mut s, "message", "{\"message\":{\"role\":\"bashExecution\",\"command\":$quoted,\"output\":$quoted}}")?
+        for kind in ["compaction", "branch_summary", "custom_message", "model_change", "thinking_level_change"] {
+            with_entry(mut s, kind, "{\"summary\":$quoted,\"customType\":$quoted,\"display\":true,\"content\":$quoted,\"provider\":$quoted,\"modelId\":$quoted,\"thinkingLevel\":$quoted}")?
+        }
+        for entry in mut s.entries { entry.id = evil.clone() }
+        s.entries[2].parent = .Some(evil.clone())
+        s.leaf = .None
+        let _ = s.append_label(evil, .Some(evil.clone()))?
+        let page = html(s)
+        assert !page.contains("<script") && !page.contains("'&") && !page.contains("=\"\">&")
+        assert page.split("&quot;&gt;&lt;script&gt;&#39;&amp;").len() > 30
+        assert page.contains("<span class=\"label\">&quot;") && page.contains("<img alt=\"\" src=\"data:image/png;base64,&quot;")
+    }
+}
+
+test "the page shows every kind of entry, and folds other branches" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let s = forked()?
+        with_entry(mut s, "custom_message", "{\"customType\":\"x\",\"content\":\"hidden\",\"display\":false}")?
+        with_entry(mut s, "message", "{\"message\":{\"role\":\"toolResult\",\"toolName\":\"read\",\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"no file\"}]}}")?
+        with_entry(mut s, "message", "{\"message\":{\"role\":\"assistant\",\"model\":\"m\",\"content\":[{\"type\":\"toolCall\",\"name\":\"read\",\"arguments\":{\"path\":\"a\"}}]}}")?
+        let page = html(s)
+        let .Some(cut) = (try page.find("Other branches")).ok() else { assert false; return }
+        assert page[0..cut].contains(">root<") && page[0..cut].contains(">right<") && !page[0..cut].contains(">left<")
+        assert page[cut..].contains(">left<") && page[cut..].contains("After <a href=\"#entry-${s.entries[0].id}\">")
+        assert page.contains("<span class=\"label\">start</span>") && !page.contains("hidden")
+        assert page.contains("<article class=\"failed\"") && page.contains("read {\n  &quot;path&quot;: &quot;a&quot;\n}")
+        assert page.contains("script") == false && page.contains("default-src 'none'")
+    }
+}

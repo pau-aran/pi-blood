@@ -1,0 +1,111 @@
+namespace pi_blood.coding_agent
+
+priv fn said(text: str) -> Vec<http.StubReply> { [pi_blood.coding_agent.conversation.says(text)] }
+
+/// The one session file in `dir` whose name ends in `<id>.jsonl`.
+priv fn session_file(dir: str, id: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    for item in std.sys.Fs.list(dir)? {
+        if item.name.ends_with("_$id.jsonl") { return std.path.join(dir, item.name) }
+    }
+    ""
+}
+
+test "--session-id starts a session, continues it, and can be found by its start" {
+    provide { std.sys.Host, std.tasks.PoolTasks, pi_blood.coding_agent.interactive.Terminal } {
+        let home = std.r#test.TempDir.with_prefix("home")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let sessions = home.join("sessions")?
+        assert run_in(home.path(), ["--session-dir", sessions.clone(), "--session-id", "job.1", "-n", " My\njob ", "one"], said("A"))?.starts_with("0 A\n")
+        let session = pi_blood.coding_agent.session.open(session_file(sessions, "job.1")?)?
+        assert session.id == "job.1" && session.name() == .Some("My job")
+        assert run_in(home.path(), ["--session-dir", sessions.clone(), "--session-id", "job.1", "two"], said("B"))?.contains(r#""text":"one""#)
+        assert run_in(home.path(), ["--session-dir", sessions.clone(), "--session", "jo", "three"], said("C"))?.contains(r#""text":"two""#)
+        assert std.sys.Fs.list(sessions)?.len() == 1
+        assert run_in(home.path(), ["--session-dir", sessions.clone(), "--session", "ob", "x"], [])?.starts_with("1 pi_blood: No session matches \"ob\"")
+        assert !std.sys.Fs.exists(home.join(".pi")?)?
+    }
+}
+
+test "session ids and names are checked, and flags that exclude each other refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks, pi_blood.coding_agent.interactive.Terminal } {
+        let home = std.r#test.TempDir.with_prefix("home")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        for id in ["", "bad-", ".bad", "a/b", "a b"] {
+            assert run_in(home.path(), ["--session-id", id.clone(), "x"], [])?.starts_with("1 pi_blood: A session id has only")
+        }
+        assert run_in(home.path(), ["--name", " ", "x"], [])?.starts_with("1 pi_blood: --name needs a name")
+        for other in ["--session=s", "-c", "--no-session"] { assert (try args(["--fork", "f", other.clone()])).is_err() }
+        for other in ["--session=s", "-c"] { assert (try args(["--session-id", "f", other.clone()])).is_err() }
+    }
+}
+
+test "--fork copies a session of any directory into this one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, pi_blood.coding_agent.interactive.Terminal } {
+        let home = std.r#test.TempDir.with_prefix("home")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let agent_dir = home.join(".pi/agent")?
+        let source = pi_blood.coding_agent.session.create(pi_blood.coding_agent.session.dir_for(agent_dir, "/far"), "/far")?
+        let _ = source.append_message(.User { text: "origin", timestamp: 1 })?
+        let words: Vec<str> = ["--fork", source.id.clone(), "--session-id", "copy", "go"]
+        assert run_in(home.path(), words, said("A"))?.contains(r#""text":"origin""#)
+        let here = pi_blood.coding_agent.session.dir_for(agent_dir, std.sys.Fs.resolve(".")?)
+        let copy = pi_blood.coding_agent.session.open(session_file(here, "copy")?)?
+        assert copy.parent == .Some(source.path.clone()) && copy.cwd == std.sys.Fs.resolve(".")?
+        assert run_in(home.path(), words, [])?.starts_with("1 pi_blood: There is already a session with the id copy")
+        assert run_in(home.path(), ["--session", source.id.clone(), "go"], [])?.starts_with("1 pi_blood: The session belongs to /far; --fork ${source.id} ")
+    }
+}
+
+/// What a user at a terminal gets who types `reply`: how, where and which session, or why not.
+priv fn chosen(store: pi_blood.coding_agent.session.Store, source: str, reply: str) -> str
+    needs { std.sys.Fs, std.sys.Random }
+    fails { cli.Usage, std.sys.IoError, pi_blood.coding_agent.session.BadSession }
+{
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Stdio.Capture.feed_text("$reply\n")
+        let choice = choose_storage(args(["--session", source.clone()])?, store, "/") catch { Refused { reason } => return reason.clone(), _ => ? }
+        match choice.storage {
+            .Resume(session) => "resume in ${choice.cwd}: ${session.id}",
+            .Copy { session, .. } => "copy to ${session.cwd}: ${session.parent.clone() ?? ""}",
+            _ => "other",
+        }
+    }
+}
+
+test "a terminal user decides about a session that cannot go on where it was" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.with_prefix("home")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let store = pi_blood.coding_agent.session.Store { agent_dir: "", custom: .Some(home.path().clone()) }
+        let gone = pi_blood.coding_agent.session.create(home.path(), "/no/such")?
+        assert chosen(store, gone.path, "c")? == "resume in /: ${gone.id}"
+        assert chosen(store, gone.path, "Fork")? == "copy to /: ${gone.path}"
+        assert chosen(store, gone.path, "")? == "The session's directory /no/such no longer exists"
+        assert chosen(store, gone.id, "y")? == "copy to /: ${gone.path}"
+        assert chosen(store, gone.id, "n")?.starts_with("The session belongs to /no/such; --fork ")
+    }
+}
+
+test "the session directory comes from the flag, then the environment" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/me"), ("PI_CODING_AGENT_SESSION_DIR", "~/kept")])?) } {
+        assert session_store(args([])?, "/work").dir("/work") == "/home/me/kept"
+        assert session_store(args(["--session-dir", "near"])?, "/work").dir("/work") == "/work/near"
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/me")])?) } {
+        assert session_store(args([])?, "/work").dir("/work") == "/home/me/.pi/agent/sessions/--work--"
+    }
+}
+
+test "--export writes a page without a key and leaves an old session file alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, pi_blood.coding_agent.interactive.Terminal } {
+        let home = std.r#test.TempDir.with_prefix("home")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let old = "{\"type\":\"session\",\"id\":\"old\",\"cwd\":\"/w\"}\n{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"hello\"}}\n"
+        std.sys.write_text(home.join("old.jsonl")?, old)?
+        let page = home.join("page.html")?
+        assert run_in(home.path(), ["--export", home.join("old.jsonl")?, page.clone()], [])? == "0 $page\n"
+        assert std.sys.Fs.read_text(page)?.contains(">hello<") && std.sys.Fs.read_text(home.join("old.jsonl")?)? == old
+        assert run_in(home.path(), ["--export", home.join("none.jsonl")?], [])?.starts_with("1 pi_blood: ")
+    }
+}
