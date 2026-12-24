@@ -1,0 +1,229 @@
+namespace pi_blood.file_tools
+
+/// Runs one tool in `dir`, turning a tool error into "ERR <message>".
+priv fn call(tool: str, dir: str, arguments: str) -> str needs { std.sys.Fs } fails { std.json.Bad } {
+    let value = std.json.Value.parse(arguments)?
+    try {
+        match tool {
+            "write" => run_write(dir, value)?,
+            "edit" => run_edit(dir, value)?,
+            _ => run_read(dir, value)?,
+        }
+    } catch {
+        ToolError { message } => "ERR $message",
+    }
+}
+
+priv fn put(dir: str, name: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(std.path.join(dir, name), std.sys.OpenHow.Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+priv fn numbered(count: u64) -> str {
+    let text = ""
+    for i in 1..=count { text.push("line $i\n") }
+    text
+}
+
+test "read returns a text file, resolving relative and absolute paths" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("read")?
+        defer std.r#test.TempDir.close(move dir)?
+        put(dir.path(), "a.txt", "one\ntwo\n")?
+        assert call("read", dir.path(), r#"{"path":"a.txt"}"#)? == "one\ntwo\n"
+        let absolute = dir.join("a.txt")?
+        assert call("read", "/nowhere", "{\"path\":\"$absolute\"}")? == "one\ntwo\n"
+        put(dir.path(), "empty", "")?
+        assert call("read", dir.path(), r#"{"path":"empty"}"#)? == ""
+        put(dir.path(), "dos", "\u{FEFF}é\r\nb")?
+        assert call("read", dir.path(), r#"{"path":"dos"}"#)? == "é\nb"
+    }
+}
+
+test "read pages with offset and limit" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("read")?
+        defer std.r#test.TempDir.close(move dir)?
+        put(dir.path(), "a.txt", "1\n2\n3\n4\n")?
+        assert call("read", dir.path(), r#"{"path":"a.txt","offset":2,"limit":2}"#)?
+            == "2\n3\n\n[Showing lines 2-3 of 4. Use offset=4 to continue.]"
+        assert call("read", dir.path(), r#"{"path":"a.txt","offset":4,"limit":null}"#)? == "4\n"
+        assert call("read", dir.path(), r#"{"path":"a.txt","offset":5}"#)?
+            == "ERR offset 5 is past the end of the file (4 lines)."
+        assert call("read", dir.path(), r#"{"path":"a.txt","offset":0}"#)?
+            == "ERR offset must be a positive integer."
+        assert call("read", dir.path(), r#"{"path":"a.txt","limit":"2"}"#)?
+            == "ERR limit must be a positive integer."
+    }
+}
+
+test "read truncates at 2000 lines" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("read")?
+        defer std.r#test.TempDir.close(move dir)?
+        put(dir.path(), "a.txt", numbered(2001))?
+        let out = call("read", dir.path(), r#"{"path":"a.txt","limit":5000}"#)?
+        assert out.ends_with("line 2000\n\n[Showing lines 1-2000 of 2001. Use offset=2001 to continue.]")
+    }
+}
+
+test "read truncates at 50KB on a line boundary without splitting characters" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("read")?
+        defer std.r#test.TempDir.close(move dir)?
+        // Each line is 1000 two-byte characters: 25 fit in 51200 bytes, 26 do not.
+        let line = ""
+        for _ in 0..1000 { line.push("é") }
+        let text = ""
+        for _ in 0..30 { text.push("$line\n") }
+        put(dir.path(), "a.txt", text)?
+        let out = call("read", dir.path(), r#"{"path":"a.txt"}"#)?
+        let hint = "\n\n[Showing lines 1-25 of 30. Use offset=26 to continue.]"
+        assert out.ends_with("é$hint")
+        assert out.len() == 25 * 2001 - 1 + hint.len()
+    }
+}
+
+test "read points to bash for a single line over 50KB" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("read")?
+        defer std.r#test.TempDir.close(move dir)?
+        let text = ""
+        for _ in 0..26000 { text.push("é") }
+        put(dir.path(), "a.txt", text)?
+        assert call("read", dir.path(), r#"{"path":"a.txt"}"#)?
+            == "ERR Line 1 is 52000 bytes, over the 51200-byte limit of read. Use bash to read it in pieces."
+    }
+}
+
+test "read rejects missing files, directories, pipes, binary data and bad arguments" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("read")?
+        defer std.r#test.TempDir.close(move dir)?
+        assert call("read", dir.path(), r#"{"path":"nope"}"#)?.ends_with("nope: No such file or directory")
+        assert call("read", dir.path(), r#"{"path":"."}"#)?.ends_with("is not a regular file.")
+        assert call("read", "/", r#"{"path":"/dev/null"}"#)? == "ERR /dev/null is not a regular file."
+        put(dir.path(), "nul", "a\0b")?
+        assert call("read", dir.path(), r#"{"path":"nul"}"#)?.ends_with("nul is not a UTF-8 text file.")
+        put(dir.path(), "latin1", [0xE9u8])?
+        assert call("read", dir.path(), r#"{"path":"latin1"}"#)?.ends_with("latin1 is not a UTF-8 text file.")
+        assert call("read", dir.path(), "{}")? == "ERR path must be a non-empty string."
+    }
+}
+
+test "read follows symlinks" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("read")?
+        defer std.r#test.TempDir.close(move dir)?
+        put(dir.path(), "a.txt", "x")?
+        std.sys.Fs.symlink("a.txt", dir.join("link"))?
+        assert call("read", dir.path(), r#"{"path":"link"}"#)? == "x"
+    }
+}
+
+test "write creates parent directories and overwrites" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("write")?
+        defer std.r#test.TempDir.close(move dir)?
+        let out = call("write", dir.path(), r#"{"path":"a/b/c.txt","content":"é\r\n"}"#)?
+        assert out == "Wrote 4 bytes to ${dir.path()}/a/b/c.txt."
+        assert std.sys.Fs.read_text(dir.join("a/b/c.txt")?)? == "é\r\n"
+        let _ = call("write", dir.path(), r#"{"path":"a/b/c.txt","content":""}"#)?
+        assert std.sys.Fs.read_text(dir.join("a/b/c.txt")?)? == ""
+    }
+}
+
+test "write keeps symlinks and file permissions" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("write")?
+        defer std.r#test.TempDir.close(move dir)?
+        put(dir.path(), "run.sh", "old")?
+        std.sys.Fs.symlink("run.sh", dir.join("link"))?
+        let mode = std.sys.Fs.stat(dir.join("run.sh")?)?.mode
+        let _ = call("write", dir.path(), r#"{"path":"link","content":"new"}"#)?
+        assert std.sys.Fs.lstat(dir.join("link")?)?.kind is .Symlink
+        assert std.sys.Fs.read_text(dir.join("run.sh")?)? == "new"
+        assert std.sys.Fs.stat(dir.join("run.sh")?)?.mode == mode
+    }
+}
+
+test "write reports bad arguments and unwritable paths" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("write")?
+        defer std.r#test.TempDir.close(move dir)?
+        assert call("write", dir.path(), r#"{"path":"a"}"#)? == "ERR content must be a string."
+        assert call("write", dir.path(), r#"{"content":"x"}"#)? == "ERR path must be a non-empty string."
+        assert call("write", dir.path(), r#"{"path":".","content":"x"}"#)?.ends_with("Is a directory")
+        put(dir.path(), "file", "")?
+        assert call("write", dir.path(), r#"{"path":"file/a","content":"x"}"#)?.starts_with("ERR ")
+    }
+}
+
+/// Edits a file holding `before` and returns what it holds afterwards, or the tool error.
+priv fn edited(before: str, edits: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let dir = std.r#test.TempDir.with_prefix("edit")?
+    defer std.r#test.TempDir.close(move dir)?
+    put(dir.path(), "f", std.bytes.of_str(before))?
+    let out = call("edit", dir.path(), "{\"path\":\"f\",\"edits\":$edits}")?
+    let after = std.sys.Fs.read_text(dir.join("f")?)?
+    if out.starts_with("ERR ") {
+        assert after == before
+        return out
+    }
+    after
+}
+
+test "edit replaces every block, matching against the original file" {
+    provide { std.sys.Host } {
+        // The first replacement creates a second "b"; the second edit still means the original one.
+        assert edited("a b c\n", r#"[{"oldText":"a","newText":"b"},{"oldText":"b","newText":"a"}]"#)? == "b a c\n"
+        assert edited("one two", r#"[{"oldText":"two","newText":"2"},{"oldText":"one ","newText":""}]"#)? == "2"
+        assert edited("héllo wörld é", r#"[{"oldText":"wörld","newText":"日本"}]"#)? == "héllo 日本 é"
+    }
+}
+
+test "edit preserves the BOM and line endings" {
+    provide { std.sys.Host } {
+        assert edited("\u{FEFF}a\r\nb\r\nc\r\n", r#"[{"oldText":"a\nb","newText":"x\ny"}]"#)?
+            == "\u{FEFF}x\r\ny\r\nc\r\n"
+        assert edited("é\r\nb\r\n", r#"[{"oldText":"\nb","newText":"\nc\nd"}]"#)? == "é\r\nc\r\nd\r\n"
+        assert edited("a\r\nb", r#"[{"oldText":"b","newText":"b\nc"}]"#)? == "a\r\nb\r\nc"
+        assert edited("a\r\nb\nc\n", r#"[{"oldText":"b\nc","newText":"B\nC"}]"#)? == "a\r\nB\nC\n"
+        assert edited("a\nb", r#"[{"oldText":"a\r\nb","newText":"c\r\nd"}]"#)? == "c\nd"
+    }
+}
+
+test "edit changes nothing when a match is missing, ambiguous or overlapping" {
+    provide { std.sys.Host } {
+        assert edited("abc", r#"[{"oldText":"a","newText":"x"},{"oldText":"z","newText":"y"}]"#)?
+            .starts_with("ERR edits[1].oldText was not found")
+        assert edited("x x", r#"[{"oldText":"x","newText":"y"}]"#)?
+            .starts_with("ERR edits[0].oldText matches 2 times")
+        assert edited("ééé", r#"[{"oldText":"éé","newText":"y"}]"#)?
+            .starts_with("ERR edits[0].oldText matches 2 times")
+        assert edited("a\r\nb a\nb", r#"[{"oldText":"a\nb","newText":"y"}]"#)?
+            .starts_with("ERR edits[0].oldText matches 2 times")
+        assert edited("abc", r#"[{"oldText":"bc","newText":"x"},{"oldText":"ab","newText":"y"}]"#)?
+            == "ERR edits[1] and edits[0] overlap; merge them into one edit."
+        assert edited("abc", r#"[{"oldText":"abc","newText":"x"},{"oldText":"b","newText":"y"}]"#)?
+            == "ERR edits[0] and edits[1] overlap; merge them into one edit."
+        assert edited("abab", r#"[{"oldText":"","newText":"y"}]"#)? == "ERR edits[0].oldText must not be empty."
+    }
+}
+
+test "edit reports bad arguments and missing files" {
+    provide { std.sys.Host } {
+        assert edited("a", "[]")? == "ERR edits must be a non-empty array."
+        assert edited("a", r#""a""#)? == "ERR edits must be a non-empty array."
+        assert edited("a", r#"[{"oldText":"a"}]"#)? == "ERR edits[0] needs string oldText and newText."
+        assert call("edit", "/", r#"{"path":"/nope","edits":[{"oldText":"a","newText":"b"}]}"#)?
+            == "ERR /nope: No such file or directory"
+    }
+}
+
+test "each tool spec carries a JSON Schema" {
+    for spec in [read_spec(), write_spec(), edit_spec()] {
+        assert std.json.Value.parse(spec.parameters)?.get_view("required") is .Some(_)
+    }
+}
