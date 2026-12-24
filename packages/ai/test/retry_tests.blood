@@ -1,0 +1,45 @@
+namespace pi_blood.ai.retry
+
+priv fn failed(retryable: bool) -> pi_blood.ai.message.Assistant {
+    pi_blood.ai.message.Assistant { error: .Some("overloaded"), retryable, ..pi_blood.ai.provider.unfinished_reply("a", "p", "m", 0) }
+}
+
+/// The waits before giving up on a model that always fails, and whether each took as long as it said.
+priv fn waits(settings: Settings, reply: pi_blood.ai.message.Assistant) -> str {
+    provide { std.sys.Clock.Test } {
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let log: Vec<str> = []
+        let retries: u64 = 0
+        let waited: u64 = 0
+        while wait_to_retry(settings, reply, retries, cancel, { w =>
+            waited += w.delay_ms
+            log.push("${w.attempt}/${w.max_attempts} ${w.delay_ms} ${w.error}")
+        }) {
+            retries += 1
+            assert std.sys.Clock.now() == waited * 1_000_000
+        }
+        std.text.join(log, ", ")
+    }
+}
+
+test "the wait doubles until the retries are used up" {
+    assert waits(Settings {}, failed(true)) == "1/3 2000 overloaded, 2/3 4000 overloaded, 3/3 8000 overloaded"
+    assert waits(Settings { max_retries: 4, base_delay_ms: 30, max_agent_delay_ms: 100 }, failed(true))
+        == "1/4 30 overloaded, 2/4 60 overloaded, 3/4 100 overloaded, 4/4 100 overloaded"
+}
+
+test "a failure that will not pass is not retried, nor is anything when retries are off" {
+    assert waits(Settings {}, failed(false)) == ""
+    assert waits(Settings { enabled: false }, failed(true)) == ""
+    assert waits(Settings { max_retries: 0 }, failed(true)) == ""
+}
+
+test "cancelling ends the wait at once and stops the retry" {
+    provide { std.sys.Clock.Test } {
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        assert !wait_to_retry(Settings {}, failed(true), 0, cancel) { _ => cancel.cancel() }
+        assert std.sys.Clock.now() == 0
+    }
+}

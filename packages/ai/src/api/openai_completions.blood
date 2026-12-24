@@ -3,8 +3,6 @@
 /// Schema functions, so mid-conversation additions and grammar tools are not represented.
 namespace pi_blood.ai.openai_completions
 
-const API: str = "openai-completions"
-
 priv struct PendingCall { priv index: u64, priv id: str = "", priv name: str = "", priv arguments: str = "" }
 
 priv struct Decoder {
@@ -17,11 +15,8 @@ priv struct Decoder {
     priv failed: bool = false,
 }
 
-priv fn Decoder.new(provider: str, model: str, timestamp: u64) -> Decoder {
-    Decoder { reply: pi_blood.ai.provider.unfinished_reply(API, provider, model, timestamp) }
-}
-
-priv fn Decoder.abort(mut d: Decoder, stop: pi_blood.ai.message.StopReason, error: str) {
+priv fn Decoder.abort(mut d: Decoder, stop: pi_blood.ai.message.StopReason, error: str, retryable: bool = false) {
+    d.reply.retryable = retryable
     d.failed = true
     d.done = true
     d.reply.stop = stop
@@ -117,6 +112,7 @@ priv fn Decoder.flush(mut d: Decoder) {
 priv fn Decoder.finish(move d: Decoder, required: bool) -> pi_blood.ai.message.Assistant {
     d.flush()
     if d.failed || (required && d.reason.is_empty()) { return d.reply }
+    d.reply.retryable = false
     match d.reason {
         "length" => d.reply.stop = .Length,
         "stop" | "" | "tool_calls" | "function_call" => d.finish_calls(),
@@ -143,22 +139,39 @@ priv fn Decoder.finish_calls(mut d: Decoder) {
 }
 
 
-/// The registry supplies merged compat fields and the mapped reasoning effort.
-/// No effort means a non-reasoning model; "off" disables thinking on a reasoning model.
+/// What the encoder needs of a request. No effort means a non-reasoning model; "off" disables thinking on a reasoning model.
 /// base_url includes the API version, not /chat/completions. budget is in tokens
 /// (zero omits it); cache_retention is "none", "short" or "long".
-pub struct Config {
+priv struct Config {
     pub provider: str,
     pub base_url: str,
     pub model: str,
     pub max_tokens: u64,
     pub api_key: str = "",
-    pub headers: Vec<(str, str)> = [],
     pub compat: std.json.Value = .Null,
     pub effort: str = "",
     pub budget: u64 = 0,
     pub session_id: str = "",
     pub cache_retention: str = "short",
+}
+
+priv fn config_of(r: pi_blood.ai.provider.Request) -> Config {
+    let m = r.model
+    let c = Config {
+        provider: m.provider.clone(),
+        base_url: m.base_url.clone(),
+        model: m.id.clone(),
+        max_tokens: m.max_output,
+        api_key: r.api_key.clone(),
+        compat: m.compat.clone(),
+        session_id: r.session_id.clone(),
+        cache_retention: if r.long_cache { "long" } else { "short" },
+    }
+    if m.effort(r.thinking) is .Some(effort) {
+        c.effort = if effort.level is .Off { "off" } else { effort.value.clone() }
+        c.budget = r.budget(effort.level)
+    }
+    c
 }
 
 priv fn Config.flag(c: Config, key: str, fallback: bool) -> bool {
@@ -182,7 +195,7 @@ priv fn field(key: str, value: std.json.Value) -> std.json.Value {
 priv fn encode_request(
     c: Config,
     system: str,
-    messages: Vec<pi_blood.ai.message.Message>,
+    history: Vec<pi_blood.ai.message.Message>,
     tools: Vec<pi_blood.ai.message.ToolSpec>,
 ) -> std.json.Value fails { std.json.Bad } {
     let body = std.json.object()
@@ -196,7 +209,6 @@ priv fn encode_request(
     c.routing(mut body)
     let marker = c.cache(mut body, openai)
     if !c.effort.is_empty() { c.thinking(mut body) }
-    let history = pi_blood.ai.provider.replayable(messages, API, 0)
     body.push("messages", encode_messages(c, system, history, marker))
     if !tools.is_empty() || (c.flag("requiresToolsWithToolHistory", false) && history.any { m => m is .ToolResult(_) }) {
         body.push("tools", encode_tools(c, tools, marker)?)
@@ -223,26 +235,22 @@ priv fn encode_tools(c: Config, tools: Vec<pi_blood.ai.message.ToolSpec>, marker
 
 /// Stream one reply. Transport failures and invalid events are returned on the assistant.
 pub fn stream(
-    config: Config,
-    system: str,
-    messages: Vec<pi_blood.ai.message.Message>,
-    tools: Vec<pi_blood.ai.message.ToolSpec>,
+    request: pi_blood.ai.provider.Request,
     on_event: pi_blood.ai.message.Event -> () fails E,
 ) -> pi_blood.ai.message.Assistant needs { http.Client, std.sys.Clock } fails E {
-    let d = Decoder.new(config.provider, config.model, (std.time.wall_ns() / 1_000_000).to_u64())
-    d.reply.thinking = pi_blood.ai.message.thinking_level(config.effort)
+    let d = Decoder { reply: pi_blood.ai.provider.new_reply(request) }
+    let config = config_of(request)
     let headers = request_headers(config)
     let slash = if config.base_url.ends_with("/") { "" } else { "/" }
-    let url = "${config.base_url}${slash}chat/completions"
     try {
-        let body = encode_request(config, system, messages, tools)?.encode()
-        pi_blood.ai.provider.exchange(config.provider, url, headers, body) { event =>
+        let body = encode_request(config, request.system, pi_blood.ai.provider.replayable(request), request.tools)?.encode()
+        pi_blood.ai.provider.exchange(request, "${slash}chat/completions", headers, body) { event =>
             for delta in d.push(event.data) { on_event(delta)? }
             d.done
         }?
     } catch {
         std.json.Bad { .. } => d.abort(.Error, "a tool's parameters are not valid JSON"),
-        pi_blood.ai.provider.Failure { stop, error } => d.abort(stop, error),
+        pi_blood.ai.provider.Failure { stop, error, retryable } => d.abort(stop, error, retryable),
         _ => ?,
     }
     Decoder.finish(move d, config.flag("supportsFinishReason", true))
@@ -453,7 +461,7 @@ priv fn tool_call(call: pi_blood.ai.message.ToolCall) -> std.json.Value {
 }
 
 priv fn request_headers(c: Config) -> Vec<(str, str)> {
-    let headers = c.headers.clone()
+    let headers: Vec<(str, str)> = []
     if !c.api_key.is_empty() { headers.push(("authorization", "Bearer ${c.api_key}")) }
     let router = c.base_url.contains("://openrouter.ai/")
     if c.session_id.is_empty() || !c.flag("sendSessionAffinityHeaders", router) { return headers }

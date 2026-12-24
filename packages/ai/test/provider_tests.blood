@@ -3,7 +3,7 @@ namespace pi_blood.ai.provider
 priv fn describe_model(name: str) -> str {
     try {
         let m = select_model(name)?
-        "${m.provider.name()} ${m.id} ${m.context_window} ${m.max_output}"
+        "${m.provider} ${m.id} ${m.context_window} ${m.max_output}"
     } catch { SetupError { message } => message.clone() }
 }
 
@@ -22,18 +22,18 @@ test "a model is named with its provider or by a bare id" {
     }
 }
 
-priv fn describe_key(provider: Provider) -> str needs { std.sys.Env } {
+priv fn describe_key(provider: str) -> str needs { std.sys.Env } {
     api_key(provider) catch { SetupError { message } => message.clone() }
 }
 
 test "each provider reads only its own key" {
     provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("ANTHROPIC_API_KEY", "a-key"), ("OPENAI_API_KEY", "")])?) } {
-        assert describe_key(.Anthropic) == "a-key"
-        assert describe_key(.OpenAi) == "OPENAI_API_KEY is not set, and openai models need it"
+        assert describe_key("anthropic") == "a-key"
+        assert describe_key("openai") == "OPENAI_API_KEY is not set, and openai models need it"
     }
     provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("OPENAI_API_KEY", "o-key")])?) } {
-        assert describe_key(.OpenAi) == "o-key"
-        assert describe_key(.Anthropic) == "ANTHROPIC_API_KEY is not set, and anthropic models need it"
+        assert describe_key("openai") == "o-key"
+        assert describe_key("anthropic") == "ANTHROPIC_API_KEY is not set, and anthropic models need it"
     }
 }
 
@@ -41,17 +41,125 @@ test "each provider reads only its own key" {
 priv fn ask(model: str, sse: str) -> (str, std.json.Value, pi_blood.ai.message.Assistant) fails { SetupError, std.json.Bad } {
     let reply = http.StubReply.Ok { status: 200, body: std.bytes.of_str(sse) }
     provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig { default_reply: .Some(reply) }) } {
-        let answer = stream(select_model(model)?, "test-key", "Be brief", [pi_blood.ai.message.user_message("Hi", 0)], []) { _ => () }
+        let answer = stream(Request { model: select_model(model)?, api_key: "test-key", system: "Be brief", messages: [user("Hi")] }) { _ => () }
         let sent = http.ClientStubCtrl.requests()
         let body = if sent[0].body is .Json(data) { data.clone() } else { "" }
         (sent[0].url.clone(), std.json.Value.parse(body)?, answer)
     }
 }
 
+/// What the request for `model` at `level` says about thinking, and its beta header.
+priv fn thinking_sent(model: str, level: pi_blood.ai.message.ThinkingLevel) -> str fails { SetupError, std.json.Bad } {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let reply = stream(Request { model: select_model(model)?, api_key: "k", messages: [user("Hi")], thinking: level }) { _ => () }
+        let sent = http.ClientStubCtrl.requests()
+        let body = std.json.Value.parse(if sent[0].body is .Json(data) { data.clone() } else { "" })?
+        let out: Vec<str> = [if reply.thinking is .Some(used) { used.name() } else { "-" }]
+        for name in ["thinking", "output_config", "reasoning"] {
+            if body.get_view(name) is .Some(value) { out.push(value.encode()) }
+        }
+        if sent[0].headers.get("anthropic-beta") is .Some(beta) { out.push(beta) }
+        std.text.join(out, " ")
+    }
+}
+
+test "each model is asked to think in the way it takes" {
+    let adaptive = r#"{"type":"adaptive","display":"summarized","block_binding":{"prefix_mismatch_behavior":"drop_block"}}"#
+    let beta = "mid-conversation-output-config-2026-07-01,thinking-binding-controls-2026-08-01"
+    assert thinking_sent("claude-opus-5-6", .High)? == "high $adaptive {\"effort\":\"high\"} $beta"
+    assert thinking_sent("claude-opus-5-6", .Off)? == "minimal $adaptive {\"effort\":\"low\"} $beta"
+    assert thinking_sent("claude-haiku-5-5", .Off)? == "off {\"type\":\"disabled\"} $beta"
+    assert thinking_sent("claude-opus-4-8", .Max)? == r#"max {"type":"adaptive","display":"summarized"} {"effort":"max"}"#
+    assert thinking_sent("claude-haiku-4-5", .Medium)? == r#"medium {"type":"enabled","budget_tokens":8192,"display":"summarized"}"#
+    assert thinking_sent("gpt-6.3-astra", .XHigh)? == r#"xhigh {"effort":"xhigh","summary":"auto"}"#
+    assert thinking_sent("gpt-6-luna", .Off)? == r#"off {"effort":"none"}"#
+    assert thinking_sent("gpt-next", .High)? == "-"
+}
+
+/// Whether the failure that `reply` causes is worth another try.
+priv fn is_retryable(model: str, move reply: http.StubReply) -> bool fails { SetupError } {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig { default_reply: .Some(reply) }) } {
+        let answer = stream(Request { model: select_model(model)?, api_key: "", messages: [] }) { _ => () }
+        assert answer.stop is .Error | .Aborted
+        answer.retryable
+    }
+}
+
+test "only failures that can pass are retryable" {
+    let cases: Vec<(u16, str, str, bool)> = [
+        (529, "", "", true),
+        (500, "", "", true),
+        (500, "", "false", false),
+        (400, "", "", false),
+        (400, "", "true", true),
+        (429, r#"{"error":{"type":"rate_limit_error","message":"Slow down"}}"#, "", true),
+        (429, r#"{"error":{"type":"rate_limit_error","message":"Spent","details":{"error_code":"enforced_spend_limit_reached"}}}"#, "", false),
+        (429, r#"{"error":{"type":"insufficient_quota","code":"credit_balance_exhausted","message":"Spent"}}"#, "", false),
+    ]
+    for (status, body, advice, want) in cases {
+        let headers = http.ClientHeaders.new()
+        if !advice.is_empty() { headers.set("x-should-retry", advice)? }
+        assert is_retryable("claude-opus-5-6", .Ok { status, headers, body: std.bytes.of_str(body) })? == want
+    }
+    assert is_retryable("gpt-next", .Err(.Timeout { phase: .Idle }))?
+    assert !is_retryable("gpt-next", .Err(.Cancelled))?
+}
+
+test "a failure inside a reply is retryable by its kind" {
+    let cases: Vec<(str, str, bool)> = [
+        ("claude-opus-5-6", "event: error\ndata: {\"error\":{\"type\":\"overloaded_error\",\"message\":\"\"}}\n\n", true),
+        ("claude-opus-5-6", "event: error\ndata: {\"error\":{\"type\":\"invalid_request_error\",\"message\":\"\"}}\n\n", false),
+        ("claude-opus-5-6", "event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"refusal\"}}\n\n", false),
+        ("claude-opus-5-6", "", true),
+        ("gpt-next", "event: error\ndata: {\"code\":\"server_error\",\"message\":\"\"}\n\n", true),
+        ("gpt-next", "event: response.failed\ndata: {\"response\":{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"\"}}}\n\n", false),
+        ("gpt-next", "event: response.created\ndata: {}\n\n", true),
+    ]
+    for (model, sse, want) in cases {
+        assert is_retryable(model, .Ok { status: 200, body: std.bytes.of_str(sse) })? == want
+    }
+}
+
+test "a budget leaves room for the reply" {
+    let request = Request { model: select_model("claude-haiku-4-5")?, api_key: "", messages: [], budgets: Budgets { low: 3000 } }
+    assert request.budget(.Low) == 3000 && request.budget(.High) == 16_384 && request.budget(.Max) == 16_384
+    request.model.max_output = 8000
+    assert request.budget(.High) == 6976
+}
+
+test "an API that nothing here speaks is an error" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let model = Model { api: "telepathy", ..select_model("gpt-next")? }
+        let reply = stream(Request { model, api_key: "", messages: [] }) { _ => () }
+        assert reply.stop is .Error && reply.error == .Some("no support for the API telepathy")
+    }
+}
+
+test "a model's address and headers reach the request" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let model = Model { base_url: "http://localhost:1", headers: [("x-api-key", "other"), ("x-team", "a")], ..select_model("claude-next")? }
+        let _ = stream(Request { model, api_key: "k", messages: [], timeout_ms: 7 }) { _ => () }
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].url == "http://localhost:1/v1/messages" && sent[0].timeout.idle_ms == 7 && sent[0].timeout.headers_ms == 7
+        assert sent[0].headers.get_all("x-api-key") == ["other"] && sent[0].headers.get("x-team") == .Some("a")
+    }
+}
+
+test "a model that sees no images is told where they were" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let model = Model { images: false, ..select_model("gpt-next")? }
+        let request = Request { model, api_key: "", messages: with_images()? }
+        let kept = replayable(request)
+        assert kept[0] is .User { content, .. } && pi_blood.ai.message.text_of(content).contains("Look\n[image: image/png]")
+        assert kept[2] is .ToolResult(shown) && shown.content.len() == 1
+    }
+}
+
 test "stream asks the model's own provider with its limits" {
-    let (url, body, reply) = ask("claude-opus-5-6", "event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n")?
+    let (url, body, reply) = ask("claude-opus-5-6", "event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":100,\"output_tokens_details\":{\"thinking_tokens\":60}}}\n\n")?
     assert url == "https://api.anthropic.com/v1/messages"
     assert body.get("model")?.encode() == "\"claude-opus-5-6\"" && body.get("max_tokens")?.encode() == "128000"
+    assert reply.usage.cost.output == 0.002 && reply.usage.reasoning == 60
     assert reply.stop is .Stop && reply.provider == "anthropic" && reply.model == "claude-opus-5-6"
 
     let (url, body, reply) = ask("openai/gpt-next", "event: response.completed\ndata: {\"response\":{}}\n\n")?
@@ -65,7 +173,8 @@ priv fn user(text: str) -> pi_blood.ai.message.Message {
 }
 
 priv fn turn(api: str, stop: pi_blood.ai.message.StopReason, move content: Vec<pi_blood.ai.message.Block>) -> pi_blood.ai.message.Message {
-    let reply = unfinished_reply(api, "p", "m", 0)
+    let provider = match api { "anthropic-messages" => "anthropic", "openai-responses" => "openai", _ => "p" }
+    let reply = unfinished_reply(api, provider, "m", 0)
     reply.stop = stop
     reply.content = content
     .Assistant(reply)
@@ -86,7 +195,7 @@ priv fn result(id: str) -> pi_blood.ai.message.Message {
 /// The conversation in the request that a scripted server gets for `history`.
 priv fn replayed(model: str, field: str, history: Vec<pi_blood.ai.message.Message>) -> str fails { SetupError, std.json.Bad, NotFound } {
     provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
-        let _ = stream(select_model(model)?, "test-key", "", history, []) { _ => () }
+        let _ = stream(Request { model: select_model(model)?, api_key: "test-key", messages: history.clone() }) { _ => () }
         let sent = http.ClientStubCtrl.requests()
         let body = if sent[0].body is .Json(data) { data.clone() } else { "" }
         std.json.Value.parse(body)?.get(field)?.encode()
@@ -115,7 +224,7 @@ priv fn resumed_session() -> Vec<pi_blood.ai.message.Message> fails { std.json.B
 test "Anthropic gets a resumed session it can accept" {
     let want: Vec<str> = [
         r#"[{"role":"user","content":[{"type":"text","text":"Go"}]},"#,
-        r#"{"role":"assistant","content":[{"type":"text","text":"Reading"},"#,
+        r#"{"role":"assistant","content":[{"type":"thinking","thinking":"hm","signature":"sig"},{"type":"text","text":"Reading"},"#,
         r#"{"type":"tool_use","id":"a","name":"read","input":{}},{"type":"tool_use","id":"b_fc_1","name":"read","input":{"path":"x"}}]},"#,
         r#"{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"out a","is_error":false},"#,
         r#"{"type":"tool_result","tool_use_id":"b_fc_1","content":"out b|fc.1","is_error":false}]},"#,
@@ -148,20 +257,74 @@ test "OpenAI gets a resumed session it can accept" {
     assert replayed("gpt-6.3-astra", "input", resumed_session()?)? == std.text.join(want, "")
 }
 
-test "Anthropic gets thinking back only from the turn in progress" {
-    let history: Vec<pi_blood.ai.message.Message> = [user("Old"), turn("anthropic-messages", .Stop, [thinking("kept"), .Text { text: "Hi" }])]
-    history.push(user("Read x"))
-    history.push(turn("anthropic-messages", .ToolUse, [thinking("one"), call("a", "{}")?]))
-    history.push(result("a"))
-    history.push(turn("anthropic-messages", .ToolUse, [thinking("two"), call("b", "{}")?]))
-    history.push(result("b"))
-    let body = replayed("claude-opus-5-6", "messages", history)?
-    assert body.contains("\"text\":\"Hi\"") && !body.contains("\"signature\":\"kept\"")
-    assert body.contains("\"signature\":\"one\"") && body.contains("\"signature\":\"two\"")
+test "a request begins with the whole of the one before, so its prompt cache stays good" {
+    for (model, api, field) in [("claude-opus-5-6", "anthropic-messages", "messages"), ("gpt-6.3-astra", "openai-responses", "input")] {
+        let history: Vec<pi_blood.ai.message.Message> = [user("Read x")]
+        let before = replayed(model, field, history)?
+        for message in [
+            turn(api, .ToolUse, [thinking(REASONING), call("a", "{}")?]),
+            result("a"),
+            turn(api, .Stop, [thinking(REASONING), .Text { text: "Done" }]),
+            user("Thanks"),
+            turn(api, .Aborted, [thinking(REASONING), .Text { text: "You" }]),
+            user("Go on"),
+        ] {
+            history.push(message.clone())
+            if message is .Assistant(_) { continue }
+            let now = replayed(model, field, history)?
+            assert now.starts_with(before[..before.len() - 1])
+            before = now
+        }
+    }
+}
 
-    history.push(turn("anthropic-messages", .Stop, [thinking("three"), .Text { text: "Done" }]))
-    history.push(user("Thanks"))
-    assert !replayed("claude-opus-5-6", "messages", history)?.contains("\"signature\"")
+priv fn turn_at(api: str, level: pi_blood.ai.message.ThinkingLevel) -> pi_blood.ai.message.Message {
+    let reply = unfinished_reply(api, "p", "m", 0)
+    reply.stop = .Stop
+    reply.content = [.Text { text: "Ok" }]
+    reply.thinking = .Some(level)
+    .Assistant(reply)
+}
+
+/// The body of the request for `model` at `level` after `history`.
+priv fn body_at(model: str, level: pi_blood.ai.message.ThinkingLevel, history: Vec<pi_blood.ai.message.Message>) -> str fails { SetupError } {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let _ = stream(Request { model: select_model(model)?, api_key: "k", messages: history.clone(), thinking: level }) { _ => () }
+        if http.ClientStubCtrl.requests()[0].body is .Json(data) { data.clone() } else { "" }
+    }
+}
+
+test "changing the thinking level leaves what was sent before as it was" {
+    let history: Vec<pi_blood.ai.message.Message> = [user("one"), turn_at("a", .Low), user("two")]
+    let claude = body_at("claude-opus-5-6", .High, history)?
+    assert claude.contains("},\"output_config\":{\"effort\":\"low\"},\"cache_control\"")
+    assert claude.ends_with(r#"{"type":"text","text":"two"}]},{"role":"system","content":[],"output_config":{"effort":"high"}}]}"#)
+    let gpt = body_at("gpt-6.3-astra", .High, history)?
+    assert gpt.contains(r#"{"type":"configuration_update","reasoning":{"effort":"high"}},{"role":"user","content":"two"}]"#)
+    assert gpt.ends_with(r#""reasoning":{"effort":"low","summary":"auto"}}"#)
+
+    history.push(turn_at("a", .High))
+    history.push(user("three"))
+    let later = body_at("claude-opus-5-6", .High, history)?
+    assert later.starts_with(claude[..claude.len() - 2]) && later.split("\"role\":\"system\"").len() == 2
+}
+
+test "a model that cannot change its effort midway, or is not to think, gets one for everything" {
+    let history: Vec<pi_blood.ai.message.Message> = [user("one"), turn_at("a", .Low), user("two")]
+    let older = body_at("claude-opus-4-8", .High, history)?
+    assert older.contains(r#""effort":"high""#) && !older.contains(r#""effort":"low""#)
+    assert !body_at("claude-haiku-5-5", .Off, history)?.contains("effort")
+    assert body_at("gpt-6-luna", .Off, history)?.ends_with(r#""reasoning":{"effort":"none"}}"#)
+}
+
+test "thinking goes back only to the provider and the API it came from" {
+    let history = [turn("anthropic-messages", .Stop, [thinking("sig"), .Text { text: "Hi" }])]
+    let same = Request { model: select_model("claude-haiku-5-5")?, api_key: "", messages: history.to_vec() }
+    let proxy = Request { model: Model { provider: "proxy", ..same.model.clone() }, ..same.clone() }
+    let other_api = Request { model: Model { api: "openai-responses", ..same.model.clone() }, ..same.clone() }
+    for (request, blocks) in [(same, 2u64), (proxy, 1), (other_api, 1)] {
+        assert replayable(request)[0] is .Assistant(reply) && reply.content.len() == blocks
+    }
 }
 
 test "a reply cut at the token limit keeps its finished calls and no trailing thinking" {
@@ -241,6 +404,14 @@ test "OpenAI gets images from prompts and tool results" {
         r#"{"type":"function_call_output","call_id":"a","output":[{"type":"input_text","text":"x.png"},"#, image, r#"]}]"#,
     ]
     assert replayed("gpt-6.3-astra", "input", with_images()?)? == std.text.join(want, "")
+}
+
+test "a reply that was asked again is left out, then and later" {
+    let cut = turn("openai-responses", .Error, [.Text { text: "Par" }])
+    let again = replayed("gpt-6.3-astra", "input", [user("Go"), cut.clone()])?
+    assert again == r#"[{"role":"user","content":"Go"}]"#
+    let later = replayed("gpt-6.3-astra", "input", [user("Go"), cut, turn("openai-responses", .Stop, [.Text { text: "Done" }]), user("Thanks")])?
+    assert later.starts_with(again[..again.len() - 1]) && !later.contains("Par")
 }
 
 test "a blank prompt is left out" {

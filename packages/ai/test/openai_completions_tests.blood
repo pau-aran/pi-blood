@@ -4,12 +4,20 @@ priv fn config(compat: str) -> Config fails { std.json.Bad } {
     Config { provider: "proxy", base_url: "http://localhost/v1", model: "m", max_tokens: 100, compat: std.json.Value.parse(compat)? }
 }
 
+/// A request that `config_of` turns into `c`, but for its effort and budget.
+priv fn request_of(c: Config) -> pi_blood.ai.provider.Request {
+    let model = pi_blood.ai.provider.Model {
+        provider: c.provider.clone(), id: c.model.clone(), api: "openai-completions", base_url: c.base_url.clone(), max_output: c.max_tokens, compat: c.compat.clone(),
+    }
+    pi_blood.ai.provider.Request { model, api_key: "", messages: [], session_id: c.session_id.clone() }
+}
+
 priv fn chat(chunks: Vec<str>, compat: str) -> (pi_blood.ai.message.Assistant, str) fails { std.json.Bad } {
     let body = "data: ${std.text.join(chunks, "\n\ndata: ")}\n\n"
     let stub = http.StubReply.Ok { status: 200, body: std.bytes.of_str(body) }
     provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig { default_reply: .Some(stub) }) } {
         let log = ""
-        let reply = stream(config(compat)?, "", [], []) { event =>
+        let reply = stream(request_of(config(compat)?)) { event =>
             match event {
                 .ThinkingDelta(text) => log.push("[$text]"),
                 .TextDelta(text) => log.push(text),
@@ -119,7 +127,7 @@ test "chat routes OpenRouter and Vercel requests and separates session affinity 
     c.session_id = "session"
     let stub = http.StubReply.Ok { status: 200, body: std.bytes.of_str("data: [DONE]\n\n") }
     provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig { default_reply: .Some(stub) }) } {
-        stream(c, "", [], []) { _ => () }
+        stream(request_of(c)) { _ => () }
         let sent = http.ClientStubCtrl.requests()
         assert sent[0].headers.get("x-session-id") == .Some("session")
         assert sent[0].body is .Json(data) && data.contains(r#""provider":{"only":["groq"]}"#) && !data.contains("prompt_cache_key")
@@ -228,4 +236,21 @@ test "chat detects DeepSeek and OpenRouter thinking and disables budgets when of
     let router = encode_request(c, "", [], [])?
     assert router.get("reasoning")?.get("enabled")?.encode() == "false"
     assert router.get_view("thinking_budget").is_none()
+}
+
+test "chat takes the model's own names for its thinking levels, and says which failures pass" {
+    let c = config(r#"{"thinkingTokenBudgetField":"thinking_budget"}"#)?
+    let request = request_of(c)
+    request.model.efforts = [pi_blood.ai.provider.Effort { level: .Off, value: "" }, pi_blood.ai.provider.Effort { level: .High, value: "hard" }]
+    request.model.max_output = 100_000
+    let stub = http.StubReply.Ok { status: 200, body: std.bytes.of_str("data: {\"choices\":[]}\n\n") }
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig { default_reply: .Some(stub) }) } {
+        assert pi_blood.ai.provider.stream(request) { _ => () }.retryable
+        request.thinking = .Off
+        let _ = pi_blood.ai.provider.stream(request) { _ => () }
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].body is .Json(data) && data.contains(r#""reasoning_effort":"hard","thinking_budget":16384"#)
+        assert sent[1].body is .Json(data) && !data.contains("reasoning_effort") && !data.contains("thinking_budget")
+    }
+    assert !chat([r#"{"choices":[{"finish_reason":"content_filter"}]}"#], "{}")?.0.retryable
 }
