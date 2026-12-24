@@ -1,0 +1,64 @@
+namespace pi_blood.rpc
+
+priv fn decoded(line: str) -> Request fails { Rejected } {
+    decode(std.bytes.of_str(line).view_of())?
+}
+
+priv fn refusal(line: str) -> str {
+    try { decoded(line)?; "" } catch { Rejected { record } => record.clone() }
+}
+
+test "a command keeps its id and fields" {
+    let request = decoded("{\"id\":\"a\",\"type\":\"set_model\",\"provider\":\"p\",\"modelId\":\"m\"}\r")?
+    assert request.command is .SetModel { .. }
+    assert request.ok(.None) == "{\"id\":\"a\",\"type\":\"response\",\"command\":\"set_model\",\"success\":true}\n"
+    assert request.failed("no") == "{\"id\":\"a\",\"type\":\"response\",\"command\":\"set_model\",\"success\":false,\"error\":\"no\"}\n"
+}
+
+test "every supported command decodes" {
+    let lines = [
+        r#"{"type":"prompt","message":"m","streamingBehavior":"followUp"}"#,
+        r#"{"type":"steer","message":"m"}"#,
+        r#"{"type":"follow_up","message":"m"}"#,
+        r#"{"type":"abort"}"#,
+        r#"{"type":"new_session","parentSession":"/s.jsonl"}"#,
+        r#"{"type":"get_state"}"#,
+        r#"{"type":"get_messages"}"#,
+        r#"{"type":"set_model","provider":"p","modelId":"m"}"#,
+        r#"{"type":"compact","customInstructions":"short"}"#,
+        r#"{"type":"get_last_assistant_text"}"#,
+        r#"{"type":"set_session_name","name":"n"}"#,
+        r#"{"type":"get_session_stats"}"#,
+        r#"{"type":"bash","command":"ls","excludeFromContext":true}"#,
+        r#"{"type":"abort_bash"}"#,
+    ]
+    for line in lines {
+        assert refusal(line) == ""
+    }
+}
+
+test "a line that is not JSON gets a parse response" {
+    let record = refusal("nope")
+    assert record.starts_with(r#"{"type":"response","command":"parse","success":false,"error":"Failed to parse command: "#)
+    assert record.ends_with("}\n")
+}
+
+test "an unsupported command is refused by name" {
+    assert refusal(r#"{"id":"x","type":"cycle_model"}"#) == "{\"id\":\"x\",\"type\":\"response\",\"command\":\"cycle_model\",\"success\":false,\"error\":\"Unknown command: cycle_model\"}\n"
+    assert refusal("[1]") == "{\"type\":\"response\",\"success\":false,\"error\":\"Unknown command: undefined\"}\n"
+}
+
+test "bad arguments are refused under the command's name" {
+    assert refusal(r#"{"type":"prompt"}"#).contains("\"command\":\"prompt\",\"success\":false,\"error\":\"Missing field: message\"")
+    assert refusal(r#"{"type":"prompt","message":"m","streamingBehavior":"later"}"#).contains("Invalid streamingBehavior")
+    assert refusal(r#"{"type":"steer","message":"m","images":[{"type":"image"}]}"#).contains("Images are not supported")
+    assert refusal(r#"{"type":"set_model","provider":"p"}"#).contains("Missing field: modelId")
+}
+
+test "Unicode line separators stay inside one record" {
+    let request = decoded("{\"type\":\"steer\",\"message\":\"a\u{2028}b\u{2029}c\\nd\"}")?
+    let .Steer { message } = request.command else { fail Rejected { record: "not a steer" } }
+    assert message == "a\u{2028}b\u{2029}c\nd"
+    let record = request.failed(message)
+    assert record.lines().len() == 1
+}

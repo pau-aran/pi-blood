@@ -1,0 +1,119 @@
+/// Pi's RPC protocol (Pi's docs/rpc.md, rpc-commands.md and json.md) as data: no stdio, no agent
+/// calls. Every record returned here is one JSON object and its LF, ready to write to stdout.
+///
+/// Read stdin with a reader that splits on LF only, such as `std.io.StdinLineReader`.
+namespace pi_blood.rpc
+
+@derive(Copy)
+pub enum Behavior { Steer, FollowUp }
+
+pub enum Command {
+    Prompt { message: str, behavior: Option<Behavior> },
+    Steer { message: str },
+    FollowUp { message: str },
+    Abort,
+    NewSession { parent: Option<str> },
+    GetState,
+    GetMessages,
+    SetModel { provider: str, model_id: str },
+    Compact { instructions: Option<str> },
+    GetLastAssistantText,
+    SetSessionName { name: str },
+    GetSessionStats,
+    Bash { command: str, exclude: bool },
+    AbortBash,
+}
+
+pub struct Request { pub id: Option<std.json.Value>, pub name: str, pub command: Command }
+
+/// A line that is no command this program serves. Write `record` as the answer.
+pub struct Rejected { pub record: str }
+
+priv struct BadCommand { error: str }
+
+/// One stdin line, without its LF. A trailing CR is accepted.
+pub fn decode(line: [u8]) -> Request fails { Rejected } {
+    let value = try { std.json.Value.parse_bytes(line)? } catch {
+        std.json.Bad { at, expected, .. } => fail Rejected { record: response(.None, .Some("parse"), .Err("Failed to parse command: expected $expected at byte $at")) },
+    }
+    let id = value.get_view("id").map({ move found => found.to_owned() })
+    let .Some(name) = opt_str(value, "type") else {
+        fail Rejected { record: response(id, .None, .Err("Unknown command: undefined")) }
+    }
+    let command = try { command_from(name, value)? } catch {
+        BadCommand { error } => fail Rejected { record: response(id, .Some(name), .Err(error.clone())) },
+    }
+    Request { id, name, command }
+}
+
+pub fn Request.ok(r: Request, data: Option<std.json.Value>) -> str {
+    response(r.id.clone(), .Some(r.name.clone()), .Ok(data.clone()))
+}
+
+pub fn Request.failed(r: Request, error: str) -> str {
+    response(r.id.clone(), .Some(r.name.clone()), .Err(error.clone()))
+}
+
+priv fn response(id: Option<std.json.Value>, command: Option<str>, outcome: Result<Option<std.json.Value>, str>) -> str {
+    let o = std.json.object()
+    if id is .Some(value) { o.push("id", value.clone()) }
+    o.push("type", .Str("response"))
+    if command is .Some(name) { o.push("command", .Str(name.clone())) }
+    o.push("success", .Bool(outcome.is_ok()))
+    match outcome {
+        .Ok(data) => { if data is .Some(value) { o.push("data", value.clone()) } },
+        .Err(error) => o.push("error", .Str(error.clone())),
+    }
+    "${o.finish().encode()}\n"
+}
+
+priv fn command_from(name: str, v: std.json.Value) -> Command fails { BadCommand } {
+    match name {
+        "prompt" => .Prompt { message: message_of(v)?, behavior: behavior_of(v)? },
+        "steer" => .Steer { message: message_of(v)? },
+        "follow_up" => .FollowUp { message: message_of(v)? },
+        "abort" => .Abort,
+        "new_session" => .NewSession { parent: opt_str(v, "parentSession") },
+        "get_state" => .GetState,
+        "get_messages" => .GetMessages,
+        "set_model" => .SetModel { provider: required(v, "provider")?, model_id: required(v, "modelId")? },
+        "compact" => .Compact { instructions: opt_str(v, "customInstructions") },
+        "get_last_assistant_text" => .GetLastAssistantText,
+        "set_session_name" => .SetSessionName { name: required(v, "name")? },
+        "get_session_stats" => .GetSessionStats,
+        "bash" => .Bash { command: required(v, "command")?, exclude: opt_bool(v, "excludeFromContext") },
+        "abort_bash" => .AbortBash,
+        _ => fail BadCommand { error: "Unknown command: $name" },
+    }
+}
+
+/// `message.Message` holds text only, so a prompt with images is refused rather than cut.
+priv fn message_of(v: std.json.Value) -> str fails { BadCommand } {
+    if v.get_view("images") is .Some(images) && images.len() > 0 {
+        fail BadCommand { error: "Images are not supported" }
+    }
+    required(v, "message")?
+}
+
+priv fn behavior_of(v: std.json.Value) -> Option<Behavior> fails { BadCommand } {
+    match opt_str(v, "streamingBehavior") {
+        .None => .None,
+        .Some("steer") => .Some(.Steer),
+        .Some("followUp") => .Some(.FollowUp),
+        .Some(other) => fail BadCommand { error: "Invalid streamingBehavior: $other" },
+    }
+}
+
+priv fn required(v: std.json.Value, name: str) -> str fails { BadCommand } {
+    let .Some(text) = opt_str(v, name) else { fail BadCommand { error: "Missing field: $name" } }
+    text
+}
+
+priv fn opt_str(v: std.json.Value, name: str) -> Option<str> {
+    v.get_view(name)?.as_str()
+}
+
+priv fn opt_bool(v: std.json.Value, name: str) -> bool {
+    let .Some(found) = v.get_view(name) else { return false }
+    found.as_bool() ?? false
+}
