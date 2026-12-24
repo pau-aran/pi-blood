@@ -115,7 +115,7 @@ priv fn resumed_session() -> Vec<pi_blood.message.Message> fails { std.json.Bad 
 test "Anthropic gets a resumed session it can accept" {
     let want: Vec<str> = [
         r#"[{"role":"user","content":[{"type":"text","text":"Go"}]},"#,
-        r#"{"role":"assistant","content":[{"type":"thinking","thinking":"hm","signature":"sig"},{"type":"text","text":"Reading"},"#,
+        r#"{"role":"assistant","content":[{"type":"text","text":"Reading"},"#,
         r#"{"type":"tool_use","id":"a","name":"read","input":{}},{"type":"tool_use","id":"b_fc_1","name":"read","input":{"path":"x"}}]},"#,
         r#"{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"out a","is_error":false},"#,
         r#"{"type":"tool_result","tool_use_id":"b_fc_1","content":"out b|fc.1","is_error":false}]},"#,
@@ -148,6 +148,22 @@ test "OpenAI gets a resumed session it can accept" {
     assert replayed("gpt-6.3-astra", "input", resumed_session()?)? == std.text.join(want, "")
 }
 
+test "Anthropic gets thinking back only from the turn in progress" {
+    let compacted = pi_blood.compaction.compacted([user("Old"), turn("anthropic-messages", .Stop, [thinking("kept"), .Text("Hi")])], 1, "SUM", 0)
+    compacted.push(user("Read x"))
+    compacted.push(turn("anthropic-messages", .ToolUse, [thinking("one"), call("a", "{}")?]))
+    compacted.push(result("a"))
+    compacted.push(turn("anthropic-messages", .ToolUse, [thinking("two"), call("b", "{}")?]))
+    compacted.push(result("b"))
+    let body = replayed("claude-opus-5-6", "messages", compacted)?
+    assert body.contains("\"text\":\"Hi\"") && !body.contains("\"signature\":\"kept\"")
+    assert body.contains("\"signature\":\"one\"") && body.contains("\"signature\":\"two\"")
+
+    compacted.push(turn("anthropic-messages", .Stop, [thinking("three"), .Text("Done")]))
+    compacted.push(user("Thanks"))
+    assert !replayed("claude-opus-5-6", "messages", compacted)?.contains("\"signature\"")
+}
+
 test "a reply cut at the token limit keeps its finished calls and no trailing thinking" {
     let history: Vec<pi_blood.message.Message> = [
         turn("anthropic-messages", .Length, [thinking("sig"), call("a", "{}")?, thinking("sig")]),
@@ -169,4 +185,10 @@ test "a long call id keeps its result under OpenAI's length limit" {
 test "reasoning that is not a Responses item is left out" {
     assert replayed("gpt-6.3-astra", "input", [turn("openai-responses", .Stop, [thinking("opaque"), .Text("Hi")])])?
         == r#"[{"type":"message","role":"assistant","content":"Hi"}]"#
+}
+
+test "a blank prompt is left out" {
+    let history: Vec<pi_blood.message.Message> = [user("Go"), turn("anthropic-messages", .Stop, [.Text("Hi")]), user(""), user(" \n"), user("End")]
+    assert replayed("claude-opus-5-6", "messages", history)?
+        == r#"[{"role":"user","content":[{"type":"text","text":"Go"}]},{"role":"assistant","content":[{"type":"text","text":"Hi"}]},{"role":"user","content":[{"type":"text","text":"End"}]}]"#
 }
