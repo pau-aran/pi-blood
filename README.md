@@ -86,6 +86,7 @@ The layout follows Pi's. Each package has its sources in `src/` and its tests in
 |---|---|---|
 | `packages/ai` | Messages, providers and streaming | |
 | `packages/agent` | The agent loop | `ai` |
+| `packages/mcp` | A Model Context Protocol client over stdio and streamable HTTP; knows nothing of the agent | |
 | `packages/tui` | Plain text and Markdown as styled terminal rows; knows nothing of the agent | |
 | `packages/coding-agent` | The program: command line, sessions, context, skills, compaction, tools and modes | `agent`, `ai`, `tui` |
 

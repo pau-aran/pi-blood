@@ -1,0 +1,94 @@
+/// The streamable HTTP transport: every message is a POST, answered with JSON or an event stream.
+namespace pi_blood.mcp
+
+priv const CHUNK: u64 = 65_536
+/// The most that is read of a JSON answer.
+priv const MAX_REPLY: u64 = 64 << 20
+
+/// Where and how to reach a server. `session` is empty when the server gave none.
+priv struct HttpEndpoint { url: str, headers: Vec<(str, str)>, version: str, session: str }
+
+priv fn new_request(e: HttpEndpoint, method: http.Method, extra: Vec<(str, str)>, body: str) -> http.ClientRequest fails { Error } {
+    let request = http.ClientRequest.new(method, e.url)
+    if !body.is_empty() { request = request.with_json_body(body) }
+    let headers: Vec<(str, str)> = [("Accept", "application/json, text/event-stream")]
+    if !e.version.is_empty() { headers.push(("MCP-Protocol-Version", e.version.clone())) }
+    if !e.session.is_empty() { headers.push(("Mcp-Session-Id", e.session.clone())) }
+    for (name, value) in e.headers { headers.push((name.clone(), value.clone())) }
+    for (name, value) in extra { headers.push((name.clone(), value.clone())) }
+    for (name, value) in headers {
+        request = request.with_header(name, value) catch { _ => fail Error.Malformed("The header $name has a character that a header cannot carry") }
+    }
+    request
+}
+
+/// Sends `request` and passes on each message of the answer until `on_message` returns true or the
+/// answer ends. Returns the session id if the server sent one.
+priv fn exchange(request: http.ClientRequest, on_message: std.json.Value -> bool fails E) -> str needs { http.Client } fails { Error, E } {
+    let opened = http.Client.open(request) catch { e => fail network_error(e) }
+    let (status, headers, handle) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move handle)
+    let session = headers.get("Mcp-Session-Id") ?? ""
+    if status < 200 || status > 299 {
+        let body = read_all(mut handle)?
+        fail status_error(status, headers.get("WWW-Authenticate") ?? "", body)
+    }
+    if (headers.get("Content-Type") ?? "").starts_with("text/event-stream") {
+        read_events(mut handle, on_message)?
+    } else {
+        let body = read_all(mut handle)?
+        if !body.is_empty() {
+            let message = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail Error.Malformed("The server's answer is not JSON") }
+            let _ = on_message(message)?
+        }
+    }
+    session
+}
+
+/// Sends what gets no answer. Returns whether the server took it.
+priv fn tell(endpoint: HttpEndpoint, method: http.Method, body: str) -> bool needs { http.Client } {
+    let brief = http.ClientTimeout { headers_ms: 2000, ..http.ClientTimeout.default() }
+    let outcome = try { exchange(new_request(endpoint, method, [], body)?.with_timeout(brief)) { _ => false }? }
+    outcome.is_ok()
+}
+
+priv fn read_events(mut handle: http.BodyHandle, on_message: std.json.Value -> bool fails E) needs { http.Client } fails { Error, E } {
+    let sse = http.SseParser.new()
+    loop {
+        let chunk = http.Client.read_body(mut handle, CHUNK) catch { e => fail network_error(e) }
+        let at: u64 = 0
+        while (sse.step(chunk.data, mut at) catch { http.BadReply { .. } => fail Error.Malformed("The server sent a malformed event stream") }) is .Some(event) {
+            // An event without a message only carries an id.
+            let message = std.json.Value.parse(event.data) ?? .Null
+            if !message.is_null() && on_message(message)? { return }
+        }
+        if chunk.done { return }
+    }
+}
+
+priv fn read_all(mut handle: http.BodyHandle) -> std.bytes.Bytes needs { http.Client } fails { Error } {
+    let data = std.bytes.Bytes.new()
+    loop {
+        let chunk = http.Client.read_body(mut handle, CHUNK) catch { e => fail network_error(e) }
+        data.push_bytes(chunk.data)
+        if chunk.done { return data }
+        if data.len() > MAX_REPLY { fail Error.Malformed("The server's answer is too long") }
+    }
+}
+
+priv fn network_error(error: http.ClientError) -> Error {
+    if error is http.ClientError.Request { kind: .Cancelled, .. } { return .Cancelled }
+    .Network(http.ClientError.describe(error))
+}
+
+/// A refusal can still carry the server's JSON-RPC error, which says more than the raw answer.
+priv fn status_error(status: u16, challenge: str, body: std.bytes.Bytes) -> Error {
+    if status == 401 { return .Unauthorized(challenge.clone()) }
+    let error = (std.json.Value.parse_bytes(body) ?? .Null).get("error") ?? .Null
+    let message = text_field(error, "message")
+    if message.is_empty() { message = std.text.from_utf8_lossy(body.view_range(0, std.num.min(body.len(), 500))).trim() }
+    .Http { status, message }
+}
+
+/// Whether the same request may succeed a moment later.
+priv fn is_transient(status: u16) -> bool { status == 408 || status == 429 || status >= 500 }
