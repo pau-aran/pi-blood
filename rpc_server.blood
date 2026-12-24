@@ -17,12 +17,12 @@ priv linear struct Cancels {
 priv linear struct Job { request: pi_blood.rpc.Request, cancel: std.tasks.CancelSource }
 
 /// Serves until stdin ends, or until SIGINT, SIGTERM or SIGHUP. Either way everything that still
-/// runs is cancelled and its processes are killed first. A signal then exits with its usual status,
-/// once the client has read what was written; a second signal exits at once, as in Pi.
+/// runs is cancelled and its processes are killed first. A signal abandons unread output and
+/// exits with its usual status. Further signals never bypass command cleanup.
 /// Call this before starting any task, as `Signals` asks.
 pub fn run(move conversation: pi_blood.conversation.Conversation, cwd: str)
     needs {
-        http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio,
+        http.Client, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio,
         std.tasks.Tasks,
     }
     fails { std.sys.IoError, pi_blood.conversation.ConversationError }
@@ -41,26 +41,30 @@ pub fn run(move conversation: pi_blood.conversation.Conversation, cwd: str)
     let session_ready = std.sync.Channel.unbounded<()>()
     let env = std.sys.Env.snapshot()
     let running_tasks = std.sync.Latch.new(3)
-    scope {
-        let worker = fork {
-            while (try work_jobs.recv()).ok() is .Some(job) { do_work(state, shared, session_ready, move job) }
-            running_tasks.count_down()
+    let output = std.tasks.CancelSource.new()
+    defer output.close()
+    provide { pi_blood.print_mode.InterruptibleOutput(output) } {
+        scope {
+            let worker = fork {
+                while (try work_jobs.recv()).ok() is .Some(job) { do_work(state, shared, session_ready, move job) }
+                running_tasks.count_down()
+            }
+            let shell = fork {
+                while (try bash_jobs.recv()).ok() is .Some(job) { run_bash(state, cwd, env, move job) }
+                running_tasks.count_down()
+            }
+            let reader = fork {
+                read_commands(state, cancels, work_jobs, bash_jobs, session_ready, output)
+                stop(cancels)
+                std.sync.Channel.close(work_jobs)
+                std.sync.Channel.close(bash_jobs)
+                running_tasks.count_down()
+            }
+            wait_for_end(signals, running_tasks, state, cancels, output)
+            std.tasks.Task.join_ok(move reader)
+            std.tasks.Task.join_ok(move worker)
+            std.tasks.Task.join_ok(move shell)
         }
-        let shell = fork {
-            while (try bash_jobs.recv()).ok() is .Some(job) { run_bash(state, cwd, env, move job) }
-            running_tasks.count_down()
-        }
-        let reader = fork {
-            read_commands(state, cancels, work_jobs, bash_jobs, session_ready)
-            stop(cancels)
-            std.sync.Channel.close(work_jobs)
-            std.sync.Channel.close(bash_jobs)
-            running_tasks.count_down()
-        }
-        wait_for_end(signals, running_tasks, state, cancels)
-        std.tasks.Task.join_ok(move reader)
-        std.tasks.Task.join_ok(move worker)
-        std.tasks.Task.join_ok(move shell)
     }
     let _ = std.sync.Mutex.into_inner(move shared)
     let _ = std.sync.Mutex.into_inner(move state)
@@ -101,18 +105,22 @@ priv fn wait_for_end(
     running_tasks: std.sync.Latch,
     state: std.sync.Mutex<pi_blood.rpc.State>,
     cancels: std.sync.Mutex<Cancels>,
+    output: std.tasks.CancelSource,
 )
     needs { std.sys.Process, std.sys.Signals }
 {
     let first: Option<std.sys.Signal> = .None
     while !running_tasks.try_wait() {
         let received = std.sys.Signals.wait(signals, .Some(50_000_000)) ?? .None
-        if first is .Some(signal) && (received.is_some() || (state.try_with { s => !s.is_busy() } ?? false)) {
+        if first is .Some(signal) && (state.try_with { s => !s.is_busy() } ?? false) {
             std.sys.Process.exit(match signal { .Int => 130, .Hup => 129, _ => 143 })
         }
         if first.is_none() { first = received }
-        // Again each time, for what the reader accepts after the signal.
-        if first.is_some() { stop(cancels) }
+        // Repeat for a request already being accepted when the signal arrived.
+        if first.is_some() {
+            output.cancel()
+            stop(cancels)
+        }
     }
 }
 
@@ -139,12 +147,16 @@ priv fn read_commands(
     work_jobs: std.sync.Channel<Job>,
     bash_jobs: std.sync.Channel<Job>,
     session_ready: std.sync.Channel<()>,
+    output: std.tasks.CancelSource,
 ) needs { std.sys.Stdio } {
     let lines = std.io.StdinLineReader.new(std.io.Options { max_line_bytes: 1 << 30 })
     while (lines.next_line_bytes() ?? .None) is .Some(line) {
         try {
             let request = pi_blood.rpc.decode(line)?
-            let accepted = state.with { mut s => accept(mut s, cancels, request, work_jobs, bash_jobs) }
+            let accepted = state.with { mut s =>
+                !output.is_cancelled() && accept(mut s, cancels, request, work_jobs, bash_jobs)
+            }
+            if output.is_cancelled() { return }
             // What follows is for the new session.
             if accepted && request.command is .NewSession { session_ready.recv() ?? () }
         } catch {
