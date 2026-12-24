@@ -1,0 +1,256 @@
+namespace pi_blood.ai.openai_completions
+
+priv fn config(compat: str) -> Config fails { std.json.Bad } {
+    Config { provider: "proxy", base_url: "http://localhost/v1", model: "m", max_tokens: 100, compat: std.json.Value.parse(compat)? }
+}
+
+/// A request that `config_of` turns into `c`, but for its effort and budget.
+priv fn request_of(c: Config) -> pi_blood.ai.provider.Request {
+    let model = pi_blood.ai.provider.Model {
+        provider: c.provider.clone(), id: c.model.clone(), api: "openai-completions", base_url: c.base_url.clone(), max_output: c.max_tokens, compat: c.compat.clone(),
+    }
+    pi_blood.ai.provider.Request { model, api_key: "", messages: [], session_id: c.session_id.clone() }
+}
+
+priv fn chat(chunks: Vec<str>, compat: str) -> (pi_blood.ai.message.Assistant, str) fails { std.json.Bad } {
+    let body = "data: ${std.text.join(chunks, "\n\ndata: ")}\n\n"
+    let stub = http.StubReply.Ok { status: 200, body: std.bytes.of_str(body) }
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig { default_reply: .Some(stub) }) } {
+        let log = ""
+        let reply = stream(request_of(config(compat)?)) { event =>
+            match event {
+                .ThinkingDelta(text) => log.push("[$text]"),
+                .TextDelta(text) => log.push(text),
+                _ => {},
+            }
+        }
+        assert http.ClientStubCtrl.requests()[0].url == "http://localhost/v1/chat/completions"
+        (reply, log)
+    }
+}
+
+test "chat streams reasoning and text, assembles parallel calls and reads usage after finish" {
+    let (reply, log) = chat([
+        r#"{"choices":[{"delta":{"reasoning_content":"plan","content":"ok"}}]}"#,
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"read","arguments":"{"}},{"index":1,"id":"b","function":{"name":"list","arguments":"{}"}}]}}]}"#,
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"n\":1}"}}]},"finish_reason":"tool_calls"}]}"#,
+        r#"{"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":6,"prompt_tokens_details":{"cached_tokens":4}}}"#,
+        "[DONE]",
+    ], "{}")?
+    assert log.starts_with("[plan][]ok")
+    assert reply.stop == .ToolUse && reply.error.is_none()
+    assert reply.usage.input == 5 && reply.usage.cache_read == 4 && reply.usage.output == 6
+    assert reply.content[0] is .Thinking { text: "plan", signature: "reasoning_content", .. }
+    assert reply.content[1] is .Text { text: "ok", .. }
+    assert reply.content[2] is .Call(a) && a.id == "a" && a.arguments.encode() == r#"{"n":1}"#
+    assert reply.content[3] is .Call(b) && b.name == "list"
+}
+
+test "chat distinguishes missing finish, optional finish, length and provider errors" {
+    let partial: Vec<str> = [r#"{"choices":[{"delta":{"content":"partial"}}]}"#]
+    let optional = r#"{"supportsFinishReason":false}"#
+    assert chat(partial, "{}")?.0.stop == .Error
+    assert chat(partial, optional)?.0.stop == .Stop
+    assert chat([r#"{"choices":[{"delta":{},"finish_reason":"length"}]}"#], "{}")?.0.stop == .Length
+    let (reply, _) = chat([r#"{"error":{"code":429,"message":"slow down"}}"#], optional)?
+    assert reply.stop == .Error && reply.error is .Some("slow down")
+}
+
+test "chat request honors compatible server controls" {
+    let c = config(r#"{"supportsStore":true,"supportsUsageInStreaming":false,"maxTokensField":"max_tokens","vllmPriority":-2,"zaiToolStream":true,"supportsStrictMode":true}"#)?
+    let tool = pi_blood.ai.message.ToolSpec { name: "read", description: "Read", parameters: r#"{"type":"object"}"# }
+    let body = encode_request(c, "sys", [], [tool])?
+    assert body.get("store")?.as_bool() == .Some(false)
+    assert body.get_view("stream_options").is_none()
+    assert body.get("max_tokens")?.as_u64() == .Some(100)
+    assert body.get("priority")?.encode() == "-2"
+    assert body.get("tool_stream")?.encode() == "true"
+    assert body.get("tools")?.at(0)?.get("function")?.get("strict")?.encode() == "false"
+}
+
+test "chat replays tool history with named results, assistant separator and images" {
+    let c = config(r#"{"supportsDeveloperRole":true,"requiresToolResultName":true,"requiresAssistantAfterToolResult":true,"requiresNonNullAssistantContent":true,"requiresToolsWithToolHistory":true,"requiresReasoningContentOnAssistantMessages":true}"#)?
+    c.effort = "high"
+    let (reply, _) = chat([r#"{"choices":[{"delta":{"tool_calls":[{"id":"a","function":{"name":"read","arguments":"{}"}}]},"finish_reason":"stop"}]}"#], "{}")?
+    let history: Vec<pi_blood.ai.message.Message> = [
+        .Assistant(reply),
+        .ToolResult(pi_blood.ai.message.ToolResult { call_id: "a", tool_name: "read", content: [.Text("result")], is_error: false, timestamp: 2 }),
+        .User { content: [.Image { data: "YWJj", mime_type: "image/png" }], timestamp: 3 },
+    ]
+    let body = encode_request(c, "sys", history, [])?
+    let messages = body.get("messages")?
+    assert messages.at(0)?.get("role")?.as_str() == .Some("developer")
+    assert messages.at(1)?.get("content")?.as_str() == .Some("")
+    assert messages.at(1)?.get("reasoning_content")?.as_str() == .Some("")
+    assert messages.at(1)?.get("tool_calls")?.at(0)?.get("function")?.get("arguments")?.as_str() == .Some("{}")
+    assert messages.at(2)?.get("name")?.as_str() == .Some("read")
+    assert messages.at(3)?.get("role")?.as_str() == .Some("assistant")
+    assert messages.at(4)?.get("content")?.at(0)?.get("image_url")?.get("url")?.as_str() == .Some("data:image/png;base64,YWJj")
+    assert body.get("tools")?.encode() == "[]"
+}
+
+test "chat thinking formats use their own wire keys" {
+    for (format, expected) in [
+        ("openai", r#""reasoning_effort":"high""#),
+        ("openrouter", r#""reasoning":{"effort":"high"}"#),
+        ("deepseek", r#""thinking":{"type":"enabled"}"#),
+        ("ant-ling", r#""thinking":{"type":"enabled"}"#),
+        ("together", r#""reasoning":{"enabled":true}"#),
+        ("zai", r#""thinking":{"type":"enabled"}"#),
+        ("qwen", r#""enable_thinking":true"#),
+        ("qwen-chat-template", r#""chat_template_kwargs":{"enable_thinking":true,"preserve_thinking":true}"#),
+        ("string-thinking", r#""thinking":"enabled""#),
+    ] {
+        let c = config("{\"thinkingFormat\":\"$format\"}")?
+        c.effort = "high"
+        assert encode_request(c, "", [], [])?.encode().contains(expected)
+    }
+}
+
+test "chat resolves template variables and explicit or legacy reasoning budgets" {
+    let c = config(r#"{"thinkingFormat":"chat-template","chatTemplateKwargs":{"enabled":{"$var":"thinking.enabled"},"limit":{"$var":"thinking.budget"},"level":{"$var":"thinking.effort"}},"thinkingTokenBudgetField":"thinking_budget_tokens"}"#)?
+    c.effort = "low"
+    c.budget = 32
+    let body = encode_request(c, "", [], [])?
+    assert body.get("chat_template_kwargs")?.encode() == r#"{"enabled":true,"limit":32,"level":"low"}"#
+    assert body.get("thinking_budget_tokens")?.encode() == "32"
+    c.compat = std.json.Value.parse(r#"{"thinkingFormat":"baseten","chatTemplateArgs":{"on":{"$var":"thinking.enabled"}},"supportsThinkingTokenBudget":true,"supportsReasoningEffort":false}"#)?
+    let other = encode_request(c, "", [], [])?
+    assert other.get("chat_template_args")?.encode() == r#"{"on":true}"#
+    assert other.get("thinking_token_budget")?.encode() == "32"
+    assert other.get_view("reasoning_effort").is_none()
+}
+
+test "chat routes OpenRouter and Vercel requests and separates session affinity from caching" {
+    let c = config(r#"{"openRouterRouting":{"only":["groq"]},"promptCacheKeyMode":"disabled"}"#)?
+    c.base_url = "https://openrouter.ai/api/v1/"
+    c.session_id = "session"
+    let stub = http.StubReply.Ok { status: 200, body: std.bytes.of_str("data: [DONE]\n\n") }
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig { default_reply: .Some(stub) }) } {
+        stream(request_of(c)) { _ => () }
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].headers.get("x-session-id") == .Some("session")
+        assert sent[0].body is .Json(data) && data.contains(r#""provider":{"only":["groq"]}"#) && !data.contains("prompt_cache_key")
+    }
+    c.compat = std.json.Value.parse(r#"{"vercelGatewayRouting":{"order":["groq"]},"supportsLongCacheRetention":true,"sendSessionAffinityHeaders":true,"sessionAffinityFormat":"openai-nosession"}"#)?
+    c.base_url = "https://ai-gateway.vercel.sh/v1"
+    c.cache_retention = "long"
+    let body = encode_request(c, "", [], [])?
+    assert body.get("providerOptions")?.get("gateway")?.get("order")?.encode() == r#"["groq"]"#
+    assert body.get("prompt_cache_key")?.as_str() == .Some("session")
+    assert body.get("prompt_cache_retention")?.as_str() == .Some("24h")
+    let headers = request_headers(c)
+    assert headers.contains(("x-session-affinity", "session")) && !headers.contains(("session_id", "session"))
+}
+
+test "chat marks the system, last tool and last text for Anthropic caching" {
+    let c = config(r#"{"cacheControlFormat":"anthropic","supportsLongCacheRetention":true,"requiresThinkingAsText":true}"#)?
+    c.cache_retention = "long"
+    let tool = pi_blood.ai.message.ToolSpec { name: "read", description: "Read", parameters: "{}" }
+    let (reply, _) = chat([r#"{"choices":[{"delta":{"reasoning":"plan","content":"answer"},"finish_reason":"stop"}]}"#], "{}")?
+    let body = encode_request(c, "sys", [pi_blood.ai.message.user_message("hi", 1), .Assistant(reply)], [tool])?
+    let marker = r#"{"type":"ephemeral","ttl":"1h"}"#
+    assert body.get("tools")?.at(0)?.get("cache_control")?.encode() == marker
+    let history = body.get("messages")?
+    assert history.at(0)?.get("content")?.at(0)?.get("cache_control")?.encode() == marker
+    assert history.at(1)?.get("content")?.as_str() == .Some("hi")
+    let last = history.at(2)?.get("content")?.at(0)?
+    assert last.get("cache_control")?.encode() == marker
+    assert last.get("text")?.as_str() == .Some("<thinking>plan</thinking>answer")
+}
+
+test "chat reads Groq usage and tolerates null deltas" {
+    let (reply, log) = chat([
+        r#"{"choices":[{"delta":{"content":null,"reasoning_text":"why"},"finish_reason":null}],"usage":null}"#,
+        r#"{"choices":[{"delta":{"content":"yes"},"finish_reason":"stop"}],"x_groq":{"usage":{"prompt_tokens":12,"completion_tokens":9,"completion_tokens_details":{"reasoning_tokens":7}}}}"#,
+    ], "{}")?
+    assert reply.stop == .Stop && log.starts_with("[why][]yes")
+    assert reply.usage.input == 12 && reply.usage.output == 9 && reply.usage.reasoning == 7
+}
+
+test "chat never executes calls cut off by a filter or a broken stream" {
+    for ending in [r#"{"choices":[{"finish_reason":"content_filter"}]}"#, "{", r#"{"error":"server busy"}"#] {
+        let (reply, _) = chat([
+            r#"{"choices":[{"delta":{"content":"before","tool_calls":[{"id":"a","function":{"name":"read","arguments":"{}"}}]}}]}"#,
+            ending.clone(),
+        ], r#"{"supportsFinishReason":false}"#)?
+        assert reply.stop == .Error && reply.content.len() == 1
+        assert reply.content[0] is .Text { text: "before", .. }
+        if ending.contains("server busy") { assert reply.error is .Some("server busy") }
+    }
+}
+
+test "chat handles OpenAI defaults and turns off caching independently of reasoning" {
+    let c = config("{}")?
+    c.base_url = "https://api.openai.com/v1"
+    c.session_id = "s"
+    c.effort = "high"
+    let body = encode_request(c, "sys", [], [])?
+    assert body.get("max_completion_tokens")?.as_u64() == .Some(100)
+    assert body.get("stream_options")?.get("include_usage")?.encode() == "true"
+    assert body.get("prompt_cache_key")?.as_str() == .Some("s")
+    assert body.get("messages")?.at(0)?.get("role")?.as_str() == .Some("developer")
+    assert body.get_view("tools").is_none()
+    c.cache_retention = "none"
+    c.compat = std.json.Value.parse(r#"{"promptCacheKeyMode":"enabled","sendSessionAffinityHeaders":true}"#)?
+    assert encode_request(c, "", [], [])?.get_view("prompt_cache_key").is_none()
+    let headers = request_headers(c)
+    assert headers.contains(("session_id", "s")) && headers.contains(("x-client-request-id", "s"))
+}
+
+test "chat infers tool use without finish and replays reasoning beside null content" {
+    let (reply, _) = chat([
+        r#"{"choices":[{"delta":{"reasoning_content":"inspect"}}]}"#,
+        r#"{"choices":[{"delta":{"tool_calls":[{"id":"call","function":{"name":"read","arguments":"{}"}}]}}]}"#,
+        "[DONE]",
+    ], r#"{"supportsFinishReason":false}"#)?
+    assert reply.stop == .ToolUse
+    let body = encode_request(config("{}")?, "", [.Assistant(reply)], [])?
+    let turn = body.get("messages")?.at(0)?
+    assert turn.get("content")?.is_null()
+    assert turn.get("reasoning_content")?.as_str() == .Some("inspect")
+    assert body.get_view("tools").is_none()
+}
+
+test "chat caches the last text even before an image-only turn" {
+    let c = config(r#"{"cacheControlFormat":"anthropic"}"#)?
+    let body = encode_request(c, "", [
+        pi_blood.ai.message.user_message("inspect", 1),
+        .User { content: [.Image { data: "YWJj", mime_type: "image/png" }], timestamp: 2 },
+    ], [])?
+    let first = body.get("messages")?.at(0)?.get("content")?.at(0)?
+    assert first.get("cache_control")?.encode() == r#"{"type":"ephemeral"}"#
+}
+
+test "chat detects DeepSeek and OpenRouter thinking and disables budgets when off" {
+    let c = config(r#"{"thinkingTokenBudgetField":"thinking_budget"}"#)?
+    c.base_url = "https://api.deepseek.com/v1"
+    c.effort = "high"
+    c.budget = 20
+    let deepseek = encode_request(c, "", [], [])?
+    assert deepseek.get("thinking")?.get("type")?.as_str() == .Some("enabled")
+    assert deepseek.get("reasoning_effort")?.as_str() == .Some("high")
+    assert deepseek.get("thinking_budget")?.encode() == "20"
+    c.base_url = "https://openrouter.ai/api/v1"
+    c.effort = "off"
+    let router = encode_request(c, "", [], [])?
+    assert router.get("reasoning")?.get("enabled")?.encode() == "false"
+    assert router.get_view("thinking_budget").is_none()
+}
+
+test "chat takes the model's own names for its thinking levels, and says which failures pass" {
+    let c = config(r#"{"thinkingTokenBudgetField":"thinking_budget"}"#)?
+    let request = request_of(c)
+    request.model.efforts = [pi_blood.ai.provider.Effort { level: .Off, value: "" }, pi_blood.ai.provider.Effort { level: .High, value: "hard" }]
+    request.model.max_output = 100_000
+    let stub = http.StubReply.Ok { status: 200, body: std.bytes.of_str("data: {\"choices\":[]}\n\n") }
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig { default_reply: .Some(stub) }) } {
+        assert pi_blood.ai.provider.stream(request) { _ => () }.retryable
+        request.thinking = .Off
+        let _ = pi_blood.ai.provider.stream(request) { _ => () }
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].body is .Json(data) && data.contains(r#""reasoning_effort":"hard","thinking_budget":16384"#)
+        assert sent[1].body is .Json(data) && !data.contains("reasoning_effort") && !data.contains("thinking_budget")
+    }
+    assert !chat([r#"{"choices":[{"finish_reason":"content_filter"}]}"#], "{}")?.0.retryable
+}
