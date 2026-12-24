@@ -1,0 +1,46 @@
+namespace pi_blood.openai
+
+test "encodes the prompt, history and tools of a Responses request" {
+    let reply = pi_blood.message.Assistant {
+        content: [
+            pi_blood.message.Block.Thinking { text: "plan", signature: r#"{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"abc"}"#, redacted: false },
+            pi_blood.message.Block.Text { text: "Reading." },
+            pi_blood.message.Block.Call { call: pi_blood.message.ToolCall { id: "call_1", name: "read", arguments: std.json.Value.parse(r#"{"path":"a"}"#)? } },
+        ],
+        api: "openai-responses", provider: "openai", model: "m", usage: pi_blood.message.Usage {},
+        stop: .ToolUse, error: .None, timestamp: 1,
+    }
+    let history: Vec<pi_blood.message.Message> = [
+        pi_blood.message.Message.User { text: "say \"hi\"", timestamp: 1 },
+        pi_blood.message.Message.Assistant { message: move reply },
+        pi_blood.message.Message.ToolResult { result: pi_blood.message.ToolResult { call_id: "call_1", tool_name: "read", text: "", is_error: false, timestamp: 2 } },
+    ]
+    let tools: Vec<pi_blood.message.ToolSpec> = [pi_blood.message.ToolSpec { name: "read", description: "Read", parameters: r#"{"type":"object"}"# }]
+    let want: Vec<str> = [
+        r#"{"model":"m","instructions":"sys","input":["#,
+        r#"{"role":"user","content":"say \"hi\""},"#,
+        r#"{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"abc"},"#,
+        r#"{"type":"message","role":"assistant","content":"Reading."},"#,
+        r#"{"type":"function_call","call_id":"call_1","name":"read","arguments":"{\"path\":\"a\"}"},"#,
+        r#"{"type":"function_call_output","call_id":"call_1","output":""}],"#,
+        r#""tools":[{"type":"function","name":"read","description":"Read","parameters":{"type":"object"},"strict":false}],"#,
+        r#""max_output_tokens":100,"stream":true,"store":false,"include":["reasoning.encrypted_content"]}"#,
+    ]
+    assert request("sys", history, tools, "m", 100)? == std.text.join(want, "")
+}
+
+test "replays no reasoning from another API and nothing from a failed reply" {
+    let foreign = pi_blood.message.Assistant {
+        content: [pi_blood.message.Block.Thinking { text: "t", signature: "opaque", redacted: false }, pi_blood.message.Block.Text { text: "kept" }],
+        api: "anthropic-messages", provider: "anthropic", model: "c", usage: pi_blood.message.Usage {},
+        stop: .Stop, error: .None, timestamp: 1,
+    }
+    let failed = pi_blood.message.Assistant {
+        content: [pi_blood.message.Block.Text { text: "dropped" }],
+        api: "openai-responses", provider: "openai", model: "m", usage: pi_blood.message.Usage {},
+        stop: .Aborted, error: .None, timestamp: 2,
+    }
+    let history: Vec<pi_blood.message.Message> = [pi_blood.message.Message.Assistant { message: move foreign }, pi_blood.message.Message.Assistant { message: move failed }]
+    let body = request("sys", history, [], "m", 16)?
+    assert body.contains(r#""input":[{"type":"message","role":"assistant","content":"kept"}],"tools":[]"#)
+}

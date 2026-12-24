@@ -1,0 +1,88 @@
+/// Codec for OpenAI's Responses API, used statelessly (`store: false`).
+namespace pi_blood.openai
+
+const API: str = "openai-responses"
+
+@derive(std.Json)
+struct Request {
+    model: str,
+    instructions: str,
+    input: Vec<std.json.Value>,
+    tools: Vec<Tool>,
+    max_output_tokens: u64,
+    stream: bool,
+    store: bool,
+    include: Vec<str>,
+}
+
+@derive(std.Json)
+struct Tool { r#type: str, name: str, description: str, parameters: std.json.Value, strict: bool }
+
+/// The JSON body for `POST /v1/responses`. Fails when a tool schema or replayed reasoning item is not JSON.
+pub fn request(
+    system: str,
+    messages: Vec<pi_blood.message.Message>,
+    tools: Vec<pi_blood.message.ToolSpec>,
+    model: str,
+    max_tokens: u64,
+) -> str fails { std.json.Bad } {
+    let input: Vec<std.json.Value> = []
+    for m in messages {
+        push_input(mut input, m)?
+    }
+    let specs: Vec<Tool> = []
+    for t in tools {
+        let parameters = std.json.Value.parse(t.parameters)?
+        specs.push(Tool { r#type: "function", name: t.name.clone(), description: t.description.clone(), parameters, strict: false })
+    }
+    std.json.encode(Request {
+        model: model.clone(),
+        instructions: system.clone(),
+        input,
+        tools: specs,
+        max_output_tokens: max_tokens,
+        stream: true,
+        store: false,
+        include: ["reasoning.encrypted_content"],
+    })
+}
+
+priv fn push_input(mut input: Vec<std.json.Value>, m: pi_blood.message.Message) fails { std.json.Bad } {
+    match m {
+        .User { text, .. } => input.push(item([("role", "user"), ("content", text.clone())])),
+        .Assistant { message } => push_reply(mut input, message)?,
+        .ToolResult { result } => input.push(item([
+            ("type", "function_call_output"),
+            ("call_id", result.call_id.clone()),
+            ("output", result.text.clone()),
+        ])),
+    }
+}
+
+/// A failed or aborted reply is left out: the API refuses a call without its output.
+priv fn push_reply(mut input: Vec<std.json.Value>, reply: pi_blood.message.Assistant) fails { std.json.Bad } {
+    if reply.stop == .Error || reply.stop == .Aborted { return }
+    for block in reply.content {
+        match block {
+            .Text { text } => input.push(item([("type", "message"), ("role", "assistant"), ("content", text.clone())])),
+            .Thinking { signature, .. } => if reply.api == API && !signature.is_empty() {
+                input.push(std.json.Value.parse(signature)?)
+            },
+            .Call { call } => input.push(item([
+                ("type", "function_call"),
+                ("call_id", call.id.clone()),
+                ("name", call.name.clone()),
+                ("arguments", call.arguments.encode()),
+            ])),
+        }
+    }
+}
+
+/// A JSON object whose values are all strings.
+priv fn item(fields: Vec<(str, str)>) -> std.json.Value {
+    let object = std.json.object()
+    for field in fields {
+        object.push(field.0, std.json.Value.Str { value: field.1.clone() })
+    }
+    object.finish()
+}
