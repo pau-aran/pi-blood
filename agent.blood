@@ -1,0 +1,63 @@
+namespace pi_blood.agent
+
+/// Runs model turns until a reply has no tool calls. Returns the last reply's stop reason, or
+/// `Aborted` when `cancel` ended the run.
+///
+/// Every message appended to `messages` is reported whole by `AssistantEnd` or `ToolEnd`: persist it there.
+/// `model` sends its deltas to the callback it is given, and reports failure through the reply's `stop`.
+/// `execute` answers `.None` for a tool it does not have and `.Err` for one that failed.
+/// Both must watch `cancel` themselves to return early.
+///
+/// Calls in an `Error` or `Aborted` reply are dropped, since they may be cut short. So every call
+/// has a result, and a provider may skip such a reply without orphaning one.
+pub fn run(
+    mut messages: Vec<pi_blood.message.Message>,
+    cancel: std.tasks.CancelSource,
+    model: (Vec<pi_blood.message.Message>, pi_blood.message.Event -> ()) -> pi_blood.message.Assistant,
+    execute: pi_blood.message.ToolCall -> Option<Result<str, str>>,
+    emit: pi_blood.message.Event -> (),
+) -> pi_blood.message.StopReason needs { std.sys.Clock } {
+    while !cancel.is_cancelled() {
+        let reply = model(messages, emit)
+        let stop = reply.stop
+        if stop is .Error | .Aborted {
+            reply.content.retain { block => !(block is .Call(_)) }
+        }
+        let calls = tool_calls(reply)
+        messages.push(.Assistant(reply.clone()))
+        emit(.AssistantEnd(move reply))
+        if calls.is_empty() { return stop }
+        for call in calls {
+            emit(.ToolStart(call.clone()))
+            let outcome: Result<str, str> = if cancel.is_cancelled() {
+                .Err("Cancelled before the tool ran")
+            } else if !call.arguments.is_object() {
+                .Err("Tool arguments must be a JSON object")
+            } else {
+                execute(call) ?? .Err("Unknown tool: ${call.name}")
+            }
+            let result = tool_result(call, move outcome)
+            messages.push(.ToolResult(result.clone()))
+            emit(.ToolEnd(move result))
+        }
+    }
+    .Aborted
+}
+
+priv fn tool_calls(reply: pi_blood.message.Assistant) -> Vec<pi_blood.message.ToolCall> {
+    let calls: Vec<pi_blood.message.ToolCall> = []
+    for block in reply.content {
+        if block is .Call(call) { calls.push(call.clone()) }
+    }
+    calls
+}
+
+priv fn tool_result(call: pi_blood.message.ToolCall, move outcome: Result<str, str>) -> pi_blood.message.ToolResult needs { std.sys.Clock } {
+    let is_error = outcome.is_err()
+    let text = match move outcome {
+        .Ok(text) => text,
+        .Err(text) => text,
+    }
+    let timestamp = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+    pi_blood.message.ToolResult { call_id: call.id.clone(), tool_name: call.name.clone(), text, is_error, timestamp }
+}
