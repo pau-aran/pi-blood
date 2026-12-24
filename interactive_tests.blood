@@ -137,6 +137,69 @@ test "a failed request shows its error" {
     assert screen.app.contains("▌ overloaded")
 }
 
+test "thinking is dimmed and apart from the reply" {
+    let screen = open_screen(80, 24)
+    receive(mut screen, .ThinkingDelta("Let me "))
+    receive(mut screen, .ThinkingDelta("see."))
+    receive(mut screen, .TextDelta("Done."))
+    assert screen.app.contains("  Let me see.\n\n  Done.")
+    assert screen.state.transcript[0].rows[0][0].style.dim
+    assert !screen.state.transcript[1].rows[0][0].style.dim
+}
+
+test "an empty delta neither adds an entry nor touches the last one" {
+    let screen = open_screen(80, 24)
+    receive(mut screen, .ThinkingDelta(""))
+    assert screen.state.transcript.is_empty()
+    receive(mut screen, .TextDelta("One, "))
+    let shown = screen.app.text()
+    apply_update(mut screen.state, .Agent(.ThinkingDelta("")))
+    assert screen.state.transcript[0].wrapped_at != 0
+    redraw(mut screen)
+    assert screen.app.text() == shown
+    receive(mut screen, .TextDelta("two."))
+    assert screen.state.transcript.len() == 1 && screen.app.contains("  One, two.")
+}
+
+test "a reply cut off at the output limit says so" {
+    let screen = open_screen(80, 24)
+    receive(mut screen, .TextDelta("Hel"))
+    receive(mut screen, assistant_end(.Length, .None))
+    assert screen.app.contains("The reply was cut off at the output limit")
+}
+
+priv fn said(content: Vec<pi_blood.message.Block>, stop: pi_blood.message.StopReason) -> pi_blood.message.Message {
+    .Assistant(pi_blood.message.Assistant {
+        content: content.clone(), api: "", provider: "", model: "", usage: pi_blood.message.Usage { output: 7 },
+        stop, error: .None, timestamp: 0,
+    })
+}
+
+test "a resumed session shows its messages, its tokens and calls that never ended" {
+    let screen = open_screen(80, 24)
+    let ls = pi_blood.message.ToolCall { id: "c1", name: "bash", arguments: std.json.Value.parse(r#"{"command":"ls"}"#)? }
+    let wait = pi_blood.message.ToolCall { id: "c2", name: "bash", arguments: std.json.Value.parse(r#"{"command":"wait"}"#)? }
+    let history: Vec<pi_blood.message.Message> = [
+        .User { text: "list", timestamp: 0 },
+        said([.Thinking { text: "Hm.", signature: "", redacted: false }, .Text("I will look."), .Call(ls)], .ToolUse),
+        .ToolResult(pi_blood.message.ToolResult { call_id: "c1", tool_name: "bash", text: "a.txt", is_error: false, timestamp: 0 }),
+        said([.Call(wait)], .ToolUse),
+    ]
+    show_history(mut screen.state, history)
+    redraw(mut screen)
+    assert screen.app.contains("▌ list\n\n  Hm.\n\n  I will look.\n\n● bash ls\n  a.txt\n\n● bash wait")
+    assert screen.state.transcript[4].kind == .ToolFailed
+    assert screen.app.row(23).contains("14 out")
+    assert send_keys(mut screen, "go on\r") == [Request.Submit("go on")]
+}
+
+test "warnings are shown" {
+    let screen = open_screen(80, 24)
+    show_warnings(mut screen.state, ["skipped a skill"])
+    redraw(mut screen)
+    assert screen.app.contains("skipped a skill")
+}
+
 test "the transcript follows new text until scrolled up" {
     let screen = open_screen(40, 14)
     let _ = send_keys(mut screen, "count\r")
@@ -151,6 +214,18 @@ test "the transcript follows new text until scrolled up" {
     assert screen.app.contains("line 31")
     let _ = send_keys(mut screen, "\u{1b}[<64;5;5M")
     assert !screen.app.contains("line 31")
+}
+
+test "scrolling still works after the window grows" {
+    let screen = open_screen(20, 14)
+    let _ = send_keys(mut screen, "count\r")
+    for i in 1..=30 { receive(mut screen, .TextDelta("line $i has enough words to wrap when narrow\n\n")) }
+    let _ = send_keys(mut screen, "\u{1b}[<64;5;5M")
+    screen.app.resize(80, 14)
+    redraw(mut screen)
+    assert screen.app.contains("line 30")
+    let _ = send_keys(mut screen, "\u{1b}[<64;5;5M")
+    assert !screen.app.contains("line 30")
 }
 
 test "small screens do not trap" {

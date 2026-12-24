@@ -21,26 +21,50 @@ priv fn close_reporter(move r: Reporter) {
     std.sync.Sink.release(move updates)
 }
 
+/// What drawing on the user's terminal takes.
+pub bundle Terminal = { std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys }
+
 /// Runs the interactive view until the user exits; returns 0, or the terminal's error number.
-///
-/// `turn` runs on a worker task, one prompt at a time. It gets the prompt, a source that is
-/// cancelled when the user stops the turn or exits, and the reporter for its events.
-///
-/// Blood limits what a worker may do, so `turn` should only call a named function that:
-/// - keeps the conversation in a `Mutex`, since a worker can only read what it captures;
-/// - provides `std.sys.Env.Fixed` with a copy of the environment, since a worker cannot use the
-///   system `Env`. Child processes, files and the network work as usual.
-@inline
+/// `history` is what `conversation` already holds. `prompt` is asked at once unless it is blank.
 pub fn run(
+    move conversation: pi_blood.conversation.Conversation,
     cwd: str,
     model: str,
-    turn: (str, std.tasks.CancelSource, Reporter) -> (),
-) -> i32 needs {
-    std.tasks.Tasks, std.sys.Env, std.os.Libc, std.os.ExitCleanup,
-    terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
-} {
-    with_worker({ prompt, cancel, reporter => turn(prompt, cancel, reporter) }) { prompts, cancel, updates, wake =>
-        show_view(cwd, model, prompts, cancel, updates, wake)
+    history: Vec<pi_blood.message.Message>,
+    prompt: str,
+) -> i32
+    needs {
+        Terminal, http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks,
+    }
+{
+    let state = new_view_state(cwd, model)
+    show_history(mut state, history)
+    show_warnings(mut state, conversation.warnings)
+    let _ = state.editor.paste(prompt)
+    let shared = std.sync.Mutex.new(move conversation)
+    let status = with_worker({ prompt, cancel, reporter => run_prompt(shared, prompt, cancel, reporter) }) {
+        prompts, latest_cancel, updates, wake =>
+            let _ = perform(submit_prompt(mut state), prompts, latest_cancel)
+            show_view(mut state, prompts, latest_cancel, updates, wake)
+    }
+    let _ = std.sync.Mutex.into_inner(move shared)
+    status
+}
+
+/// The one place where the view runs a turn. It is on the worker task, which can only read what it
+/// captures, so the conversation comes in a `Mutex`.
+priv fn run_prompt(
+    conversation: std.sync.Mutex<pi_blood.conversation.Conversation>,
+    prompt: str,
+    cancel: std.tasks.CancelSource,
+    reporter: Reporter,
+)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks, terminal.TermWakeSys }
+{
+    try {
+        let _ = conversation.with { mut c => c.run_turn(prompt, cancel) { event => reporter.emit(event) }? }
+    } catch {
+        pi_blood.conversation.ConversationError { message } => send_update(reporter, .TurnFailed(message)),
     }
 }
 
@@ -83,8 +107,7 @@ priv fn with_worker(
 }
 
 priv fn show_view(
-    cwd: str,
-    model: str,
+    mut state: ViewState,
     prompts: std.sync.Channel<str>,
     latest_cancel: std.sync.Mutex<std.tasks.CancelSource>,
     updates: std.sync.Channel<Update>,
@@ -92,7 +115,6 @@ priv fn show_view(
 ) -> i32 needs { std.sys.Env, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
     let config = tui.RunConfig { title: "pi-blood" }
     let runtime = tui.Runtime.new<Update>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
-    let state = new_view_state(cwd, model)
     tui.run(
         mut runtime, mut state, config, wake, updates,
         { mut s, mut v => draw_view(mut s, mut v) },

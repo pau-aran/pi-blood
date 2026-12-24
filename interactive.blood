@@ -7,6 +7,8 @@ priv const WHEEL_ROWS: u64 = 3
 /// What the worker task reports to the view.
 priv enum Update {
     Agent { event: pi_blood.message.Event },
+    /// The turn broke off for a reason other than the model or a tool. `TurnDone` still follows.
+    TurnFailed { reason: str },
     TurnDone,
 }
 
@@ -15,7 +17,7 @@ priv enum Update {
 priv enum Request { None, Submit { prompt: str }, Cancel, Exit }
 
 @derive(Copy, Eq)
-priv enum EntryKind { User, Assistant, ToolRunning, ToolOk, ToolFailed, Error, Notice }
+priv enum EntryKind { User, Thinking, Assistant, ToolRunning, ToolOk, ToolFailed, Error, Notice }
 
 priv struct Entry {
     priv kind: EntryKind,
@@ -47,9 +49,40 @@ priv fn new_view_state(cwd: str, model: str) -> ViewState {
     ViewState { cwd: printable(cwd), model: printable(model), editor: tui.TextInputState.multiline() }
 }
 
+/// Shows the messages of a resumed session as if they had just arrived.
+priv fn show_history(mut s: ViewState, history: Vec<pi_blood.message.Message>) {
+    for message in history {
+        match message {
+            .User { text, .. } => s.transcript.push(Entry { kind: .User, text: text.clone() }),
+            .Assistant(reply) => show_reply(mut s, reply),
+            .ToolResult(result) => finish_tool(mut s, result),
+        }
+    }
+    // A session that ended during a call has no result for it.
+    for entry in mut s.transcript {
+        if entry.kind == .ToolRunning { entry.kind = .ToolFailed }
+    }
+}
+
+priv fn show_reply(mut s: ViewState, reply: pi_blood.message.Assistant) {
+    for block in reply.content {
+        match block {
+            .Text(text) => append_text(mut s, .Assistant, text),
+            .Thinking { text, .. } => append_text(mut s, .Thinking, text),
+            .Call(call) => start_tool(mut s, call),
+        }
+    }
+    finish_assistant(mut s, reply)
+}
+
+priv fn show_warnings(mut s: ViewState, warnings: Vec<str>) {
+    for warning in warnings { s.transcript.push(Entry { kind: .Notice, text: warning.clone() }) }
+}
+
 priv fn apply_update(mut s: ViewState, move update: Update) {
     match move update {
         .Agent(event) => apply_event(mut s, event),
+        .TurnFailed(reason) => s.transcript.push(Entry { kind: .Error, text: reason }),
         .TurnDone => {
             if s.cancelling { s.transcript.push(Entry { kind: .Notice, text: "Cancelled" }) }
             s.running = false
@@ -60,20 +93,19 @@ priv fn apply_update(mut s: ViewState, move update: Update) {
 
 priv fn apply_event(mut s: ViewState, event: pi_blood.message.Event) {
     match event {
-        .TextDelta(text) => append_assistant_text(mut s, text),
-        .ThinkingDelta(_) => (),
+        .TextDelta(text) => append_text(mut s, .Assistant, text),
+        .ThinkingDelta(text) => append_text(mut s, .Thinking, text),
         .AssistantEnd(message) => finish_assistant(mut s, message),
-        .ToolStart(call) => s.transcript.push(Entry {
-            kind: .ToolRunning, text: "", call_id: call.id.clone(), title: tool_title(call),
-        }),
+        .ToolStart(call) => start_tool(mut s, call),
         .ToolEnd(result) => finish_tool(mut s, result),
     }
 }
 
-priv fn append_assistant_text(mut s: ViewState, text: str) {
+priv fn append_text(mut s: ViewState, kind: EntryKind, text: str) {
+    if text.is_empty() { return }
     let n = s.transcript.len()
-    if n == 0 || s.transcript[n - 1].kind != .Assistant {
-        s.transcript.push(Entry { kind: .Assistant, text: text.clone() })
+    if n == 0 || s.transcript[n - 1].kind != kind {
+        s.transcript.push(Entry { kind, text: text.clone() })
         return
     }
     s.transcript[n - 1].text.push(text)
@@ -89,6 +121,13 @@ priv fn finish_assistant(mut s: ViewState, message: pi_blood.message.Assistant) 
         let text = message.error.clone() ?? "The request failed"
         s.transcript.push(Entry { kind: .Error, text })
     }
+    if message.stop == .Length {
+        s.transcript.push(Entry { kind: .Notice, text: "The reply was cut off at the output limit" })
+    }
+}
+
+priv fn start_tool(mut s: ViewState, call: pi_blood.message.ToolCall) {
+    s.transcript.push(Entry { kind: .ToolRunning, text: "", call_id: call.id.clone(), title: tool_title(call) })
 }
 
 priv fn finish_tool(mut s: ViewState, result: pi_blood.message.ToolResult) {
@@ -182,7 +221,8 @@ priv fn draw_view(mut s: ViewState, mut v: tui.View<Update>) {
     s.editor.sync_scroll(width.to_u16(), editor_rows.to_u16())
     let total = wrap_transcript(mut s, width)
     s.last_top = total.saturating_sub(s.page)
-    let top = std.num.min(s.top ?? s.last_top, s.last_top)
+    if s.top is .Some(row) && row >= s.last_top { s.top = .None }
+    let top = s.top ?? s.last_top
     v.col(tui.Box.fill()) { mut v =>
         v.col(tui.Box { width: .Fill, height: .fixed(s.page.to_u16()) }) { mut v =>
             draw_transcript(s, top, mut v)
@@ -212,7 +252,7 @@ priv fn entry_rows(entry: Entry, width: u64) -> Vec<Vec<StyledText>> {
     let r = new_rows(width)
     match entry.kind {
         .User | .Error => push_plain(mut r, entry.text, .{}),
-        .Notice => push_plain(mut r, entry.text, .{ dim: true }),
+        .Notice | .Thinking => push_plain(mut r, entry.text, .{ dim: true }),
         .Assistant => push_markdown(mut r, entry.text),
         .ToolRunning | .ToolOk | .ToolFailed => {
             push_tool_title(mut r, entry.title)
@@ -241,7 +281,7 @@ priv fn draw_row(entry: Entry, i: u64, mut v: tui.View<Update>) {
         .ToolRunning => ("◌ ", theme.quiet),
         .ToolOk => ("● ", theme.ok),
         .ToolFailed => ("● ", theme.danger),
-        .Assistant | .Notice => ("  ", theme.quiet),
+        .Assistant | .Thinking | .Notice => ("  ", theme.quiet),
     }
     let is_tool = entry.kind is .ToolRunning | .ToolOk | .ToolFailed
     v.rich(tui.TextOptions { height: .fixed(1) }) { mut v =>
