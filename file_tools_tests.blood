@@ -1,0 +1,119 @@
+namespace pi_blood.file_tools
+
+/// Runs one tool in `dir`, turning a tool error into "ERR <message>".
+priv fn call(tool: str, dir: str, arguments: str) -> str needs { std.sys.Fs } fails { std.json.Bad } {
+    let value = std.json.Value.parse(arguments)?
+    try {
+        run_read(dir, value)?
+    } catch {
+        ToolError { message } => "ERR $message",
+    }
+}
+
+priv fn put(dir: str, name: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(std.path.join(dir, name), std.sys.OpenHow.Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+priv fn numbered(count: u64) -> str {
+    let text = ""
+    for i in 1..=count { text.push("line $i\n") }
+    text
+}
+
+test "read returns a text file, resolving relative and absolute paths" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("read")?
+        defer std.r#test.TempDir.close(move dir)?
+        put(dir.path(), "a.txt", "one\ntwo\n")?
+        assert call("read", dir.path(), r#"{"path":"a.txt"}"#)? == "one\ntwo\n"
+        let absolute = dir.join("a.txt")?
+        assert call("read", "/nowhere", "{\"path\":\"$absolute\"}")? == "one\ntwo\n"
+        put(dir.path(), "empty", "")?
+        assert call("read", dir.path(), r#"{"path":"empty"}"#)? == ""
+        put(dir.path(), "dos", "\u{FEFF}é\r\nb")?
+        assert call("read", dir.path(), r#"{"path":"dos"}"#)? == "é\nb"
+    }
+}
+
+test "read pages with offset and limit" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("read")?
+        defer std.r#test.TempDir.close(move dir)?
+        put(dir.path(), "a.txt", "1\n2\n3\n4\n")?
+        assert call("read", dir.path(), r#"{"path":"a.txt","offset":2,"limit":2}"#)?
+            == "2\n3\n\n[Showing lines 2-3 of 4. Use offset=4 to continue.]"
+        assert call("read", dir.path(), r#"{"path":"a.txt","offset":4,"limit":null}"#)? == "4\n"
+        assert call("read", dir.path(), r#"{"path":"a.txt","offset":5}"#)?
+            == "ERR offset 5 is past the end of the file (4 lines)."
+        assert call("read", dir.path(), r#"{"path":"a.txt","offset":0}"#)?
+            == "ERR offset must be a positive integer."
+        assert call("read", dir.path(), r#"{"path":"a.txt","limit":"2"}"#)?
+            == "ERR limit must be a positive integer."
+    }
+}
+
+test "read truncates at 2000 lines" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("read")?
+        defer std.r#test.TempDir.close(move dir)?
+        put(dir.path(), "a.txt", numbered(2001))?
+        let out = call("read", dir.path(), r#"{"path":"a.txt","limit":5000}"#)?
+        assert out.ends_with("line 2000\n\n[Showing lines 1-2000 of 2001. Use offset=2001 to continue.]")
+    }
+}
+
+test "read truncates at 50KB on a line boundary without splitting characters" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("read")?
+        defer std.r#test.TempDir.close(move dir)?
+        // Each line is 1000 two-byte characters: 25 fit in 51200 bytes, 26 do not.
+        let line = ""
+        for _ in 0..1000 { line.push("é") }
+        let text = ""
+        for _ in 0..30 { text.push("$line\n") }
+        put(dir.path(), "a.txt", text)?
+        let out = call("read", dir.path(), r#"{"path":"a.txt"}"#)?
+        let hint = "\n\n[Showing lines 1-25 of 30. Use offset=26 to continue.]"
+        assert out.ends_with("é$hint")
+        assert out.len() == 25 * 2001 - 1 + hint.len()
+    }
+}
+
+test "read points to bash for a single line over 50KB" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("read")?
+        defer std.r#test.TempDir.close(move dir)?
+        let text = ""
+        for _ in 0..26000 { text.push("é") }
+        put(dir.path(), "a.txt", text)?
+        assert call("read", dir.path(), r#"{"path":"a.txt"}"#)?
+            == "ERR Line 1 is 52000 bytes, over the 51200-byte limit of read. Use bash to read it in pieces."
+    }
+}
+
+test "read rejects missing files, directories, pipes, binary data and bad arguments" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("read")?
+        defer std.r#test.TempDir.close(move dir)?
+        assert call("read", dir.path(), r#"{"path":"nope"}"#)?.ends_with("nope: No such file or directory")
+        assert call("read", dir.path(), r#"{"path":"."}"#)?.ends_with("is not a regular file.")
+        assert call("read", "/", r#"{"path":"/dev/null"}"#)? == "ERR /dev/null is not a regular file."
+        put(dir.path(), "nul", "a\0b")?
+        assert call("read", dir.path(), r#"{"path":"nul"}"#)?.ends_with("nul is not a UTF-8 text file.")
+        put(dir.path(), "latin1", [0xE9u8])?
+        assert call("read", dir.path(), r#"{"path":"latin1"}"#)?.ends_with("latin1 is not a UTF-8 text file.")
+        assert call("read", dir.path(), "{}")? == "ERR path must be a non-empty string."
+    }
+}
+
+test "read follows symlinks" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("read")?
+        defer std.r#test.TempDir.close(move dir)?
+        put(dir.path(), "a.txt", "x")?
+        std.sys.Fs.symlink("a.txt", dir.join("link"))?
+        assert call("read", dir.path(), r#"{"path":"link"}"#)? == "x"
+    }
+}

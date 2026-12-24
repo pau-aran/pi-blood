@@ -1,0 +1,94 @@
+/// Pi's `read`, `write` and `edit` tools.
+namespace pi_blood.file_tools
+
+const MAX_LINES: u64 = 2000
+const MAX_BYTES: u64 = 51200
+const BOM: str = "\u{FEFF}"
+
+/// Why a tool call failed, worded for the model to act on.
+pub struct ToolError { pub message: str }
+
+pub fn read_spec() -> pi_blood.message.ToolSpec {
+    pi_blood.message.ToolSpec {
+        name: "read",
+        description: "Read a UTF-8 text file. Output stops at 2000 lines or 50KB; continue with offset.",
+        parameters: r#"{"type":"object","properties":{"path":{"type":"string","description":"File path, relative to the working directory or absolute"},"offset":{"type":"integer","description":"First line to read, counting from 1"},"limit":{"type":"integer","description":"Maximum number of lines"}},"required":["path"]}"#,
+    }
+}
+
+pub fn run_read(cwd: str, arguments: std.json.Value) -> str needs { std.sys.Fs } fails { ToolError } {
+    let path = target(cwd, arguments)?
+    let offset = count_argument(arguments, "offset", 1)?
+    let limit = count_argument(arguments, "limit", MAX_LINES)?
+    let text = load_text(path)?.replace("\r\n", "\n")
+    if text.starts_with(BOM) { text = text[BOM.len()..].clone() }
+    page(text, offset, limit)?
+}
+
+/// Lines `offset..offset + limit` of `text`, cut at the line and byte limits.
+priv fn page(text: str, offset: u64, limit: u64) -> str fails { ToolError } {
+    let lines = text.split("\n")
+    if text.is_empty() || text.ends_with("\n") { lines.truncate(lines.len() - 1) }
+    let total = lines.len()
+    if offset > 1 && offset > total {
+        fail ToolError { message: "offset $offset is past the end of the file ($total lines)." }
+    }
+    let end = std.num.min(total, offset - 1 + std.num.min(limit, MAX_LINES))
+    let out = ""
+    let next = offset - 1
+    while next < end {
+        let gap = if next >= offset { "\n" } else { "" }
+        if out.len() + gap.len() + lines[next].len() > MAX_BYTES { break }
+        out.push(gap)
+        out.push(lines[next])
+        next += 1
+    }
+    if next < end && next == offset - 1 {
+        let size = lines[next].len()
+        fail ToolError { message: "Line $offset is $size bytes, over the $MAX_BYTES-byte limit of read. Use bash to read it in pieces." }
+    }
+    if next < total {
+        out.push("\n\n[Showing lines $offset-$next of $total. Use offset=${next + 1} to continue.]")
+    } else if text.ends_with("\n") {
+        out.push("\n")
+    }
+    out
+}
+
+/// The `path` argument, resolved against `cwd`.
+priv fn target(cwd: str, arguments: std.json.Value) -> str fails { ToolError } {
+    let path = string_argument(arguments, "path") ?? ""
+    if path.is_empty() { fail ToolError { message: "path must be a non-empty string." } }
+    std.path.join(cwd, path)
+}
+
+priv fn string_argument(arguments: std.json.Value, key: str) -> Option<str> {
+    let .Some(value) = arguments.get_view(key) else { return .None }
+    value.as_str()
+}
+
+/// An optional positive integer argument.
+priv fn count_argument(arguments: std.json.Value, key: str, fallback: u64) -> u64 fails { ToolError } {
+    let .Some(value) = arguments.get_view(key) else { return fallback }
+    if value.is_null() { return fallback }
+    let count = value.as_u64() ?? 0
+    if count == 0 { fail ToolError { message: "$key must be a positive integer." } }
+    count
+}
+
+/// The whole file, rejecting what is not a regular UTF-8 text file.
+priv fn load_text(path: str) -> str needs { std.sys.Fs } fails { ToolError } {
+    try {
+        // Plain `stat` does not follow symlinks; reading a pipe or device would hang.
+        if !(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind is .File) {
+            fail ToolError { message: "$path is not a regular file." }
+        }
+        let text = std.sys.Fs.read_text(path)?
+        if text.contains("\0") { fail ToolError { message: "$path is not a UTF-8 text file." } }
+        text
+    } catch {
+        std.sys.IoError { path: at, kind } => { fail ToolError { message: "$at: ${kind.message()}" } },
+        std.Malformed { .. } => { fail ToolError { message: "$path is not a UTF-8 text file." } },
+        _ => ?,
+    }
+}
