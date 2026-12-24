@@ -1,0 +1,237 @@
+/// The connections to a session's MCP servers.
+namespace pi_blood.coding_agent.mcp
+
+/// How far the connection to a server is. A `Disconnected` server is reached again by the next call.
+pub enum State { Disabled, Connecting, Connected, NeedsSignIn, Failed { message: str }, Disconnected { message: str } }
+
+/// `problems` are what the user has not been told yet.
+pub struct Status {
+    pub state: State,
+    pub tools: Vec<McpTool>,
+    pub instructions: str,
+    pub has_resources: bool,
+    /// Whether the server has announced other tools.
+    priv is_stale: bool,
+    /// Whether a prompt has waited for its `direct` tools.
+    priv was_awaited: bool,
+    priv problems: Vec<str>,
+}
+
+/// The lock on `client` is held for as long as a request runs, and `status` can be read meanwhile.
+/// `client` has at most one element.
+priv struct Server {
+    config: ServerConfig,
+    client: Mutex<Vec<pi_blood.mcp.Client>>,
+    status: Mutex<Status>,
+}
+
+/// All configured servers. Whoever opens them has to `close` them, or their processes stay.
+pub struct Servers {
+    priv list: Vec<Server>,
+    priv place: Place,
+    priv auto_enable_search: bool,
+}
+
+/// Where a session works, and the environment, which tasks cannot read themselves.
+priv struct Place { session_dir: str, agent_dir: str, temp_dir: str, env: std.sys.EnvMap }
+
+pub fn open_servers(config: Config, session_dir: str, agent_dir: str) -> Servers needs { std.sys.Env } {
+    let list = Vec.new_linear<Server>()
+    for server in config.servers {
+        let state: State = if server.enabled { .Connecting } else { .Disabled }
+        list.push_linear(Server {
+            config: server.clone(),
+            client: Mutex.new(Vec.new_linear<pi_blood.mcp.Client>()),
+            status: Mutex.new(Status { state, tools: [], instructions: "", has_resources: false, is_stale: false, was_awaited: false, problems: [] }),
+        })
+    }
+    let place = Place {
+        session_dir: session_dir.clone(), agent_dir: agent_dir.clone(),
+        temp_dir: std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp", env: std.sys.Env.snapshot(),
+    }
+    Servers { list, place, auto_enable_search: config.auto_enable_search }
+}
+
+/// Connects every enabled server, then follows what those over HTTP announce. Returns when there is
+/// nothing left to follow. Run it in a task of its own and cancel that task before `close`.
+pub fn Servers.connect_all(servers: Servers) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    std.tasks.for_n_unordered(servers.list.len(), servers.list.len() + 1) { i => attend(servers.list[i], servers.place) }
+}
+
+/// Ends all connections and leaves no process behind. Stopping again does nothing.
+pub fn Servers.stop(servers: Servers) needs { http.Client, std.sys.Process, std.tasks.Tasks } {
+    std.tasks.for_n_unordered(servers.list.len(), servers.list.len() + 1) { i => drop_client(servers.list[i]) }
+}
+
+pub fn close(move servers: Servers) needs { http.Client, std.sys.Process, std.tasks.Tasks } {
+    servers.stop()
+    let Servers { list, place: _, auto_enable_search: _ } = move servers
+    list.drain_with { move server =>
+        let Server { config: _, client, status } = move server
+        let _ = Mutex.into_inner(move status)
+        close_clients(Mutex.into_inner(move client))
+    }
+}
+
+priv fn mark_stale(server: Server, is_stale: bool) { server.status.with { mut status => status.is_stale = is_stale } }
+
+priv fn drop_client(server: Server) needs { http.Client, std.sys.Process } {
+    server.client.with { mut client => close_clients(std.mem.replace(mut client, Vec.new_linear<pi_blood.mcp.Client>())) }
+}
+
+priv fn close_clients(move clients: Vec<pi_blood.mcp.Client>) needs { http.Client, std.sys.Process } {
+    clients.drain_with { move client => pi_blood.mcp.close(move client) }
+}
+
+priv fn attend(server: Server, place: Place) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    connect_first(server, place)
+    while !std.tasks.scope_cancelled() && follow(server) { std.tasks.sleep(std.time.millis(1000)) ?? () }
+}
+
+/// Listens once. Returns whether to do so again.
+priv fn follow(server: Server) -> bool needs { http.Client } {
+    let listener = server.client.with { mut client => if client.is_empty() { Option<pi_blood.mcp.Listener>.None } else { client[0].listener() } }
+    let .Some(open) = listener else { return false }
+    let outcome = try open.follow({ notice => if notice is .ToolsChanged { mark_stale(server, true) } })
+    // Many servers offer no such stream and refuse.
+    outcome is .Ok(_) | .Err(.Network(_))
+}
+
+priv fn connect_first(server: Server, place: Place) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    if !server.config.enabled { return }
+    let cancel = std.tasks.CancelSource.new()
+    defer cancel.close()
+    let outcome = try { server.client.with { mut client => connect_locked(server, mut client, place, cancel)? } }
+    if outcome is .Err(error) {
+        let state: State = if error is .Unauthorized(_) { .NeedsSignIn } else { .Failed(error.text()) }
+        let problem = "MCP server \"${server.config.name}\": ${state.describe()}"
+        server.status.with { mut status =>
+            status.state = state
+            status.problems.push(problem)
+        }
+    }
+}
+
+pub fn State.describe(state: State) -> str {
+    match state {
+        .Disabled => "disabled",
+        .Connecting => "connecting",
+        .Connected => "connected",
+        .NeedsSignIn => "needs a sign-in, which is not supported yet",
+        .Failed(message) => "failed: $message",
+        .Disconnected(message) => "disconnected: $message",
+    }
+}
+
+/// Fills the empty `client` and takes over the server's tools.
+priv fn connect_locked(server: Server, mut client: Vec<pi_blood.mcp.Client>, place: Place, cancel: std.tasks.CancelSource)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    fails { pi_blood.mcp.Error }
+{
+    let endpoint = provide { std.sys.Env.Fixed(place.env.clone()) } {
+        endpoint_of(server.config, place.session_dir) catch { BadEntry { message } => fail pi_blood.mcp.Error.Malformed(message) }
+    }
+    let config = pi_blood.mcp.Config {
+        endpoint, root: place.session_dir.clone(), client_name: "pi_blood", client_version: "0.1.0",
+        timeout_ms: server.config.timeout_ms, stateless: server.config.stateless,
+    }
+    client.push_linear(pi_blood.mcp.connect(config, cancel)?)
+    let listed = try list_tools(server, mut client[0], place, cancel)
+    if listed is .Err(error) {
+        close_clients(std.mem.replace(mut client, Vec.new_linear<pi_blood.mcp.Client>()))
+        fail error
+    }
+}
+
+priv fn list_tools(server: Server, mut client: pi_blood.mcp.Client, place: Place, cancel: std.tasks.CancelSource)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { pi_blood.mcp.Error }
+{
+    mark_stale(server, false)
+    let instructions = client.instructions.clone()
+    let tools = name_tools(server.config, "${server.config.name} ${server.config.description} $instructions", client.tools(cancel)?)
+    let has_resources = client.has_resources
+    server.status.with { mut status =>
+        if !(status.state is .Connected) { status.problems.append_move(undeclarable(server.config, tools)) }
+        status.state = .Connected
+        status.tools = tools
+        status.instructions = instructions
+        status.has_resources = has_resources
+    }
+    take_notices(server, mut client, place)
+}
+
+/// Tools that were meant to be declared but would make providers refuse the request.
+priv fn undeclarable(config: ServerConfig, tools: Vec<McpTool>) -> Vec<str> {
+    let problems: Vec<str> = []
+    for tool in tools {
+        if tool.exposure == .Direct && refused_parameter(tool) is .Some(name) {
+            problems.push("MCP server \"${config.name}\": the tool ${tool.remote} is left out, because providers refuse its parameter name \"$name\"")
+        }
+    }
+    problems
+}
+
+/// Writes the server's log messages down and remembers when its tools have changed.
+priv fn take_notices(server: Server, mut client: pi_blood.mcp.Client, place: Place) needs { std.sys.Clock, std.sys.Fs } {
+    for notice in std.mem.take(mut client.notices) {
+        match notice {
+            .ToolsChanged => mark_stale(server, true),
+            .Log { level, logger, text } => {
+                let origin = if logger.is_empty() { "" } else { " $logger:" }
+                append_log(place.agent_dir, "[${server.config.name}] $level$origin ${text.replace("\n", " ")}")
+            },
+        }
+    }
+}
+
+priv const MAX_LOG: u64 = 5 * 1024 * 1024
+
+/// A log that cannot be written is no reason to stop.
+priv fn append_log(agent_dir: str, line: str) needs { std.sys.Clock, std.sys.Fs } {
+    let path = std.path.join(agent_dir, "mcp.log")
+    let written: Option<()> = try {
+        if std.sys.Fs.exists(path)? && std.sys.Fs.stat(path)?.len > MAX_LOG { std.sys.Fs.rename(path, "$path.1")? }
+        pi_blood.coding_agent.session.append_text(path, "${pi_blood.coding_agent.session.iso_now()} $line\n")?
+    }
+    let _ = written
+}
+
+/// Sends a request to a connected server. A connection that has dropped is made again first.
+priv fn request(server: Server, method: str, params: std.json.Value, place: Place, cancel: std.tasks.CancelSource) -> std.json.Value
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    fails { pi_blood.mcp.Error }
+{
+    let state = server.status.with { status => status.state.clone() }
+    if !(state is .Connected | .Disconnected(_)) { fail pi_blood.mcp.Error.Closed("MCP server \"${server.config.name}\" ${state.describe()}") }
+    server.client.with { mut client =>
+        if client.is_empty() { connect_locked(server, mut client, place, cancel)? }
+        let outcome = try client[0].request(method, params, cancel)
+        take_notices(server, mut client[0], place)
+        if outcome is .Err(.Closed(message)) { disconnect(server, mut client, message) }
+        outcome?
+    }
+}
+
+priv fn disconnect(server: Server, mut client: Vec<pi_blood.mcp.Client>, message: str) needs { http.Client, std.sys.Process } {
+    close_clients(std.mem.replace(mut client, Vec.new_linear<pi_blood.mcp.Client>()))
+    server.status.with { mut status => status.state = .Disconnected(message.clone()) }
+}
+
+/// Reads what an idle server has sent, and lists its tools again if they have changed.
+priv fn refresh(server: Server, place: Place, cancel: std.tasks.CancelSource)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+{
+    if !(server.status.with { status => status.state is .Connected }) { return }
+    server.client.with { mut client =>
+        if client.is_empty() { return }
+        let polled = try client[0].poll()
+        take_notices(server, mut client[0], place)
+        if polled is .Err(error) {
+            disconnect(server, mut client, error.text())
+        } else if (server.status.with { status => status.is_stale }) {
+            // The old list stays if this fails, and the next prompt tries again.
+            if (try list_tools(server, mut client[0], place, cancel)).is_err() { mark_stale(server, true) }
+        }
+    }
+}

@@ -1,0 +1,133 @@
+/// What MCP servers answer, as content for the model.
+namespace pi_blood.coding_agent.mcp
+
+/// A longer text loses its middle; the whole goes into a file.
+priv const MAX_TEXT: u64 = 20 * 1024
+
+/// The content of a `CallToolResult`. Files go into `temp_dir`.
+priv fn result_content(result: std.json.Value, server: str, temp_dir: str) -> Vec<pi_blood.ai.message.Part>
+    needs { std.sys.Fs, std.sys.Random }
+{
+    let parts: Vec<pi_blood.ai.message.Part> = []
+    if result.get_view("content") is .Some(.List(items)) {
+        for i in 0..items.len() { add_part(mut parts, content_part(items[i], server, temp_dir)) }
+    }
+    if parts.is_empty() && result.get_view("structuredContent") is .Some(data) { parts.push(.Text(std.json.encode_pretty(data.to_owned()))) }
+    shortened(move parts, temp_dir)
+}
+
+priv fn content_part(item: std.json.Value, server: str, temp_dir: str) -> pi_blood.ai.message.Part needs { std.sys.Fs, std.sys.Random } {
+    let mime_type = pi_blood.mcp.text_field(item, "mimeType")
+    match pi_blood.mcp.text_field(item, "type") {
+        "text" => .Text(pi_blood.mcp.text_field(item, "text")),
+        "image" => .Image { data: pi_blood.mcp.text_field(item, "data"), mime_type },
+        "resource" => resource_part(item.get("resource") ?? .Null, temp_dir),
+        "resource_link" => .Text(if is_app_resource(item) { "" } else { link_text(item, server) }),
+        kind => .Text("[$kind content of type $mime_type is left out]"),
+    }
+}
+
+priv fn link_text(link: std.json.Value, server: str) -> str {
+    let text = "[Resource ${pi_blood.mcp.text_field(link, "uri")}"
+    for key in ["name", "mimeType", "description"] {
+        let value = pi_blood.mcp.text_field(link, key)
+        if !value.is_empty() { text.push(", $value") }
+    }
+    text.push("; to read it, use read_mcp_resource with server \"$server\"]")
+    text
+}
+
+/// The contents of a resource: text and images as they are, anything else as a file.
+priv fn resource_part(resource: std.json.Value, temp_dir: str) -> pi_blood.ai.message.Part needs { std.sys.Fs, std.sys.Random } {
+    let blob = pi_blood.mcp.text_field(resource, "blob")
+    let mime_type = pi_blood.mcp.text_field(resource, "mimeType")
+    if blob.is_empty() { return .Text(pi_blood.mcp.text_field(resource, "text")) }
+    if mime_type is "image/png" | "image/jpeg" | "image/gif" | "image/webp" { return .Image { data: blob, mime_type } }
+    let uri = pi_blood.mcp.text_field(resource, "uri")
+    let bytes = std.enc.base64_decode_vec(blob, .Standard) catch { std.Malformed { .. } => return .Text("[$uri has data that cannot be decoded]") }
+    .Text(match save_file(temp_dir, "bin", bytes) {
+        .Some(path) => "[$uri ($mime_type, ${bytes.len()} bytes) is saved in $path]",
+        .None => "[$uri ($mime_type, ${bytes.len()} bytes) could not be saved]",
+    })
+}
+
+/// The contents that `resources/read` returns, each under its URI.
+priv fn read_content(result: std.json.Value, temp_dir: str) -> Vec<pi_blood.ai.message.Part> needs { std.sys.Fs, std.sys.Random } {
+    let parts: Vec<pi_blood.ai.message.Part> = []
+    if result.get_view("contents") is .Some(.List(items)) {
+        for i in 0..items.len() {
+            add_part(mut parts, .Text("${pi_blood.mcp.text_field(items[i], "uri")}:"))
+            add_part(mut parts, resource_part(items[i], temp_dir))
+        }
+    }
+    shortened(move parts, temp_dir)
+}
+
+/// Joins texts that follow each other, and leaves out empty ones.
+priv fn add_part(mut parts: Vec<pi_blood.ai.message.Part>, part: pi_blood.ai.message.Part) {
+    if part is .Text(text) {
+        if text.is_empty() { return }
+        if !parts.is_empty() && parts[parts.len() - 1] is .Text(before) {
+            let joined = "$before\n$text"
+            parts[parts.len() - 1] = .Text(joined)
+            return
+        }
+    }
+    parts.push(part.clone())
+}
+
+priv fn shortened(move parts: Vec<pi_blood.ai.message.Part>, temp_dir: str) -> Vec<pi_blood.ai.message.Part> needs { std.sys.Fs, std.sys.Random } {
+    let out: Vec<pi_blood.ai.message.Part> = []
+    for part in move parts {
+        if part is .Text(text) && text.len() > MAX_TEXT {
+            let place = match save_file(temp_dir, "txt", std.bytes.of_str(text)) { .Some(path) => "The whole text is in $path", .None => "The whole text could not be saved" }
+            out.push(.Text("${without_middle(text)}\n\n[$place]"))
+        } else {
+            out.push(part)
+        }
+    }
+    out
+}
+
+priv fn without_middle(text: str) -> str {
+    let head = text.floor_char_boundary(MAX_TEXT / 2)
+    let tail = text.floor_char_boundary(text.len() - MAX_TEXT / 2)
+    let left_out: u64 = 0
+    for _ in text[head..tail].chars() { left_out += 1 }
+    "${text[..head]}…$left_out chars truncated…${text[tail..]}"
+}
+
+/// A new file that only the user can read, or `.None` if it cannot be written.
+priv fn save_file(temp_dir: str, extension: str, bytes: Vec<u8>) -> Option<str> needs { std.sys.Fs, std.sys.Random } {
+    try {
+        let path = std.path.join(temp_dir, "pi-mcp-${std.enc.hex_str(std.sys.Random.bytes(8)?)}.$extension")
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes)?
+        .Some(path)
+    } catch {
+        std.sys.IoError { .. } | std.os.Errno { .. } => .None,
+    }
+}
+
+/// Whether a resource belongs to an MCP App, which only a graphical client can show.
+priv fn is_app_resource(resource: std.json.Value) -> bool {
+    pi_blood.mcp.text_field(resource, "uri").starts_with("ui://") || pi_blood.mcp.text_field(resource, "mimeType") == "text/html;profile=mcp-app"
+}
+
+/// The resources or templates of one `page`, each with its server and without what we cannot show.
+priv fn listed_resources(page: std.json.Value, key: str, server: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let .Some(.List(items)) = page.get_view(key) else { return out }
+    for i in 0..items.len() {
+        if is_app_resource(items[i]) { continue }
+        let fields: Vec<(str, std.json.Value)> = [("server", .Str(server.clone()))]
+        if items[i] is .Object { keys, values } {
+            for k in 0..keys.len() {
+                if keys[k] != "icons" { fields.push((keys[k].clone(), values[k].clone())) }
+            }
+        }
+        out.push(pi_blood.mcp.object(fields))
+    }
+    out
+}

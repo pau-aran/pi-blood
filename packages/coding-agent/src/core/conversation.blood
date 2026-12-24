@@ -29,15 +29,18 @@ pub enum Progress {
     CompactionStart { reason: CompactionReason },
     /// `Err` holds why nothing was compacted. The run goes on, except after an `Overflow`.
     CompactionEnd { reason: CompactionReason, outcome: Result<Compacted, str> },
+    /// Something that the user has to look at. The run goes on.
+    Problem { message: str },
 }
 
-/// What to tell the user about a compaction; `.None` for anything else.
+/// What to tell the user about a compaction or a problem; `.None` for anything else.
 pub fn Progress.compaction_notice(progress: Progress) -> Option<str> {
     match progress {
         .CompactionStart(.Threshold) => .Some("The context is nearly full; compacting it"),
         .CompactionStart(.Overflow) => .Some("The context is too long for the model; compacting it"),
         .CompactionEnd { outcome: .Ok(done), .. } => .Some("Replaced older messages with a summary; the context was ${done.tokens_before} tokens"),
         .CompactionEnd { outcome: .Err(reason), .. } => .Some("Could not compact the context: $reason"),
+        .Problem(message) => .Some(message.clone()),
         .Agent(_) | .User(_) => .None,
     }
 }
@@ -154,7 +157,7 @@ pub fn Conversation.run(
     incoming: () -> Vec<str>,
     report: Progress -> (),
 ) -> pi_blood.ai.message.StopReason
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    needs { http.Client, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
     fails { ConversationError }
 {
     let recovered = false
@@ -168,7 +171,9 @@ pub fn Conversation.run(
             let message = c.add_user_message(text)?
             report(.User(message))
         }
-        let stop = c.run_round(cancel) { event => report(.Agent(event.clone())) }?
+        let offer = pi_blood.coding_agent.mcp.Mcp.offer(c.messages.view_of(), cancel)
+        for problem in offer.problems { report(.Problem(problem.clone())) }
+        let stop = c.run_round(offer, cancel) { event => report(.Agent(event.clone())) }?
         if stop is .Error && !recovered && overflowed(c) {
             recovered = true
             if !c.auto_compact(.Overflow, cancel, report) { return stop }
@@ -200,10 +205,11 @@ priv fn now_ms() -> u64 needs { std.sys.Clock } {
 /// `agent.run` would ask again by itself, so its second request gets an empty reply that ends it.
 priv fn Conversation.run_round(
     mut c: Conversation,
+    offer: pi_blood.coding_agent.mcp.Offer,
     cancel: std.tasks.CancelSource,
     on_event: pi_blood.ai.message.Event -> (),
 ) -> pi_blood.ai.message.StopReason
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    needs { http.Client, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
     fails { ConversationError }
 {
     let messages = std.mem.take(mut c.messages)
@@ -219,7 +225,9 @@ priv fn Conversation.run_round(
             { history, emit =>
                 if asked { end_of_round() } else {
                     asked = true
-                    ask(c, c.system, history, tools(), cancel, emit)
+                    let available = tools()
+                    available.append_cloned(offer.tools)
+                    ask(c, if offer.section.is_empty() { c.system.clone() } else { "${c.system}\n${offer.section}\n" }, history, available, cancel, emit)
                 }
             },
             { call => execute(call, c.cwd, cancel) },
@@ -465,14 +473,14 @@ priv fn tools() -> Vec<pi_blood.ai.message.ToolSpec> {
 }
 
 priv fn execute(call: pi_blood.ai.message.ToolCall, cwd: str, cancel: std.tasks.CancelSource) -> Option<pi_blood.ai.message.ToolResult>
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
+    needs { pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
 {
     let outcome = match call.name {
         "bash" => return .Some(pi_blood.coding_agent.bash_tool.run(call, cwd, cancel)),
         "read" => try pi_blood.coding_agent.file_tools.run_read(cwd, call.arguments),
         "edit" => try pi_blood.coding_agent.file_tools.run_edit(cwd, call.arguments),
         "write" => try pi_blood.coding_agent.file_tools.run_write(cwd, call.arguments),
-        _ => return .None,
+        _ => return pi_blood.coding_agent.mcp.Mcp.call(call, cancel),
     }
     .Some(match outcome {
         .Ok(text) => call.text_result(text, false, now_ms()),

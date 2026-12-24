@@ -59,6 +59,12 @@ while IFS= read -r line; do
             else result "{\"tools\":[$echo_tool],\"nextCursor\":\"p2\"}"; fi ;;
         tools/call) call ;;
         subscriptions/listen) ;;
+        resources/list)
+            if [[ $MODE != resources ]]; then refuse "unknown method"
+            elif [[ $line == *'"cursor":"r2"'* ]]; then result '{"resources":[{"uri":"a://2"}]}'
+            else result '{"resources":[{"uri":"a://1"}],"nextCursor":"r2"}'; fi ;;
+        resources/templates/list) result '{"resourceTemplates":[{"uriTemplate":"a://{id}"}]}' ;;
+        resources/read) result '{"contents":[{"uri":"a://1","text":"contents"}]}' ;;
         *) refuse "unknown method" ;;
     esac
 done
