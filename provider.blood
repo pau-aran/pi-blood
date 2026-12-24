@@ -75,6 +75,86 @@ pub fn stream(
 /// Why a request brought no complete reply.
 pub struct Failure { pub stop: pi_blood.message.StopReason, pub error: str }
 
+/// `messages` as `api` accepts them back, whatever a resumed session holds: only its own thinking,
+/// arguments that are objects, and every call followed at once by its result. A reply that failed
+/// or was aborted keeps only its text. The same messages always give the same result, because
+/// Anthropic rejects thinking whose earlier turns changed.
+pub fn replayable(messages: [pi_blood.message.Message], api: str) -> Vec<pi_blood.message.Message> {
+    let out: Vec<pi_blood.message.Message> = []
+    for i in 0..messages.len() {
+        match messages[i] {
+            .User { .. } => out.push(messages[i].clone()),
+            .Assistant(reply) => push_turn(mut out, reply, messages[i + 1..], api),
+            // Goes in behind its call.
+            .ToolResult(_) => {},
+        }
+    }
+    out
+}
+
+/// `later` is where the results are. A turn with nothing left is skipped: Anthropic rejects empty messages.
+priv fn push_turn(
+    mut out: Vec<pi_blood.message.Message>,
+    reply: pi_blood.message.Assistant,
+    later: [pi_blood.message.Message],
+    api: str,
+) {
+    let content = replay_blocks(reply, api)
+    if content.is_empty() { return }
+    out.push(.Assistant(pi_blood.message.Assistant { content: content.clone(), ..reply.clone() }))
+    for block in content {
+        if block is .Call(call) { out.push(.ToolResult(result_of(call, later))) }
+    }
+}
+
+priv fn replay_blocks(reply: pi_blood.message.Assistant, api: str) -> Vec<pi_blood.message.Block> {
+    let whole = !(reply.stop is .Error | .Aborted)
+    let blocks: Vec<pi_blood.message.Block> = []
+    for block in reply.content {
+        match block {
+            .Text(text) => if !text.trim().is_empty() { blocks.push(block.clone()) },
+            .Thinking { signature, .. } => if whole && reply.api == api && !signature.is_empty() { blocks.push(block.clone()) },
+            .Call(call) => if whole { blocks.push(.Call(replay_call(call))) },
+        }
+    }
+    // OpenAI rejects reasoning that nothing follows.
+    while !blocks.is_empty() && blocks[blocks.len() - 1] is .Thinking { .. } { blocks.truncate(blocks.len() - 1) }
+    blocks
+}
+
+priv fn replay_call(call: pi_blood.message.ToolCall) -> pi_blood.message.ToolCall {
+    let arguments = if call.arguments.is_object() { call.arguments.clone() } else { std.json.object().finish() }
+    pi_blood.message.ToolCall { id: replay_id(call.id), name: call.name.clone(), arguments }
+}
+
+/// Another provider's call id can break the rules here: Anthropic takes only `[a-zA-Z0-9_-]`,
+/// OpenAI at most 64 characters.
+priv fn replay_id(id: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..std.num.min(id.len(), 64) {
+        let b = id.byte(i)
+        out.push_byte(if std.text.is_ascii_alnum(b) || b == '-' { b } else { '_' })
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The result of `call` from before the next reply. A session that ended during the call has none.
+priv fn result_of(call: pi_blood.message.ToolCall, later: [pi_blood.message.Message]) -> pi_blood.message.ToolResult {
+    for m in later {
+        if m is .Assistant(_) { break }
+        if m is .ToolResult(result) && replay_id(result.call_id) == call.id {
+            return pi_blood.message.ToolResult { call_id: call.id.clone(), ..result.clone() }
+        }
+    }
+    pi_blood.message.ToolResult {
+        call_id: call.id.clone(),
+        tool_name: call.name.clone(),
+        text: "No result was recorded for this call",
+        is_error: true,
+        timestamp: 0,
+    }
+}
+
 /// A reply that counts as failed until its stop reason arrives, so a truncated stream is an error.
 pub fn unfinished_reply(api: str, provider: str, model: str, timestamp: u64) -> pi_blood.message.Assistant {
     pi_blood.message.Assistant {

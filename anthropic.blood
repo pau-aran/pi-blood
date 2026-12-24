@@ -1,5 +1,7 @@
 namespace pi_blood.anthropic
 
+const API: str = "anthropic-messages"
+
 /// The content block being streamed. `kind` is Anthropic's block type, empty between blocks;
 /// `text` also collects thinking and tool-call JSON.
 priv struct OpenBlock { kind: str = "", id: str = "", name: str = "", text: str = "", signature: str = "" }
@@ -13,7 +15,7 @@ priv struct Decoder {
 }
 
 priv fn Decoder.new(model: str, timestamp: u64) -> Decoder {
-    Decoder { reply: pi_blood.provider.unfinished_reply("anthropic-messages", "anthropic", model, timestamp) }
+    Decoder { reply: pi_blood.provider.unfinished_reply(API, "anthropic", model, timestamp) }
 }
 
 /// The text or thinking delta that `event` carries. Once the reply is done, events are ignored.
@@ -126,7 +128,6 @@ priv fn read_usage(mut u: pi_blood.message.Usage, data: std.json.Cursor) fails {
 /// Which model to ask and how. `max_tokens` caps the reply, thinking included.
 pub struct Config { pub api_key: str, pub model: str, pub max_tokens: u64 }
 
-/// Each message always encodes the same way: Anthropic rejects thinking whose earlier turns changed.
 /// Fails when a tool's `parameters` is not JSON.
 priv fn encode_request(
     config: Config,
@@ -141,7 +142,7 @@ priv fn encode_request(
     w.field_bool("stream", true)
     if !system.is_empty() { w.field_str("system", system) }
     if !tools.is_empty() { write_tools(mut w, tools)? }
-    write_messages(mut w, messages)
+    write_messages(mut w, pi_blood.provider.replayable(messages, API))
     w.end_object()
     std.json.Writer.finish(move w)
 }
@@ -175,7 +176,11 @@ priv fn write_messages(mut w: std.json.Writer, messages: Vec<pi_blood.message.Me
                 write_text(mut w, text)
                 end_message(mut w)
             },
-            .Assistant(message) => write_assistant(mut w, message),
+            .Assistant(message) => {
+                begin_message(mut w, "assistant")
+                for block in message.content { write_block(mut w, block) }
+                end_message(mut w)
+            },
             .ToolResult(result) => write_result(mut w, result),
         }
     }
@@ -193,17 +198,6 @@ priv fn begin_message(mut w: std.json.Writer, role: str) {
 priv fn end_message(mut w: std.json.Writer) {
     w.end_array()
     w.end_object()
-}
-
-/// A turn that was cut short keeps only its text: its thinking may be unsigned and its calls have
-/// no results. Anthropic rejects empty messages, so a turn with nothing left is skipped.
-priv fn write_assistant(mut w: std.json.Writer, message: pi_blood.message.Assistant) {
-    let whole = message.stop is .Stop | .ToolUse
-    let blocks = [b.clone() for b in message.content if whole || (b is .Text(text) && !text.is_empty())]
-    if blocks.is_empty() { return }
-    begin_message(mut w, "assistant")
-    for b in blocks { write_block(mut w, b) }
-    end_message(mut w)
 }
 
 priv fn write_text(mut w: std.json.Writer, text: str) {

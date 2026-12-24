@@ -59,3 +59,114 @@ test "stream asks the model's own provider with its limits" {
     assert body.get("model")?.encode() == "\"gpt-next\"" && body.get("max_output_tokens")?.encode() == "16384"
     assert reply.stop is .Stop && reply.provider == "openai" && reply.model == "gpt-next"
 }
+
+priv fn user(text: str) -> pi_blood.message.Message {
+    .User { text: text.clone(), timestamp: 0 }
+}
+
+priv fn turn(api: str, stop: pi_blood.message.StopReason, move content: Vec<pi_blood.message.Block>) -> pi_blood.message.Message {
+    let reply = unfinished_reply(api, "p", "m", 0)
+    reply.stop = stop
+    reply.content = content
+    .Assistant(reply)
+}
+
+priv fn thinking(signature: str) -> pi_blood.message.Block {
+    .Thinking { text: "hm", signature: signature.clone(), redacted: false }
+}
+
+priv fn call(id: str, arguments: str) -> pi_blood.message.Block fails { std.json.Bad } {
+    .Call(pi_blood.message.ToolCall { id: id.clone(), name: "read", arguments: std.json.Value.parse(arguments)? })
+}
+
+priv fn result(id: str) -> pi_blood.message.Message {
+    .ToolResult(pi_blood.message.ToolResult { call_id: id.clone(), tool_name: "read", text: "out $id", is_error: false, timestamp: 0 })
+}
+
+/// The conversation in the request that a scripted server gets for `history`.
+priv fn replayed(model: str, field: str, history: Vec<pi_blood.message.Message>) -> str fails { SetupError, std.json.Bad, NotFound } {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let _ = stream(select_model(model)?, "test-key", "", history, []) { _ => () }
+        let sent = http.ClientStubCtrl.requests()
+        let body = if sent[0].body is .Json(data) { data.clone() } else { "" }
+        std.json.Value.parse(body)?.get(field)?.encode()
+    }
+}
+
+const REASONING: str = r#"{"type":"reasoning","id":"rs_1","summary":[]}"#
+
+/// A session that switched provider, was interrupted twice and crashed during a tool call.
+priv fn resumed_session() -> Vec<pi_blood.message.Message> fails { std.json.Bad } {
+    [
+        user("Go"),
+        turn("anthropic-messages", .ToolUse, [thinking("sig"), .Text("Reading"), .Text(" "), call("a", "\"oops\"")?, call("b|fc.1", r#"{"path":"x"}"#)?]),
+        result("b|fc.1"),
+        user("Wait"),
+        result("a"),
+        turn("openai-responses", .ToolUse, [thinking(REASONING), call("c", "{}")?]),
+        user("Again"),
+        turn("openai-responses", .Aborted, [thinking(REASONING), .Text("Par"), call("d", "{}")?]),
+        result("d"),
+        turn("anthropic-messages", .Error, [thinking("sig"), call("e", "{}")?]),
+        user("End"),
+    ]
+}
+
+test "Anthropic gets a resumed session it can accept" {
+    let want: Vec<str> = [
+        r#"[{"role":"user","content":[{"type":"text","text":"Go"}]},"#,
+        r#"{"role":"assistant","content":[{"type":"thinking","thinking":"hm","signature":"sig"},{"type":"text","text":"Reading"},"#,
+        r#"{"type":"tool_use","id":"a","name":"read","input":{}},{"type":"tool_use","id":"b_fc_1","name":"read","input":{"path":"x"}}]},"#,
+        r#"{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"out a","is_error":false},"#,
+        r#"{"type":"tool_result","tool_use_id":"b_fc_1","content":"out b|fc.1","is_error":false}]},"#,
+        r#"{"role":"user","content":[{"type":"text","text":"Wait"}]},"#,
+        r#"{"role":"assistant","content":[{"type":"tool_use","id":"c","name":"read","input":{}}]},"#,
+        r#"{"role":"user","content":[{"type":"tool_result","tool_use_id":"c","content":"No result was recorded for this call","is_error":true}]},"#,
+        r#"{"role":"user","content":[{"type":"text","text":"Again"}]},"#,
+        r#"{"role":"assistant","content":[{"type":"text","text":"Par"}]},"#,
+        r#"{"role":"user","content":[{"type":"text","text":"End"}]}]"#,
+    ]
+    assert replayed("claude-opus-5-6", "messages", resumed_session()?)? == std.text.join(want, "")
+}
+
+test "OpenAI gets a resumed session it can accept" {
+    let want: Vec<str> = [
+        r#"[{"role":"user","content":"Go"},"#,
+        r#"{"type":"message","role":"assistant","content":"Reading"},"#,
+        r#"{"type":"function_call","call_id":"a","name":"read","arguments":"{}"},"#,
+        r#"{"type":"function_call","call_id":"b_fc_1","name":"read","arguments":"{\"path\":\"x\"}"},"#,
+        r#"{"type":"function_call_output","call_id":"a","output":"out a"},"#,
+        r#"{"type":"function_call_output","call_id":"b_fc_1","output":"out b|fc.1"},"#,
+        r#"{"role":"user","content":"Wait"},"#,
+        REASONING,
+        r#",{"type":"function_call","call_id":"c","name":"read","arguments":"{}"},"#,
+        r#"{"type":"function_call_output","call_id":"c","output":"No result was recorded for this call"},"#,
+        r#"{"role":"user","content":"Again"},"#,
+        r#"{"type":"message","role":"assistant","content":"Par"},"#,
+        r#"{"role":"user","content":"End"}]"#,
+    ]
+    assert replayed("gpt-6.3-astra", "input", resumed_session()?)? == std.text.join(want, "")
+}
+
+test "a reply cut at the token limit keeps its finished calls and no trailing thinking" {
+    let history: Vec<pi_blood.message.Message> = [
+        turn("anthropic-messages", .Length, [thinking("sig"), call("a", "{}")?, thinking("sig")]),
+        result("a"),
+        turn("anthropic-messages", .Length, [thinking("sig")]),
+    ]
+    assert replayed("claude-opus-5-6", "messages", history)?
+        == r#"[{"role":"assistant","content":[{"type":"thinking","thinking":"hm","signature":"sig"},{"type":"tool_use","id":"a","name":"read","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"out a","is_error":false}]}]"#
+}
+
+test "a long call id keeps its result under OpenAI's length limit" {
+    let id = "call_123456789012345678901234567890|fc_1234567890123456789012345678901234567890"
+    let body = replayed("gpt-6.3-astra", "input", [turn("openai-responses", .ToolUse, [call(id, "{}")?]), result(id)])?
+    let short = "call_123456789012345678901234567890_fc_1234567890123456789012345"
+    assert short.len() == 64
+    assert body.contains("\"type\":\"function_call\",\"call_id\":\"$short\"") && body.contains("\"type\":\"function_call_output\",\"call_id\":\"$short\"")
+}
+
+test "reasoning that is not a Responses item is left out" {
+    assert replayed("gpt-6.3-astra", "input", [turn("openai-responses", .Stop, [thinking("opaque"), .Text("Hi")])])?
+        == r#"[{"type":"message","role":"assistant","content":"Hi"}]"#
+}

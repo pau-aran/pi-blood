@@ -18,7 +18,7 @@ struct Request {
 @derive(std.Json)
 struct Tool { r#type: str, name: str, description: str, parameters: std.json.Value, strict: bool }
 
-/// The JSON body for `POST /v1/responses`. Fails when a tool schema or replayed reasoning item is not JSON.
+/// The JSON body for `POST /v1/responses`. Fails when a tool schema is not JSON.
 priv fn encode_request(
     config: Config,
     system: str,
@@ -26,9 +26,7 @@ priv fn encode_request(
     tools: Vec<pi_blood.message.ToolSpec>,
 ) -> str fails { std.json.Bad } {
     let input: Vec<std.json.Value> = []
-    for m in messages {
-        push_input(mut input, m)?
-    }
+    for m in pi_blood.provider.replayable(messages, API) { push_input(mut input, m) }
     let specs: Vec<Tool> = []
     for t in tools {
         let parameters = std.json.Value.parse(t.parameters)?
@@ -46,10 +44,10 @@ priv fn encode_request(
     })
 }
 
-priv fn push_input(mut input: Vec<std.json.Value>, m: pi_blood.message.Message) fails { std.json.Bad } {
+priv fn push_input(mut input: Vec<std.json.Value>, m: pi_blood.message.Message) {
     match m {
         .User { text, .. } => input.push(item([("role", "user"), ("content", text.clone())])),
-        .Assistant { message } => push_reply(mut input, message)?,
+        .Assistant { message } => for block in message.content { push_block(mut input, block) },
         .ToolResult { result } => input.push(item([
             ("type", "function_call_output"),
             ("call_id", result.call_id.clone()),
@@ -58,22 +56,16 @@ priv fn push_input(mut input: Vec<std.json.Value>, m: pi_blood.message.Message) 
     }
 }
 
-/// A failed or aborted reply is left out: the API refuses a call without its output.
-priv fn push_reply(mut input: Vec<std.json.Value>, reply: pi_blood.message.Assistant) fails { std.json.Bad } {
-    if reply.stop == .Error || reply.stop == .Aborted { return }
-    for block in reply.content {
-        match block {
-            .Text { text } => input.push(item([("type", "message"), ("role", "assistant"), ("content", text.clone())])),
-            .Thinking { signature, .. } => if reply.api == API && !signature.is_empty() {
-                input.push(std.json.Value.parse(signature)?)
-            },
-            .Call { call } => input.push(item([
-                ("type", "function_call"),
-                ("call_id", call.id.clone()),
-                ("name", call.name.clone()),
-                ("arguments", call.arguments.encode()),
-            ])),
-        }
+priv fn push_block(mut input: Vec<std.json.Value>, block: pi_blood.message.Block) {
+    match block {
+        .Text { text } => input.push(item([("type", "message"), ("role", "assistant"), ("content", text.clone())])),
+        .Thinking { signature, .. } => if (try std.json.Value.parse(signature)) is .Ok(reasoning) { input.push(reasoning) },
+        .Call { call } => input.push(item([
+            ("type", "function_call"),
+            ("call_id", call.id.clone()),
+            ("name", call.name.clone()),
+            ("arguments", call.arguments.encode()),
+        ])),
     }
 }
 
