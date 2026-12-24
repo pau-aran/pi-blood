@@ -24,7 +24,11 @@ priv fn close_reporter(move r: Reporter) {
 /// What drawing on the user's terminal takes.
 pub bundle Terminal = { std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys }
 
-/// Runs the interactive view until the user exits; returns 0, or the terminal's error number.
+/// What `run` returns when SIGINT, SIGTERM or SIGHUP ended it. Ctrl-C is a key here, not a signal.
+pub const ENDED_BY_SIGNAL: i32 = -1
+
+/// Runs the interactive view until the user exits; returns 0, `ENDED_BY_SIGNAL`, or the terminal's
+/// error number. Call it before starting any task, as `bash_tool.cancel_on_interrupt` asks.
 /// `history` is what `conversation` already holds. `prompt` is asked at once unless it is blank.
 pub fn run(
     move conversation: pi_blood.conversation.Conversation,
@@ -34,21 +38,27 @@ pub fn run(
     prompt: str,
 ) -> i32
     needs {
-        Terminal, http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks,
+        Terminal, http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals,
+        std.tasks.Tasks,
     }
+    fails { std.sys.IoError }
 {
     let state = new_view_state(cwd, model)
     show_history(mut state, history)
     show_warnings(mut state, conversation.warnings)
     let _ = state.editor.paste(prompt)
     let shared = std.sync.Mutex.new(move conversation)
-    let status = with_worker({ prompt, cancel, reporter => run_prompt(shared, prompt, cancel, reporter) }) {
-        prompts, latest_cancel, updates, wake =>
-            let _ = perform(submit_prompt(mut state), prompts, latest_cancel)
-            show_view(mut state, prompts, latest_cancel, updates, wake)
+    let exit = std.tasks.CancelSource.new()
+    defer exit.close()
+    let status = try pi_blood.bash_tool.cancel_on_interrupt(exit) {
+        with_worker(exit, { prompt, cancel, reporter => run_prompt(shared, prompt, cancel, reporter) }) {
+            prompts, latest_cancel, updates, wake =>
+                let _ = perform(submit_prompt(mut state), prompts, latest_cancel)
+                show_view(mut state, prompts, latest_cancel, updates, wake)
+        }
     }
     let _ = std.sync.Mutex.into_inner(move shared)
-    status
+    status?
 }
 
 /// The one place where the view runs a turn. It is on the worker task, which can only read what it
@@ -75,8 +85,10 @@ priv fn run_prompt(
 }
 
 /// Runs `view` beside the worker task, then stops the running turn and waits for the worker.
+/// Cancelling `exit` sends `view` an `Exit`; `exit` is always cancelled in the end.
 @inline
 priv fn with_worker(
+    exit: std.tasks.CancelSource,
     turn: (str, std.tasks.CancelSource, Reporter) -> (),
     view: (
         std.sync.Channel<str>, std.sync.Mutex<std.tasks.CancelSource>, std.sync.Channel<Update>, terminal.WakeChannel,
@@ -99,11 +111,20 @@ priv fn with_worker(
             }
             close_reporter(move reporter)
         }
+        let exiter = fork {
+            exit.token().wait()
+            let reporter = Reporter { updates: updates.sink(), waker }
+            send_update(reporter, .Exit)
+            close_reporter(move reporter)
+        }
         status = view(prompts, latest_cancel, updates, wake)
+        if exit.is_cancelled() { status = ENDED_BY_SIGNAL }
+        exit.cancel()
         latest_cancel.with { source => source.cancel() }
         std.sync.Channel.close(prompts)
         std.sync.Channel.close(updates)
         std.tasks.Task.join_ok(move worker)
+        std.tasks.Task.join_ok(move exiter)
     }
     std.sync.Channel.release(move prompts)
     std.tasks.CancelSource.close(std.sync.Mutex.into_inner(move latest_cancel))
@@ -124,7 +145,11 @@ priv fn show_view(
     tui.run(
         mut runtime, mut state, config, wake, updates,
         { mut s, mut v => draw_view(mut s, mut v) },
-        { mut s, move update => apply_update(mut s, move update); tui.Action.Redraw },
+        { mut s, move update =>
+            let exits = update is .Exit
+            apply_update(mut s, move update)
+            if exits { tui.Action.Quit } else { tui.Action.Redraw }
+        },
         { mut s, event, input => perform(handle_input(mut s, event, input), prompts, latest_cancel) },
     )
 }

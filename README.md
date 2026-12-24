@@ -35,7 +35,8 @@ In a terminal, `pi_blood` opens the interactive view and asks the prompt, if the
 | Page Up, Page Down, mouse wheel | Scroll |
 
 With `-p`, the reply streams to stdout; tool calls and errors go to stderr. Ctrl-C aborts the turn
-and kills the running command. The exit status is 0 only when the reply is complete. Piped stdin
+and kills the running command. In both modes SIGTERM, SIGHUP and closing the terminal do that too,
+and `pi_blood` then exits with status 1. The exit status is 0 only when the reply is complete. Piped stdin
 goes in front of the prompt.
 
 `AGENTS.md` files and skills are read from the places Pi reads them, and a prompt that starts with
