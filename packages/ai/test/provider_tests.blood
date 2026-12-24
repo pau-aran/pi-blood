@@ -65,7 +65,7 @@ priv fn thinking_sent(model: str, level: pi_blood.ai.message.ThinkingLevel) -> s
 
 test "each model is asked to think in the way it takes" {
     let adaptive = r#"{"type":"adaptive","display":"summarized","block_binding":{"prefix_mismatch_behavior":"drop_block"}}"#
-    let beta = "thinking-binding-controls-2026-08-01"
+    let beta = "mid-conversation-output-config-2026-07-01,thinking-binding-controls-2026-08-01"
     assert thinking_sent("claude-opus-5-6", .High)? == "high $adaptive {\"effort\":\"high\"} $beta"
     assert thinking_sent("claude-opus-5-6", .Off)? == "minimal $adaptive {\"effort\":\"low\"} $beta"
     assert thinking_sent("claude-haiku-5-5", .Off)? == "off {\"type\":\"disabled\"} $beta"
@@ -276,6 +276,45 @@ test "a request begins with the whole of the one before, so its prompt cache sta
             before = now
         }
     }
+}
+
+priv fn turn_at(api: str, level: pi_blood.ai.message.ThinkingLevel) -> pi_blood.ai.message.Message {
+    let reply = unfinished_reply(api, "p", "m", 0)
+    reply.stop = .Stop
+    reply.content = [.Text { text: "Ok" }]
+    reply.thinking = .Some(level)
+    .Assistant(reply)
+}
+
+/// The body of the request for `model` at `level` after `history`.
+priv fn body_at(model: str, level: pi_blood.ai.message.ThinkingLevel, history: Vec<pi_blood.ai.message.Message>) -> str fails { SetupError } {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let _ = stream(Request { model: select_model(model)?, api_key: "k", messages: history.clone(), thinking: level }) { _ => () }
+        if http.ClientStubCtrl.requests()[0].body is .Json(data) { data.clone() } else { "" }
+    }
+}
+
+test "changing the thinking level leaves what was sent before as it was" {
+    let history: Vec<pi_blood.ai.message.Message> = [user("one"), turn_at("a", .Low), user("two")]
+    let claude = body_at("claude-opus-5-6", .High, history)?
+    assert claude.contains("},\"output_config\":{\"effort\":\"low\"},\"cache_control\"")
+    assert claude.ends_with(r#"{"type":"text","text":"two"}]},{"role":"system","content":[],"output_config":{"effort":"high"}}]}"#)
+    let gpt = body_at("gpt-6.3-astra", .High, history)?
+    assert gpt.contains(r#"{"type":"configuration_update","reasoning":{"effort":"high"}},{"role":"user","content":"two"}]"#)
+    assert gpt.ends_with(r#""reasoning":{"effort":"low","summary":"auto"}}"#)
+
+    history.push(turn_at("a", .High))
+    history.push(user("three"))
+    let later = body_at("claude-opus-5-6", .High, history)?
+    assert later.starts_with(claude[..claude.len() - 2]) && later.split("\"role\":\"system\"").len() == 2
+}
+
+test "a model that cannot change its effort midway, or is not to think, gets one for everything" {
+    let history: Vec<pi_blood.ai.message.Message> = [user("one"), turn_at("a", .Low), user("two")]
+    let older = body_at("claude-opus-4-8", .High, history)?
+    assert older.contains(r#""effort":"high""#) && !older.contains(r#""effort":"low""#)
+    assert !body_at("claude-haiku-5-5", .Off, history)?.contains("effort")
+    assert body_at("gpt-6-luna", .Off, history)?.ends_with(r#""reasoning":{"effort":"none"}}"#)
 }
 
 test "thinking goes back only to the provider and the API it came from" {

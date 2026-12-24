@@ -137,13 +137,14 @@ priv fn encode_request(request: pi_blood.ai.provider.Request) -> str fails { std
     w.field_str("model", request.model.id)
     w.field_u64("max_tokens", request.model.max_output)
     w.field_bool("stream", true)
-    if request.model.effort(request.thinking) is .Some(effort) { write_thinking(mut w, request, effort) }
+    let messages = pi_blood.ai.provider.replayable(request)
+    if request.effort_from(messages.view_of()) is .Some(effort) { write_thinking(mut w, request, effort) }
     // Caches up to the last block, which the next request finds again. The mark on the system prompt
     // lets a new or compacted conversation reuse that and the tools.
     write_cache_control(mut w, request)
     if !request.system.is_empty() { write_system(mut w, request) }
     if !request.tools.is_empty() { write_tools(mut w, request.tools)? }
-    write_messages(mut w, pi_blood.ai.provider.replayable(request))
+    write_messages(mut w, request, messages)
     w.end_object()
     std.json.Writer.finish(move w)
 }
@@ -185,12 +186,7 @@ priv fn write_thinking(mut w: std.json.Writer, request: pi_blood.ai.provider.Req
         w.end_object()
     }
     w.end_object()
-    if !off && adaptive {
-        w.key("output_config")
-        w.begin_object()
-        w.field_str("effort", effort.value)
-        w.end_object()
-    }
+    if !off && adaptive { write_effort(mut w, effort.value) }
 }
 
 /// Whether the model refuses thinking once anything before it changed: the system prompt, the tools
@@ -215,31 +211,49 @@ priv fn write_tools(mut w: std.json.Writer, tools: Vec<pi_blood.ai.message.ToolS
 }
 
 /// Anthropic wants the results of one turn's calls together in one user message.
-priv fn write_messages(mut w: std.json.Writer, messages: Vec<pi_blood.ai.message.Message>) {
+priv fn write_messages(mut w: std.json.Writer, request: pi_blood.ai.provider.Request, messages: Vec<pi_blood.ai.message.Message>) {
     w.key("messages")
     w.begin_array()
     let in_results = false
-    for m in messages {
+    let effort = effort_value(request, messages.view_of())
+    for i in 0..messages.len() {
+        let m = messages[i]
         let is_result = m is .ToolResult(_)
         if in_results && !is_result { end_message(mut w) }
         if is_result && !in_results { begin_message(mut w, "user") }
         in_results = is_result
         match m {
             .User { content, .. } => {
-                begin_message(mut w, "user")
-                for part in content { write_part(mut w, part) }
-                end_message(mut w)
+                write_prompt(mut w, content)
+                let next = effort_value(request, messages[i + 1..])
+                if next != effort { write_effort_change(mut w, next) }
+                effort = next
             },
-            .Assistant(message) => {
-                begin_message(mut w, "assistant")
-                for block in message.content { write_block(mut w, block) }
-                end_message(mut w)
-            },
+            .Assistant(reply) => write_reply(mut w, reply),
             .ToolResult(result) => write_result(mut w, result),
         }
     }
     if in_results { end_message(mut w) }
     w.end_array()
+}
+
+priv fn effort_value(request: pi_blood.ai.provider.Request, messages: [pi_blood.ai.message.Message]) -> str {
+    if request.effort_from(messages) is .Some(effort) { effort.value } else { "" }
+}
+
+/// https://platform.claude.com/docs/en/build-with-claude/effort-per-message
+priv fn write_effort_change(mut w: std.json.Writer, effort: str) {
+    begin_message(mut w, "system")
+    w.end_array()
+    write_effort(mut w, effort)
+    w.end_object()
+}
+
+priv fn write_effort(mut w: std.json.Writer, effort: str) {
+    w.key("output_config")
+    w.begin_object()
+    w.field_str("effort", effort)
+    w.end_object()
 }
 
 priv fn begin_message(mut w: std.json.Writer, role: str) {
@@ -252,6 +266,18 @@ priv fn begin_message(mut w: std.json.Writer, role: str) {
 priv fn end_message(mut w: std.json.Writer) {
     w.end_array()
     w.end_object()
+}
+
+priv fn write_prompt(mut w: std.json.Writer, content: Vec<pi_blood.ai.message.Part>) {
+    begin_message(mut w, "user")
+    for part in content { write_part(mut w, part) }
+    end_message(mut w)
+}
+
+priv fn write_reply(mut w: std.json.Writer, reply: pi_blood.ai.message.Assistant) {
+    begin_message(mut w, "assistant")
+    for block in reply.content { write_block(mut w, block) }
+    end_message(mut w)
 }
 
 priv fn write_text(mut w: std.json.Writer, text: str) {
@@ -324,7 +350,7 @@ pub fn stream(
 ) -> pi_blood.ai.message.Assistant needs { http.Client, std.sys.Clock } fails E {
     let d = Decoder { reply: pi_blood.ai.provider.new_reply(request) }
     let headers: Vec<(str, str)> = [("x-api-key", request.api_key.clone()), ("anthropic-version", "2026-10-21")]
-    if checks_thinking(request.model) { headers.push(("anthropic-beta", "thinking-binding-controls-2026-08-01")) }
+    if checks_thinking(request.model) { headers.push(("anthropic-beta", "mid-conversation-output-config-2026-07-01,thinking-binding-controls-2026-08-01")) }
     try {
         let body = encode_request(request)?
         pi_blood.ai.provider.exchange(request, "/v1/messages", headers, body) { event =>
