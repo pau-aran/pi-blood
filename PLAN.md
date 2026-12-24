@@ -15,16 +15,14 @@ Move that pin deliberately; Pi changes daily.
 
 ## Scope
 
-Pi's CLI, `ai`, `agent` and `tui` packages are about 137,000 lines of TypeScript.
-Target the core workflow, not parity.
+Everything Pi's own documentation describes for its CLI, `ai`, `agent`, `tui` and `mcp`, apart from
+the exclusions below. The core workflow came first, in milestones 1 to 6.
 
-| In | Out |
+| Out | Why |
 |---|---|
-| Streaming chat, agent loop | `chord`, `durable`, `evals`, everything in `apps/` |
-| `read`, `bash`, `edit`, `write` | OAuth and subscription logins |
-| Anthropic, then OpenAI, with API keys | Other providers |
-| Sessions, compaction, skills, `AGENTS.md` | npm packages, TypeScript extensions |
-| Print, interactive and RPC modes | Windows |
+| `chord`, `durable`, `evals`, `telemetry`, `env`, `apps/` | Separate products |
+| `/bug`, `/changelog`, Radius, analytics, `pi update` of Pi itself | Pi's own hosted services and releases |
+| Windows, Termux | Blood's terminal and process code is only tested here on Linux |
 
 ## Milestones
 
@@ -47,6 +45,22 @@ received yet; that needs a real API key.
    Introduce a provider interface here, not earlier.
 6. **RPC mode.** JSONL over stdin and stdout for the commands our scope supports.
 
+Milestones 7 to 14 complete the scope. Pi's page for each area is the specification, and each
+milestone is done when every documented item in its pages has a test or is listed here as left out.
+
+7. **Settings and trust.** `settings.json` in both places, saved trust decisions, `/trust`.
+8. **Models and providers.** Images, thinking levels, prompt caching, costs, retries, `auth.json`,
+   `models.json`, OpenAI-compatible, Google, Bedrock, Mistral, Azure and Vertex APIs.
+9. **Tools.** `grep`, `find`, `ls`, images in `read`, live `bash` output, tool selection flags.
+10. **Sessions.** Selection by id, resume list, tree, fork, clone, labels, branch summaries,
+    version 1 and 2 files, HTML export.
+11. **Interactive mode.** Slash commands, completion, queueing, `!` commands, selectors, themes,
+    keybindings, inline images.
+12. **Prompts, JSON and RPC modes.** Prompt templates, `@file`, system prompt files, `--mode json`,
+    the remaining RPC commands.
+13. **MCP.** Servers over stdio and HTTP, `mcp.json`, exposure, OAuth, `pi_blood mcp`.
+14. **Extensions, packages and codemode.** Needs the decision below.
+
 ## Verified on 2026-12-24 with Blood 0.0.22
 
 - `http` over Blood's TLS completes requests to `api.anthropic.com` and `api.openai.com`.
@@ -64,7 +78,8 @@ received yet; that needs a real API key.
   Upgrade the toolchain in its own commit.
 - **The HTTP client dials IPv4 only.**
 
-## Open decision
+## Open decisions
 
-Extensions: Pi loads TypeScript, which Blood cannot run. Decide after milestone 6 between
-none, external processes over JSONL, or the `lua` package.
+- **Extensions, packages and codemode.** All three run TypeScript or JavaScript, which Blood cannot.
+  Either a Node or Bun helper process runs them, which keeps Pi's extensions working, or we leave them out.
+- **Subscription sign-in.** It needs an OAuth client registered with each provider. Pi's are its own.
