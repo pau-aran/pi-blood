@@ -145,3 +145,123 @@ priv fn error_text(data: std.json.Cursor) -> str fails { std.json.Bad } {
     let error = data.field("error")?
     "Anthropic error: ${error.field("message")?.as_str()?} (${error.field("type")?.as_str()?})"
 }
+
+/// Which model to ask and how. `max_tokens` caps the reply, thinking included.
+pub struct Config { pub api_key: str, pub model: str, pub max_tokens: u64 }
+
+/// Each message always encodes the same way: Anthropic rejects thinking whose earlier turns changed.
+/// Fails when a tool's `parameters` is not JSON.
+priv fn encode_request(
+    config: Config,
+    system: str,
+    messages: Vec<pi_blood.message.Message>,
+    tools: Vec<pi_blood.message.ToolSpec>,
+) -> str fails { std.json.Bad } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", config.model)
+    w.field_u64("max_tokens", config.max_tokens)
+    w.field_bool("stream", true)
+    if !system.is_empty() { w.field_str("system", system) }
+    if !tools.is_empty() { write_tools(mut w, tools)? }
+    write_messages(mut w, messages)
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+priv fn write_tools(mut w: std.json.Writer, tools: Vec<pi_blood.message.ToolSpec>) fails { std.json.Bad } {
+    w.key("tools")
+    w.begin_array()
+    for tool in tools {
+        w.begin_object()
+        w.field_str("name", tool.name)
+        w.field_str("description", tool.description)
+        w.field_raw("input_schema", tool.parameters)?
+        w.end_object()
+    }
+    w.end_array()
+}
+
+/// Anthropic wants the results of one turn's calls together in one user message.
+priv fn write_messages(mut w: std.json.Writer, messages: Vec<pi_blood.message.Message>) {
+    w.key("messages")
+    w.begin_array()
+    let in_results = false
+    for m in messages {
+        let is_result = m is .ToolResult(_)
+        if in_results && !is_result { end_message(mut w) }
+        if is_result && !in_results { begin_message(mut w, "user") }
+        in_results = is_result
+        match m {
+            .User { text, .. } => {
+                begin_message(mut w, "user")
+                write_text(mut w, text)
+                end_message(mut w)
+            },
+            .Assistant(message) => write_assistant(mut w, message),
+            .ToolResult(result) => write_result(mut w, result),
+        }
+    }
+    if in_results { end_message(mut w) }
+    w.end_array()
+}
+
+priv fn begin_message(mut w: std.json.Writer, role: str) {
+    w.begin_object()
+    w.field_str("role", role)
+    w.key("content")
+    w.begin_array()
+}
+
+priv fn end_message(mut w: std.json.Writer) {
+    w.end_array()
+    w.end_object()
+}
+
+/// A turn that was cut short keeps only its text: its thinking may be unsigned and its calls have
+/// no results. Anthropic rejects empty messages, so a turn with nothing left is skipped.
+priv fn write_assistant(mut w: std.json.Writer, message: pi_blood.message.Assistant) {
+    let whole = message.stop is .Stop | .ToolUse
+    let blocks = [b.clone() for b in message.content if whole || (b is .Text(text) && !text.is_empty())]
+    if blocks.is_empty() { return }
+    begin_message(mut w, "assistant")
+    for b in blocks { write_block(mut w, b) }
+    end_message(mut w)
+}
+
+priv fn write_text(mut w: std.json.Writer, text: str) {
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", text)
+    w.end_object()
+}
+
+priv fn write_block(mut w: std.json.Writer, block: pi_blood.message.Block) {
+    match block {
+        .Text(text) => write_text(mut w, text),
+        .Thinking { text, signature, redacted } => {
+            w.begin_object()
+            w.field_str("type", if redacted { "redacted_thinking" } else { "thinking" })
+            if !redacted { w.field_str("thinking", text) }
+            w.field_str(if redacted { "data" } else { "signature" }, signature)
+            w.end_object()
+        },
+        .Call(call) => {
+            w.begin_object()
+            w.field_str("type", "tool_use")
+            w.field_str("id", call.id)
+            w.field_str("name", call.name)
+            w.field("input", call.arguments)
+            w.end_object()
+        },
+    }
+}
+
+priv fn write_result(mut w: std.json.Writer, result: pi_blood.message.ToolResult) {
+    w.begin_object()
+    w.field_str("type", "tool_result")
+    w.field_str("tool_use_id", result.call_id)
+    w.field_str("content", result.text)
+    w.field_bool("is_error", result.is_error)
+    w.end_object()
+}
