@@ -1,0 +1,337 @@
+namespace pi_blood.rpc
+
+priv fn decoded(line: str) -> Request fails { Rejected } {
+    decode(std.bytes.of_str(line).view_of())?
+}
+
+priv fn refusal(line: str) -> str {
+    try { decoded(line)?; "" } catch { Rejected { record } => record.clone() }
+}
+
+test "a command keeps its id and fields" {
+    let request = decoded("{\"id\":\"a\",\"type\":\"set_model\",\"provider\":\"p\",\"modelId\":\"m\"}\r")?
+    assert request.command is .SetModel { .. }
+    assert request.ok(.None) == "{\"id\":\"a\",\"type\":\"response\",\"command\":\"set_model\",\"success\":true}\n"
+    assert request.failed("no") == "{\"id\":\"a\",\"type\":\"response\",\"command\":\"set_model\",\"success\":false,\"error\":\"no\"}\n"
+}
+
+test "every supported command decodes" {
+    let lines = [
+        r#"{"type":"prompt","message":"m","streamingBehavior":"followUp"}"#,
+        r#"{"type":"steer","message":"m"}"#,
+        r#"{"type":"follow_up","message":"m"}"#,
+        r#"{"type":"abort"}"#,
+        r#"{"type":"new_session","parentSession":"/s.jsonl"}"#,
+        r#"{"type":"get_state"}"#,
+        r#"{"type":"get_messages"}"#,
+        r#"{"type":"set_model","provider":"p","modelId":"m"}"#,
+        r#"{"type":"compact","customInstructions":"short"}"#,
+        r#"{"type":"get_last_assistant_text"}"#,
+        r#"{"type":"set_session_name","name":"n"}"#,
+        r#"{"type":"get_session_stats"}"#,
+        r#"{"type":"bash","command":"ls","excludeFromContext":true}"#,
+        r#"{"type":"abort_bash"}"#,
+    ]
+    for line in lines {
+        assert refusal(line) == ""
+    }
+}
+
+test "a line that is not JSON gets a parse response" {
+    let record = refusal("nope")
+    assert record.starts_with(r#"{"type":"response","command":"parse","success":false,"error":"Failed to parse command: "#)
+    assert record.ends_with("}\n")
+}
+
+test "an unsupported command is refused by name" {
+    assert refusal(r#"{"id":"x","type":"cycle_model"}"#) == "{\"id\":\"x\",\"type\":\"response\",\"command\":\"cycle_model\",\"success\":false,\"error\":\"Unknown command: cycle_model\"}\n"
+    assert refusal("[1]") == "{\"type\":\"response\",\"success\":false,\"error\":\"Unknown command: undefined\"}\n"
+}
+
+test "bad arguments are refused under the command's name" {
+    assert refusal(r#"{"type":"prompt"}"#).contains("\"command\":\"prompt\",\"success\":false,\"error\":\"Missing field: message\"")
+    assert refusal(r#"{"type":"prompt","message":"m","streamingBehavior":"later"}"#).contains("Invalid streamingBehavior")
+    assert refusal(r#"{"type":"steer","message":"m","images":[{"type":"image"}]}"#).contains("Images are not supported")
+    assert refusal(r#"{"type":"set_model","provider":"p"}"#).contains("Missing field: modelId")
+}
+
+test "Unicode line separators stay inside one record" {
+    let request = decoded("{\"type\":\"steer\",\"message\":\"a\u{2028}b\u{2029}c\\nd\"}")?
+    let .Steer { message } = request.command else { fail Rejected { record: "not a steer" } }
+    assert message == "a\u{2028}b\u{2029}c\nd"
+    let record = request.failed(message)
+    assert record.lines().len() == 1
+}
+
+priv fn idle() -> State {
+    State.new(Model { id: "m", api: "anthropic-messages", provider: "anthropic", base_url: "https://api.anthropic.com", context_window: 1000, max_tokens: 100 }, "sid", .Some("/s.jsonl"), [])
+}
+
+priv fn send(mut s: State, line: str) -> Step {
+    let step = try { s.handle(decoded(line)?) } catch { Rejected { record } => Step { records: [record.clone()], todo: .Nothing } }
+    step
+}
+
+/// Each record's type, with the role, event or command that tells two of a type apart.
+priv fn shape(records: Vec<str>) -> str {
+    let names: Vec<str> = []
+    for line in records { names.push(shape_of(line)) }
+    std.text.join(names, " ")
+}
+
+priv fn shape_of(line: str) -> str {
+    let value = std.json.Value.parse(line) ?? .Null
+    let kind = text_of(value, ["type"])
+    let detail = text_of(value, ["message", "role"])
+    if kind == "message_update" { detail = text_of(value, ["assistantMessageEvent", "type"]) }
+    if detail.is_empty() || kind == "turn_end" { return kind }
+    "$kind:$detail"
+}
+
+priv fn text_of(value: std.json.Value, path: Vec<str>) -> str {
+    let at = value.clone()
+    for name in path {
+        let next = at.get_view(name).map({ move found => found.to_owned() }) ?? .Null
+        at = next
+    }
+    at.as_str() ?? ""
+}
+
+priv fn reply(move content: Vec<pi_blood.message.Block>, stop: pi_blood.message.StopReason) -> pi_blood.message.Event {
+    .AssistantEnd { message: pi_blood.message.Assistant { content, api: "anthropic-messages", provider: "anthropic", model: "m", usage: pi_blood.message.Usage { input: 7, output: 3 }, stop, error: .None, timestamp: 2 } }
+}
+
+priv fn call_block() -> pi_blood.message.Block {
+    .Call { call: pi_blood.message.ToolCall { id: "c1", name: "bash", arguments: .Null } }
+}
+
+priv fn result_event() -> pi_blood.message.Event {
+    .ToolEnd { result: pi_blood.message.ToolResult { call_id: "c1", tool_name: "bash", text: "x", is_error: false, timestamp: 3 } }
+}
+
+test "a prompt is accepted before any event" {
+    let s = idle()
+    let step = send(mut s, r#"{"id":"1","type":"prompt","message":"go"}"#)
+    assert step.todo is .StartRun
+    assert step.records == ["{\"id\":\"1\",\"type\":\"response\",\"command\":\"prompt\",\"success\":true,\"data\":{\"disposition\":\"started\"}}\n"]
+    assert s.is_running()
+}
+
+test "a turn with a tool call is encoded in the documented order" {
+    let s = idle()
+    let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
+    assert shape(s.begin_turn(1)) == "agent_start turn_start message_start:user message_end:user"
+    assert shape(s.event(.ThinkingDelta { text: "hm" })) == "message_start:assistant message_update:thinking_start message_update:thinking_delta"
+    assert shape(s.event(.TextDelta { text: "o" })) == "message_update:thinking_end message_update:text_start message_update:text_delta"
+    let ended = s.event(reply([.Thinking { text: "hm", signature: "", redacted: false }, .Text { text: "o" }, call_block()], .ToolUse))
+    assert shape(ended) == "message_update:text_end message_update:toolcall_start message_update:toolcall_delta message_update:toolcall_end message_end:assistant"
+    assert ended[1].contains(r#""contentIndex":2,"id":"c1","toolName":"bash""#)
+    assert shape(s.event(.ToolStart { call: pi_blood.message.ToolCall { id: "c1", name: "bash", arguments: .Null } })) == "tool_execution_start"
+    assert shape(s.event(result_event())) == "tool_execution_end message_start:toolResult message_end:toolResult turn_end"
+    assert shape(s.begin_turn(4)) == "turn_start"
+    assert shape(s.event(reply([.Text { text: "done" }], .Stop))) == "message_start:assistant message_end:assistant turn_end"
+    let step = s.after_run(.Stop, 5)
+    assert step.todo is .Nothing
+    assert shape(step.records) == "agent_end agent_settled"
+    assert !s.is_running()
+    assert s.messages.len() == 4
+}
+
+test "a prompt during a run needs a streaming behaviour" {
+    let s = idle()
+    let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
+    let refused = send(mut s, r#"{"type":"prompt","message":"more"}"#)
+    assert refused.records[0].contains("\"success\":false")
+    let queued = send(mut s, r#"{"type":"prompt","message":"more","streamingBehavior":"steer"}"#)
+    assert queued.todo is .Nothing
+    assert queued.records[0] == "{\"type\":\"queue_update\",\"steering\":[\"more\"],\"followUp\":[]}\n"
+    assert queued.records[1].contains("\"disposition\":\"queued\"")
+}
+
+test "steering goes one per turn and a follow-up waits for the agent to stop" {
+    let s = idle()
+    let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
+    let _ = s.begin_turn(1)
+    let _ = send(mut s, r#"{"type":"follow_up","message":"later"}"#)
+    let _ = send(mut s, r#"{"type":"steer","message":"one"}"#)
+    let _ = send(mut s, r#"{"type":"steer","message":"two"}"#)
+    let _ = s.event(reply([call_block()], .ToolUse))
+    let _ = s.event(result_event())
+    let second = s.begin_turn(2)
+    assert shape(second) == "turn_start queue_update message_start:user message_end:user"
+    assert second[2].contains("one")
+    let _ = s.event(reply([], .Stop))
+    let step = s.after_run(.Stop, 3)
+    assert step.todo is .StartRun && step.records.is_empty()
+    assert s.begin_turn(4)[2].contains("two")
+    let _ = s.event(reply([], .Stop))
+    assert s.after_run(.Stop, 5).todo is .StartRun
+    let last = s.begin_turn(6)
+    assert shape(last) == "turn_start queue_update message_start:user message_end:user"
+    assert last[2].contains("later")
+    let _ = s.event(reply([], .Stop))
+    assert shape(s.after_run(.Stop, 7).records) == "agent_end agent_settled"
+}
+
+test "queued messages survive an abort and start a new run" {
+    let s = idle()
+    let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
+    let _ = s.begin_turn(1)
+    let _ = send(mut s, r#"{"type":"follow_up","message":"later"}"#)
+    assert send(mut s, r#"{"type":"abort"}"#).todo is .Execute
+    let _ = s.event(reply([], .Aborted))
+    let step = s.after_run(.Aborted, 2)
+    assert step.todo is .StartRun
+    assert shape(step.records) == "agent_end"
+    assert shape(s.begin_turn(3)) == "agent_start turn_start queue_update message_start:user message_end:user"
+}
+
+test "an abort before the first model call still shows the prompt" {
+    let s = idle()
+    let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
+    let step = s.after_run(.Aborted, 1)
+    assert shape(step.records) == "agent_start turn_start message_start:user message_end:user agent_end agent_settled"
+    assert step.records[5].contains("\"aborted\":true")
+}
+
+test "state, messages and statistics describe the conversation" {
+    let s = idle()
+    let state = send(mut s, r#"{"type":"get_state"}"#).records[0]
+    assert state.contains(r#""isStreaming":false"#) && state.contains(r#""sessionFile":"/s.jsonl","sessionId":"sid""#)
+    assert state.contains(r#""model":{"id":"m","name":"m","api":"anthropic-messages""#)
+    assert send(mut s, r#"{"type":"get_last_assistant_text"}"#).records[0].contains(r#""data":{"text":null}"#)
+    let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
+    let _ = s.begin_turn(1)
+    let _ = s.event(reply([.Text { text: "hello" }, call_block()], .ToolUse))
+    let _ = s.event(result_event())
+    let _ = s.event(reply([], .Aborted))
+    assert send(mut s, r#"{"type":"get_messages"}"#).records[0].contains(r#""data":{"messages":[{"role":"user""#)
+    assert send(mut s, r#"{"type":"get_last_assistant_text"}"#).records[0].contains(r#""data":{"text":"hello"}"#)
+    let stats = send(mut s, r#"{"type":"get_session_stats"}"#).records[0]
+    assert stats.contains(r#""userMessages":1,"assistantMessages":2,"toolCalls":1,"toolResults":1,"totalMessages":4"#)
+    assert stats.contains(r#""tokens":{"input":14,"output":6,"cacheRead":0,"cacheWrite":0,"total":20}"#)
+    assert stats.contains(r#""contextUsage":{"tokens":"#)
+}
+
+test "an empty session name and compaction during a run are refused" {
+    let s = idle()
+    assert send(mut s, r#"{"type":"set_session_name","name":"  "}"#).records[0].contains("Session name cannot be empty")
+    assert send(mut s, r#"{"type":"set_session_name","name":"n"}"#).todo is .Execute
+    assert send(mut s, r#"{"type":"abort"}"#).records[0].contains("\"success\":true")
+    let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
+    assert send(mut s, r#"{"type":"compact"}"#).records[0].contains("\"success\":false")
+}
+
+priv fn scripted(turn: u64, emit: pi_blood.message.Event -> ()) -> pi_blood.message.Assistant {
+    emit(.TextDelta { text: "t" })
+    let content: Vec<pi_blood.message.Block> = [.Text { text: "t" }]
+    if turn == 0 { content.push(.Call { call: pi_blood.message.ToolCall { id: "c1", name: "bash", arguments: std.json.object().finish() } }) }
+    pi_blood.message.Assistant { content, api: "a", provider: "p", model: "m", usage: pi_blood.message.Usage {}, stop: if turn == 0 { .ToolUse } else { .Stop }, error: .None, timestamp: 2 }
+}
+
+test "agent.run drives the protocol through one shared state" {
+    provide { std.sys.Host } {
+        let shared = std.sync.Mutex.new(idle())
+        let out = std.sync.Mutex.new(Vec.new<str>())
+        let _ = std.sync.Mutex.with(shared) { s => send(mut s, r#"{"type":"prompt","message":"go"}"#) }
+        let turn = std.sync.Atomic.new(0u64)
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        let scratch: Vec<pi_blood.message.Message> = []
+        let stop = pi_blood.agent.run(
+            mut scratch,
+            cancel,
+            { _, emit =>
+                write(out, std.sync.Mutex.with(shared) { s => s.begin_turn(1) })
+                scripted(turn.fetch_add(1, .Relaxed), emit)
+            },
+            { _ => .Some(.Ok("x")) },
+            { event => on_event(shared, out, event) },
+        )
+        write(out, std.sync.Mutex.with(shared) { s => s.after_run(stop, 9).records })
+        let _ = std.sync.Mutex.into_inner(move shared)
+        let records = std.sync.Mutex.into_inner(move out)
+        assert shape(records) == "agent_start turn_start message_start:user message_end:user message_start:assistant message_update:text_start message_update:text_delta message_update:text_end message_update:toolcall_start message_update:toolcall_delta message_update:toolcall_end message_end:assistant tool_execution_start tool_execution_end message_start:toolResult message_end:toolResult turn_end turn_start message_start:assistant message_update:text_start message_update:text_delta message_update:text_end message_end:assistant turn_end agent_end agent_settled"
+    }
+}
+
+priv fn on_event(shared: std.sync.Mutex<State>, out: std.sync.Mutex<Vec<str>>, event: pi_blood.message.Event) {
+    write(out, std.sync.Mutex.with(shared) { s => s.event(event.clone()) })
+}
+
+priv fn write(out: std.sync.Mutex<Vec<str>>, records: Vec<str>) {
+    std.sync.Mutex.with(out) { all => for line in records { all.push(line.clone()) } }
+}
+
+priv fn bash_records(mut s: State, command: str, cancelled: bool) -> Vec<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let arguments = std.json.object()
+    arguments.push("command", .Str(command.clone()))
+    let request = Request { id: .Some(.Str("b1")), name: "bash", command: .Bash { command: command.clone(), exclude: false } }
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    if cancelled { cancel.cancel() }
+    let result = pi_blood.bash_tool.run(pi_blood.message.ToolCall { id: "c", name: "bash", arguments: arguments.finish() }, cancel)
+    s.bash_ended(request, result)
+}
+
+test "a bash result is streamed, answered and added to the context" {
+    provide { std.sys.Host } {
+        let s = idle()
+        let records = bash_records(mut s, "echo hi", false)
+        assert records[0] == "{\"type\":\"bash_execution_update\",\"id\":\"b1\",\"delta\":\"hi\\n\"}\n"
+        assert records[1] == "{\"id\":\"b1\",\"type\":\"response\",\"command\":\"bash\",\"success\":true,\"data\":{\"output\":\"hi\\n\",\"exitCode\":0,\"cancelled\":false,\"truncated\":false}}\n"
+        assert send(mut s, r#"{"type":"get_messages"}"#).records[0].contains(r#""content":"Ran `echo hi`\n```\nhi\n\n```""#)
+    }
+}
+
+test "a bash response reports the exit code, cancellation and truncation" {
+    provide { std.sys.Host } {
+        let s = idle()
+        assert bash_records(mut s, "exit 3", false)[1].contains(r#""exitCode":3,"cancelled":false,"truncated":false"#)
+        assert bash_records(mut s, "echo no", true)[1].contains(r#""cancelled":true,"truncated":false"#)
+        let silent = bash_records(mut s, "true", false)
+        assert silent.len() == 1 && silent[0].contains(r#""output":"","exitCode":0"#)
+        let long = bash_records(mut s, "seq 3000; exit 1", false)[1]
+        assert long.contains(r#""exitCode":1,"cancelled":false,"truncated":true,"fullOutputPath":""#)
+        let path = text_of(std.json.Value.parse(long)?, ["data", "fullOutputPath"])
+        std.sys.Fs.remove_tree(std.path.parent(path) ?? path)?
+    }
+}
+
+test "output that only quotes the truncation note is not truncated" {
+    provide { std.sys.Host } {
+        let s = idle()
+        assert bash_records(mut s, "echo '[Truncated to the last 1 lines. Full output: /x]'; echo end", false)[1].contains("\"truncated\":false")
+    }
+}
+
+test "the server's part of a command is answered from the new state" {
+    let s = idle()
+    let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
+    let _ = s.begin_turn(1)
+    let named = s.session_named(decoded(r#"{"type":"set_session_name","name":"work"}"#)?)
+    assert named[0] == "{\"type\":\"session_info_changed\",\"name\":\"work\"}\n" && named[1].contains("\"success\":true")
+    let other = Model { id: "n", api: "openai-responses", provider: "openai", base_url: "u", context_window: 0, max_tokens: 1 }
+    assert s.model_set(decoded(r#"{"type":"set_model","provider":"openai","modelId":"n"}"#)?, other).contains(r#""data":{"id":"n","name":"n","api":"openai-responses""#)
+    assert s.new_session(decoded(r#"{"type":"new_session"}"#)?, "next", .None).contains(r#""data":{"cancelled":false}"#)
+    assert !s.is_running() && s.messages.is_empty()
+    let state = send(mut s, r#"{"type":"get_state"}"#).records[0]
+    assert state.contains(r#""sessionId":"next""#) && !state.contains("sessionName") && !state.contains("sessionFile")
+}
+
+test "compaction is announced, answered and replaces the conversation" {
+    let s = idle()
+    let request = decoded(r#"{"type":"compact"}"#)?
+    assert s.compaction_started() == "{\"type\":\"compaction_start\",\"reason\":\"manual\"}\n"
+    assert send(mut s, r#"{"type":"get_state"}"#).records[0].contains(r#""isCompacting":true"#)
+    let messages: Vec<pi_blood.message.Message> = [.User { text: "summary.", timestamp: 1 }]
+    let records = s.compaction_ended(request, .Ok(Compacted { summary: "S", first_kept_entry_id: "e1", tokens_before: 900, messages }))
+    assert records[0].contains(r#""aborted":false,"willRetry":false,"result":{"summary":"S","firstKeptEntryId":"e1","tokensBefore":900,"estimatedTokensAfter":2,"details":{}}"#)
+    assert records[1].contains(r#""command":"compact","success":true,"data":{"summary":"S""#)
+    assert s.messages.len() == 1
+    let _ = s.compaction_started()
+    let failed = s.compaction_ended(request, .Err("Nothing to compact"))
+    assert failed[0].contains(r#""aborted":false,"willRetry":false,"errorMessage":"Compaction failed: Nothing to compact""#)
+    assert failed[1].contains(r#""success":false,"error":"Nothing to compact""#)
+    assert send(mut s, r#"{"type":"get_state"}"#).records[0].contains(r#""isCompacting":false"#)
+}
