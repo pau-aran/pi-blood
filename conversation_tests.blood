@@ -144,10 +144,18 @@ test "a message that cannot be saved ends the turn and is reported" {
         let c = start_test(dir.path(), .New(dir.join("sessions")?))?
         let cancel = std.tasks.CancelSource.new()
         defer cancel.close()
-        let problem = try { let _ = c.run_turn("go", cancel) { _ => () }?; "" } catch { ConversationError { message } => message }
+        let reported: Vec<str> = []
+        let problem = try {
+            let _ = c.run_turn("go", cancel) { event =>
+                if event is .AssistantEnd(_) { reported.push("assistant") }
+                if event is .ToolEnd(_) { reported.push("tool") }
+            }?
+            ""
+        } catch { ConversationError { message } => message }
         assert problem.starts_with("Cannot save the session: ") && problem.contains(".jsonl")
         assert http.ClientStubCtrl.request_count() == 1
         assert c.messages.len() == 2
+        assert reported == ["assistant"]
     }
 }
 
@@ -476,5 +484,37 @@ test "the model, the name and a new session are saved" {
         let .Some(second) = c.session().map({ move s => s.path.clone() }) else { assert false; return }
         assert second != first && std.path.parent(second)? == dir.path()
         assert pi_blood.session.open(second)?.model() == .Some("anthropic/claude-haiku-5-5")
+    }
+}
+
+test "add_bash_execution saves bashExecution, respects excludeFromContext, and stays aligned with compaction" {
+    let script: Vec<http.StubReply> = [says("First"), says("Second"), says("Notes"), says("Live"), says("Resumed")]
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel(script) } {
+        let dir = std.r#test.TempDir.with_prefix("conversation")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = start_test(dir.path(), .New(dir.path()))?
+        let hidden = pi_blood.message_json.BashExecution {
+            command: "echo secret", output: "secret\n", exit_code: .Some(0), cancelled: false, truncated: false,
+            full_output_path: .None, exclude_from_context: true, timestamp: 1,
+        }
+        let shown = pi_blood.message_json.BashExecution {
+            command: "echo hi", output: "hi\n", exit_code: .Some(2), cancelled: false, truncated: false,
+            full_output_path: .None, exclude_from_context: false, timestamp: 2,
+        }
+        assert c.add_bash_execution(hidden)? is .None
+        assert c.messages().is_empty()
+        assert c.add_bash_execution(shown)? is .Some(_)
+        assert c.messages().len() == 1
+        let _ = run_long_turn(mut c)?
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let done = c.compact(.None, cancel)?
+        let path = pi_blood.session.latest(dir.path(), dir.path())? ?? ""
+        assert pi_blood.session.open(path)?.context()?[1].entry_id == done.first_kept_entry_id
+
+        let resumed = start_test(dir.path(), .Resume(pi_blood.session.open(path)?))?
+        let _ = c.run_turn("next", cancel) { _ => () }?
+        let _ = resumed.run_turn("next", cancel) { _ => () }?
+        assert sent(3)? == sent(4)?
     }
 }
