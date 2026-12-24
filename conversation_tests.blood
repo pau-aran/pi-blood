@@ -35,6 +35,10 @@ fn says(text: str, stop_reason: str = "end_turn") -> http.StubReply {
     reply(r#"{"type":"text","text":""}"#, "{\"type\":\"text_delta\",\"text\":${std.json.encode(text)}}", stop_reason)
 }
 
+fn start_test(cwd: str) -> Conversation fails { std.Malformed, pi_blood.provider.SetupError } {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("ANTHROPIC_API_KEY", "test-key")])?) } { start(.None, cwd)? }
+}
+
 /// The `messages` of request number `n`.
 priv fn sent(n: u64) -> str needs { http.ClientStubCtrl } fails { std.json.Bad, NotFound } {
     let http.ClientBody.Json { data } = http.ClientStubCtrl.requests()[n].body else { return "" }
@@ -43,7 +47,7 @@ priv fn sent(n: u64) -> str needs { http.ClientStubCtrl } fails { std.json.Bad, 
 
 test "a second turn sends the first one along" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([says("Hello"), says("Again")]) } {
-        let c = start("test-key", .None, "/")
+        let c = start_test("/")?
         let cancel = std.tasks.CancelSource.new()
         defer cancel.close()
         assert c.run_turn("one", cancel) { _ => () } == .Stop
@@ -59,7 +63,7 @@ test "the model edits a file and hears how it went" {
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = dir.join("a.txt")?
         std.sys.write_text(path, "one\n")?
-        let c = start("test-key", .None, dir.path())
+        let c = start_test(dir.path())?
         let cancel = std.tasks.CancelSource.new()
         defer cancel.close()
         assert c.run_turn("edit it", cancel) { _ => () } == .Stop
@@ -86,7 +90,7 @@ test "cancelling during bash kills its processes and answers the call" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([calls("bash", bash), says("Resumed")]) } {
         let dir = std.r#test.TempDir.with_prefix("conversation")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let c = start("test-key", .None, dir.path())
+        let c = start_test(dir.path())?
         let cancel = std.tasks.CancelSource.new()
         defer cancel.close()
         scope {
@@ -117,14 +121,45 @@ priv layer SilentModel(cancel: std.tasks.CancelSource): http.Client needs { http
     ..
 }
 
-test "cancelling while the model is silent aborts the request" {
+priv fn run_shared(conversation: std.sync.Mutex<Conversation>, cancel: std.tasks.CancelSource) -> pi_blood.message.StopReason
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+{
+    conversation.with { mut c => c.run_turn("go", cancel) { _ => () } }
+}
+
+test "cancelling while the model is silent aborts the request, on the main path and in a fork" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
+        for forked in [false, true] {
+            let cancel = std.tasks.CancelSource.new()
+            defer cancel.close()
+            provide { http.Client.Stub(http.ClientStubConfig { default_reply: .Some(says("late")) }), SilentModel(cancel) } {
+                let conversation = std.sync.Mutex.new(start_test("/")?)
+                scope {
+                    let stop = if forked {
+                        std.tasks.Task.join_ok(fork { run_shared(conversation, cancel) })
+                    } else {
+                        run_shared(conversation, cancel)
+                    }
+                    assert stop == .Aborted
+                }
+                let _ = std.sync.Mutex.into_inner(move conversation)
+                assert http.ClientStubCtrl.open_body_count() == 0
+            }
+        }
+    }
+}
+
+/// A turn as interactive mode runs it: on a worker, with the system `Env` out of reach.
+test "a turn runs commands inside a fork" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([calls("bash", r#"{"command":"echo hi"}"#), says("Done")]) } {
         let cancel = std.tasks.CancelSource.new()
         defer cancel.close()
-        provide { http.Client.Stub(http.ClientStubConfig { default_reply: .Some(says("late")) }), SilentModel(cancel) } {
-            let c = start("test-key", .None, "/")
-            assert c.run_turn("hi", cancel) { _ => () } == .Aborted
-            assert http.ClientStubCtrl.open_body_count() == 0
+        let conversation = std.sync.Mutex.new(start_test("/")?)
+        scope {
+            let worker = fork { run_shared(conversation, cancel) }
+            assert std.tasks.Task.join_ok(move worker) == .Stop
         }
+        let _ = std.sync.Mutex.into_inner(move conversation)
+        assert sent(1)?.contains(r#""content":"hi\n","is_error":false}"#)
     }
 }

@@ -3,51 +3,53 @@ namespace pi_blood.conversation
 
 const DEFAULT_MODEL: str = "claude-opus-5-6"
 
-/// Every model Anthropic still serves allows a reply this long.
-const MAX_TOKENS: u64 = 64_000
-
 pub struct Conversation {
-    priv config: pi_blood.anthropic.Config,
+    priv model: pi_blood.provider.Model,
+    priv api_key: str,
     priv cwd: str,
+    priv env: std.sys.EnvMap,
     priv messages: Vec<pi_blood.message.Message>,
 }
 
-/// Tools work in `cwd`, an absolute path.
-pub fn start(api_key: str, model: Option<str>, cwd: str) -> Conversation {
-    let config = pi_blood.anthropic.Config { api_key: api_key.clone(), model: model.clone() ?? DEFAULT_MODEL, max_tokens: MAX_TOKENS }
-    Conversation { config, cwd: cwd.clone(), messages: [] }
+/// Tools work in `cwd`, an absolute path. `model_name` is anything `provider.select_model` reads.
+pub fn start(model_name: Option<str>, cwd: str) -> Conversation needs { std.sys.Env } fails { pi_blood.provider.SetupError } {
+    let model = pi_blood.provider.select_model(model_name.clone() ?? DEFAULT_MODEL)?
+    let api_key = pi_blood.provider.api_key(model.provider)?
+    Conversation { model, api_key, cwd: cwd.clone(), env: std.sys.Env.snapshot(), messages: [] }
 }
 
 /// Runs one user turn until the model stops calling tools, and returns why it stopped. `cancel` ends
 /// it early, mid-reply or mid-tool. A failed request is reported by the `error` of the last `AssistantEnd`.
-/// Do not call it from a `fork`: Blood refuses to run commands there.
+/// It can run in a `fork`; the system `Env` cannot, so tools get the copy that `start` took.
 pub fn Conversation.run_turn(
     mut c: Conversation,
     prompt: str,
     cancel: std.tasks.CancelSource,
     on_event: pi_blood.message.Event -> (),
 ) -> pi_blood.message.StopReason
-    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
 {
     let timestamp = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
     c.messages.push(.User { text: prompt.clone(), timestamp })
     let messages = std.mem.take(mut c.messages)
-    let stop = pi_blood.agent.run(
-        mut messages,
-        cancel,
-        { history, emit => ask(c.config, history, cancel, emit) },
-        { call => execute(call, c.cwd, cancel) },
-        on_event,
-    )
+    let stop = provide { std.sys.Env.Fixed(c.env.clone()) } {
+        pi_blood.agent.run(
+            mut messages,
+            cancel,
+            { history, emit => ask(c, history, cancel, emit) },
+            { call => execute(call, c.cwd, cancel) },
+            on_event,
+        )
+    }
     c.messages = messages
     stop
 }
 
-/// The one place that calls the model. `anthropic.stream` stops when its task scope is cancelled, so
+/// The one place that calls the model. `provider.stream` stops when its task scope is cancelled, so
 /// a watcher passes `cancel` on to `request`. That scope is outside the watcher's own because
 /// Blood does not let a task borrow the token of the scope that runs it.
 priv fn ask(
-    config: pi_blood.anthropic.Config,
+    c: Conversation,
     messages: Vec<pi_blood.message.Message>,
     cancel: std.tasks.CancelSource,
     emit: pi_blood.message.Event -> (),
@@ -57,7 +59,7 @@ priv fn ask(
         scope {
             let watcher = fork { forward_cancel(cancel, request)? }
             defer std.tasks.Task.cancel(move watcher)
-            pi_blood.anthropic.stream(config, "", messages, tools(), emit)
+            pi_blood.provider.stream(c.model, c.api_key, "", messages, tools(), emit)
         }
     }
 }

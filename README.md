@@ -17,16 +17,17 @@ export ANTHROPIC_API_KEY=...
 git diff | ./pi_blood -p "Review this change"
 ```
 
-Blood's TLS is unaudited, so use a separate key with a low spending limit.
+OpenAI models read `OPENAI_API_KEY` instead. Blood's TLS is unaudited, so use a separate key with a low spending limit.
 
 The model can use `read`, `bash`, `edit` and `write` in the current directory, without asking first.
 The reply streams to stdout; tool calls and errors go to stderr. Ctrl-C aborts the turn and kills
-the running command. The exit status is 0 only when the reply is complete. Piped stdin goes in front of the prompt.
+the running command. The exit status is 0 only when the reply is complete. Piped stdin goes in
+front of the prompt.
 
 | Option | Meaning |
 |---|---|
 | `-p`, `--print` | Run the prompt and exit; implied when stdin or stdout is redirected |
-| `--model <id>` | An Anthropic model ID; the default is `claude-opus-5-6` |
+| `--model <id>` | `claude-*`, `gpt-*`, `anthropic/<id>` or `openai/<id>`; the default is `claude-opus-5-6` |
 
 ## Develop
 
