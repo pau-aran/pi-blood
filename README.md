@@ -13,7 +13,7 @@ Status: interactive, print and RPC modes work in offline tests, but not yet trie
 
 ```sh
 blood pkg fetch
-blood build -o pi_blood
+blood build pi_blood.main -o pi_blood
 export ANTHROPIC_API_KEY=...
 ./pi_blood
 ./pi_blood "Explain this repository"
@@ -77,12 +77,21 @@ and the reverse. `PI_CODING_AGENT_DIR` replaces `~/.pi/agent`.
 
 ## Develop
 
-Needs Clang 16+ and Blood; `package.blood` pins the version.
+Needs Clang 16+ and Blood; `workspace.blood` pins the version. Run the commands from the repository
+root, where the tests look for their data.
+
+The layout follows Pi's. Each package has its sources in `src/` and its tests in `test/`.
+
+| Package | Holds | Uses |
+|---|---|---|
+| `packages/ai` | Messages, providers and streaming | |
+| `packages/agent` | The agent loop | `ai` |
+| `packages/coding-agent` | The program: command line, sessions, context, skills, compaction, tools and modes | `agent`, `ai` |
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
 blood pkg fetch
 blood test
 blood check && blood lint
-blood run
+blood run pi_blood.main
 ```
