@@ -37,8 +37,10 @@ pub fn spec() -> pi_blood.message.ToolSpec {
     }
 }
 
-/// Runs one `bash` call in `cwd`. Cancelling `cancel` from any thread kills the command's whole process
-/// group. Inside a `fork`, provide `std.sys.Env.Fixed`: the system `Env` is out of reach there. Processes the command leaves in the background survive only when it exits by itself.
+/// Runs one `bash` call in `cwd`, in a session of its own, so it cannot reach the user's terminal.
+/// Cancelling `cancel` from any thread kills every process in that session. Processes the command
+/// leaves in the background survive only when it exits by itself. Inside a `fork`, provide
+/// `std.sys.Env.Fixed`: the system `Env` is out of reach there.
 pub fn run(call: pi_blood.message.ToolCall, cwd: str, cancel: std.tasks.CancelSource) -> pi_blood.message.ToolResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     run_outcome(call, cwd, cancel).result
 }
@@ -120,13 +122,16 @@ priv fn run_logged(command: str, cwd: str, timeout: Option<f64>, log: str, cance
         stdout: .Capture,
         stderr: .MergeStdout,
         own_group: true,
+        detached: true,
         reset_sigpipe: true,
     })?
     let waited = try supervise(mut child, fd, timeout, cancel)
     if waited is .Ok(.Exited(_)) {
         let _ = std.sys.IoChild.wait(move child)?
     } else {
+        let session = child.pid()
         std.sys.IoChild.abort(move child)
+        kill_session(session)
     }
     let end = waited?
     let output = read_end(log)?
@@ -151,6 +156,21 @@ priv fn supervise(mut child: std.sys.IoChild, log: std.os.Fd, timeout: Option<f6
         let _ = copy_output(mut child, log, 0)?
         let elapsed = (std.sys.Clock.now() - started).to_f64() / 1e9
         if timeout is .Some(seconds) && elapsed >= seconds { return .TimedOut(seconds) }
+    }
+}
+
+/// Kills what left the command's process group but not its session, as `timeout` and `set -m` do.
+/// Needs Linux's /proc; elsewhere only the group dies.
+priv fn kill_session(session: u32) needs { std.sys.Fs, std.sys.Process } {
+    for entry in std.sys.Fs.list("/proc") ?? [] {
+        let pid = std.num.parse_u64(entry.name) ?? 0
+        if pid == 0 { continue }
+        // "pid (name) state parent group session ...", where the name may hold anything.
+        let stat = std.sys.Fs.read_text("/proc/$pid/stat") ?? ""
+        let fields = stat.split(") ")
+        if fields[fields.len() - 1].split(" ").get_cloned(3) == .Some("$session") {
+            std.sys.Process.kill(pid, 9) ?? ()
+        }
     }
 }
 

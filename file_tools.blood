@@ -46,12 +46,14 @@ pub fn run_write(cwd: str, arguments: std.json.Value) -> str needs { std.sys.Fs 
 /// Writes through symlinks and keeps the mode of an existing file, which `Fs.write` does not.
 priv fn save(path: str, text: str) needs { std.sys.Fs } fails { ToolError } {
     try {
+        require_regular(path)?
         std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
         let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
         defer std.sys.Fs.close_quiet(move fd)
         std.sys.Fs.write_all(fd, text)?
     } catch {
         std.sys.IoError { path: at, kind } => { fail ToolError { message: "$at: ${kind.message()}" } },
+        _ => ?,
     }
 }
 
@@ -219,10 +221,7 @@ priv fn count_argument(arguments: std.json.Value, key: str, fallback: u64) -> u6
 /// The whole file, rejecting what is not a regular UTF-8 text file.
 priv fn load_text(path: str) -> str needs { std.sys.Fs } fails { ToolError } {
     try {
-        // Plain `stat` does not follow symlinks; reading a pipe or device would hang.
-        if !(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind is .File) {
-            fail ToolError { message: "$path is not a regular file." }
-        }
+        require_regular(path)?
         let text = std.sys.Fs.read_text(path)?
         if text.contains("\0") { fail ToolError { message: "$path is not a UTF-8 text file." } }
         text
@@ -231,4 +230,15 @@ priv fn load_text(path: str) -> str needs { std.sys.Fs } fails { ToolError } {
         std.Malformed { .. } => { fail ToolError { message: "$path is not a UTF-8 text file." } },
         _ => ?,
     }
+}
+
+/// Refuses pipes and devices, whose open or read can block forever, out of Ctrl-C's reach. A missing
+/// file passes.
+priv fn require_regular(path: str) needs { std.sys.Fs } fails { ToolError, std.sys.IoError } {
+    // Plain `stat` does not follow symlinks.
+    let kind = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        _ => ?,
+    }
+    if !(kind is .File) { fail ToolError { message: "$path is not a regular file." } }
 }
