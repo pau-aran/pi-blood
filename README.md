@@ -6,7 +6,7 @@ It is an independent, unofficial implementation modelled on the documented behav
 [Pi](https://github.com/earendil-works/pi) (MIT, Copyright (c) 2026 Earendil Inc.).
 The code, prompts and themes here are its own.
 
-Status: interactive and print modes work; RPC mode does not exist yet. See [PLAN.md](PLAN.md).
+Status: interactive, print and RPC modes work. See [PLAN.md](PLAN.md).
 
 ## Usage
 
@@ -38,12 +38,27 @@ With `-p`, the reply streams to stdout; tool calls and errors go to stderr. Ctrl
 and kills the running command. The exit status is 0 only when the reply is complete. Piped stdin
 goes in front of the prompt.
 
+With `--mode rpc`, another program drives it: commands go in as JSON lines on stdin, and responses
+and events come out as JSON lines on stdout, in the format of
+[Pi's RPC mode](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/rpc.md).
+
+```sh
+(echo '{"type":"prompt","message":"Hello"}'; sleep 20) | ./pi_blood --mode rpc --no-session
+```
+
+It serves `prompt`, `steer`, `follow_up`, `abort`, `new_session`, `compact`, `set_model`,
+`set_session_name`, `get_state`, `get_messages`, `get_last_assistant_text`, `get_session_stats`, `bash` and
+`abort_bash`. Any other command is answered with an error, and so is a prompt with images. During a run,
+`set_model` and `set_session_name` take effect when it ends. Closing stdin, or SIGTERM, cancels
+what is running, kills its processes and exits.
+
 `AGENTS.md` files and skills are read from the places Pi reads them, and a prompt that starts with
 `/skill:name` loads that skill.
 
 | Option | Meaning |
 |---|---|
 | `-p`, `--print` | Run the prompt and exit; implied when stdin or stdout is redirected |
+| `--mode rpc` | Serve JSON commands on stdin; takes no prompt |
 | `--model <id>` | `claude-*`, `gpt-*`, `anthropic/<id>` or `openai/<id>`; the default is the resumed session's model, or `claude-opus-5-6` |
 | `-c`, `--continue` | Continue the newest session of the current directory |
 | `--session <path>` | Continue a session file, in the directory it belongs to |
