@@ -95,12 +95,16 @@ priv fn Decoder.new(model: str, timestamp: u64) -> Decoder {
 /// `ThinkingDelta` without text; no other delta is empty. Once the reply is done, events are ignored.
 priv fn Decoder.push(mut d: Decoder, event: http.SseEvent) -> Option<pi_blood.message.Event> {
     if d.done { return .None }
-    try { d.apply(event)? } catch {
+    let blocks = d.reply.content.len()
+    let delta = try { d.apply(event)? } catch {
         std.json.Bad { .. } | std.Malformed { .. } => {
             d.end(.Error, .Some("OpenAI sent a malformed ${event.event} event"))
             .None
         },
     }
+    if d.reply.content.len() > blocks { return .Some(.ThinkingDelta("")) }
+    if delta is .Some(.TextDelta("") | .ThinkingDelta("")) { return .None }
+    delta
 }
 
 /// The reply so far, with whatever streamed before an item could finish.
@@ -127,18 +131,12 @@ priv fn Decoder.apply(
         "response.output_text.delta" | "response.refusal.delta" => {
             let text = data.field("delta")?.as_str()?
             d.text.push(text)
-            if !text.is_empty() { return .Some(.TextDelta(text)) }
+            return .Some(.TextDelta(text))
         },
-        "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-            let text = data.field("delta")?.as_str()?
-            if !text.is_empty() { return .Some(d.think(text)) }
-        },
+        "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" =>
+            return .Some(d.think(data.field("delta")?.as_str()?)),
         "response.reasoning_summary_part.added" => if !d.thinking.is_empty() { return .Some(d.think("\n\n")) },
-        "response.output_item.done" => {
-            let blocks = d.reply.content.len()
-            d.close_item(data.field("item")?)?
-            if d.reply.content.len() > blocks { return .Some(.ThinkingDelta("")) }
-        },
+        "response.output_item.done" => d.close_item(data.field("item")?)?,
         "response.completed" => d.complete(data.field("response")?)?,
         "response.incomplete" => d.cut_short(data.field("response")?)?,
         "response.failed" => {
@@ -220,8 +218,8 @@ priv fn reason(error: std.json.Cursor) -> str fails { std.json.Bad } {
 pub struct Config { pub api_key: str, pub model: str, pub max_tokens: u64 }
 
 /// Streams one reply, passing text and thinking to `on_event` as they arrive, and a `ThinkingDelta`
-/// without text after each finished block. A failure comes back
-/// in the reply's `stop` and `error`. Cancelling the task scope aborts the reply, even mid-wait.
+/// without text after each finished block. A failure comes back in the reply's `stop` and `error`.
+/// Cancelling the task scope aborts the reply, even mid-wait.
 pub fn stream(
     config: Config,
     system: str,

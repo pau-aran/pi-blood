@@ -22,12 +22,16 @@ priv fn Decoder.new(model: str, timestamp: u64) -> Decoder {
 /// `ThinkingDelta` without text; no other delta is empty. Once the reply is done, events are ignored.
 priv fn Decoder.push(mut d: Decoder, event: http.SseEvent) -> Option<pi_blood.message.Event> {
     if d.done { return .None }
-    try { d.apply(event)? } catch {
+    let blocks = d.reply.content.len()
+    let delta = try { d.apply(event)? } catch {
         std.json.Bad { .. } => {
             d.fail_reply(.Error, "Anthropic sent a malformed ${event.event} event")
             .None
         },
     }
+    if d.reply.content.len() > blocks { return .Some(.ThinkingDelta("")) }
+    if delta is .Some(.TextDelta("") | .ThinkingDelta("")) { return .None }
+    delta
 }
 
 /// The reply so far. An unfinished tool call is dropped.
@@ -48,11 +52,7 @@ priv fn Decoder.apply(mut d: Decoder, event: http.SseEvent) -> Option<pi_blood.m
         "message_start" => read_usage(mut d.reply.usage, data.field("message")?.field("usage")?)?,
         "content_block_start" => { d.open = open_block(data.field("content_block")?)? },
         "content_block_delta" => return d.apply_delta(data.field("delta")?)?,
-        "content_block_stop" => {
-            let blocks = d.reply.content.len()
-            d.close_block()
-            if d.reply.content.len() > blocks { return .Some(.ThinkingDelta("")) }
-        },
+        "content_block_stop" => d.close_block(),
         "message_delta" => d.apply_stop(data)?,
         "message_stop" => { d.done = true },
         "error" => d.fail_reply(.Error, pi_blood.provider.error_text("Anthropic", data)?),
@@ -76,12 +76,12 @@ priv fn Decoder.apply_delta(mut d: Decoder, delta: std.json.Cursor) -> Option<pi
         "text_delta" => {
             let text = delta.field("text")?.as_str()?
             d.open.text.push(text)
-            if !text.is_empty() { return .Some(.TextDelta(text)) }
+            return .Some(.TextDelta(text))
         },
         "thinking_delta" => {
             let text = delta.field("thinking")?.as_str()?
             d.open.text.push(text)
-            if !text.is_empty() { return .Some(.ThinkingDelta(text)) }
+            return .Some(.ThinkingDelta(text))
         },
         "input_json_delta" => d.open.text.push(delta.field("partial_json")?.as_str()?),
         "signature_delta" => d.open.signature.push(delta.field("signature")?.as_str()?),
@@ -243,8 +243,8 @@ priv fn write_result(mut w: std.json.Writer, result: pi_blood.message.ToolResult
 }
 
 /// Streams one reply, passing text and thinking to `on_event` as they arrive, and a `ThinkingDelta`
-/// without text after each finished block. A failure comes back
-/// in the reply's `stop` and `error`. Cancelling the task scope aborts the reply, even mid-wait.
+/// without text after each finished block. A failure comes back in the reply's `stop` and `error`.
+/// Cancelling the task scope aborts the reply, even mid-wait.
 pub fn stream(
     config: Config,
     system: str,
