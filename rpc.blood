@@ -47,21 +47,21 @@ pub fn decode(line: [u8]) -> Request fails { Rejected } {
 }
 
 pub fn Request.ok(r: Request, data: Option<std.json.Value>) -> str {
-    response(r.id.clone(), .Some(r.name.clone()), .Ok(data.clone()))
+    response(r.id, .Some(r.name.clone()), .Ok(data.clone()))
 }
 
 pub fn Request.failed(r: Request, error: str) -> str {
-    response(r.id.clone(), .Some(r.name.clone()), .Err(error.clone()))
+    response(r.id, .Some(r.name.clone()), .Err(error.clone()))
 }
 
 priv fn response(id: Option<std.json.Value>, command: Option<str>, outcome: Result<Option<std.json.Value>, str>) -> str {
     let o = std.json.object()
-    if id is .Some(value) { o.push("id", value.clone()) }
+    if id is .Some(value) { o.push("id", value) }
     o.push("type", .Str("response"))
     if command is .Some(name) { o.push("command", .Str(name.clone())) }
     o.push("success", .Bool(outcome.is_ok()))
     match outcome {
-        .Ok(data) => { if data is .Some(value) { o.push("data", value.clone()) } },
+        .Ok(data) => { if data is .Some(value) { o.push("data", value) } },
         .Err(error) => o.push("error", .Str(error.clone())),
     }
     "${o.finish().encode()}\n"
@@ -116,4 +116,463 @@ priv fn opt_str(v: std.json.Value, name: str) -> Option<str> {
 priv fn opt_bool(v: std.json.Value, name: str) -> bool {
     let .Some(found) = v.get_view(name) else { return false }
     found.as_bool() ?? false
+}
+
+/// A model as Pi describes one. This program does not price usage, so costs are zero.
+pub struct Model { pub id: str, pub api: str, pub provider: str, pub base_url: str, pub context_window: u64, pub max_tokens: u64 }
+
+/// What the server does after writing `records`.
+@derive(Copy)
+pub enum Todo {
+    /// The request is answered.
+    Nothing,
+    /// Call `agent.run` with a new cancel source, then `State.after_run`.
+    StartRun,
+    /// Carry out the request's command; it has no response yet.
+    Execute,
+}
+
+pub struct Step { pub records: Vec<str>, pub todo: Todo }
+
+/// The conversation and what the protocol tracks about it. `messages` is what the model is sent.
+pub struct State {
+    pub model: Model,
+    pub session_id: str,
+    pub session_file: Option<str>,
+    pub session_name: Option<str>,
+    pub messages: Vec<pi_blood.message.Message>,
+    /// A prompt was accepted and `agent_settled` has not been written.
+    priv running: bool,
+    priv compacting: bool,
+    /// `agent_start` was written and `agent_end` was not.
+    priv open: bool,
+    priv run_start: u64,
+    priv prompt: Option<str>,
+    priv steering: Vec<str>,
+    priv follow_up: Vec<str>,
+    priv streaming: Option<Streaming>,
+    priv now: u64,
+}
+
+/// The assistant message being streamed: its open block is `kind` (empty when none) at `index`.
+priv struct Streaming { index: u64, kind: str, text: str }
+
+pub fn State.new(move model: Model, session_id: str, session_file: Option<str>, move messages: Vec<pi_blood.message.Message>) -> State {
+    State {
+        model,
+        session_id: session_id.clone(),
+        session_file: session_file.clone(),
+        session_name: .None,
+        messages,
+        running: false,
+        compacting: false,
+        open: false,
+        run_start: 0,
+        prompt: .None,
+        steering: [],
+        follow_up: [],
+        streaming: .None,
+        now: 0,
+    }
+}
+
+pub fn State.is_running(s: State) -> bool {
+    s.running
+}
+
+/// Answers what the state alone can answer, and queues prompts.
+pub fn State.handle(mut s: State, r: Request) -> Step {
+    match r.command {
+        .Prompt { message, behavior } => prompt(mut s, r, message, behavior),
+        .Steer { message } => queue(mut s, r, message, .Steer),
+        .FollowUp { message } => queue(mut s, r, message, .FollowUp),
+        .GetState => answered(r.ok(.Some(state_data(s)))),
+        .GetMessages => answered(r.ok(.Some(object([("messages", messages_value(s.messages.view_of()))])))),
+        .GetLastAssistantText => answered(r.ok(.Some(object([("text", last_assistant_text(s.messages.view_of()))])))),
+        .GetSessionStats => answered(r.ok(.Some(stats_data(s)))),
+        .Abort => if s.running { execute() } else { answered(r.ok(.None)) },
+        .Compact { .. } => if s.running { answered(r.failed("Cannot compact while the agent is running")) } else { execute() },
+        .SetSessionName { name } => if name.trim().is_empty() { answered(r.failed("Session name cannot be empty")) } else { execute() },
+        .NewSession { .. } | .SetModel { .. } | .Bash { .. } | .AbortBash => execute(),
+    }
+}
+
+priv fn answered(record: str) -> Step {
+    Step { records: [record.clone()], todo: .Nothing }
+}
+
+priv fn execute() -> Step {
+    Step { records: [], todo: .Execute }
+}
+
+priv fn prompt(mut s: State, r: Request, message: str, behavior: Option<Behavior>) -> Step {
+    if !s.running {
+        s.running = true
+        s.prompt = .Some(message.clone())
+        return Step { records: [r.ok(.Some(disposition("started")))], todo: .StartRun }
+    }
+    let .Some(queued_as) = behavior else {
+        return answered(r.failed("The agent is running: set streamingBehavior to \"steer\" or \"followUp\""))
+    }
+    queue(mut s, r, message, queued_as)
+}
+
+/// A message queued while the agent is idle waits for the next prompt's run.
+priv fn queue(mut s: State, r: Request, message: str, behavior: Behavior) -> Step {
+    match behavior {
+        .Steer => s.steering.push(message.clone()),
+        .FollowUp => s.follow_up.push(message.clone()),
+    }
+    Step { records: [queue_update(s), r.ok(.Some(disposition("queued")))], todo: .Nothing }
+}
+
+priv fn disposition(name: str) -> std.json.Value {
+    object([("disposition", .Str(name.clone()))])
+}
+
+priv fn queue_update(s: State) -> str {
+    record("queue_update", [("steering", strings(s.steering.view_of())), ("followUp", strings(s.follow_up.view_of()))])
+}
+
+/// Call before every model request, then send `s.messages`. `now` is Unix milliseconds.
+/// Delivers the prompt, then at most one steering message.
+pub fn State.begin_turn(mut s: State, now: u64) -> Vec<str> {
+    s.now = now
+    let out: Vec<str> = []
+    if !s.open {
+        s.open = true
+        s.run_start = s.messages.len()
+        out.push(record("agent_start", []))
+    }
+    out.push(record("turn_start", []))
+    if std.mem.replace(mut s.prompt, .None) is .Some(text) { deliver(mut s, mut out, text) }
+    if !s.steering.is_empty() {
+        let text = s.steering.remove(0) ?? ""
+        out.push(queue_update(s))
+        deliver(mut s, mut out, text)
+    }
+    out
+}
+
+priv fn deliver(mut s: State, mut out: Vec<str>, text: str) {
+    push_message(mut s, mut out, .User { text: text.clone(), timestamp: s.now })
+}
+
+/// Records a message that arrives whole.
+priv fn push_message(mut s: State, mut out: Vec<str>, move message: pi_blood.message.Message) {
+    let value = pi_blood.message_json.to_value(message)
+    out.push(record("message_start", [("message", value.clone())]))
+    out.push(record("message_end", [("message", value)]))
+    s.messages.push(message)
+}
+
+/// The records for one event of `agent.run`.
+pub fn State.event(mut s: State, event: pi_blood.message.Event) -> Vec<str> {
+    let out: Vec<str> = []
+    match event {
+        .TextDelta { text } => delta(mut s, mut out, "text", text),
+        .ThinkingDelta { text } => delta(mut s, mut out, "thinking", text),
+        .AssistantEnd { message } => assistant_end(mut s, mut out, message),
+        .ToolStart { call } => out.push(record("tool_execution_start", [
+            ("toolCallId", .Str(call.id.clone())),
+            ("toolName", .Str(call.name.clone())),
+            ("args", call.arguments.clone()),
+        ])),
+        .ToolEnd { result } => tool_end(mut s, mut out, result),
+    }
+    out
+}
+
+/// Writes `message_start` once per reply, with the empty message still to be filled.
+priv fn start_reply(mut s: State, mut out: Vec<str>) {
+    if s.streaming is .Some(_) { return }
+    s.streaming = .Some(Streaming { index: 0, kind: "", text: "" })
+    let pending = with_member(pi_blood.message_json.to_value(pending_message(s)), "stopReason", .Str("pending"))
+    out.push(record("message_start", [("message", pending)]))
+}
+
+priv fn pending_message(s: State) -> pi_blood.message.Message {
+    .Assistant { message: pi_blood.message.Assistant {
+        content: [],
+        api: s.model.api.clone(),
+        provider: s.model.provider.clone(),
+        model: s.model.id.clone(),
+        usage: pi_blood.message.Usage {},
+        stop: .Stop,
+        error: .None,
+        timestamp: s.now,
+    } }
+}
+
+priv fn delta(mut s: State, mut out: Vec<str>, kind: str, text: str) {
+    start_reply(mut s, mut out)
+    let .Some(open) = s.streaming else { return }
+    let streaming = Streaming { index: open.index, kind: open.kind.clone(), text: open.text.clone() }
+    if streaming.kind != kind {
+        end_block(mut streaming, mut out)
+        streaming.kind = kind.clone()
+        out.push(update("${kind}_start", streaming.index, []))
+    }
+    streaming.text.push(text)
+    out.push(update("${kind}_delta", streaming.index, [("delta", .Str(text.clone()))]))
+    s.streaming = .Some(streaming)
+}
+
+priv fn end_block(mut streaming: Streaming, mut out: Vec<str>) {
+    if streaming.kind.is_empty() { return }
+    out.push(update("${streaming.kind}_end", streaming.index, [("content", .Str(streaming.text.clone()))]))
+    streaming.index += 1
+    streaming.kind = ""
+    streaming.text = ""
+}
+
+/// A `message_update`. No usage is known while streaming, so it is zero.
+priv fn update(kind: str, index: u64, move rest: Vec<(str, std.json.Value)>) -> str {
+    let usage = zeros(["input", "output", "cacheRead", "cacheWrite", "totalTokens"])
+    usage.push("cost", zeros(["input", "output", "cacheRead", "cacheWrite", "total"]).finish())
+    let fields: Vec<(str, std.json.Value)> = [("type", .Str(kind.clone())), ("contentIndex", std.json.Value.from_u64(index))]
+    for field in rest { fields.push(field.clone()) }
+    record("message_update", [("usage", usage.finish()), ("assistantMessageEvent", object(move fields))])
+}
+
+priv fn assistant_end(mut s: State, mut out: Vec<str>, message: pi_blood.message.Assistant) {
+    start_reply(mut s, mut out)
+    if std.mem.replace(mut s.streaming, .None) is .Some(streaming) {
+        let open = Streaming { index: streaming.index, kind: streaming.kind.clone(), text: streaming.text.clone() }
+        end_block(mut open, mut out)
+    }
+    let value = pi_blood.message_json.to_value(.Assistant { message: message.clone() })
+    push_call_updates(mut out, message, value)
+    out.push(record("message_end", [("message", value)]))
+    s.messages.push(.Assistant { message: message.clone() })
+    if tool_call_count(message) == 0 { out.push(turn_end(s)) }
+}
+
+/// Tool calls arrive whole, so each is one start, one delta and one end.
+priv fn push_call_updates(mut out: Vec<str>, message: pi_blood.message.Assistant, value: std.json.Value) {
+    let .Some(content) = value.get_view("content") else { return }
+    for i in 0..message.content.len() {
+        if message.content[i] is .Call(call) && content.at_view(i) is .Some(block) {
+            out.push(update("toolcall_start", i, [("id", .Str(call.id.clone())), ("toolName", .Str(call.name.clone()))]))
+            out.push(update("toolcall_delta", i, [("delta", .Str(call.arguments.encode()))]))
+            out.push(update("toolcall_end", i, [("toolCall", block.to_owned())]))
+        }
+    }
+}
+
+priv fn tool_call_count(message: pi_blood.message.Assistant) -> u64 {
+    let calls: u64 = 0
+    for block in message.content {
+        if block is .Call(_) { calls += 1 }
+    }
+    calls
+}
+
+priv fn tool_end(mut s: State, mut out: Vec<str>, result: pi_blood.message.ToolResult) {
+    let message: pi_blood.message.Message = .ToolResult { result: result.clone() }
+    let value = pi_blood.message_json.to_value(message)
+    let content = value.get_view("content").map({ move found => found.to_owned() }) ?? .Null
+    out.push(record("tool_execution_end", [
+        ("toolCallId", .Str(result.call_id.clone())),
+        ("toolName", .Str(result.tool_name.clone())),
+        ("result", object([("content", content), ("details", object([]))])),
+        ("isError", .Bool(result.is_error)),
+    ]))
+    push_message(mut s, mut out, message)
+    let at = turn_reply(s)
+    if s.messages[at] is .Assistant { message: reply } && s.messages.len() - at - 1 == tool_call_count(reply) {
+        out.push(turn_end(s))
+    }
+}
+
+/// The index of the last assistant message.
+priv fn turn_reply(s: State) -> u64 {
+    let at = s.messages.len() - 1
+    while at > 0 && !(s.messages[at] is .Assistant { .. }) { at -= 1 }
+    at
+}
+
+priv fn turn_end(s: State) -> str {
+    let at = turn_reply(s)
+    record("turn_end", [
+        ("message", pi_blood.message_json.to_value(s.messages[at].clone())),
+        ("toolResults", messages_value(s.messages[at + 1..])),
+    ])
+}
+
+/// Call when `agent.run` returns. Queued messages continue the run, or start a new one after an
+/// abort or a failed reply; `StartRun` asks for another `agent.run`.
+pub fn State.after_run(mut s: State, stop: pi_blood.message.StopReason, now: u64) -> Step {
+    let out: Vec<str> = []
+    if s.prompt is .Some(_) { out = s.begin_turn(now) }
+    s.streaming = .None
+    let finished = stop is .Error | .Aborted
+    if finished || pending_count(s) == 0 {
+        out.push(record("agent_end", [("messages", messages_value(s.messages[s.run_start..])), ("willRetry", .Bool(false))]))
+        s.open = false
+    }
+    if pending_count(s) == 0 {
+        s.running = false
+        out.push(record("agent_settled", [("aborted", .Bool(stop == .Aborted))]))
+        return Step { records: out, todo: .Nothing }
+    }
+    if s.steering.is_empty() { s.steering.push(s.follow_up.remove(0) ?? "") }
+    Step { records: out, todo: .StartRun }
+}
+
+priv fn pending_count(s: State) -> u64 {
+    s.steering.len() + s.follow_up.len()
+}
+
+priv fn state_data(s: State) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = [
+        ("model", model_value(s.model)),
+        ("thinkingLevel", .Str("off")),
+        ("isStreaming", .Bool(s.running)),
+        ("isCompacting", .Bool(s.compacting)),
+        ("steeringMode", .Str("one-at-a-time")),
+        ("followUpMode", .Str("one-at-a-time")),
+    ]
+    if s.session_file is .Some(path) { fields.push(("sessionFile", .Str(path.clone()))) }
+    fields.push(("sessionId", .Str(s.session_id.clone())))
+    if s.session_name is .Some(name) { fields.push(("sessionName", .Str(name.clone()))) }
+    fields.push(("autoCompactionEnabled", .Bool(false)))
+    fields.push(("messageCount", std.json.Value.from_u64(s.messages.len())))
+    fields.push(("pendingMessageCount", std.json.Value.from_u64(pending_count(s))))
+    object(move fields)
+}
+
+priv fn model_value(m: Model) -> std.json.Value {
+    object([
+        ("id", .Str(m.id.clone())),
+        ("name", .Str(m.id.clone())),
+        ("api", .Str(m.api.clone())),
+        ("provider", .Str(m.provider.clone())),
+        ("baseUrl", .Str(m.base_url.clone())),
+        ("reasoning", .Bool(false)),
+        ("input", strings(["text"])),
+        ("contextWindow", std.json.Value.from_u64(m.context_window)),
+        ("maxTokens", std.json.Value.from_u64(m.max_tokens)),
+        ("cost", zeros(["input", "output", "cacheRead", "cacheWrite"]).finish()),
+    ])
+}
+
+/// The text of the newest reply that has any.
+priv fn last_assistant_text(messages: [pi_blood.message.Message]) -> std.json.Value {
+    let at = messages.len()
+    while at > 0 {
+        at -= 1
+        if messages[at] is .Assistant { message } {
+            let text = reply_text(message)
+            if !text.is_empty() { return .Str(text) }
+        }
+    }
+    .Null
+}
+
+priv fn reply_text(message: pi_blood.message.Assistant) -> str {
+    let text = ""
+    for block in message.content {
+        if block is .Text { text: part } { text.push(part) }
+    }
+    text
+}
+
+@derive(Copy)
+priv struct Tally { users: u64, assistants: u64, calls: u64, results: u64, usage: pi_blood.message.Usage }
+
+/// Counts the messages now in context: what compaction removed is not included.
+priv fn tally(messages: [pi_blood.message.Message]) -> Tally {
+    let t = Tally { users: 0, assistants: 0, calls: 0, results: 0, usage: pi_blood.message.Usage {} }
+    for message in messages {
+        match message {
+            .User { .. } => t.users += 1,
+            .ToolResult { .. } => t.results += 1,
+            .Assistant { message: reply } => {
+                t.assistants += 1
+                t.calls += tool_call_count(reply)
+                t.usage = add_usage(t.usage, reply.usage)
+            },
+        }
+    }
+    t
+}
+
+priv fn add_usage(a: pi_blood.message.Usage, b: pi_blood.message.Usage) -> pi_blood.message.Usage {
+    pi_blood.message.Usage { input: a.input + b.input, output: a.output + b.output, cache_read: a.cache_read + b.cache_read, cache_write: a.cache_write + b.cache_write }
+}
+
+priv fn stats_data(s: State) -> std.json.Value {
+    let t = tally(s.messages.view_of())
+    let u = t.usage
+    let tokens = object([
+        ("input", std.json.Value.from_u64(u.input)),
+        ("output", std.json.Value.from_u64(u.output)),
+        ("cacheRead", std.json.Value.from_u64(u.cache_read)),
+        ("cacheWrite", std.json.Value.from_u64(u.cache_write)),
+        ("total", std.json.Value.from_u64(u.input + u.output + u.cache_read + u.cache_write)),
+    ])
+    let fields: Vec<(str, std.json.Value)> = []
+    if s.session_file is .Some(path) { fields.push(("sessionFile", .Str(path.clone()))) }
+    fields.push(("sessionId", .Str(s.session_id.clone())))
+    fields.push(("userMessages", std.json.Value.from_u64(t.users)))
+    fields.push(("assistantMessages", std.json.Value.from_u64(t.assistants)))
+    fields.push(("toolCalls", std.json.Value.from_u64(t.calls)))
+    fields.push(("toolResults", std.json.Value.from_u64(t.results)))
+    fields.push(("totalMessages", std.json.Value.from_u64(s.messages.len())))
+    fields.push(("tokens", tokens))
+    fields.push(("cost", std.json.Value.from_u64(0)))
+    if s.model.context_window > 0 { fields.push(("contextUsage", context_usage(s))) }
+    object(move fields)
+}
+
+priv fn context_usage(s: State) -> std.json.Value {
+    let tokens = pi_blood.compaction.context_tokens(s.messages.view_of())
+    object([
+        ("tokens", std.json.Value.from_u64(tokens)),
+        ("contextWindow", std.json.Value.from_u64(s.model.context_window)),
+        ("percent", std.json.Value.from_f64(tokens.to_f64() * 100.0 / s.model.context_window.to_f64())),
+    ])
+}
+
+priv fn messages_value(messages: [pi_blood.message.Message]) -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    for message in messages { items.push(pi_blood.message_json.to_value(message)) }
+    .List { items: items.items }
+}
+
+priv fn strings(values: [str]) -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    for value in values { items.push(.Str(value.clone())) }
+    .List { items: items.items }
+}
+
+priv fn object(move fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o = std.json.object()
+    for field in fields {
+        let (name, value) = field
+        o.push(name, value)
+    }
+    o.finish()
+}
+
+priv fn zeros(names: [str]) -> std.json.ObjectBuilder {
+    let o = std.json.object()
+    for name in names { o.push(name, std.json.Value.from_u64(0)) }
+    o
+}
+
+priv fn record(kind: str, move rest: Vec<(str, std.json.Value)>) -> str {
+    let fields: Vec<(str, std.json.Value)> = [("type", .Str(kind.clone()))]
+    for field in rest { fields.push(field.clone()) }
+    "${object(move fields).encode()}\n"
+}
+
+/// `v` with its member `name` replaced.
+priv fn with_member(v: std.json.Value, name: str, value: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() { o.push(keys[i], if keys[i] == name { value } else { values[i] }) }
+    }
+    o.finish()
 }
