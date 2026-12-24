@@ -68,22 +68,30 @@ priv fn response(id: Option<std.json.Value>, command: Option<str>, outcome: Resu
 }
 
 priv fn command_from(name: str, v: std.json.Value) -> Command fails { BadCommand } {
+    if bare_command(name) is .Some(command) { return command }
     match name {
         "prompt" => .Prompt { message: message_of(v)?, behavior: behavior_of(v)? },
         "steer" => .Steer { message: message_of(v)? },
         "follow_up" => .FollowUp { message: message_of(v)? },
-        "abort" => .Abort,
         "new_session" => .NewSession { parent: opt_str(v, "parentSession") },
-        "get_state" => .GetState,
-        "get_messages" => .GetMessages,
         "set_model" => .SetModel { provider: required(v, "provider")?, model_id: required(v, "modelId")? },
         "compact" => .Compact { instructions: opt_str(v, "customInstructions") },
-        "get_last_assistant_text" => .GetLastAssistantText,
         "set_session_name" => .SetSessionName { name: required(v, "name")? },
-        "get_session_stats" => .GetSessionStats,
         "bash" => .Bash { command: required(v, "command")?, exclude: opt_bool(v, "excludeFromContext") },
-        "abort_bash" => .AbortBash,
         _ => fail BadCommand { error: "Unknown command: $name" },
+    }
+}
+
+/// The commands that take no arguments.
+priv fn bare_command(name: str) -> Option<Command> {
+    match name {
+        "abort" => .Some(.Abort),
+        "get_state" => .Some(.GetState),
+        "get_messages" => .Some(.GetMessages),
+        "get_last_assistant_text" => .Some(.GetLastAssistantText),
+        "get_session_stats" => .Some(.GetSessionStats),
+        "abort_bash" => .Some(.AbortBash),
+        _ => .None,
     }
 }
 
@@ -182,18 +190,26 @@ pub fn State.is_running(s: State) -> bool {
 
 /// Answers what the state alone can answer, and queues prompts.
 pub fn State.handle(mut s: State, r: Request) -> Step {
+    if query(s, r.command) is .Some(data) { return answered(r.ok(.Some(data))) }
     match r.command {
         .Prompt { message, behavior } => prompt(mut s, r, message, behavior),
         .Steer { message } => queue(mut s, r, message, .Steer),
         .FollowUp { message } => queue(mut s, r, message, .FollowUp),
-        .GetState => answered(r.ok(.Some(state_data(s)))),
-        .GetMessages => answered(r.ok(.Some(object([("messages", messages_value(s.messages.view_of()))])))),
-        .GetLastAssistantText => answered(r.ok(.Some(object([("text", last_assistant_text(s.messages.view_of()))])))),
-        .GetSessionStats => answered(r.ok(.Some(stats_data(s)))),
         .Abort => if s.running { execute() } else { answered(r.ok(.None)) },
         .Compact { .. } => if s.running { answered(r.failed("Cannot compact while the agent is running")) } else { execute() },
         .SetSessionName { name } => if name.trim().is_empty() { answered(r.failed("Session name cannot be empty")) } else { execute() },
-        .NewSession { .. } | .SetModel { .. } | .Bash { .. } | .AbortBash => execute(),
+        _ => execute(),
+    }
+}
+
+/// The response data of a command that only reads the state.
+priv fn query(s: State, command: Command) -> Option<std.json.Value> {
+    match command {
+        .GetState => .Some(state_data(s)),
+        .GetMessages => .Some(object([("messages", messages_value(s.messages.view_of()))])),
+        .GetLastAssistantText => .Some(object([("text", last_assistant_text(s.messages.view_of()))])),
+        .GetSessionStats => .Some(stats_data(s)),
+        _ => .None,
     }
 }
 
@@ -422,6 +438,110 @@ pub fn State.after_run(mut s: State, stop: pi_blood.message.StopReason, now: u64
 
 priv fn pending_count(s: State) -> u64 {
     s.steering.len() + s.follow_up.len()
+}
+
+/// Answers `new_session` with an empty conversation under the same model.
+pub fn State.new_session(mut s: State, r: Request, session_id: str, session_file: Option<str>) -> str {
+    let model = Model { id: s.model.id.clone(), api: s.model.api.clone(), provider: s.model.provider.clone(), base_url: s.model.base_url.clone(), context_window: s.model.context_window, max_tokens: s.model.max_tokens }
+    s = State.new(move model, session_id, session_file, [])
+    r.ok(.Some(object([("cancelled", .Bool(false))])))
+}
+
+/// Answers `set_model` once the server has switched to `model`.
+pub fn State.model_set(mut s: State, r: Request, move model: Model) -> str {
+    s.model = model
+    r.ok(.Some(model_value(s.model)))
+}
+
+/// Answers `set_session_name`, whose name is in `r`.
+pub fn State.session_named(mut s: State, r: Request) -> Vec<str> {
+    let name = if r.command is .SetSessionName { name } { name.clone() } else { "" }
+    s.session_name = .Some(name.clone())
+    [record("session_info_changed", [("name", .Str(name.clone()))]), r.ok(.None)]
+}
+
+pub fn State.compaction_started(mut s: State) -> str {
+    s.compacting = true
+    record("compaction_start", [("reason", .Str("manual"))])
+}
+
+/// `messages` is the conversation after compaction.
+pub struct Compacted {
+    pub summary: str,
+    pub first_kept_entry_id: str,
+    pub tokens_before: u64,
+    pub messages: Vec<pi_blood.message.Message>,
+}
+
+/// Answers `compact`.
+pub fn State.compaction_ended(mut s: State, r: Request, move outcome: Result<Compacted, str>) -> Vec<str> {
+    s.compacting = false
+    let fields: Vec<(str, std.json.Value)> = [("reason", .Str("manual")), ("aborted", .Bool(false)), ("willRetry", .Bool(false))]
+    match move outcome {
+        .Ok(done) => {
+            let result = object([
+                ("summary", .Str(done.summary.clone())),
+                ("firstKeptEntryId", .Str(done.first_kept_entry_id.clone())),
+                ("tokensBefore", std.json.Value.from_u64(done.tokens_before)),
+                ("estimatedTokensAfter", std.json.Value.from_u64(pi_blood.compaction.context_tokens(done.messages.view_of()))),
+                ("details", object([])),
+            ])
+            s.messages = done.messages.clone()
+            fields.push(("result", result.clone()))
+            [record("compaction_end", move fields), r.ok(.Some(result))]
+        },
+        .Err(error) => {
+            fields.push(("errorMessage", .Str("Compaction failed: $error")))
+            [record("compaction_end", move fields), r.failed(error)]
+        },
+    }
+}
+
+/// Answers `bash` with what `bash_tool.run` returned, and adds it to the conversation unless the
+/// command excluded that. The output is streamed as one update.
+pub fn State.bash_ended(mut s: State, r: Request, result: pi_blood.message.ToolResult) -> Vec<str> {
+    let output = if result.text == "(no output)" { "" } else { result.text.clone() }
+    let out: Vec<str> = []
+    if !output.is_empty() {
+        let fields: Vec<(str, std.json.Value)> = []
+        if r.id is .Some(id) { fields.push(("id", id.clone())) }
+        fields.push(("delta", .Str(output.clone())))
+        out.push(record("bash_execution_update", move fields))
+    }
+    out.push(r.ok(.Some(bash_data(output, result.is_error))))
+    if r.command is .Bash { command, exclude } && !exclude {
+        s.messages.push(.User { text: "Ran `$command`\n```\n$output\n```", timestamp: result.timestamp })
+    }
+    out
+}
+
+/// `bash_tool.run` states the exit status and any truncation in the last lines of its text.
+priv fn bash_data(output: str, is_error: bool) -> std.json.Value {
+    let lines: Vec<str> = []
+    for line in output.lines() {
+        if !line.is_empty() { lines.push(line.clone()) }
+    }
+    let status = if is_error { lines.pop() ?? "" } else { "" }
+    let fields: Vec<(str, std.json.Value)> = [("output", .Str(output.clone()))]
+    if !is_error { fields.push(("exitCode", std.json.Value.from_u64(0))) }
+    if exit_code(status) is .Some(code) { fields.push(("exitCode", std.json.Value.from_u64(code))) }
+    fields.push(("cancelled", .Bool(status == "Command aborted")))
+    let path = full_output_path(lines.pop() ?? "")
+    fields.push(("truncated", .Bool(path is .Some(_))))
+    if path is .Some(found) { fields.push(("fullOutputPath", .Str(found.clone()))) }
+    object(move fields)
+}
+
+priv fn exit_code(status: str) -> Option<u64> {
+    let .Ok(code) = try std.text.strip_prefix(status, "Command exited with code ") else { return .None }
+    (try std.text.parse_u64(code)).ok()
+}
+
+priv fn full_output_path(note: str) -> Option<str> {
+    if !note.starts_with("[Truncated to the last ") { return .None }
+    let label = "Full output: "
+    let .Ok(at) = try note.find_from(label, 0) else { return .None }
+    .Some(note[at + label.len()..note.len() - 1].clone())
 }
 
 priv fn state_data(s: State) -> std.json.Value {

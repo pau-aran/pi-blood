@@ -262,3 +262,76 @@ priv fn on_event(shared: std.sync.Mutex<State>, out: std.sync.Mutex<Vec<str>>, e
 priv fn write(out: std.sync.Mutex<Vec<str>>, records: Vec<str>) {
     std.sync.Mutex.with(out) { all => for line in records { all.push(line.clone()) } }
 }
+
+priv fn bash_records(mut s: State, command: str, cancelled: bool) -> Vec<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let arguments = std.json.object()
+    arguments.push("command", .Str(command.clone()))
+    let request = Request { id: .Some(.Str("b1")), name: "bash", command: .Bash { command: command.clone(), exclude: false } }
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    if cancelled { cancel.cancel() }
+    let result = pi_blood.bash_tool.run(pi_blood.message.ToolCall { id: "c", name: "bash", arguments: arguments.finish() }, cancel)
+    s.bash_ended(request, result)
+}
+
+test "a bash result is streamed, answered and added to the context" {
+    provide { std.sys.Host } {
+        let s = idle()
+        let records = bash_records(mut s, "echo hi", false)
+        assert records[0] == "{\"type\":\"bash_execution_update\",\"id\":\"b1\",\"delta\":\"hi\\n\"}\n"
+        assert records[1] == "{\"id\":\"b1\",\"type\":\"response\",\"command\":\"bash\",\"success\":true,\"data\":{\"output\":\"hi\\n\",\"exitCode\":0,\"cancelled\":false,\"truncated\":false}}\n"
+        assert send(mut s, r#"{"type":"get_messages"}"#).records[0].contains(r#""content":"Ran `echo hi`\n```\nhi\n\n```""#)
+    }
+}
+
+test "a bash response reports the exit code, cancellation and truncation" {
+    provide { std.sys.Host } {
+        let s = idle()
+        assert bash_records(mut s, "exit 3", false)[1].contains(r#""exitCode":3,"cancelled":false,"truncated":false"#)
+        assert bash_records(mut s, "echo no", true)[1].contains(r#""cancelled":true,"truncated":false"#)
+        let silent = bash_records(mut s, "true", false)
+        assert silent.len() == 1 && silent[0].contains(r#""output":"","exitCode":0"#)
+        let long = bash_records(mut s, "seq 3000; exit 1", false)[1]
+        assert long.contains(r#""exitCode":1,"cancelled":false,"truncated":true,"fullOutputPath":""#)
+        let path = text_of(std.json.Value.parse(long)?, ["data", "fullOutputPath"])
+        std.sys.Fs.remove_tree(std.path.parent(path) ?? path)?
+    }
+}
+
+test "output that only quotes the truncation note is not truncated" {
+    provide { std.sys.Host } {
+        let s = idle()
+        assert bash_records(mut s, "echo '[Truncated to the last 1 lines. Full output: /x]'; echo end", false)[1].contains("\"truncated\":false")
+    }
+}
+
+test "the server's part of a command is answered from the new state" {
+    let s = idle()
+    let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
+    let _ = s.begin_turn(1)
+    let named = s.session_named(decoded(r#"{"type":"set_session_name","name":"work"}"#)?)
+    assert named[0] == "{\"type\":\"session_info_changed\",\"name\":\"work\"}\n" && named[1].contains("\"success\":true")
+    let other = Model { id: "n", api: "openai-responses", provider: "openai", base_url: "u", context_window: 0, max_tokens: 1 }
+    assert s.model_set(decoded(r#"{"type":"set_model","provider":"openai","modelId":"n"}"#)?, other).contains(r#""data":{"id":"n","name":"n","api":"openai-responses""#)
+    assert s.new_session(decoded(r#"{"type":"new_session"}"#)?, "next", .None).contains(r#""data":{"cancelled":false}"#)
+    assert !s.is_running() && s.messages.is_empty()
+    let state = send(mut s, r#"{"type":"get_state"}"#).records[0]
+    assert state.contains(r#""sessionId":"next""#) && !state.contains("sessionName") && !state.contains("sessionFile")
+}
+
+test "compaction is announced, answered and replaces the conversation" {
+    let s = idle()
+    let request = decoded(r#"{"type":"compact"}"#)?
+    assert s.compaction_started() == "{\"type\":\"compaction_start\",\"reason\":\"manual\"}\n"
+    assert send(mut s, r#"{"type":"get_state"}"#).records[0].contains(r#""isCompacting":true"#)
+    let messages: Vec<pi_blood.message.Message> = [.User { text: "summary.", timestamp: 1 }]
+    let records = s.compaction_ended(request, .Ok(Compacted { summary: "S", first_kept_entry_id: "e1", tokens_before: 900, messages }))
+    assert records[0].contains(r#""aborted":false,"willRetry":false,"result":{"summary":"S","firstKeptEntryId":"e1","tokensBefore":900,"estimatedTokensAfter":2,"details":{}}"#)
+    assert records[1].contains(r#""command":"compact","success":true,"data":{"summary":"S""#)
+    assert s.messages.len() == 1
+    let _ = s.compaction_started()
+    let failed = s.compaction_ended(request, .Err("Nothing to compact"))
+    assert failed[0].contains(r#""aborted":false,"willRetry":false,"errorMessage":"Compaction failed: Nothing to compact""#)
+    assert failed[1].contains(r#""success":false,"error":"Nothing to compact""#)
+    assert send(mut s, r#"{"type":"get_state"}"#).records[0].contains(r#""isCompacting":false"#)
+}
