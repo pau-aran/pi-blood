@@ -9,8 +9,26 @@ namespace pi_blood.rpc_server
 priv linear struct Cancels {
     /// Cancels the accepted runs and compactions.
     work: std.tasks.CancelSource,
-    /// Cancels the accepted `bash` commands.
+    /// Only the front command hears abort_bash. Shutdown also cancels the queue.
     bash: std.tasks.CancelSource,
+    queue: std.tasks.CancelSource,
+    pending: u64,
+}
+
+priv fn new_cancels() -> Cancels {
+    Cancels {
+        work: std.tasks.CancelSource.new(),
+        bash: std.tasks.CancelSource.new(),
+        queue: std.tasks.CancelSource.new(),
+        pending: 0,
+    }
+}
+
+priv fn close_cancels(move c: Cancels) {
+    let Cancels { work, bash, queue, pending: _ } = move c
+    work.close()
+    bash.close()
+    queue.close()
 }
 
 /// An accepted request. Whoever takes it closes `cancel`.
@@ -34,7 +52,7 @@ pub fn run(move conversation: pi_blood.conversation.Conversation, cwd: str)
     let session = session_info(conversation)?
     let messages = [message.clone() for message in conversation.messages()]
     let state = std.sync.Mutex.new(pi_blood.rpc.State.new(conversation.model().to_owned(), move session, messages))
-    let cancels = std.sync.Mutex.new(Cancels { work: std.tasks.CancelSource.new(), bash: std.tasks.CancelSource.new() })
+    let cancels = std.sync.Mutex.new(new_cancels())
     let shared = std.sync.Mutex.new(move conversation)
     let work_jobs = std.sync.Channel.unbounded<Job>()
     let bash_jobs = std.sync.Channel.unbounded<Job>()
@@ -50,7 +68,7 @@ pub fn run(move conversation: pi_blood.conversation.Conversation, cwd: str)
                 running_tasks.count_down()
             }
             let shell = fork {
-                while (try bash_jobs.recv()).ok() is .Some(job) { run_bash(state, shared, cwd, env, move job) }
+                while (try bash_jobs.recv()).ok() is .Some(job) { run_bash(cancels, state, shared, cwd, env, move job) }
                 running_tasks.count_down()
             }
             let reader = fork {
@@ -71,9 +89,7 @@ pub fn run(move conversation: pi_blood.conversation.Conversation, cwd: str)
     for execution in final_state.take_pending_bash() {
         let _ = save_bash_execution(mut final_conversation, execution)
     }
-    let Cancels { work, bash } = std.sync.Mutex.into_inner(move cancels)
-    work.close()
-    bash.close()
+    close_cancels(std.sync.Mutex.into_inner(move cancels))
     std.sync.Channel.close_drain(move work_jobs) { move job => close_job(move job) }
     std.sync.Channel.close_drain(move bash_jobs) { move job => close_job(move job) }
     std.sync.Channel.release(move session_ready)
@@ -135,6 +151,7 @@ priv fn stop(cancels: std.sync.Mutex<Cancels>) {
     cancels.with { c =>
         c.work.cancel()
         c.bash.cancel()
+        c.queue.cancel()
     }
 }
 
@@ -182,7 +199,14 @@ priv fn accept(
     match request.command {
         .Abort => cancels.with { c => c.work.cancel() },
         .AbortBash => cancels.with { c => c.bash.cancel() },
-        .Bash { .. } => enqueue(bash_jobs, Job { request: request.clone(), cancel: cancels.with { mut c => usable(mut c.bash) } }),
+        .Bash { .. } => {
+            let cancel = cancels.with { mut c =>
+                if c.pending == 0 { reset(mut c.bash) }
+                c.pending += 1
+                usable(mut c.queue)
+            }
+            enqueue(bash_jobs, Job { request: request.clone(), cancel })
+        },
         command => {
             if command is .NewSession { stop(cancels) }
             enqueue(work_jobs, Job { request: request.clone(), cancel: cancels.with { mut c => usable(mut c.work) } })
@@ -200,8 +224,12 @@ priv fn enqueue(queue: std.sync.Channel<Job>, move job: Job) {
 
 /// A handle on `source`, which is replaced first if an abort has used it up.
 priv fn usable(mut source: std.tasks.CancelSource) -> std.tasks.CancelSource {
-    if source.is_cancelled() { std.tasks.CancelSource.close(std.mem.replace(mut source, std.tasks.CancelSource.new())) }
+    if source.is_cancelled() { reset(mut source) }
     source.share()
+}
+
+priv fn reset(mut source: std.tasks.CancelSource) {
+    std.tasks.CancelSource.close(std.mem.replace(mut source, std.tasks.CancelSource.new()))
 }
 
 priv fn close_job(move job: Job) {
@@ -210,6 +238,7 @@ priv fn close_job(move job: Job) {
 }
 
 priv fn run_bash(
+    cancels: std.sync.Mutex<Cancels>,
     state: std.sync.Mutex<pi_blood.rpc.State>,
     conversation: std.sync.Mutex<pi_blood.conversation.Conversation>,
     cwd: str,
@@ -222,7 +251,14 @@ priv fn run_bash(
         let arguments = std.json.object()
         arguments.push("command", .Str(command.clone()))
         let call = pi_blood.message.ToolCall { id: "", name: "bash", arguments: arguments.finish() }
-        let outcome = provide { std.sys.Env.Fixed(env.clone()) } { pi_blood.bash_tool.run_outcome(call, cwd, job.cancel) }
+        let active = cancels.with { c => c.bash.share() }
+        if job.cancel.is_cancelled() { active.cancel() }
+        let outcome = provide { std.sys.Env.Fixed(env.clone()) } { pi_blood.bash_tool.run_outcome(call, cwd, active) }
+        active.close()
+        cancels.with { mut c =>
+            c.pending -= 1
+            if c.pending > 0 { reset(mut c.bash) }
+        }
         finish_bash(state, conversation, job.request, outcome)
     }
     close_job(move job)
