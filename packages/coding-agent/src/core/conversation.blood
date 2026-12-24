@@ -5,6 +5,8 @@ const DEFAULT_MODEL: str = "claude-opus-5-6"
 
 pub struct Conversation {
     priv model: pi_blood.ai.provider.Model,
+    pub settings: pi_blood.coding_agent.settings.Settings,
+    priv budget: pi_blood.coding_agent.settings.Compaction,
     priv api_key: str,
     priv cwd: str,
     priv system: str,
@@ -60,30 +62,44 @@ pub struct ConversationError { pub message: str }
 
 /// Pi's directory, so that the two share sessions, context files and skills.
 pub fn agent_dir() -> str needs { std.sys.Env } {
-    std.sys.Env.var_non_empty("PI_CODING_AGENT_DIR") ?? std.path.join(home(), ".pi/agent")
+    pi_blood.coding_agent.settings.expand_home(home(), std.sys.Env.var_non_empty("PI_CODING_AGENT_DIR") ?? "~/.pi/agent")
 }
 
-priv fn home() -> str needs { std.sys.Env } {
+pub fn home() -> str needs { std.sys.Env } {
     std.sys.Env.var_non_empty("HOME") ?? "/"
+}
+
+priv fn default_model(settings: pi_blood.coding_agent.settings.Settings) -> str {
+    let .Some(provider) = settings.provider else { return settings.model.clone() ?? DEFAULT_MODEL }
+    let id = settings.model.clone() ?? (if provider == "openai" { "gpt-6.3-astra" } else { DEFAULT_MODEL })
+    "$provider/$id"
+}
+
+priv fn budget_for(settings: pi_blood.coding_agent.settings.Settings, model: pi_blood.ai.provider.Model) -> pi_blood.coding_agent.settings.Compaction fails { ConversationError } {
+    settings.compaction("${model.provider.name()}/${model.id}") catch {
+        pi_blood.coding_agent.settings.InvalidSetting { message } => fail ConversationError { message },
+    }
 }
 
 /// Tools work in `cwd`, an absolute path. Context files and skills are read once, here.
 /// `model_name` is anything `provider.select_model` reads; without one a resumed session keeps its
-/// model. A new session file is created only once the model and its key are known. Without
-/// `trust_project`, which only the user may grant, the project's own skills are skipped with a warning.
-pub fn start(model_name: Option<str>, cwd: str, move storage: Storage, trust_project: bool) -> Conversation
+/// model. A new session file is created only once the model and its key are known.
+pub fn start(model_name: Option<str>, cwd: str, move storage: Storage, move settings: pi_blood.coding_agent.settings.Settings) -> Conversation
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random }
     fails { pi_blood.ai.provider.SetupError, ConversationError }
 {
     let recorded: Option<str> = if storage is .Resume(session) { session.model() } else { .None }
-    let model = pi_blood.ai.provider.select_model(model_name.clone() ?? recorded.clone() ?? DEFAULT_MODEL)?
+    let model = pi_blood.ai.provider.select_model(model_name.clone() ?? recorded.clone() ?? default_model(settings))?
+    let budget = budget_for(settings, model)?
     let api_key = pi_blood.ai.provider.api_key(model.provider)?
     let (session, messages, summary) = open_storage(move storage, cwd, model, recorded)?
     let pi_blood.coding_agent.context.Context { files, warnings } = pi_blood.coding_agent.context.load_context(agent_dir(), cwd)
-    let pi_blood.coding_agent.skills.Skills { skills, warnings: skill_warnings } = pi_blood.coding_agent.skills.load_skills(home(), agent_dir(), cwd, trust_project)
+    let pi_blood.coding_agent.skills.Skills { skills, warnings: skill_warnings } = pi_blood.coding_agent.skills.load_skills(home(), agent_dir(), cwd, settings.trusted, settings.skills)
+    for warning in settings.warnings { warnings.push(warning.clone()) }
     for warning in move skill_warnings { warnings.push(warning) }
     let system = pi_blood.coding_agent.context.system_prompt(tools(), files, skills, today(), cwd)
-    Conversation { model, api_key, cwd: cwd.clone(), system, skills, env: std.sys.Env.snapshot(), messages, summary, session, warnings }
+    if !settings.enable_skill_commands { skills = [] }
+    Conversation { model, settings, budget, api_key, cwd: cwd.clone(), system, skills, env: std.sys.Env.snapshot(), messages, summary, session, warnings }
 }
 
 priv fn today() -> str needs { std.sys.Clock } {
@@ -160,7 +176,7 @@ pub fn Conversation.run(
     let recovered = false
     let asked = false
     loop {
-        if c.is_nearly_full() { let _ = c.auto_compact(.Threshold, cancel, report) }
+        if c.budget.enabled && c.is_nearly_full() { let _ = c.auto_compact(.Threshold, cancel, report) }
         // The prompt still joins the conversation; what is to steer the run stays with the caller.
         if asked && cancel.is_cancelled() { return .Aborted }
         asked = true
@@ -169,7 +185,7 @@ pub fn Conversation.run(
             report(.User(message))
         }
         let stop = c.run_round(cancel) { event => report(.Agent(event.clone())) }?
-        if stop is .Error && !recovered && overflowed(c) {
+        if c.budget.enabled && stop is .Error && !recovered && overflowed(c) {
             recovered = true
             if !c.auto_compact(.Overflow, cancel, report) { return stop }
         } else if !(stop is .ToolUse && c.ends_with_tool_result()) {
@@ -222,7 +238,7 @@ priv fn Conversation.run_round(
                     ask(c, c.system, history, tools(), cancel, emit)
                 }
             },
-            { call => execute(call, c.cwd, cancel) },
+            { call => execute(call, c.cwd, cancel, c.settings.shell) },
             { event =>
                 let ended = replied && event is .AssistantEnd(_)
                 replied = replied || event is .AssistantEnd(_)
@@ -256,7 +272,7 @@ priv fn Conversation.ends_with_tool_result(c: Conversation) -> bool {
 
 priv fn Conversation.is_nearly_full(c: Conversation) -> bool {
     let used = pi_blood.coding_agent.compaction.context_tokens(c.messages.view_of())
-    pi_blood.coding_agent.compaction.should_compact(used, c.model.context_window, pi_blood.coding_agent.compaction.DEFAULT_RESERVE_TOKENS)
+    pi_blood.coding_agent.compaction.should_compact(used, c.model.context_window, c.budget.reserve)
 }
 
 /// Whether the last request was refused because the context is too long. OpenAI documents an error
@@ -299,7 +315,7 @@ pub fn Conversation.compact(mut c: Conversation, instructions: Option<str>, canc
 }
 
 priv fn Conversation.plan_compaction(c: Conversation) -> Option<pi_blood.coding_agent.compaction.Plan> {
-    pi_blood.coding_agent.compaction.plan(c.messages[summary_len(c)..], c.summary, pi_blood.coding_agent.compaction.DEFAULT_KEEP_RECENT_TOKENS)
+    pi_blood.coding_agent.compaction.plan(c.messages[summary_len(c)..], c.summary, c.budget.keep_recent)
 }
 
 /// How many messages the last summary takes up.
@@ -357,8 +373,10 @@ pub fn Conversation.set_model(mut c: Conversation, name: str)
     fails { pi_blood.ai.provider.SetupError, ConversationError }
 {
     let model = pi_blood.ai.provider.select_model(name)?
+    let budget = budget_for(c.settings, model)?
     let api_key = provide { std.sys.Env.Fixed(c.env.clone()) } { pi_blood.ai.provider.api_key(model.provider)? }
     save(mut c.session, .Model { provider: model.provider.name(), id: model.id.clone() })?
+    c.budget = budget
     c.model = model
     c.api_key = api_key
 }
@@ -464,11 +482,11 @@ priv fn tools() -> Vec<pi_blood.ai.message.ToolSpec> {
     [pi_blood.coding_agent.file_tools.read_spec(), pi_blood.coding_agent.bash_tool.spec(), pi_blood.coding_agent.file_tools.edit_spec(), pi_blood.coding_agent.file_tools.write_spec()]
 }
 
-priv fn execute(call: pi_blood.ai.message.ToolCall, cwd: str, cancel: std.tasks.CancelSource) -> Option<pi_blood.ai.message.ToolResult>
+priv fn execute(call: pi_blood.ai.message.ToolCall, cwd: str, cancel: std.tasks.CancelSource, shell: pi_blood.coding_agent.settings.Shell) -> Option<pi_blood.ai.message.ToolResult>
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
 {
     let outcome = match call.name {
-        "bash" => return .Some(pi_blood.coding_agent.bash_tool.run(call, cwd, cancel)),
+        "bash" => return .Some(pi_blood.coding_agent.bash_tool.run(call, cwd, cancel, shell)),
         "read" => try pi_blood.coding_agent.file_tools.run_read(cwd, call.arguments),
         "edit" => try pi_blood.coding_agent.file_tools.run_edit(cwd, call.arguments),
         "write" => try pi_blood.coding_agent.file_tools.run_write(cwd, call.arguments),
