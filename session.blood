@@ -47,7 +47,7 @@ pub fn create(dir: str, cwd: str) -> Session
 }
 
 /// The last entry in the file becomes the leaf. A line that is not JSON, such as one cut short by
-/// a crash, is skipped.
+/// a crash, is skipped, unless the history of the leaf needs it.
 pub fn open(path: str) -> Session needs { std.sys.Fs } fails { std.sys.IoError, BadSession } {
     let bytes = std.sys.Fs.read(path)?
     let end = std.bytes.find_byte(bytes, 0, bytes.len(), '\n')
@@ -60,7 +60,12 @@ pub fn open(path: str) -> Session needs { std.sys.Fs } fails { std.sys.IoError, 
     let entries = entries_from(bytes[end..])
     let leaf: Option<str> = .None
     if entries.len() > 0 { leaf = .Some(entries[entries.len() - 1].id.clone()) }
-    Session { path: path.clone(), id: header.id, cwd: header.cwd, entries, leaf, torn: bytes[bytes.len() - 1] != '\n' }
+    let session = Session { path: path.clone(), id: header.id, cwd: header.cwd, entries, leaf, torn: bytes[bytes.len() - 1] != '\n' }
+    let kept = branch(session)
+    if !kept.is_empty() && session.entries[kept[0]].parent is .Some(missing) {
+        fail BadSession { path: path.clone(), reason: "entry $missing is missing or unreadable" }
+    }
+    session
 }
 
 /// The most recently modified session of `cwd` in `dir`.
@@ -147,7 +152,8 @@ pub fn Session.append_session_info(mut s: Session, name: str) -> str
 pub struct ContextMessage { pub entry_id: str, pub message: pi_blood.message.Message }
 
 /// The conversation from the root to the leaf. The latest compaction stands in for what it
-/// summarized, and `context_edit` entries on the branch are applied.
+/// summarized, and `context_edit` entries on the branch are applied. Replies it kept report no
+/// usage, because theirs counted what the summary replaced.
 pub fn Session.context(s: Session) -> Vec<ContextMessage> fails { pi_blood.message_json.BadMessage } {
     let path = branch(s)
     let edits: Map<str, u64> = Map.new()
@@ -157,12 +163,15 @@ pub fn Session.context(s: Session) -> Vec<ContextMessage> fails { pi_blood.messa
         }
     }
     let messages: Vec<ContextMessage> = []
-    for i in uncompacted(s.entries, path) {
+    let selected = uncompacted(s.entries, path)
+    for i in selected {
         let entry = s.entries[i]
         let edit = edits.lookup(entry.id).map({ move at => s.entries[at].value.clone() })
         let .Some(value) = edited(entry_message(entry)?, edit) else { continue }
         if pi_blood.message_json.from_value(value)? is .Some(message) {
-            messages.push(ContextMessage { entry_id: entry.id.clone(), message: message.clone() })
+            // Only what a compaction kept sits before the first selected entry, the compaction itself.
+            let current = if i < selected[0] { pi_blood.compaction.without_usage(message.clone()) } else { message.clone() }
+            messages.push(ContextMessage { entry_id: entry.id.clone(), message: current })
         }
     }
     messages

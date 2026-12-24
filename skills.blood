@@ -14,23 +14,37 @@ pub struct Skills { pub skills: Vec<Skill>, pub warnings: Vec<str> }
 
 /// Loads every skill visible from `cwd`. On a name collision the earlier location wins:
 /// `cwd/.pi/skills`, `.agents/skills` from `cwd` up to the repository root, then the user's.
-pub fn load_skills(home: str, agent_dir: str, cwd: str) -> Skills needs { std.sys.Fs } {
+/// The first two belong to the project and are read only with `trust_project` (Pi's
+/// docs/security.md). Pi does not document the format of its saved trust decisions, so the
+/// caller decides, and passes `false` unless the user has approved.
+pub fn load_skills(home: str, agent_dir: str, cwd: str, trust_project: bool) -> Skills needs { std.sys.Fs } {
     let found = Skills { skills: [], warnings: [] }
+    let user: Vec<str> = [std.path.join(agent_dir, "skills"), std.path.join(home, ".agents/skills")]
+    let roots = project_roots(cwd, user)
+    if !trust_project && !roots.is_empty() {
+        found.warnings.push("project skills not loaded from ${std.text.join(roots, ", ")}: the project is not trusted")
+        roots = []
+    }
+    for root in user { roots.push(root.clone()) }
     let seen = Set.new<str>()
-    for root in skill_roots(home, agent_dir, cwd) {
+    for root in roots {
         scan(root, mut seen, mut found)
     }
     found
 }
 
-priv fn skill_roots(home: str, agent_dir: str, cwd: str) -> Vec<str> needs { std.sys.Fs } {
-    let roots: Vec<str> = [std.path.join(cwd, ".pi/skills")]
+/// The project's skill directories that exist. Those of the user, which the walk up from a
+/// project under home also meets, are not the project's.
+priv fn project_roots(cwd: str, user: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let candidates: Vec<str> = [std.path.join(cwd, ".pi/skills")]
     for dir in pi_blood.context.ancestors(cwd) {
-        roots.push(std.path.join(dir, ".agents/skills"))
+        candidates.push(std.path.join(dir, ".agents/skills"))
         if (try std.sys.Fs.exists(std.path.join(dir, ".git"))).ok().unwrap_or(false) { break }
     }
-    roots.push(std.path.join(agent_dir, "skills"))
-    roots.push(std.path.join(home, ".agents/skills"))
+    let roots: Vec<str> = []
+    for root in candidates {
+        if !user.contains(root) && (try std.sys.Fs.exists(root)).ok().unwrap_or(false) { roots.push(root.clone()) }
+    }
     roots
 }
 
@@ -74,7 +88,7 @@ priv fn add_skill(path: str, mut found: Skills) needs { std.sys.Fs } {
     }
     if !valid_name(name) { found.warnings.push("$path: invalid skill name \"$name\"") }
     if char_count(description) > 1024 { found.warnings.push("$path: description is over 1024 characters") }
-    let manual = field(front, "disable-model-invocation") == "true"
+    let manual = std.text.eq_ignore_ascii_case(field(front, "disable-model-invocation"), "true")
     found.skills.push(Skill { name, description, path: path.clone(), disable_model_invocation: manual })
 }
 
@@ -100,10 +114,11 @@ priv fn char_count(s: str) -> u64 {
 
 /// The frontmatter lines and the body after the closing `---`.
 priv fn split_frontmatter(text: str) -> Option<(Vec<str>, str)> {
-    let lines = text.replace("\r\n", "\n").split("\n")
-    if lines.len() < 2 || lines[0] != "---" { return .None }
+    let unmarked = if text.starts_with("\u{FEFF}") { text["\u{FEFF}".len()..text.len()].clone() } else { text.clone() }
+    let lines = unmarked.replace("\r\n", "\n").split("\n")
+    if lines.len() < 2 || lines[0].trim_end() != "---" { return .None }
     for i in 1..lines.len() {
-        if lines[i] == "---" {
+        if lines[i].trim_end() == "---" {
             let body = std.text.join(lines.slice(i + 1, lines.len()), "\n")
             return .Some((lines.slice(1, i), body.trim()))
         }
@@ -135,10 +150,18 @@ priv fn scalar(parts: Vec<str>) -> str {
     let rest = parts.slice(1, parts.len())
     if first.starts_with("|") { return std.text.join(rest, "\n").trim() }
     if first.starts_with(">") { return std.text.join(rest, " ").trim() }
-    let value = std.text.join(parts, " ").trim()
+    let value = uncommented(std.text.join(parts, " ").trim())
     if quoted(value, "\"") { return value[1..value.len() - 1].clone().replace("\\\"", "\"") }
     if quoted(value, "'") { return value[1..value.len() - 1].clone().replace("''", "'") }
     value
+}
+
+/// `value` without a trailing ` #` comment. In a quoted value a comment starts after the closing quote.
+priv fn uncommented(value: str) -> str {
+    let quote = if value.starts_with("\"") { "\"" } else if value.starts_with("'") { "'" } else { "" }
+    let inner = value[quote.len()..value.len()].clone()
+    let .Some(at) = (try inner.find("$quote #")).ok() else { return value.clone() }
+    value[0..quote.len() + at + quote.len()].trim()
 }
 
 priv fn quoted(value: str, quote: str) -> bool {
