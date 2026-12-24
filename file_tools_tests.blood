@@ -4,7 +4,10 @@ namespace pi_blood.file_tools
 priv fn call(tool: str, dir: str, arguments: str) -> str needs { std.sys.Fs } fails { std.json.Bad } {
     let value = std.json.Value.parse(arguments)?
     try {
-        run_read(dir, value)?
+        match tool {
+            "write" => run_write(dir, value)?,
+            _ => run_read(dir, value)?,
+        }
     } catch {
         ToolError { message } => "ERR $message",
     }
@@ -115,5 +118,43 @@ test "read follows symlinks" {
         put(dir.path(), "a.txt", "x")?
         std.sys.Fs.symlink("a.txt", dir.join("link"))?
         assert call("read", dir.path(), r#"{"path":"link"}"#)? == "x"
+    }
+}
+
+test "write creates parent directories and overwrites" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("write")?
+        defer std.r#test.TempDir.close(move dir)?
+        let out = call("write", dir.path(), r#"{"path":"a/b/c.txt","content":"é\r\n"}"#)?
+        assert out == "Wrote 4 bytes to ${dir.path()}/a/b/c.txt."
+        assert std.sys.Fs.read_text(dir.join("a/b/c.txt")?)? == "é\r\n"
+        let _ = call("write", dir.path(), r#"{"path":"a/b/c.txt","content":""}"#)?
+        assert std.sys.Fs.read_text(dir.join("a/b/c.txt")?)? == ""
+    }
+}
+
+test "write keeps symlinks and file permissions" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("write")?
+        defer std.r#test.TempDir.close(move dir)?
+        put(dir.path(), "run.sh", "old")?
+        std.sys.Fs.symlink("run.sh", dir.join("link"))?
+        let mode = std.sys.Fs.stat(dir.join("run.sh")?)?.mode
+        let _ = call("write", dir.path(), r#"{"path":"link","content":"new"}"#)?
+        assert std.sys.Fs.lstat(dir.join("link")?)?.kind is .Symlink
+        assert std.sys.Fs.read_text(dir.join("run.sh")?)? == "new"
+        assert std.sys.Fs.stat(dir.join("run.sh")?)?.mode == mode
+    }
+}
+
+test "write reports bad arguments and unwritable paths" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("write")?
+        defer std.r#test.TempDir.close(move dir)?
+        assert call("write", dir.path(), r#"{"path":"a"}"#)? == "ERR content must be a string."
+        assert call("write", dir.path(), r#"{"content":"x"}"#)? == "ERR path must be a non-empty string."
+        assert call("write", dir.path(), r#"{"path":".","content":"x"}"#)?.ends_with("Is a directory")
+        put(dir.path(), "file", "")?
+        assert call("write", dir.path(), r#"{"path":"file/a","content":"x"}"#)?.starts_with("ERR ")
     }
 }
