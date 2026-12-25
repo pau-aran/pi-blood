@@ -408,6 +408,9 @@ An exported page holds the whole session, with its other branches folded. Read i
 Prompts are cached at the provider. `PI_CACHE_RETENTION=long` keeps Anthropic's for an hour instead of five
 minutes, at a higher price.
 
+`HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` count, in either case of letters, and `httpProxy` in the settings of the
+agent directory stands in for the first two. The proxy has to be an `http://` one that allows tunnels (`CONNECT`).
+
 ## Models and keys
 
 Choose the model with these flags. A pattern is an id, with or without its provider, or part of an id or name;

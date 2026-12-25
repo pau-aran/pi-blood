@@ -532,6 +532,7 @@ priv fn Conversation.run_round(
 {
     let env = session_env(c)
     let toolbox = c.toolbox()
+    let reader = c.real_model()
     // What extensions want the model to see in place of the conversation.
     let shown = c.shown_messages(cancel)
     // Messages that extensions have changed at the last moment, with their places.
@@ -563,7 +564,7 @@ priv fn Conversation.run_round(
             },
             { call => order_of(call, c.cwd, c.tools.view_of(), offer.tools.view_of()) },
             { call => vetted(call, toolbox.enabled.view_of(), cancel) },
-            { call, emit => execute_in(env, call, toolbox, cancel, emit) },
+            { call, emit => with_reader(reader, call, execute_in(env, call, toolbox, cancel, emit)) },
             { event =>
                 let ended = replied && event is .AssistantEnd(_)
                 replied = replied || event is .AssistantEnd(_)
@@ -699,8 +700,17 @@ priv fn save(mut session: pi_blood.coding_agent.session.Session, record: Record)
 }
 
 /// The provider modules put a marker in place of an image that the model must not get.
+/// Pi saves with an image that was read which model could not see it.
+priv fn with_reader(model: pi_blood.ai.provider.Model, call: pi_blood.ai.message.ToolCall, move result: Option<pi_blood.ai.message.ToolResult>) -> Option<pi_blood.ai.message.ToolResult> {
+    let .Some(done) = result else { return .None }
+    if call.name != "read" || model.images || !done.content.any({ part => part is .Image { .. } }) { return .Some(done) }
+    let details = std.json.object()
+    details.push("imageUnsupportedByModel", .Str(model.id.clone()))
+    .Some(pi_blood.ai.message.ToolResult { details: .Some(details.finish()), ..done })
+}
+
 priv fn Conversation.image_rules(c: Conversation) -> pi_blood.coding_agent.images.Rules {
-    pi_blood.coding_agent.images.Rules { resize: c.settings.resizes_images(), visible: c.model.images && !c.settings.blocks_images() }
+    pi_blood.coding_agent.images.Rules { resize: c.settings.resizes_images(), visible: c.real_model().images && !c.settings.blocks_images() }
 }
 
 /// The one place that calls the model. `provider.stream` stops when its task scope is cancelled, so
@@ -724,7 +734,7 @@ priv fn ask(
         scope {
             let watcher = fork { forward_cancel(cancel, request)? }
             defer std.tasks.Task.cancel(move watcher)
-            let model = pi_blood.ai.provider.Model { images: c.image_rules().visible, ..ready.model.clone() }
+            let model = pi_blood.ai.provider.Model { images: ready.model.images && !c.settings.blocks_images(), ..ready.model.clone() }
             let question = pi_blood.ai.provider.Request {
                 model, api_key: ready.api_key.clone(), system: system.clone(), messages: messages.clone(), tools: tools.clone(),
                 thinking: target.thinking, budgets: c.settings.thinking_budgets,
