@@ -9,6 +9,8 @@ priv const STATELESS: str = "2026-07-28"
 priv const POLL_NS: u64 = 50_000_000
 /// Bounds what a server can make us do with endless pages or requests for input.
 priv const MAX_ROUNDS: u64 = 1000
+/// How often a dropped answer is asked for again without getting any further.
+priv const MAX_RESUMES: u64 = 3
 
 /// `env` is the whole environment of the process.
 pub enum Endpoint {
@@ -219,6 +221,7 @@ priv fn Client.request_with_retries(mut c: Client, method: str, params: std.json
     needs { http.Client, std.sys.Clock, std.tasks.Tasks }
     fails { Error }
 {
+    let has_listed = method != "tools/call"
     let left: u64 = if method == "tools/call" { 0 } else if method.starts_with("resources/") { 1 } else { 2 }
     loop {
         let error = try { return c.attempt(method, params, cancel)? } catch { e => e }
@@ -227,6 +230,13 @@ priv fn Client.request_with_retries(mut c: Client, method: str, params: std.json
             c.http.session = ""
             c.http.version = ""
             c.initialize(cancel)?
+            continue
+        }
+        if error is .Rpc { code: HEADER_MISMATCH, .. } && !has_listed {
+            // Refused for its headers alone: the marks that we know are out of date.
+            has_listed = true
+            if (try c.tools(cancel)).is_err() { fail error }
+            c.notices.push(.ToolsChanged)
             continue
         }
         if left == 0 || !may_pass(error) { fail error }
@@ -306,13 +316,34 @@ priv fn Client.post(mut c: Client, call: Call, body: str, extra: Vec<(str, str)>
     let unlimited = http.ClientTimeout { headers_ms: 0, total_ms: 0, idle_ms: 0, ..http.ClientTimeout.default() }
     let request = new_request(c.http, .Post, extra, body)?.with_timeout(unlimited)
     let answer: Option<std.json.Value> = .None
+    let position = StreamPosition {}
     let outcome = try {
         while_wanted(call, cancel) {
-            exchange(request) { message =>
-                let found = c.answers(call, message)
-                if found { answer = .Some(message.clone()) }
-                found
-            }?
+            let session = ""
+            let left: u64 = MAX_RESUMES
+            loop {
+                let seen = position.last_id.clone()
+                let read = try {
+                    exchange(request, mut position) { message =>
+                        let found = c.answers(call, message)
+                        if found { answer = .Some(message.clone()) }
+                        found
+                    }?
+                }
+                if read is .Ok(id) && session.is_empty() { session = id.clone() }
+                if answer.is_some() { break }
+                if position.last_id != seen { left = MAX_RESUMES }
+                // A stream that numbers its events can be continued. 2026-07-28 has done away with that.
+                let has_position = !position.last_id.is_empty() && c.version != STATELESS
+                if !has_position || left == 0 || !(read is .Ok(_) | .Err(.Network(_))) {
+                    let _ = read?
+                    break
+                }
+                left -= 1
+                std.tasks.sleep(std.time.millis(position.retry_ms.to_i64())) catch { std.tasks.Cancelled {} => fail Error.Cancelled }
+                request = new_request(c.http, .Get, [("Last-Event-ID", position.last_id.clone())], "")?.with_timeout(unlimited)
+            }
+            session
         }?
     }
     if outcome is .Err(.Cancelled) { call.check(cancel)? }
@@ -397,7 +428,8 @@ pub fn Client.listener(mut c: Client) -> Option<Listener> {
 pub fn Listener.follow(l: Listener, on_notice: Notice -> ()) needs { http.Client } fails { Error } {
     let (method, extra): (http.Method, Vec<(str, str)>) = if l.body.is_empty() { (.Get, []) } else { (.Post, [("Mcp-Method", "subscriptions/listen")]) }
     let forever = http.ClientTimeout { total_ms: 0, idle_ms: 0, ..http.ClientTimeout.default() }
-    let _ = exchange(new_request(l.http, method, extra, l.body)?.with_timeout(forever)) { message =>
+    let position = StreamPosition {}
+    let _ = exchange(new_request(l.http, method, extra, l.body)?.with_timeout(forever), mut position) { message =>
         if notice_of(message) is .Some(notice) { on_notice(notice) }
         false
     }?
