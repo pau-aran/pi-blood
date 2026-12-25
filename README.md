@@ -115,6 +115,7 @@ A line that starts with `/` is a command:
 | `/resume [id]` | Continue another session, or choose from the saved ones |
 | `/tree` | Go back to an earlier point of the session, on any of its branches |
 | `/fork` | Start a new session from an earlier prompt |
+| `/settings [key] [value]` | Change common settings, such as the theme, in the settings file of the agent directory |
 | `/name [name]` | Name the session, or show its name |
 | `/session` | Show the session's file, id, messages, tokens and cost |
 | `/clone` | Go on in a copy of the session |
@@ -151,7 +152,8 @@ and kills the running command. In both modes SIGTERM, SIGHUP and closing the ter
 and `pi_blood` then exits with status 1. The exit status is 0 only when the reply is complete. Piped stdin
 goes in front of the prompt.
 
-Several prompts run one after the other. `@path` puts a text file in front of the first one, and `--` ends the options:
+Several prompts run one after the other. `@path` puts a text file, or with `-p` and `--mode json` an image,
+in front of the first one, and `--` ends the options:
 
 ```sh
 ./pi_blood -p @notes.txt "Summarize this" "Now list the open questions"

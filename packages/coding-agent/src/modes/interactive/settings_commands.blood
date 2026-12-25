@@ -1,0 +1,82 @@
+/// `/settings`: common settings and their values, to choose from. Everything else is for the file.
+namespace pi_blood.coding_agent.interactive
+
+/// A setting with its key, where a dot leads into an object. The first of `choices` is what counts without it.
+priv struct CommonSetting { priv key: str, priv meaning: str, priv choices: Vec<str> }
+
+priv fn common_settings() -> Vec<CommonSetting> {
+    let modes: Vec<str> = ["one-at-a-time", "all"]
+    let on: Vec<str> = ["true", "false"]
+    let off: Vec<str> = ["false", "true"]
+    [
+        // The themes that there are come later.
+        CommonSetting { key: "theme", meaning: "Colors", choices: [] },
+        CommonSetting { key: "defaultThinkingLevel", meaning: "Thinking in new sessions", choices: ["medium", "off", "minimal", "low", "high", "xhigh", "max"] },
+        CommonSetting { key: "hideThinkingBlock", meaning: "Hide thinking", choices: off.clone() },
+        CommonSetting { key: "steeringMode", meaning: "Queued prompts for a running turn", choices: modes.clone() },
+        CommonSetting { key: "followUpMode", meaning: "Queued prompts for after a turn", choices: modes.clone() },
+        CommonSetting { key: "doubleEscapeAction", meaning: "Escape twice in an empty editor", choices: ["tree", "fork", "none"] },
+        CommonSetting { key: "treeFilterMode", meaning: "What /tree shows at first", choices: [name.clone() for (_, _, name) in TREE_FILTERS] },
+        CommonSetting { key: "branchSummary.skipPrompt", meaning: "Leave a branch without asking for a summary", choices: off.clone() },
+        CommonSetting { key: "autocompleteMaxVisible", meaning: "Rows of the completion menu", choices: ["5", "3", "10", "15", "20"] },
+        CommonSetting { key: "compaction.enabled", meaning: "Compact a context that is nearly full", choices: on.clone() },
+        CommonSetting { key: "retry.enabled", meaning: "Try again after a passing failure", choices: on.clone() },
+        CommonSetting { key: "defaultProjectTrust", meaning: "Projects that nothing is decided for", choices: ["ask", "always", "never"] },
+    ]
+}
+
+/// The value at `key` as text; empty when there is none.
+priv fn setting_at(settings: pi_blood.coding_agent.settings.Settings, key: str) -> str {
+    let at = settings.values.clone()
+    for name in key.split(".") {
+        let next: Option<std.json.Value> = try at.get(name)
+        at = next ?? .Null
+    }
+    if at is .Null { return "" }
+    at.as_str() ?? std.json.encode(at)
+}
+
+/// `/settings` lists the settings, `/settings <key>` its values, and `/settings <key> <value>` sets it.
+/// Returns what to tell the user; nothing when a dialog opens.
+priv fn run_settings_command(mut c: pi_blood.coding_agent.conversation.Conversation, argument: str, reporter: Reporter) -> str
+    needs { std.sys.Fs, terminal.TermWakeSys }
+    fails { pi_blood.coding_agent.conversation.ConversationError, std.sys.IoError }
+{
+    let known = common_settings()
+    if argument.is_empty() {
+        let items = [pi_blood.tui.PickerItem { text: p.meaning.clone(), detail: "${value_of(c, p)} · ${p.key}" } for p in known]
+        send_update(reporter, .Open(new_dialog(.Settings, pi_blood.tui.new_picker("Settings", items, true), [p.key.clone() for p in known])))
+        return ""
+    }
+    let end = argument.find(" ") ?? argument.len()
+    let key = argument[..end].clone()
+    let .Some(at) = known.find_index({ p => p.key == key }) else { fail refusal("/settings does not know \"$key\"; the settings file may") }
+    let p = known[at].clone()
+    if key == "theme" { p.choices = [theme.name.clone() for theme in preferences_now(c).themes.all] }
+    let value = argument[end..].trim()
+    if value.is_empty() {
+        let now = value_of(c, p)
+        let items = [pi_blood.tui.PickerItem { text: choice.clone(), current: choice == now } for choice in p.choices]
+        send_update(reporter, .Open(new_dialog(.Setting, pi_blood.tui.new_picker(p.meaning, items, true), ["$key $choice" for choice in p.choices])))
+        return ""
+    }
+    if !p.choices.contains(value) { fail refusal("$key can be ${std.text.join(p.choices, ", ")}") }
+    save_default(c, key, value)?
+    c.reload_settings()?
+    let now = preferences_now(c)
+    // They have been shown before.
+    now.warnings = []
+    now.chose_theme = key == "theme"
+    send_update(reporter, .Preferences(now))
+    if value_of(c, p) != value { return "Saved, but the project's settings go before it" }
+    "$key is now $value"
+}
+
+priv fn value_of(c: pi_blood.coding_agent.conversation.Conversation, p: CommonSetting) -> str {
+    let value = setting_at(c.settings, p.key)
+    if !value.is_empty() { value } else if p.key == "theme" { "system" } else { p.choices[0].clone() }
+}
+
+priv fn preferences_now(c: pi_blood.coding_agent.conversation.Conversation) -> Preferences needs { std.sys.Fs } {
+    provide { std.sys.Env.Fixed(c.env.clone()) } { load_preferences(c) }
+}
