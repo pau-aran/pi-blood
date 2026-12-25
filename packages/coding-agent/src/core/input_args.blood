@@ -1,4 +1,4 @@
-/// Positional CLI arguments: `@file` text attachments, piped stdin, and prompt messages.
+/// Positional CLI arguments: `@file` text and image attachments, piped stdin, and prompt messages.
 namespace pi_blood.coding_agent.input_args
 
 pub struct BadInput { pub reason: str }
@@ -11,27 +11,30 @@ pub fn has_file_args(raw: [str]) -> bool {
     false
 }
 
+/// What an attachment puts in the prompt.
+priv struct Attached { text: str, images: Vec<pi_blood.ai.message.Part> = [] }
+
 /// Turns `piped` stdin and positional `raw` arguments (`@file` and messages) into the prompt list.
 /// Piped stdin and `@file` blocks are prepended to the first message, or form the sole prompt when
-/// no message is given. Empty `@file` inputs are skipped.
-pub fn build_prompts(cwd: str, piped: str, raw: [str]) -> Vec<str> needs { std.sys.Fs } fails { BadInput } {
-    let files = ""
+/// no message is given. Empty `@file` inputs are skipped. Images go with the first prompt too.
+pub fn build_prompts(cwd: str, piped: str, raw: [str]) -> Vec<pi_blood.coding_agent.conversation.Input> needs { std.sys.Fs } fails { BadInput } {
+    let files = Attached { text: "" }
     let messages: Vec<str> = []
     for arg in raw {
         if is_file_arg(arg) {
-            files.push(read_file_block(cwd, arg[1..arg.len()])?)
+            attach(mut files, cwd, arg[1..arg.len()])?
         } else {
             messages.push(arg.clone())
         }
     }
-    let prefix = join_parts(piped, files)
+    let prefix = join_parts(piped, files.text)
     if messages.is_empty() {
         if prefix.trim().is_empty() { return [] }
-        return [prefix]
+        return [pi_blood.coding_agent.conversation.Input { text: prefix, images: files.images }]
     }
-    let prompts: Vec<str> = [join_parts(prefix, messages[0])]
+    let prompts: Vec<pi_blood.coding_agent.conversation.Input> = [pi_blood.coding_agent.conversation.Input { text: join_parts(prefix, messages[0]), images: files.images }]
     for i in 1..messages.len() {
-        prompts.push(messages[i].clone())
+        prompts.push(pi_blood.coding_agent.conversation.Input { text: messages[i].clone() })
     }
     prompts
 }
@@ -46,17 +49,27 @@ priv fn join_parts(first: str, second: str) -> str {
     if first.ends_with("\n") { "$first$second" } else { "$first\n$second" }
 }
 
-priv fn read_file_block(cwd: str, raw_path: str) -> str needs { std.sys.Fs } fails { BadInput } {
+priv fn attach(mut files: Attached, cwd: str, raw_path: str) needs { std.sys.Fs } fails { BadInput } {
     let path = if std.path.is_abs(raw_path) { std.path.normalize(raw_path) } else { std.path.normalize(std.path.join(cwd, raw_path)) }
     let meta = std.sys.Fs.stat(path) catch {
         std.sys.IoError { kind: .NotFound, .. } => fail BadInput { reason: "File not found: $path" },
         std.sys.IoError { kind, .. } => fail BadInput { reason: "Cannot read $path: ${kind.message()}" },
     }
     if meta.kind is .Dir { fail BadInput { reason: "Cannot include directory: $path" } }
-    let content = std.sys.Fs.read_text(path) catch {
+    let bytes = std.sys.Fs.read(path) catch {
         std.sys.IoError { kind, .. } => fail BadInput { reason: "Cannot read $path: ${kind.message()}" },
-        std.Malformed { .. } => fail BadInput { reason: "Cannot include $path: file is not UTF-8 text" },
     }
-    if content.is_empty() { return "" }
-    "<file name=\"$path\">\n$content\n</file>\n"
+    if pi_blood.coding_agent.images.is_image(bytes) {
+        // The conversation makes it small enough.
+        let ready = pi_blood.coding_agent.images.prepare(bytes, false) catch {
+            pi_blood.coding_agent.images.BadImage { reason } => fail BadInput { reason: "Cannot include $path: $reason" },
+        }
+        files.images.push(ready.part)
+        files.text.push("<file name=\"$path\"></file>\n")
+        return
+    }
+    let content = std.text.from_utf8(bytes) catch {
+        std.Malformed { .. } => fail BadInput { reason: "Cannot include $path: it is neither UTF-8 text nor an image" },
+    }
+    if !content.is_empty() { files.text.push("<file name=\"$path\">\n$content\n</file>\n") }
 }
