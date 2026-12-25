@@ -1,0 +1,121 @@
+/// Google's AI Ultra plan. Google ties the refresh token to a key pair of this machine, and each call to
+/// its token endpoint has a proof that we have the key (DPoP, RFC 9449).
+namespace pi_blood.ai.oauth
+
+priv const QUOTA_SCOPE: str = "https://www.googleapis.com/auth/generative-language.peruserquota"
+priv const SIGN_IN_AGAIN: str = "The sign-in to the Google AI Ultra plan is no longer valid; sign in again"
+
+priv fn ultra_login(s: SignIn) -> std.json.Value
+    needs { http.Client, Dialog, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Random, std.tasks.Tasks }
+    fails { SignInError }
+{
+    let own = new_secrets()?
+    let key = new_proof_key()?
+    let expected = Expected {
+        state: own.state.clone(), whole_address: true, limit_ms: 600_000,
+        hint: "Requests on the Google AI Ultra plan follow Google's Unpaid Services terms: Google may log and review prompts and responses. https://ai.google.dev/gemini-api/terms#unpaid-services",
+        message: "Continue with Google in your browser. If the browser is on another machine, paste the final URL from its address bar here:",
+    }
+    with_browser(s, expected, { uri => page_url(s.authorize_url, joined(usual_query(s, own, uri), [("nonce", own.nonce.clone())])) }) { found, uri =>
+        try {
+            // Google wants the hash of the code as the id of this one proof.
+            let id = std.enc.base64_str(std.crypto.sha256(found.code), .UrlNoPad)
+            let proof = proof_of(key, s.token_url, id, "", (now_ms() / 1000))?
+            let fields: Vec<(str, str)> = [
+                ("grant_type", "authorization_code"), ("code", found.code.clone()), ("code_verifier", own.verifier.clone()), ("redirect_uri", uri.clone()),
+                ("client_id", s.client_id.clone()), ("client_secret", s.client_secret.clone()),
+            ]
+            Dialog.show(.Progress("Finishing sign-in..."))
+            let reply = good_body(post_form(s.token_url, fields, [("DPoP", proof)])?, "Signing in to ${s.name}")?
+            if !text_field(reply, "scope").split(" ").contains(QUOTA_SCOPE) { fail sign_in_error("Google did not grant access to the AI Ultra plan; sign in again") }
+            check_id_token(text_field(reply, "id_token"), own.nonce, s.client_id)?
+            pi_blood.ai.provider.merged(credential_from(s, reply, "", 0)?, object([("dpopKey", key.clone())]))
+        }
+    }?
+}
+
+priv fn check_id_token(token: str, nonce: str, client_id: str) needs { std.sys.Clock } fails { SignInError } {
+    let claims = token_claims(token)
+    let is_google = text_field(claims, "iss") is "https://accounts.google.com" | "accounts.google.com"
+    let is_fresh = number_field(claims, "exp") * 1000.0 + 60_000.0 > now_ms().to_f64()
+    if !is_google || !is_fresh || text_field(claims, "aud") != client_id || text_field(claims, "nonce") != nonce {
+        fail sign_in_error("Google sent an ID token that is not for this sign-in")
+    }
+}
+
+priv fn ultra_renewal(s: SignIn, old: std.json.Value) -> std.json.Value needs { http.Client, std.sys.Clock, std.sys.Random } fails { SignInError } {
+    let key = old.get("dpopKey") ?? .Null
+    let nonce = text_field(old, "dpopNonce")
+    let time = now_ms() / 1000
+    let fields: Vec<(str, str)> = [
+        ("grant_type", "refresh_token"), ("refresh_token", text_field(old, "refresh")), ("client_id", s.client_id.clone()), ("client_secret", s.client_secret.clone()),
+    ]
+    let reply = post_form(s.token_url, fields, [("DPoP", proof_of(key, s.token_url, random_text(24)?, nonce, time)?)])?
+    let took_time = false
+    // A nonce that is too old and a clock that is wrong are put right once each.
+    for _ in 0..2 {
+        let offered = reply.headers.get("dpop-nonce") ?? ""
+        match error_code(reply.body) {
+            "use_dpop_nonce" if !offered.is_empty() && offered != nonce => nonce = offered,
+            "invalid_dpop_proof" if !took_time => {
+                let .Some(theirs) = http.parse_date(reply.headers.get("date") ?? "") else { break }
+                took_time = true
+                time = (theirs.ns / 1_000_000_000).to_u64()
+            },
+            _ => break,
+        }
+        reply = post_form(s.token_url, fields, [("DPoP", proof_of(key, s.token_url, random_text(24)?, nonce, time)?)])?
+    }
+    if error_code(reply.body) is "invalid_grant" | "unauthorized_client" { fail SignInError { message: SIGN_IN_AGAIN.clone(), is_final: true } }
+    let new = credential_from(s, good_body(reply, "Renewing the sign-in to ${s.name}")?, text_field(old, "refresh"), 0)?
+    let next = reply.headers.get("dpop-nonce") ?? nonce
+    if next.is_empty() { new } else { pi_blood.ai.provider.merged(new, object([("dpopNonce", .Str(next))])) }
+}
+
+/// A new P-256 key as a JSON Web Key.
+priv fn new_proof_key() -> std.json.Value needs { std.sys.Random } fails { SignInError } {
+    loop {
+        let raw = std.sys.Random.bytes(32) catch { _ => fail sign_in_error("There is no source of random numbers") }
+        let secret = scalar_of(raw)
+        if !tls.p256_scalar_valid(secret) { continue }
+        let point = std.bytes.Bytes.new()
+        tls.p256_public(secret, mut point)
+        return object([("kty", .Str("EC")), ("crv", .Str("P-256")), ("x", key_part(point.view_range(1, 33))), ("y", key_part(point.view_range(33, 65))), ("d", key_part(raw))])
+    }
+}
+
+priv fn key_part(bytes: [u8]) -> std.json.Value { .Str(std.enc.base64_str(bytes, .UrlNoPad)) }
+
+priv fn scalar_of(bytes: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..std.num.min(bytes.len, 32) { out[i] = bytes[i] }
+    out
+}
+
+/// A signed statement that we have `key`, for one POST to `url` at `time`, in seconds since 1970.
+priv fn proof_of(key: std.json.Value, url: str, id: str, nonce: str, time: u64) -> str fails { SignInError } {
+    let raw = std.enc.base64_decode_vec(text_field(key, "d"), .UrlNoPad) catch { std.Malformed { .. } => fail SignInError { message: SIGN_IN_AGAIN.clone(), is_final: true } }
+    let secret = scalar_of(raw)
+    if raw.len() != 32 || !tls.p256_scalar_valid(secret) { fail SignInError { message: SIGN_IN_AGAIN.clone(), is_final: true } }
+    let public = object([(name.clone(), std.json.Value.Str(text_field(key, name))) for name in ["kty", "crv", "x", "y"]])
+    let head = object([("typ", .Str("dpop+jwt")), ("alg", .Str("ES256")), ("jwk", public)])
+    let claims: Vec<(str, std.json.Value)> = [("jti", .Str(id.clone()))]
+    if !nonce.is_empty() { claims.push(("nonce", .Str(nonce.clone()))) }
+    for claim in [("htm", std.json.Value.Str("POST")), ("htu", .Str(url.clone())), ("iat", std.json.Value.from_u64(time))] { claims.push(claim.clone()) }
+    let input = "${std.enc.base64_str(head.encode(), .UrlNoPad)}.${std.enc.base64_str(object(claims).encode(), .UrlNoPad)}"
+    let signature = tls.ecdsa_p256_sign(secret, std.crypto.sha256(input))
+    "$input.${std.enc.base64_str(plain_signature(signature), .UrlNoPad)}"
+}
+
+/// The two numbers of a DER signature, 32 bytes each.
+priv fn plain_signature(der: [u8]) -> [u8; 64] {
+    let out: [u8; 64] = [0; 64]
+    let at: u64 = 2
+    for n in 0..2u64 {
+        let length = der[at + 1].to_u64()
+        let end = at + 2 + length
+        for i in 0..std.num.min(length, 32) { out[32 * n + 31 - i] = der[end - 1 - i] }
+        at = end
+    }
+    out
+}

@@ -1,0 +1,71 @@
+/// Signing in with a code that the user types in on another device (RFC 8628).
+namespace pi_blood.ai.oauth
+
+priv struct DeviceCode { code: str, interval_ms: u64, expires_ms: u64, wait_first: bool = true }
+
+/// How one question for the token went. `SlowDown` has the seconds that the server wants, or 0.
+priv enum Poll { Pending, SlowDown(f64), Done(std.json.Value) }
+
+priv const LEAST_INTERVAL_MS: u64 = 1_000
+priv const DEVICE_GRANT: str = "urn:ietf:params:oauth:grant-type:device_code"
+
+/// Asks for a code and shows it. `domain` takes the place of the host in the addresses.
+priv fn start_device(s: SignIn, domain: Option<str>) -> DeviceCode needs { http.Client, Dialog } fails { SignInError } {
+    let fields: Vec<(str, str)> = [("client_id", s.client_id.clone())]
+    if !s.scope.is_empty() { fields.push(("scope", s.scope.clone())) }
+    let reply = good_body(post_form(at_domain(s.device_url, domain), fields)?, "Asking ${s.name} for a device code")?
+    let code = text_field(reply, "device_code")
+    let user_code = text_field(reply, "user_code")
+    let page = non_empty(text_field(reply, "verification_uri_complete")) ?? text_field(reply, "verification_uri")
+    // The page comes from the network and goes to the program that opens web pages.
+    let url = std.url.parse(page) catch { std.Malformed { .. } => fail sign_in_error("${s.name} sent no address for the device code") }
+    if code.is_empty() || user_code.is_empty() || !(url.scheme is "https" | "http") { fail sign_in_error("${s.name} sent no usable device code") }
+    Dialog.show(.Code { url: page, code: user_code })
+    DeviceCode { code, interval_ms: (number_field(reply, "interval") * 1000.0).to_u64(), expires_ms: (number_field(reply, "expires_in") * 1000.0).to_u64() }
+}
+
+priv fn at_domain(url: str, domain: Option<str>) -> str { if domain is .Some(host) { url.replace("https://github.com/", "https://$host/") } else { url.clone() } }
+
+/// Asks until the user has decided, with longer pauses when the server wants them.
+priv fn poll_device(device: DeviceCode, poll: () -> Result<Poll, SignInError>) -> std.json.Value needs { std.sys.Clock, std.tasks.Tasks } fails { SignInError } {
+    let limit = if device.expires_ms == 0 { 900_000 } else { device.expires_ms }
+    let end = now_ms() + limit
+    let interval = std.num.max(LEAST_INTERVAL_MS, if device.interval_ms == 0 { 5_000 } else { device.interval_ms })
+    let was_slowed = false
+    if device.wait_first { pause(std.num.min(interval, limit))? }
+    while now_ms() < end {
+        match poll()? {
+            .Done(value) => return value,
+            .Pending => {},
+            .SlowDown(seconds) => {
+                was_slowed = true
+                interval = if seconds > 0.0 { std.num.max(LEAST_INTERVAL_MS, (seconds * 1000.0).to_u64()) } else { interval + 5_000 }
+            },
+        }
+        pause(std.num.min(interval, end.saturating_sub(now_ms())))?
+    }
+    fail sign_in_error(if was_slowed { "The device code has expired, and we were told to slow down. A clock that is wrong does that: set it, as after a virtual machine has slept" } else { "The device code has expired" })
+}
+
+/// Waits for the token of `device`.
+priv fn device_token(s: SignIn, device: DeviceCode, domain: Option<str> = .None) -> std.json.Value
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks }
+    fails { SignInError }
+{
+    let url = at_domain(s.token_url, domain)
+    let fields: Vec<(str, str)> = [("grant_type", DEVICE_GRANT), ("device_code", device.code.clone()), ("client_id", s.client_id.clone())]
+    if !s.client_secret.is_empty() { fields.push(("client_secret", s.client_secret.clone())) }
+    poll_device(device) { => try ask_for_token(s, url, fields) }?
+}
+
+priv fn ask_for_token(s: SignIn, url: str, fields: Vec<(str, str)>) -> Poll needs { http.Client } fails { SignInError } {
+    let reply = post_form(url, fields)?
+    if reply.status == 200 && !text_field(reply.body, "access_token").is_empty() { return .Done(reply.body.clone()) }
+    match error_code(reply.body) {
+        "authorization_pending" => .Pending,
+        "slow_down" => .SlowDown(number_field(reply.body, "interval")),
+        "access_denied" | "authorization_denied" => fail sign_in_error("The sign-in to ${s.name} was denied"),
+        "expired_token" => fail sign_in_error("The device code of ${s.name} has expired"),
+        _ => fail refusal(reply, "Signing in to ${s.name}"),
+    }
+}

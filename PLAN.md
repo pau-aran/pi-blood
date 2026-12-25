@@ -63,8 +63,8 @@ milestone is done when every documented item in its pages has a test or is liste
 
 ### Left out of milestone 8
 
-- `auth.json`: OAuth credentials are passed over until the decision on subscription sign-in. With them go
-  `auth print-bearer-token`, `--no-browser`, `ANTHROPIC_OAUTH_TOKEN`, Anthropic's workload identity federation and Radius.
+- Sign-ins: Radius, which is Pi's own service, and Anthropic's workload identity federation. Pi's OAuth clients
+  are its own, so most providers need a client that the user registers (see `oauth` in README.md).
 - `models.json`: image and decision models and their overrides, which only `codemode` can call; `oauth`; `inputLimits`, which changes no request in Pi either;
   `promptCache`, as caches are not kept warm; and `cost.imageOutput`.
 - Providers that only sign in with a subscription: GitHub Copilot, OpenAI Codex, Google AI Ultra and Radius; and TypeSafe, which has
@@ -161,4 +161,5 @@ milestone is done when every documented item in its pages has a test or is liste
 
 - **Extensions, packages and codemode.** All three run TypeScript or JavaScript, which Blood cannot.
   Either a Node or Bun helper process runs them, which keeps Pi's extensions working, or we leave them out.
-- **Subscription sign-in.** It needs an OAuth client registered with each provider. Pi's are its own.
+- **Subscription sign-in.** Settled: it is in scope, with clients that the owner registers. Until then only OpenAI,
+  which registers a client during the sign-in, and OpenRouter work out of the box.

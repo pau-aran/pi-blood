@@ -1,7 +1,7 @@
 /// Keys, in Pi's order: the one given for this run, `auth.json`, `models.json`, then the environment.
 namespace pi_blood.coding_agent.registry
 
-/// The API key stored for `provider`, as written. OAuth credentials are passed over.
+/// The API key stored for `provider`, as written.
 priv fn Registry.stored_key(r: Registry, provider: str) -> Option<str> {
     let entry = r.stored.get_view(provider)?
     if text_at(entry, "type")? != "api_key" { return .None }
@@ -30,6 +30,8 @@ pub fn Registry.env_of(r: Registry, provider: str) -> std.sys.EnvMap {
 /// Takes `key` for `provider` before any other. It is not saved.
 pub fn Registry.use_key(mut r: Registry, provider: str, key: str) { r.given = .Some((provider.clone(), key.clone())) }
 
+priv fn is_given(r: Registry, provider: str) -> bool { r.given_key(provider).is_some() }
+
 priv fn Registry.given_key(r: Registry, provider: str) -> Option<str> {
     if r.given is .Some((owner, key)) && owner == provider { .Some(key.clone()) } else { .None }
 }
@@ -41,22 +43,20 @@ pub fn Registry.knows(r: Registry, provider: str) -> bool {
 
 /// Whether something is written for `provider`, even if it does not resolve.
 pub fn Registry.has_credential(r: Registry, provider: str) -> bool {
-    r.written_key(provider).is_some() || r.has_key(provider)
+    token_of(r, provider).is_some() || r.written_key(provider).is_some() || r.has_key(provider)
 }
 
-/// The token that Anthropic takes as bearer authentication, if there is no key.
+/// The token that Anthropic takes as bearer authentication, if nothing is written for it.
 priv fn bearer_token(r: Registry, provider: str) -> Option<str> {
-    if provider != "anthropic" || r.given_key(provider).is_some() || r.written_key(provider).is_some() { return .None }
-    provide { std.sys.Env.Fixed(r.env_of(provider)) } {
-        if std.sys.Env.var_non_empty("ANTHROPIC_API_KEY").is_some() { .None } else { std.sys.Env.var_non_empty("ANTHROPIC_AUTH_TOKEN") }
-    }
+    if provider != "anthropic" || r.given_key(provider).is_some() || r.written_key(provider).is_some() || token_of(r, provider).is_some() { return .None }
+    provide { std.sys.Env.Fixed(r.env_of(provider)) } { std.sys.Env.var_non_empty("ANTHROPIC_AUTH_TOKEN") }
 }
 
 /// Whether there is a key for `provider` to try. Commands are not run to find out.
 pub fn Registry.has_key(r: Registry, provider: str) -> bool {
     let needs_more = provide { std.sys.Env.Fixed(r.env_of(provider)) } { pi_blood.ai.provider.missing_variable(provider).is_some() }
     if needs_more { return false }
-    if r.given_key(provider).is_some() { return true }
+    if r.given_key(provider).is_some() || token_of(r, provider).is_some() { return true }
     if r.written_key(provider) is .Some(key) { return is_command(key) || (try interpolate(key, r.env_of(provider))).is_ok() }
     (try r.environment_key(provider)).is_ok()
 }
@@ -64,7 +64,7 @@ pub fn Registry.has_key(r: Registry, provider: str) -> bool {
 /// Checks that `provider` has a key. A command in `auth.json` runs now, and its output is kept; one in
 /// `models.json` waits for the requests.
 pub fn Registry.unlock(mut r: Registry, provider: str) needs { std.sys.Process } fails { pi_blood.ai.provider.SetupError } {
-    let commanded = r.written_key(provider) is .Some(key) && is_command(key)
+    let commanded = token_of(r, provider).is_none() && r.written_key(provider) is .Some(key) && is_command(key)
     if r.given_key(provider).is_some() || !commanded {
         let _ = r.key(provider)?
     } else if r.stored_key(provider).is_some() {
@@ -72,8 +72,10 @@ pub fn Registry.unlock(mut r: Registry, provider: str) needs { std.sys.Process }
     }
 }
 
+/// The key of `provider`, or the token of a sign-in even if that has expired.
 pub fn Registry.key(r: Registry, provider: str) -> str needs { std.sys.Process } fails { pi_blood.ai.provider.SetupError } {
     if r.given_key(provider) is .Some(key) { return key }
+    if token_of(r, provider) is .Some(token) { return token }
     if r.printed.lookup(provider) is .Some(key) { return key }
     let .Some(written) = r.written_key(provider) else { return r.environment_key(provider)? }
     resolve_value(written, r.env_of(provider)) catch {

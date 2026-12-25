@@ -6,8 +6,10 @@ usage: tools/catalog.py <pi-ai package directory> <output file>
 Only the facts are taken: which models a provider has, their limits, prices, levels and flags."""
 import json, re, sys, os
 
-# Sign-ins only, and other people's protocols: not supported here.
-SKIP = {"github-copilot", "google-ai-ultra", "openai-codex", "radius", "typesafe"}
+# Pi's own service, and a protocol for decisions: not supported here.
+SKIP = {"radius", "typesafe"}
+# These say that the request comes from another program, which it does not.
+OTHERS = {"User-Agent", "Editor-Version", "Editor-Plugin-Version", "Copilot-Integration-Id"}
 LETTERS = [("off", "o"), ("minimal", "n"), ("low", "l"), ("medium", "m"), ("high", "h"), ("xhigh", "x"), ("max", "X")]
 
 def number(n):
@@ -48,7 +50,7 @@ def main(package, target):
         for group in (g for g in groups.values() if isinstance(g, dict)):
             for m in group.values():
                 if m["type"] != "chat": continue
-                here = f">{m['api']} {m['baseUrl']}" + "".join(f" {k}={v}" for k, v in (m.get("headers") or {}).items())
+                here = f">{m['api']} {m['baseUrl']}" + "".join(f" {k}={v}" for k, v in (m.get("headers") or {}).items() if k not in OTHERS)
                 if here != place: lines.append(here); place = here
                 compat = flags(m)
                 if compat and compat not in seen: seen.append(compat)
