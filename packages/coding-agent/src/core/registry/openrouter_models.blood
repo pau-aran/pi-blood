@@ -1,0 +1,129 @@
+/// The models that an OpenRouter key may use, with its limits and prices. They go in place of the
+/// catalog's, and are kept for a start without a network.
+namespace pi_blood.coding_agent.registry
+
+const USER_MODELS_LIMIT_MS: u64 = 15_000
+/// Ours, as Pi takes its own file for the whole catalog, with fields that are not here.
+const USER_MODELS_FILE: str = "models-store-blood.json"
+
+/// The built-in models, those of OpenRouter as the key has them.
+priv fn catalog_for(agent_dir: str) -> Vec<pi_blood.ai.provider.Model> needs { std.sys.Fs } {
+    let listed = saved_models(agent_dir)
+    if listed.is_empty() { return pi_blood.ai.provider.known_models() }
+    let models: Vec<pi_blood.ai.provider.Model> = []
+    for model in pi_blood.ai.provider.known_models() {
+        if model.provider != "openrouter" { models.push(model.clone()); continue }
+        if listed.lookup(model.id) is .Some(entry) { models.push(limited(model, entry)) }
+    }
+    models
+}
+
+/// What was saved last, here or by Pi, by the id of the model.
+priv fn saved_models(agent_dir: str) -> Map<str, std.json.Value> needs { std.sys.Fs } {
+    let newest: std.json.Value = .Null
+    for name in ["models-store.json", USER_MODELS_FILE] {
+        let file = pi_blood.coding_agent.settings.read_object(std.path.join(agent_dir, name)) ?? .Null
+        let entry = member(file, "openrouter")
+        if (member(entry, "checkedAt").as_f64() ?? 0.0) >= (member(newest, "checkedAt").as_f64() ?? 0.0) && entry.is_object() { newest = entry }
+    }
+    let out: Map<str, std.json.Value> = Map.new()
+    if member(newest, "models") is .List { items } {
+        for i in 0..items.len() { if text_at(items[i], "id") is .Some(id) { out.insert(id, items[i].clone()) } }
+    }
+    out
+}
+
+priv fn limited(model: pi_blood.ai.provider.Model, entry: std.json.Value) -> pi_blood.ai.provider.Model {
+    let out = model.clone()
+    out.context_window = count_at(entry, "contextWindow") ?? out.context_window
+    out.max_output = count_at(entry, "maxTokens") ?? out.max_output
+    let cost = member(entry, "cost")
+    if cost.is_object() {
+        out.rates = rates_from(cost, out.rates)
+        out.rate_tiers = if member(cost, "tiers") is .List { items } { tiers_from(items.view_of()) } else { [] }
+    }
+    out
+}
+
+/// Asks OpenRouter what the key may use, and saves it for the next `load`. Returns whether there is
+/// something new to read. Without a key, or if the address has no such list, all stays as it is.
+pub fn refresh_user_models(agent_dir: str, env: std.sys.EnvMap) -> bool
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    fails { pi_blood.ai.provider.SetupError, std.sys.IoError }
+{
+    if !(env.get("PI_OFFLINE") ?? "").is_empty() { return false }
+    let r = load(agent_dir, env)
+    if !r.has_key("openrouter") { return false }
+    let any = pi_blood.ai.provider.find_provider("openrouter") ?? return false
+    let ready = r.ready(r.model("openrouter/${any.usual}")?)?
+    if ready.api_key.is_empty() { return false }
+    let problem = "The list of models that the OpenRouter key may use did not come"
+    let ask = http.ClientRequest.get("${ready.model.base_url}/models/user").with_header("accept", "application/json") ?? return false
+    ask = ask.with_header("authorization", "Bearer ${ready.api_key}") ?? return false
+    ask = ask.with_timeout(http.ClientTimeout { total_ms: USER_MODELS_LIMIT_MS, connect_ms: USER_MODELS_LIMIT_MS, ..http.ClientTimeout.default() })
+    let reply = http.Client.execute(ask) catch { e => fail pi_blood.ai.provider.SetupError { message: "$problem: ${http.ClientError.describe(e)}" } }
+    if reply.status is 401 | 403 | 404 { return false }
+    if reply.status != 200 { fail pi_blood.ai.provider.SetupError { message: "$problem: HTTP ${reply.status}" } }
+    let data = member(std.json.Value.parse(std.text.from_utf8_lossy(reply.body)) ?? .Null, "data")
+    let .List { items } = data else { fail pi_blood.ai.provider.SetupError { message: "$problem: the answer is not a list" } }
+    let models: Vec<std.json.Value> = []
+    for i in 0..items.len() { if listed_model(items[i]) is .Some(model) { models.push(model) } }
+    let entry = std.json.object()
+    entry.push("models", .List { items: models.items })
+    entry.push("checkedAt", std.json.Value.from_i64(std.sys.Clock.wall().ns / 1_000_000))
+    let file = std.json.object()
+    file.push("openrouter", entry.finish())
+    write_auth(std.path.join(agent_dir, USER_MODELS_FILE), file.finish())?
+    true
+}
+
+/// A model of OpenRouter's in the words of `models.json`. What it does not say is left out.
+priv fn listed_model(data: std.json.Value) -> Option<std.json.Value> {
+    let id = text_at(data, "id")?
+    let top = member(data, "top_provider")
+    let out = std.json.object()
+    out.push("id", .Str(id))
+    let window = count_at(top, "context_length") ?? count_at(data, "context_length") ?? 0
+    if window > 0 { out.push("contextWindow", std.json.Value.from_u64(window)) }
+    if count_at(top, "max_completion_tokens") is .Some(tokens) { out.push("maxTokens", std.json.Value.from_u64(tokens)) }
+    let prices = member(data, "pricing")
+    if prices.is_object() { out.push("cost", user_cost(prices)) }
+    .Some(out.finish())
+}
+
+/// Prices for a time of the day are passed over; those for long prompts become tiers.
+priv fn user_cost(prices: std.json.Value) -> std.json.Value {
+    let base = user_rates(prices, .{})
+    let cost = rates_value(base)
+    let tiers: Vec<std.json.Value> = []
+    if member(prices, "overrides") is .List { items } {
+        for i in 0..items.len() {
+            let at = member(items[i], "min_prompt_tokens").as_f64() ?? continue
+            if ["utc_start", "utc_end", "utc_days"].any({ key => items[i].get_view(key).is_some() }) { continue }
+            let tier = rates_value(user_rates(items[i], base))
+            tier.push("inputTokensAbove", std.json.Value.from_u64(at.to_u64()))
+            tiers.push(tier.finish())
+        }
+    }
+    if !tiers.is_empty() { cost.push("tiers", .List { items: tiers.items }) }
+    cost.finish()
+}
+
+priv fn user_rates(prices: std.json.Value, base: pi_blood.ai.provider.Rates) -> pi_blood.ai.provider.Rates {
+    pi_blood.ai.provider.Rates {
+        input: per_million(prices, "prompt", base.input), output: per_million(prices, "completion", base.output),
+        cache_read: per_million(prices, "input_cache_read", base.cache_read), cache_write: per_million(prices, "input_cache_write", base.cache_write),
+    }
+}
+
+/// The price of a million tokens. OpenRouter writes that of one, and -1 where it depends.
+priv fn per_million(prices: std.json.Value, key: str, base: f64) -> f64 {
+    let one = std.num.parse_f64(text_at(prices, key) ?? "") ?? -1.0
+    if one < 0.0 { base } else { (one * 1_000_000_000_000.0 + 0.5).to_u64().to_f64() / 1_000_000.0 }
+}
+
+priv fn rates_value(rates: pi_blood.ai.provider.Rates) -> std.json.ObjectBuilder {
+    let out = std.json.object()
+    for (name, rate) in [("input", rates.input), ("output", rates.output), ("cacheRead", rates.cache_read), ("cacheWrite", rates.cache_write)] { out.push(name, std.json.Value.from_f64(rate)) }
+    out
+}

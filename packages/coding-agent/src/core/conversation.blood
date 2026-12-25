@@ -56,6 +56,10 @@ pub struct Conversation {
     priv options: StartOptions,
     /// The session whose tools the provider takes only without strict schemas.
     priv loose_session: str = "",
+    /// What the provider's cache should hold on to.
+    priv warmer: pi_blood.coding_agent.cache_warming.Warmer = pi_blood.coding_agent.cache_warming.Warmer {},
+    /// Whether to ask OpenRouter for its list of models, when there is time.
+    pub wants_models: bool = true,
 }
 
 /// The files and directories of `--theme`, resolved, and whether `--no-themes` leaves out all others.
@@ -142,6 +146,8 @@ pub enum Progress {
     RetryEnd { attempt: u64, error: Option<str> },
     /// A summary for a compaction failed, and is asked for again.
     SummaryRetry { step: SummaryRetry },
+    /// The session entry of a request that kept a prompt in the provider's cache.
+    CacheWarmed { entry: std.json.Value },
     /// Something that the user has to look at. The run goes on.
     Problem { message: str },
     /// An extension has added a message, in JSON as `other_messages` has it.
@@ -172,7 +178,7 @@ pub fn Progress.compaction_notice(progress: Progress) -> Option<str> {
         .SummaryRetry(.Wait(wait)) => .Some("${wait.error}\nAsking for the summary again (${wait.attempt} of ${wait.max_attempts})"),
         .Problem(message) => .Some(message.clone()),
         .ExtensionFailed(error) => .Some(error.text()),
-        .Agent(_) | .User(_) | .System(_) | .Omitted(_) | .RetryEnd { .. } | .SummaryRetry(_) | .Custom(_) | .EntryAppended(_) | .GoesOn | .Moved | .Taken(_) => .None,
+        .Agent(_) | .User(_) | .System(_) | .Omitted(_) | .RetryEnd { .. } | .SummaryRetry(_) | .CacheWarmed(_) | .Custom(_) | .EntryAppended(_) | .GoesOn | .Moved | .Taken(_) => .None,
     }
 }
 
@@ -358,7 +364,7 @@ pub fn Conversation.run(
     needs { http.Client, pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
     fails { ConversationError }
 {
-    c.run_inputs(cancel, { => [Input { text: text.clone() } for text in incoming()] }, { => false }, { => [] }, report)?
+    c.run_inputs(cancel, { => [Input { text: text.clone() } for text in incoming()] }, { => false }, { _, _ => [] }, report)?
 }
 
 /// Runs until the model stops calling tools, and returns why it stopped. `cancel` ends it early,
@@ -367,7 +373,7 @@ pub fn Conversation.run(
 /// `incoming` is asked before every model request for the user messages to add, `/skill:name`
 /// expanded: the prompt first, then whatever is to steer the run between tool rounds.
 /// `waiting` is whether the caller has more for the model, for which it then runs this again.
-/// `changes` are taken before each message is saved and before each request.
+/// `changes` are taken before and after each message is saved, and before each request.
 /// A context that is nearly full is compacted before a request and after the last one. One that the
 /// provider refuses as too long is compacted and sent again, once. After a failure that may pass, the
 /// model is asked again as the `retry` settings say. A reply that is asked for again leaves the context.
@@ -379,12 +385,13 @@ pub fn Conversation.run_inputs(
     cancel: std.tasks.CancelSource,
     incoming: () -> Vec<Input>,
     waiting: () -> bool,
-    changes: () -> Vec<Change>,
+    changes: (pi_blood.coding_agent.session.Session, Option<Setup>) -> Vec<Change>,
     report: Progress -> (),
 ) -> pi_blood.ai.message.StopReason
     needs { http.Client, pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
     fails { ConversationError }
 {
+    defer c.warmer.settle()
     c.record_thinking()?
     c.share()
     let outcome = try c.run_turns(cancel, incoming, waiting, changes, report)
@@ -404,7 +411,7 @@ priv fn Conversation.run_turns(
     cancel: std.tasks.CancelSource,
     incoming: () -> Vec<Input>,
     waiting: () -> bool,
-    changes: () -> Vec<Change>,
+    changes: (pi_blood.coding_agent.session.Session, Option<Setup>) -> Vec<Change>,
     report: Progress -> (),
 ) -> pi_blood.ai.message.StopReason
     needs { http.Client, pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
@@ -442,19 +449,22 @@ priv fn Conversation.run_turns(
         c.running = true
         c.begin_turn(mut run, cancel)
         c.tell_system(.None, report)?
-        for draft in drafts { c.add_draft(draft, cancel, report)? }
+        for draft in drafts { c.add_draft(draft, cancel, changes, report)? }
+        c.take_changes(changes)?
         // `switch_session` may have changed the directory since the last run.
         pi_blood.coding_agent.mcp.Mcp.enter(c.cwd, c.settings.trusted)
         adopt_servers()
         let offer = pi_blood.coding_agent.mcp.Mcp.offer(c.messages.view_of(), c.session.told().tool_names(), has_tool(c.tools.view_of(), pi_blood.coding_agent.codemode.NAME), cancel)
         for problem in offer.problems { report(.Problem(problem.clone())) }
         c.tell_system(.Some(offer.clone()), report)?
+        c.take_changes(changes)?
         let reason = if retries { "retry" } else if drafts.any({ draft => draft is .User(_) }) { "user" } else { "continuation" }
         let to = c.next_target(reason, failed, cancel, report)?
         retries = false
         failed = .None
         let stop = c.run_round(offer, to, changes, cancel) { event => report(.Agent(event.clone())) }?
         c.take_changes(changes)?
+        for entry in c.save_warming() { report(.CacheWarmed(entry.clone())) }
         let goes_on = c.end_turn(mut run, stop, cancel, report)? && !(stop is .Error | .Aborted)
         if stop is .Error && c.next_wait(attempt) is .Some(wait) {
             attempt = wait.attempt
@@ -519,8 +529,8 @@ fn Conversation.user_message(c: Conversation, input: Input, expands: bool) -> pi
     // Providers refuse a text part that is blank.
     let content: Vec<pi_blood.ai.message.Part> = if text.trim().is_empty() && !input.images.is_empty() { [] } else { [.Text(text)] }
     for image in input.images { content.push(image.clone()) }
-    pi_blood.coding_agent.images.fit_parts(mut content, c.image_rules().resize)
-    content.append_move(pi_blood.coding_agent.pasted_images.attached(input.text, c.image_rules().resize))
+    pi_blood.coding_agent.images.fit_parts(mut content, c.image_rules())
+    content.append_move(pi_blood.coding_agent.pasted_images.attached(input.text, c.image_rules()))
     .User { content, timestamp: now_ms() }
 }
 
@@ -557,7 +567,7 @@ priv fn Conversation.run_round(
     mut c: Conversation,
     offer: pi_blood.coding_agent.mcp.Offer,
     to: Result<Target, str>,
-    changes: () -> Vec<Change>,
+    changes: (pi_blood.coding_agent.session.Session, Option<Setup>) -> Vec<Change>,
     cancel: std.tasks.CancelSource,
     on_event: pi_blood.ai.message.Event -> (),
 ) -> pi_blood.ai.message.StopReason
@@ -577,6 +587,8 @@ priv fn Conversation.run_round(
     let scripts = c.scripts(offer)
     let session_id = c.session.id.clone()
     let cache: pi_blood.ai.provider.CacheUse = if c.registry.env_of(if to is .Ok(target) { target.model.provider.clone() } else { c.model.provider.clone() }).get("PI_CACHE_RETENTION") == .Some("long") { .Long } else { .Short }
+    c.warmer.mode = pi_blood.coding_agent.cache_warming.mode_of(c.settings)
+    let warmer = std.sync.Mutex.new(std.mem.take(mut c.warmer))
     let messages = std.mem.take(mut c.messages)
     let session = std.mem.take(mut c.session)
     let saved = messages.len()
@@ -586,14 +598,14 @@ priv fn Conversation.run_round(
     let asked = false
     let replied = false
     let stop = provide { std.sys.Env.Fixed(c.env.clone()) } {
-        pi_blood.agent.run_prepared(
+        pi_blood.coding_agent.cache_warming.beside(warmer, c.registry) { pi_blood.agent.run_prepared(
             mut messages,
             cancel,
             { history, emit =>
                 if asked { end_of_round() } else {
                     asked = true
                     let tools = if loose { pi_blood.ai.loose_tools.of(available) } else { available.clone() }
-                    let reply = asked_openly(c, to, system, shown.clone() ?? history.clone(), tools, session_id, cache, cancel, emit)
+                    let reply = asked_openly(c, to, system, shown.clone() ?? history.clone(), tools, session_id, cache, cancel, { question => pi_blood.coding_agent.cache_warming.note_request(warmer, question) }, emit)
                     loose = loose || reply.loose_tools
                     reply
                 }
@@ -618,6 +630,7 @@ priv fn Conversation.run_round(
                 }
                 let ended = replied && event is .AssistantEnd(_)
                 replied = replied || event is .AssistantEnd(_)
+                if event is .AssistantEnd(reply) { pi_blood.coding_agent.cache_warming.note_size(warmer, reply.usage) }
                 let news = event.clone()
                 if !ended && failure.is_none() && finished_message(event) is .Some(message) {
                     if finished_result(message, cancel) is .Some(changed) {
@@ -625,13 +638,11 @@ priv fn Conversation.run_round(
                         news = .ToolMessage(changed)
                         altered.push((saved, message.clone()))
                     }
-                    let made = changes()
                     let known = session.entries.len()
-                    match try save_after(mut session, made.view_of(), message) {
+                    match try save_after(mut session, changes, mut recorded, message) {
                         .Ok(_) => {
                             saved += 1
                             for at in known..session.entries.len() { pi_blood.coding_agent.extensions.Extensions.learn_entry(session.entries[at].value) }
-                            recorded.append_move(move made)
                         },
                         .Err(e) => {
                             failure = .Some(e)
@@ -644,8 +655,9 @@ priv fn Conversation.run_round(
                     on_event(news)
                 }
             },
-        )
+        ) }
     }
+    c.warmer = std.sync.Mutex.into_inner(move warmer)
     for (at, message) in altered { messages[at] = message.clone() }
     messages.truncate(saved)
     c.messages = messages
@@ -656,20 +668,14 @@ priv fn Conversation.run_round(
     stop
 }
 
-/// Records `changes` and then `message`.
-priv fn save_after(mut session: pi_blood.coding_agent.session.Session, changes: [Change], message: pi_blood.ai.message.Message)
+/// Records what others have changed and then `message`.
+priv fn save_after(mut session: pi_blood.coding_agent.session.Session, changes: (pi_blood.coding_agent.session.Session, Option<Setup>) -> Vec<Change>, mut taken: Vec<Change>, message: pi_blood.ai.message.Message)
     needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
     fails { ConversationError }
 {
-    for change in changes { record_change(mut session, change)? }
+    record_changes(mut session, changes, mut taken)?
     save(mut session, .Message(message.clone()))?
-}
-
-priv fn Conversation.take_changes(mut c: Conversation, changes: () -> Vec<Change>)
-    needs { pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
-    fails { ConversationError }
-{
-    for change in changes() { c.change(change)? }
+    record_changes(mut session, changes, mut taken)?
 }
 
 /// Whether the model could call the tool in a script but was not offered it.
@@ -751,6 +757,8 @@ priv enum Record {
     BranchSummary { from: str, summary: str, details: std.json.Value, usage: std.json.Value },
     /// An entry of a kind that extensions add.
     Own { kind: str, fields: Vec<(str, std.json.Value)> },
+    /// An entry that a copy of the session has already.
+    Draft { entry: pi_blood.coding_agent.session.Entry },
 }
 
 priv fn save(mut session: pi_blood.coding_agent.session.Session, record: Record)
@@ -770,6 +778,7 @@ priv fn save(mut session: pi_blood.coding_agent.session.Session, record: Record)
             .Label { target, label } => session.append_label(target, label)?,
             .BranchSummary { from, summary, details, usage } => session.append_branch_summary(from, summary, details, usage)?,
             .Own { kind, fields } => session.append_fields(kind, fields)?,
+            .Draft(entry) => { session.append_draft(entry)?; "" },
         }
     } catch {
         std.sys.IoError { kind, path } => fail ConversationError { message: "Cannot save the session: $path: ${kind.message()}" },
@@ -787,14 +796,23 @@ priv fn with_reader(model: pi_blood.ai.provider.Model, call: pi_blood.ai.message
     .Some(pi_blood.ai.message.ToolResult { details: .Some(details.finish()), ..done })
 }
 
-priv fn Conversation.image_rules(c: Conversation) -> pi_blood.coding_agent.images.Rules {
-    pi_blood.coding_agent.images.Rules { resize: if c.settings.resizes_images() { .Some(pi_blood.coding_agent.images.limits_of(c.real_model())) } else { .None }, visible: c.real_model().images && !c.settings.blocks_images() }
+/// What happens to images on their way to the model.
+pub fn Conversation.image_rules(c: Conversation) -> pi_blood.coding_agent.images.Rules {
+    pi_blood.coding_agent.images.Rules { resize: c.settings.resizes_images(), visible: c.real_model().images && !c.settings.blocks_images(), limits: c.real_model().image_limits }
 }
 
-/// The one place that calls the model. `provider.stream` stops when its task scope is cancelled, so
+/// `ask_noting`, for what does not go on in the same cache.
+priv fn ask(
+    c: Conversation, to: Result<Target, str>, system: str, messages: Vec<pi_blood.ai.message.Message>, tools: Vec<pi_blood.ai.message.ToolSpec>, session_id: str,
+    cache: pi_blood.ai.provider.CacheUse, cancel: std.tasks.CancelSource, emit: pi_blood.ai.message.Event -> (),
+) -> pi_blood.ai.message.Assistant needs { http.Client, pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    ask_noting(c, to, system, messages, tools, session_id, cache, cancel, { _ => () }, emit)
+}
+
+/// The one place that calls the model. `noted` gets the request, unless an extension answers it. `provider.stream` stops when its task scope is cancelled, so
 /// a watcher passes `cancel` on to `request`. That scope is outside the watcher's own because
 /// Blood does not let a task borrow the token of the scope that runs it.
-priv fn ask(
+priv fn ask_noting(
     c: Conversation,
     to: Result<Target, str>,
     system: str,
@@ -803,6 +821,7 @@ priv fn ask(
     session_id: str,
     cache: pi_blood.ai.provider.CacheUse,
     cancel: std.tasks.CancelSource,
+    noted: pi_blood.ai.provider.Request -> (),
     emit: pi_blood.ai.message.Event -> (),
 ) -> pi_blood.ai.message.Assistant needs { http.Client, pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
     let target = match to { .Ok(target) => target.clone(), .Err(message) => return unasked(c.model, message) }
@@ -820,6 +839,7 @@ priv fn ask(
                 cache, session_id: session_id.clone(),
             }
             if streamer_of(c.options.additions, target.model.provider) is .Some(at) { return stream_from(at, question, cancel, emit) }
+            noted(question)
             let retry = c.settings.retry
             let again = pi_blood.ai.retry.ProviderSettings { max_retries: retry.provider_max_retries, max_delay_ms: retry.provider_max_retry_delay_ms }
             overheard(again, question, cancel, emit)
@@ -936,7 +956,7 @@ priv fn execute_plainly(call: pi_blood.ai.message.ToolCall, tools: Toolbox, canc
     let images = tools.images
     if !has_tool(tools.enabled.view_of(), call.name) {
         let .Some(result) = pi_blood.coding_agent.mcp.Mcp.call(call, cancel) else { return .None }
-        pi_blood.coding_agent.images.fit_parts(mut result.content, images.resize)
+        pi_blood.coding_agent.images.fit_parts(mut result.content, images)
         return .Some(result)
     }
     let arguments = (fitted(call, tools.enabled.view_of()) ?? call.clone()).arguments

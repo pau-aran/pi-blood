@@ -1,0 +1,52 @@
+namespace pi_blood.coding_agent.registry
+
+test "OpenRouter's list for the key replaces the catalog, also without a network" {
+    let body = r#"{"data":[{"id":"moonshotai/kimi-k2.7-code","context_length":100,"top_provider":{"context_length":90000,"max_completion_tokens":null},"pricing":{"prompt":"0.0000011","completion":"-1","input_cache_read":"0.0000002","overrides":[{"min_prompt_tokens":200000,"prompt":"0.000003"},{"min_prompt_tokens":1,"utc_start":3,"prompt":"9"}]}},{"id":"new/unknown"}]}"#
+    let config = http.ClientStubConfig { routes: [http.StubRoute.any(.Url { url: "https://openrouter.ai/api/v1/models/user" }, .Ok { status: 200, body: std.bytes.of_str(body) })] }
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(config) } {
+        let dir = std.r#test.TempDir.with_prefix("listed")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let env = std.sys.EnvMap.from([("OPENROUTER_API_KEY", "k")])?
+        let before = load(dir.path(), env).model("openrouter/moonshotai/kimi-k2.7-code")?
+        assert !refresh_user_models(dir.path(), std.sys.EnvMap.from([("X", "")])?)?
+        assert !refresh_user_models(dir.path(), std.sys.EnvMap.from([("OPENROUTER_API_KEY", "k"), ("PI_OFFLINE", "1")])?)?
+        assert http.ClientStubCtrl.requests().is_empty()
+        assert refresh_user_models(dir.path(), env)?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1 && sent[0].headers.get("authorization") == .Some("Bearer k")
+
+        let r = load(dir.path(), env)
+        let listed = [m.clone() for m in r.models if m.provider == "openrouter"]
+        assert listed.len() == 1 && r.models.any({ m => m.provider == "anthropic" })
+        let m = listed[0].clone()
+        assert m.context_window == 90_000 && m.max_output == before.max_output && m.api == before.api
+        assert m.rates.input == 1.1 && m.rates.output == 0.0 && m.rates.cache_read == 0.2
+        assert m.rate_tiers.len() == 1 && m.rate_tiers[0].input_above == 200_000 && m.rate_tiers[0].rates.input == 3.0 && m.rate_tiers[0].rates.cache_read == 0.2
+
+        // What Pi saved later counts as well.
+        std.sys.write_text(std.path.join(dir.path(), "models-store.json"), r#"{"openrouter":{"checkedAt":99999999999999,"models":[{"id":"moonshotai/kimi-k2.7-code","contextWindow":5,"maxTokens":6}]}}"#)?
+        let theirs = load(dir.path(), env).model("openrouter/moonshotai/kimi-k2.7-code")?
+        assert theirs.context_window == 5 && theirs.max_output == 6
+    }
+}
+
+test "a key that OpenRouter refuses keeps the catalog" {
+    let config = http.ClientStubConfig { routes: [http.StubRoute.any(.Any, .Ok { status: 401 })] }
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(config) } {
+        let dir = std.r#test.TempDir.with_prefix("listed")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert !refresh_user_models(dir.path(), std.sys.EnvMap.from([("OPENROUTER_API_KEY", "k")])?)?
+    }
+}
+
+test "models.json says how large images may be, how long a prompt is cached and what images cost" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/models.json", r#"{"providers":{"anthropic":{"modelOverrides":{"claude-opus-5-5":{"inputLimits":{"images":{"resize":{"maxWidth":800}}},"promptCache":{"short":60}}}},
+            "own":{"api":"openai-completions","baseUrl":"http://x","models":[{"id":"m","cost":{"input":1,"output":2,"imageOutput":30}}]}}}"#)?
+        let r = load("/", std.sys.EnvMap.from([("X", "")])?)
+        let m = r.model("anthropic/claude-opus-5-5")?
+        assert m.image_limits.width == 800 && m.image_limits.height == 2000 && m.cache_life.short == 60 && m.cache_life.long == 3600
+        let own = r.model("own/m")?
+        assert own.rates.output == 30.0 && own.cache_life.short == 0
+    }
+}
