@@ -57,11 +57,12 @@ const TOOL_CALLS_PATH: str = "packages/ai/test/testdata/google/tool_calls.sse"
 test "streams thinking, text and tool calls with their signatures" {
     let sse = provide { std.sys.Host } { std.sys.Fs.read(TOOL_CALLS_PATH)? }
     let want: Vec<str> = [
-        "thinking+ [Look ]", "thinking+ [first é.]", "end", "text+ [Reading 漢]", "text+ [字 🩸.]", "end", "end", "end",
+        "thinking+ [Look ]", "thinking+ [first é.]", "end", "text+ [Reading 漢]", "text+ [字 🩸.]", "end", "end", "end", "end",
         "thinking [Look first é.] ",
         "text [Reading 漢字 🩸.] dGV4dA==",
         r#"call fc1 read {"path":"a/é.txt"} Y2FsbA=="#,
         "call list_T_3 list {} ",
+        "text [] ",
         "usage 30 21 20 9",
         "tool_use -\n",
     ]
@@ -82,6 +83,7 @@ test "finish reasons map to ours and unusable ones are errors" {
     let cases: Vec<(str, str)> = [
         (r#""finishReason":"STOP""#, "stop -"),
         (r#""finishReason":"MAX_TOKENS""#, "length -"),
+        (r#""finishReason":"CONTINUATION""#, "length -"),
         (r#""finishReason":"SAFETY""#, "error google stopped the reply: SAFETY"),
         (r#""finishReason":"MALFORMED_FUNCTION_CALL","finishMessage":"bad""#, "error google stopped the reply: MALFORMED_FUNCTION_CALL (bad)"),
         (r#""index":0"#, "error the reply ended before it was complete again"),
@@ -142,10 +144,10 @@ test "encodes the prompt, history and tools for Gemini 3" {
         r#"{"contents":[{"role":"user","parts":[{"text":"Look"},{"inlineData":{"mimeType":"image/png","data":"AAAA"}}]},"#,
         r#"{"role":"model","parts":[{"text":"hm","thought":true,"thoughtSignature":"c2ln"},{"text":"Ok","thoughtSignature":"dGV4dA=="},"#,
         r#"{"functionCall":{"id":"a","name":"read","args":{"path":"x"}},"thoughtSignature":"Y2FsbA=="},{"functionCall":{"id":"b","name":"list","args":{}}}]},"#,
-        r#"{"role":"user","parts":[{"functionResponse":{"id":"a","name":"read","response":{"output":"x.png\n[image: image/png]"},"parts":[{"inlineData":{"mimeType":"image/png","data":"AAAA"}}]}},"#,
+        r#"{"role":"user","parts":[{"functionResponse":{"id":"a","name":"read","response":{"output":"x.png"},"parts":[{"inlineData":{"mimeType":"image/png","data":"AAAA"}}]}},"#,
         r#"{"functionResponse":{"id":"b","name":"list","response":{"error":"denied"}}}]},"#,
         r#"{"role":"user","parts":[{"text":"Go on"}]}],"#,
-        r#""systemInstruction":{"parts":[{"text":"sys"}]},"#,
+        r#""systemInstruction":{"role":"user","parts":[{"text":"sys"}]},"#,
         r#""tools":[{"functionDeclarations":[{"name":"read","description":"Read","parametersJsonSchema":{"type":"object"}}]}],"#,
         r#""generationConfig":{"maxOutputTokens":100}}"#,
     ]
@@ -153,17 +155,17 @@ test "encodes the prompt, history and tools for Gemini 3" {
     assert encode_request(pi_blood.ai.provider.Request { system: "sys", tools, ..ask(model, history(model)?) })? == std.text.join(want, "")
 }
 
-test "another model's signatures stay out, and Gemini 3 is told not to look for them" {
+test "another model's signatures stay out" {
     let body = encode_request(ask("gemini-4-neon", history("gemini-3.5-flash")?))?
-    assert body.contains(r#"{"role":"model","parts":[{"text":"Ok"},{"functionCall":{"id":"a","name":"read","args":{"path":"x"}},"thoughtSignature":"skip_thought_signature_validator"},{"functionCall":{"id":"b","name":"list","args":{}}}]}"#)
+    assert body.contains(r#"{"role":"model","parts":[{"text":"Ok"},{"functionCall":{"id":"a","name":"read","args":{"path":"x"}}},{"functionCall":{"id":"b","name":"list","args":{}}}]}"#)
 }
 
 test "before Gemini 3 calls have no ids, and images of results come after them" {
     let body = encode_request(ask("gemini-2.5-pro", history("gemini-3.5-flash")?))?
     let want: Vec<str> = [
         r#"{"role":"model","parts":[{"text":"Ok"},{"functionCall":{"name":"read","args":{"path":"x"}}},{"functionCall":{"name":"list","args":{}}}]},"#,
-        r#"{"role":"user","parts":[{"functionResponse":{"name":"read","response":{"output":"x.png\n[image: image/png]"}}},{"functionResponse":{"name":"list","response":{"error":"denied"}}}]},"#,
-        r#"{"role":"user","parts":[{"inlineData":{"mimeType":"image/png","data":"AAAA"}}]},{"role":"user","parts":[{"text":"Go on"}]}]"#,
+        r#"{"role":"user","parts":[{"functionResponse":{"name":"read","response":{"output":"x.png"}}},{"functionResponse":{"name":"list","response":{"error":"denied"}}}]},"#,
+        r#"{"role":"user","parts":[{"text":"Images from the result of read:"},{"inlineData":{"mimeType":"image/png","data":"AAAA"}}]},{"role":"user","parts":[{"text":"Go on"}]}]"#,
     ]
     assert body.contains(std.text.join(want, ""))
 }
@@ -182,6 +184,8 @@ test "each model is asked to think in the way it takes" {
     assert thinking_sent("google/gemma-4-31b-it", .Medium)? == r#"{"includeThoughts":true,"thinkingLevel":"HIGH"}"#
     assert thinking_sent("gemini-2.5-flash", .Medium)? == r#"{"includeThoughts":true,"thinkingBudget":8192}"#
     assert thinking_sent("gemini-2.5-flash", .Off)? == r#"{"thinkingBudget":0}"#
+    assert thinking_sent("gemini-2.5-pro", .High)? == r#"{"includeThoughts":true,"thinkingBudget":32768}"#
+    assert thinking_sent("gemini-2.5-flash-lite", .High)? == r#"{"includeThoughts":true,"thinkingBudget":24576}"#
     assert thinking_sent("gemini-2.5-pro", .Off)? == r#"{"thinkingBudget":0}"#
 }
 
@@ -201,5 +205,41 @@ test "a model's abilities come from its flags, or else from its id" {
         assert takes_level(model) == level && needs_call_id(model) == call_id
         model.compat = std.json.Value.parse("{\"thinkingConfig\":\"${if level { "budget" } else { "level" }}\",\"requiresToolCallId\":${!call_id}}")?
         assert takes_level(model) == !level && needs_call_id(model) == !call_id
+    }
+}
+
+/// What the only tool of a request with `schema` looks like, and the whole tool configuration.
+priv fn tool_sent(id: str, schema: str, strict: bool) -> str fails { std.json.Bad, NotFound } {
+    let tool = pi_blood.ai.message.ToolSpec { name: "t", description: "T", parameters: schema.clone(), strict }
+    let body = std.json.Value.parse(encode_request(pi_blood.ai.provider.Request { tools: [tool], ..ask(id, []) })?)?
+    let .Some(sent) = body.get("tools")?.at_view(0) else { fail NotFound {} }
+    let .Some(function) = sent.get("functionDeclarations")?.at_view(0) else { fail NotFound {} }
+    "${function.get("parametersJsonSchema")?.encode()} ${if body.get_view("toolConfig") is .Some(config) { config.encode() } else { "-" }}"
+}
+
+test "Gemini 3 is held to the schema of a strict tool" {
+    let schema = r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"number"}},"required":["a"]}"#
+    let held = r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"anyOf":[{"type":"number"},{"type":"null"}]}},"required":["a","b"],"additionalProperties":false} {"functionCallingConfig":{"mode":"VALIDATED"}}"#
+    assert tool_sent("gemini-3.5-flash", schema, true)? == held
+    assert tool_sent("gemini-3.5-flash", schema, false)? == "$schema -"
+    assert tool_sent("gemini-2.5-pro", schema, true)? == "$schema -"
+}
+
+test "a constant becomes a list of one value, but not where const is a name" {
+    let schema = r#"{"type":"object","properties":{"const":{"const":"x"},"n":{"anyOf":[{"const":1},{"const":true}]},"e":{"const":"a","enum":["a","b"]}},"default":{"const":"x"}}"#
+    assert tool_sent("gemini-2.5-pro", schema, false)?
+        == r#"{"type":"object","properties":{"const":{"enum":["x"]},"n":{"anyOf":[{"enum":[1]},{"const":true}]},"e":{"const":"a","enum":["a","b"]}},"default":{"const":"x"}} -"#
+}
+
+test "a signature behind an empty text is kept and goes back, but only if it is base64" {
+    let sse = r#"{"candidates":[{"content":{"parts":[{"text":"","thoughtSignature":"SIGN"}]},"finishReason":"STOP"}]}"#
+    let log = decode([sse])
+    assert log == "end\ntext [] SIGN\nusage 0 0 0 0\nstop -\n"
+    for (signature, want) in [("ab-_", true), ("a+/=", true), ("a===", false), ("abc", false), ("a c=", false)] {
+        let reply = pi_blood.ai.provider.unfinished_reply("google-generative-ai", "google", "gemini-3.5-flash", 0)
+        reply.stop = .Stop
+        reply.content = [.Text { text: "Hi", signature: signature.clone() }]
+        let body = encode_request(ask("gemini-3.5-flash", [.Assistant(reply)]))?
+        assert body.contains("thoughtSignature") == want
     }
 }
