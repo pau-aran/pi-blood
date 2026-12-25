@@ -1,0 +1,463 @@
+/// The request for a Chat Completions endpoint, field by field as Pi sends it. `Host` is what a
+/// provider or an address is known to need; a model's `compat` settings go over that.
+namespace pi_blood.ai.openai_completions
+
+/// What the encoder needs of a request. No effort means a model that does not reason; "off" turns it
+/// off in one that does. base_url includes the API version, not /chat/completions. budget is in tokens
+/// (zero omits it); cache_retention is "none", "short" or "long".
+priv struct Config {
+    pub provider: str,
+    pub base_url: str,
+    pub model: str,
+    pub max_tokens: u64,
+    pub images: bool = true,
+    pub api_key: str = "",
+    pub compat: std.json.Value = .Null,
+    pub effort: str = "",
+    /// What to send for the effort "off", if anything.
+    pub off_value: str = "",
+    pub budget: u64 = 0,
+    pub session_id: str = "",
+    pub cache_retention: str = "short",
+}
+
+@derive(Eq, Copy)
+priv enum Host { Zai, Together, Moonshot, OpenRouter, CloudflareWorkers, CloudflareGateway, Nvidia, AntLing, DeepSeek, Xai, OpenAi, Cerebras, Chutes, OpenCode, Other }
+
+const HOSTS: [(Host, str, str); 17] = [
+    (.Zai, "zai", "api.z.ai"), (.Zai, "zai-coding-cn", "open.bigmodel.cn"),
+    (.Together, "together", "api.together.ai"), (.Together, "together", "api.together.xyz"),
+    (.Moonshot, "moonshotai", "api.moonshot."), (.Moonshot, "moonshotai-cn", "api.moonshot."),
+    (.OpenRouter, "openrouter", "openrouter.ai"),
+    (.CloudflareGateway, "cloudflare-ai-gateway", "gateway.ai.cloudflare.com"),
+    (.CloudflareWorkers, "cloudflare-workers-ai", "api.cloudflare.com"),
+    (.Nvidia, "nvidia", "integrate.api.nvidia.com"), (.AntLing, "ant-ling", "api.ant-ling.com"),
+    (.DeepSeek, "deepseek", "deepseek.com"), (.Xai, "xai", "api.x.ai"), (.OpenAi, "openai", "api.openai.com"),
+    (.Cerebras, "cerebras", "cerebras.ai"), (.Chutes, "", "chutes.ai"), (.OpenCode, "opencode", "opencode.ai"),
+]
+
+priv fn Config.host(c: Config) -> Host {
+    for (host, provider, address) in HOSTS {
+        if (!provider.is_empty() && c.provider == provider) || c.base_url.contains(address) { return host }
+    }
+    .Other
+}
+
+priv fn config_of(r: pi_blood.ai.provider.Request) -> Config {
+    let m = r.model
+    let c = Config {
+        provider: m.provider.clone(),
+        base_url: m.base_url.clone(),
+        model: m.wire_name(),
+        max_tokens: r.reply_limit(),
+        images: m.images,
+        api_key: r.api_key.clone(),
+        compat: m.compat.clone(),
+        session_id: r.session_id.clone(),
+        cache_retention: if r.long_cache { "long" } else { "short" },
+    }
+    if m.effort(r.thinking) is .Some(effort) {
+        c.effort = if effort.level is .Off { "off" } else { effort.value.clone() }
+        if effort.level is .Off { c.off_value = effort.value.clone() }
+        c.budget = std.num.min(r.budget(effort.level), c.max_tokens.saturating_sub(1024))
+    }
+    c
+}
+
+priv fn Config.flag(c: Config, key: str, fallback: bool) -> bool {
+    let .Some(v) = c.compat.get_view(key) else { return fallback }
+    v.as_bool() ?? fallback
+}
+
+/// Whether a reply without a finish reason was cut off.
+priv fn reports_finish(c: Config) -> bool { c.flag("supportsFinishReason", true) }
+
+priv fn Config.setting(c: Config, key: str, fallback: str) -> str {
+    let .Some(v) = c.compat.get_view(key) else { return fallback.clone() }
+    v.as_str() ?? fallback.clone()
+}
+
+priv fn Config.thinks(c: Config) -> bool { !c.effort.is_empty() && c.effort != "off" }
+
+priv fn string(s: str) -> std.json.Value { .Str(s.clone()) }
+
+priv fn field(key: str, value: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push(key, value)
+    o.finish()
+}
+
+priv fn encode_request(
+    c: Config,
+    system: str,
+    history: Vec<pi_blood.ai.message.Message>,
+    tools: Vec<pi_blood.ai.message.ToolSpec>,
+) -> std.json.Value fails { std.json.Bad } {
+    let host = c.host()
+    let body = std.json.object()
+    let marker = c.marker()
+    body.push("model", string(c.model))
+    body.push("messages", encode_messages(c, system, history, marker))
+    body.push("stream", .Bool(true))
+    c.cache_fields(mut body)
+    if c.flag("supportsUsageInStreaming", true) { body.push("stream_options", field("include_usage", .Bool(true))) }
+    if c.flag("supportsStore", host is .Other | .OpenAi | .OpenRouter) { body.push("store", .Bool(false)) }
+    let legacy_limit = host is .Chutes | .DeepSeek | .Moonshot | .CloudflareGateway | .Together | .Nvidia | .AntLing | .Zai
+    let limit = c.setting("maxTokensField", if legacy_limit { "max_tokens" } else { "max_completion_tokens" })
+    if c.max_tokens > 0 { body.push(if limit == "max_tokens" { "max_tokens" } else { "max_completion_tokens" }, std.json.Value.from_u64(c.max_tokens)) }
+    if !tools.is_empty() {
+        body.push("tools", encode_tools(c, tools, marker)?)
+        if c.flag("zaiToolStream", false) { body.push("tool_stream", .Bool(true)) }
+    } else if c.flag("requiresToolsWithToolHistory", false) && history.any({ m => m is .ToolResult(_) }) {
+        body.push("tools", encode_tools(c, tools, marker)?)
+    }
+    if c.compat.get_view("vllmPriority") is .Some(priority) { body.push("priority", priority) }
+    if !c.effort.is_empty() { c.thinking(mut body, host) }
+    c.routing(mut body)
+    body.finish()
+}
+
+priv fn encode_tools(c: Config, tools: Vec<pi_blood.ai.message.ToolSpec>, marker: std.json.Value) -> std.json.Value fails { std.json.Bad } {
+    let items: Vec<std.json.Value> = []
+    let can_be_strict = c.flag("supportsStrictMode", false)
+    for tool in tools {
+        let schema = std.json.Value.parse(tool.parameters)?
+        let strict = if can_be_strict && tool.strict { pi_blood.ai.strict_schema.of(schema) } else { Option<std.json.Value>.None }
+        let f = std.json.object()
+        f.push("name", string(tool.name))
+        f.push("description", string(tool.description))
+        f.push("parameters", if strict is .Some(exact) { exact.clone() } else { schema })
+        if can_be_strict { f.push("strict", .Bool(strict.is_some())) }
+        let spec = std.json.object()
+        spec.push("type", string("function"))
+        spec.push("function", f.finish())
+        if items.len() + 1 == tools.len() && !marker.is_null() { spec.push("cache_control", marker) }
+        items.push(spec.finish())
+    }
+    .List { items: items.items }
+}
+
+priv fn Config.thinking_format(c: Config, host: Host) -> str {
+    let detected = match host {
+        .DeepSeek | .AntLing => "deepseek",
+        .Zai => "zai",
+        .Together => "together",
+        .OpenRouter => "openrouter",
+        _ => "openai",
+    }
+    let format = c.setting("thinkingFormat", detected)
+    if format == "ant-ling" { "deepseek" } else { format }
+}
+
+priv fn Config.thinking(c: Config, mut body: std.json.ObjectBuilder, host: Host) {
+    let on = c.thinks()
+    let none = if c.off_value.is_empty() { "none" } else { c.off_value.clone() }
+    let effort = c.effort.clone()
+    let can_grade = c.flag("supportsReasoningEffort", !(host is .Xai | .Zai | .Moonshot | .Together | .CloudflareGateway | .Nvidia | .AntLing))
+    match c.thinking_format(host) {
+        "zai" => {
+            let o = std.json.object()
+            o.push("type", string(if on { "enabled" } else { "disabled" }))
+            if on { o.push("clear_thinking", .Bool(false)) }
+            body.push("thinking", o.finish())
+            if on && can_grade { body.push("reasoning_effort", string(effort)) }
+        },
+        "qwen" => {
+            body.push("enable_thinking", .Bool(on))
+            if on && can_grade { body.push("reasoning_effort", string(effort)) }
+        },
+        "qwen-chat-template" => {
+            let kwargs = std.json.object()
+            kwargs.push("enable_thinking", .Bool(on))
+            kwargs.push("preserve_thinking", .Bool(true))
+            body.push("chat_template_kwargs", kwargs.finish())
+        },
+        "chat-template" => c.template(mut body, "chatTemplateKwargs", "chat_template_kwargs"),
+        "baseten" => {
+            c.template(mut body, "chatTemplateArgs", "chat_template_args")
+            if can_grade { c.graded(mut body) }
+        },
+        "deepseek" => {
+            body.push("thinking", field("type", string(if on { "enabled" } else { "disabled" })))
+            if on && can_grade { body.push("reasoning_effort", string(effort)) }
+        },
+        "openrouter" => body.push("reasoning", field("effort", string(if on { effort } else { none }))),
+        "together" => {
+            body.push("reasoning", field("enabled", .Bool(on)))
+            if on && can_grade { body.push("reasoning_effort", string(effort)) }
+        },
+        "string-thinking" => body.push("thinking", string(if on { effort } else { none })),
+        _ => if can_grade { c.graded(mut body) },
+    }
+    if !on || c.budget == 0 { return }
+    let legacy = if c.flag("supportsThinkingTokenBudget", false) { "thinking_token_budget" } else { "" }
+    let name = c.setting("thinkingTokenBudgetField", legacy)
+    if !name.is_empty() { body.push(name, std.json.Value.from_u64(c.budget)) }
+}
+
+/// The effort in the field that OpenAI has for it. Off is only sent if the model has a word for it.
+priv fn Config.graded(c: Config, mut body: std.json.ObjectBuilder) {
+    let value = if c.thinks() { c.effort.clone() } else { c.off_value.clone() }
+    if !value.is_empty() { body.push("reasoning_effort", string(value)) }
+}
+
+priv fn Config.template(c: Config, mut body: std.json.ObjectBuilder, key: str, wire: str) {
+    let .Some(template) = c.compat.get_view(key) else { return }
+    if template is .Object { keys, values } {
+        let o = std.json.object()
+        let some = false
+        for i in 0..keys.len() {
+            if c.resolve(values[i]) is .Some(value) {
+                o.push(keys[i], value)
+                some = true
+            }
+        }
+        if some { body.push(wire, o.finish()) }
+    }
+}
+
+/// A template's value, or nothing where there is nothing to say.
+priv fn Config.resolve(c: Config, value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() { return .Some(value.clone()) }
+    if !c.thinks() && value.get_view("omitWhenOff") is .Some(omit) && omit.as_bool() == .Some(true) { return .None }
+    match text_field(value, "$$var") {
+        "thinking.enabled" => .Some(.Bool(c.thinks())),
+        "thinking.budget" => if c.thinks() && c.budget > 0 { .Some(std.json.Value.from_u64(c.budget)) } else { .None },
+        _ => {
+            let effort = if c.thinks() { c.effort.clone() } else { c.off_value.clone() }
+            if effort.is_empty() { .None } else { .Some(string(effort)) }
+        },
+    }
+}
+
+/// The last text gets the marker.
+priv fn encode_messages(c: Config, system: str, history: Vec<pi_blood.ai.message.Message>, marker: std.json.Value) -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    if !system.is_empty() { items.push(message(c.system_role(), string(system))) }
+    let start = items.len()
+    let after_tool = false
+    let i: u64 = 0
+    while i < history.len() {
+        let was_tool = after_tool
+        after_tool = false
+        match history[i] {
+            .User { content, .. } => {
+                if was_tool && c.flag("requiresAssistantAfterToolResult", false) { items.push(message("assistant", string(BRIDGE))) }
+                let parts = parts(content)
+                if !parts.is_empty() { items.push(message("user", .List { items: parts.items })) }
+            },
+            .Assistant(reply) => if assistant(c, reply.content) is .Some(m) { items.push(m) },
+            .ToolResult(_) => {
+                let images: Vec<std.json.Value> = [text_part("Images from the tool results above:")]
+                while i < history.len() && history[i] is .ToolResult(result) {
+                    items.push(tool_result(c, result))
+                    for part in result.content { if c.images && part is .Image { .. } { images.push(part_value(part)) } }
+                    i += 1
+                }
+                i -= 1
+                after_tool = images.len() == 1
+                if !after_tool {
+                    if c.flag("requiresAssistantAfterToolResult", false) { items.push(message("assistant", string(BRIDGE))) }
+                    items.push(message("user", .List { items: images.items }))
+                }
+            },
+        }
+        i += 1
+    }
+    if !marker.is_null() {
+        if start == 1 { items[0] = marked(items[0], marker) ?? items[0].clone() }
+        let at = items.len()
+        while at > start {
+            at -= 1
+            if marked(items[at], marker) is .Some(m) {
+                items[at] = m
+                break
+            }
+        }
+    }
+    .List { items: items.items }
+}
+
+const BRIDGE: str = "The tool results have been read."
+
+priv fn Config.system_role(c: Config) -> str {
+    if !c.effort.is_empty() && c.flag("supportsDeveloperRole", c.host() is .OpenAi) { "developer" } else { "system" }
+}
+
+priv fn tool_result(c: Config, result: pi_blood.ai.message.ToolResult) -> std.json.Value {
+    let lines: Vec<str> = []
+    for part in result.content { if part is .Text(text) { lines.push(text.clone()) } }
+    let text = std.text.join(lines, "\n")
+    if text.trim().is_empty() { text = if result.content.any({ p => p is .Image { .. } }) { "(the result is an image)" } else { "(the tool printed nothing)" } }
+    let tool = std.json.object()
+    tool.push("role", string("tool"))
+    tool.push("content", string(text))
+    tool.push("tool_call_id", string(result.call_id))
+    if c.flag("requiresToolResultName", false) { tool.push("name", string(result.tool_name)) }
+    tool.finish()
+}
+
+priv fn message(role: str, content: std.json.Value) -> std.json.Value {
+    let m = std.json.object()
+    m.push("role", string(role))
+    m.push("content", content)
+    m.finish()
+}
+
+priv fn parts(content: Vec<pi_blood.ai.message.Part>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for part in content { if !(part is .Text("")) { out.push(part_value(part)) } }
+    out
+}
+
+priv fn part_value(part: pi_blood.ai.message.Part) -> std.json.Value {
+    match part {
+        .Text(text) => text_part(text),
+        .Image { data, mime_type } => {
+            let o = std.json.object()
+            o.push("type", string("image_url"))
+            o.push("image_url", field("url", string("data:$mime_type;base64,$data")))
+            o.finish()
+        },
+    }
+}
+
+/// A reply, or nothing if it has neither an answer nor a call: some providers refuse those. The answer
+/// is one string, because models that see it in parts begin to write such parts.
+priv fn assistant(c: Config, blocks: Vec<pi_blood.ai.message.Block>) -> Option<std.json.Value> {
+    let texts: Vec<str> = []
+    let thoughts: Vec<str> = []
+    let calls: Vec<std.json.Value> = []
+    for block in blocks {
+        match block {
+            .Text { text, .. } => if !text.trim().is_empty() { texts.push(text.clone()) },
+            .Thinking { text, .. } => if !text.trim().is_empty() { thoughts.push(text.clone()) },
+            .Call(call) => calls.push(tool_call(call)),
+        }
+    }
+    let as_text = !thoughts.is_empty() && c.flag("requiresThinkingAsText", false)
+    if texts.is_empty() && calls.is_empty() && !as_text { return .None }
+    let m = std.json.object()
+    m.push("role", string("assistant"))
+    if as_text {
+        let items: Vec<std.json.Value> = [text_part(std.text.join(thoughts, "\n\n"))]
+        for text in texts { items.push(text_part(text)) }
+        m.push("content", .List { items: items.items })
+    } else if !texts.is_empty() {
+        m.push("content", string(std.text.join(texts, "")))
+    } else {
+        let filled = c.flag("requiresAssistantAfterToolResult", false) || c.flag("requiresNonNullAssistantContent", false)
+        m.push("content", if filled { string("") } else { .Null })
+    }
+    let replay = reasoning_replay(blocks)
+    let name = match replay { .Field { name } | .Opaque { name, .. } if !as_text && !thoughts.is_empty() => name.clone(), _ => "" }
+    if name == "reasoning" && c.provider == "opencode-go" { name = "reasoning_content" }
+    if !name.is_empty() { m.push(name, string(std.text.join(thoughts, "\n"))) }
+    if !calls.is_empty() { m.push("tool_calls", .List { items: calls.items }) }
+    match replay {
+        .Details { list } => m.push("reasoning_details", list),
+        .Opaque { state, .. } => m.push("reasoning_opaque", string(state)),
+        _ => {},
+    }
+    if name != "reasoning_content" && !c.effort.is_empty() && c.flag("requiresReasoningContentOnAssistantMessages", c.host() is .DeepSeek) {
+        m.push("reasoning_content", string(""))
+    }
+    .Some(m.finish())
+}
+
+priv fn tool_call(call: pi_blood.ai.message.ToolCall) -> std.json.Value {
+    let f = std.json.object()
+    f.push("name", string(call.name))
+    f.push("arguments", string(call.arguments.encode()))
+    let o = std.json.object()
+    o.push("id", string(call.id))
+    o.push("type", string("function"))
+    o.push("function", f.finish())
+    o.finish()
+}
+
+priv fn request_headers(c: Config) -> Vec<(str, str)> {
+    let headers: Vec<(str, str)> = []
+    if !c.api_key.is_empty() { headers.push(("authorization", "Bearer ${c.api_key}")) }
+    let router = c.host() is .OpenRouter
+    if c.session_id.is_empty() || c.cache_retention == "none" || !c.flag("sendSessionAffinityHeaders", router) { return headers }
+    let format = c.setting("sessionAffinityFormat", if router { "openrouter" } else { "openai" })
+    if format == "openrouter" {
+        headers.push(("x-session-id", c.session_id.clone()))
+    } else {
+        if format == "openai" { headers.push(("session_id", c.session_id.clone())) }
+        headers.push(("x-client-request-id", c.session_id.clone()))
+        headers.push(("x-session-affinity", c.session_id.clone()))
+    }
+    headers
+}
+
+priv fn Config.routing(c: Config, mut body: std.json.ObjectBuilder) {
+    if c.compat.get_view("openRouterRouting") is .Some(routing) { body.push("provider", routing) }
+    let .Some(routing) = c.compat.get_view("vercelGatewayRouting") else { return }
+    let gateway = std.json.object()
+    let some = false
+    for key in ["only", "order"] {
+        if routing.get_view(key) is .Some(names) {
+            gateway.push(key, names)
+            some = true
+        }
+    }
+    if some { body.push("providerOptions", field("gateway", gateway.finish())) }
+}
+
+priv fn Config.long_cache(c: Config) -> bool {
+    c.cache_retention == "long"
+        && c.flag("supportsLongCacheRetention", !(c.host() is .Together | .CloudflareWorkers | .CloudflareGateway | .Nvidia | .AntLing))
+}
+
+/// OpenAI takes no longer key than this.
+const MAX_CACHE_KEY: u64 = 64
+
+priv fn Config.cache_fields(c: Config, mut body: std.json.ObjectBuilder) {
+    if c.cache_retention == "none" { return }
+    let long = c.long_cache()
+    let mode = c.setting("promptCacheKeyMode", "auto")
+    if !c.session_id.is_empty() && (mode == "enabled" || (mode == "auto" && (c.base_url.contains("api.openai.com") || long))) {
+        body.push("prompt_cache_key", string(c.session_id[..std.num.min(c.session_id.len(), MAX_CACHE_KEY)].clone()))
+    }
+    if long { body.push("prompt_cache_retention", string("24h")) }
+}
+
+/// The mark that Anthropic's models behind such an endpoint need on what is to be cached, or null.
+priv fn Config.marker(c: Config) -> std.json.Value {
+    let detected = if c.provider == "openrouter" && c.model.starts_with("anthropic/") { "anthropic" } else { "" }
+    if c.cache_retention == "none" || c.setting("cacheControlFormat", detected) != "anthropic" { return .Null }
+    let marker = std.json.object()
+    marker.push("type", string("ephemeral"))
+    if c.long_cache() { marker.push("ttl", string("1h")) }
+    marker.finish()
+}
+
+/// `m` with `marker` on its last text, if it has text.
+priv fn marked(m: std.json.Value, marker: std.json.Value) -> Option<std.json.Value> {
+    let content = m.get_view("content")?.to_owned()
+    if content is .Str(text) {
+        if text.is_empty() { return .None }
+        let items: Vec<std.json.Value> = [with_field(text_part(text), "cache_control", marker)]
+        return .Some(with_field(m, "content", .List { items: items.items }))
+    }
+    let .List { items } = content else { return .None }
+    let at = items.len()
+    while at > 0 {
+        at -= 1
+        if text_field(items[at], "type") == "text" {
+            let changed: Vec<std.json.Value> = []
+            for i in 0..items.len() { changed.push(if i == at { with_field(items[i], "cache_control", marker) } else { items[i].clone() }) }
+            return .Some(with_field(m, "content", .List { items: changed.items }))
+        }
+    }
+    .None
+}
+
+priv fn text_part(text: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", string("text"))
+    o.push("text", string(text))
+    o.finish()
+}

@@ -1,0 +1,95 @@
+/// How much room a request leaves for the reply. The figures are Pi's, so that both ask for the same.
+namespace pi_blood.ai.provider
+
+const CHARS_PER_TOKEN: f64 = 3.5
+const IMAGE_CHARS: u64 = 4800
+/// Kept free besides what the messages are thought to take: this much or this part of it. A model
+/// is still offered the least reply below as long as the first of the two fits.
+const SPARE_TOKENS: u64 = 4096
+const SPARE_PART: f64 = 0.15
+const LEAST_REPLY: u64 = 32_768
+
+/// The longest reply to allow: the model's most, or less if the conversation leaves less.
+pub fn Request.reply_limit(r: Request) -> u64 {
+    let window = r.model.context_window
+    if window == 0 { return std.num.max(r.model.max_output, 1) }
+    let used = estimated_tokens(r)
+    let spare = std.num.max(SPARE_TOKENS, ceiling(used.to_f64() * SPARE_PART))
+    let room = window.saturating_sub(used + spare)
+    if room < LEAST_REPLY { room = std.num.min(LEAST_REPLY, window.saturating_sub(used + SPARE_TOKENS)) }
+    std.num.min(r.model.max_output, std.num.max(room, 1))
+}
+
+/// What the last reply reported, and an estimate of what came after it. The report is of no use if
+/// something newer stands before it, as a summary does.
+priv fn estimated_tokens(r: Request) -> u64 {
+    let newest: u64 = 0
+    let known: u64 = 0
+    let after = Option<u64>.None
+    for i in 0..r.messages.len() {
+        let at = match r.messages[i] {
+            .User { timestamp, .. } => timestamp,
+            .ToolResult(result) => result.timestamp,
+            .Assistant(reply) => {
+                let tokens = reply.usage.total_tokens()
+                if reply.timestamp >= newest && !(reply.stop is .Error | .Aborted) && tokens > 0 {
+                    known = tokens
+                    after = .Some(i + 1)
+                }
+                reply.timestamp
+            },
+        }
+        newest = std.num.max(newest, at)
+    }
+    let total = known
+    if after.is_none() {
+        total += tokens_of(chars(r.system))
+        if !r.tools.is_empty() {
+            let schemas: u64 = 0
+            for tool in r.tools { schemas += chars(tool.name) + chars(tool.description) + chars(tool.parameters) + 42 }
+            total += tokens_of(schemas)
+        }
+    }
+    for i in (after ?? 0)..r.messages.len() { total += tokens_of(message_chars(r.messages[i])) }
+    total
+}
+
+priv fn message_chars(m: pi_blood.ai.message.Message) -> u64 {
+    match m {
+        .User { content, .. } => parts_chars(content),
+        .ToolResult(result) => parts_chars(result.content),
+        .Assistant(reply) => {
+            let n: u64 = 0
+            for block in reply.content {
+                n += match block {
+                    .Text { text, .. } | .Thinking { text, .. } => chars(text),
+                    .Call(call) => chars(call.name) + chars(call.arguments.encode()),
+                }
+            }
+            n
+        },
+    }
+}
+
+priv fn parts_chars(content: Vec<pi_blood.ai.message.Part>) -> u64 {
+    let n: u64 = 0
+    for part in content { n += match part { .Text(text) => chars(text), .Image { .. } => IMAGE_CHARS } }
+    n
+}
+
+priv fn tokens_of(chars: u64) -> u64 { ceiling(chars.to_f64() / CHARS_PER_TOKEN) }
+
+priv fn ceiling(x: f64) -> u64 {
+    let whole = x.to_u64()
+    if whole.to_f64() < x { whole + 1 } else { whole }
+}
+
+/// The length in UTF-16, which is what the estimate counts.
+priv fn chars(text: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 128 || b >= 192 { n += if b >= 240 { 2 } else { 1 } }
+    }
+    n
+}
