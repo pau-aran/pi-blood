@@ -1,0 +1,52 @@
+/// Gemini on Vertex AI. It speaks as `google` does, at the user's own project, and can sign in with
+/// what `gcloud auth application-default login` saved.
+namespace pi_blood.ai.google_vertex
+
+/// Google's credentials are good for an hour. Each request gets new ones, so none is ever too old.
+priv fn access_token(request: pi_blood.ai.provider.Request) -> str needs { http.Client } fails { pi_blood.ai.provider.Failure, std.json.Bad } {
+    let saved = std.json.Cursor.new(request.api_key)
+    let form = "grant_type=refresh_token"
+    for name in ["client_id", "client_secret", "refresh_token"] {
+        form.push("&$name=")
+        std.url.encode_form(mut form, saved.field(name)?.as_str()?)
+    }
+    let post = http.ClientRequest.post("https://oauth2.googleapis.com/token").with_bytes_body(std.bytes.of_str(form))
+    let (status, body) = pi_blood.ai.provider.fetch(request, post, [("content-type", "application/x-www-form-urlencoded")])?
+    if status != 200 {
+        fail pi_blood.ai.provider.Failure {
+            stop: .Error,
+            error: "Google did not renew the sign-in (${problem(body)}); run gcloud auth application-default login",
+            retryable: status >= 500,
+        }
+    }
+    std.json.Cursor.new(body).field("access_token")?.as_str()?
+}
+
+priv fn problem(body: str) -> str {
+    let data = std.json.Cursor.new(body)
+    data.str_or("error_description", "") ?? "no reason given"
+}
+
+priv fn auth_headers(request: pi_blood.ai.provider.Request) -> Vec<(str, str)> needs { http.Client } fails { pi_blood.ai.provider.Failure } {
+    if !pi_blood.ai.provider.is_google_credential(request.api_key) { return [("x-goog-api-key", request.api_key.clone())] }
+    try {
+        let headers: Vec<(str, str)> = [("authorization", "Bearer ${access_token(request)?}")]
+        let project = std.json.Cursor.new(request.api_key).str_or("quota_project_id", "")?
+        if !project.is_empty() { headers.push(("x-goog-user-project", project)) }
+        headers
+    } catch {
+        std.json.Bad { .. } => fail pi_blood.ai.provider.Failure { stop: .Error, error: "Google's sign-in is not as expected; run gcloud auth application-default login" },
+        _ => ?,
+    }
+}
+
+/// As `google.stream`, with a key or a saved sign-in.
+pub fn stream(
+    request: pi_blood.ai.provider.Request,
+    on_event: pi_blood.ai.message.Event -> () fails E,
+) -> pi_blood.ai.message.Assistant needs { http.Client, std.sys.Clock } fails E {
+    let headers = auth_headers(request) catch {
+        pi_blood.ai.provider.Failure { stop, error, retryable } => return pi_blood.ai.message.Assistant { stop, error: .Some(error.clone()), retryable, ..pi_blood.ai.provider.new_reply(request) },
+    }
+    pi_blood.ai.google.stream_with(request, headers, on_event)?
+}
