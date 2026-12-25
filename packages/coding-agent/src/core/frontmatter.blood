@@ -1,0 +1,270 @@
+/// The YAML at the start of skills and prompt templates. Of YAML it reads the entries of the outer mapping
+/// with one value each, and it refuses what Pi's reader refuses where people get it wrong.
+namespace pi_blood.coding_agent.frontmatter
+
+pub enum Value {
+    Text { text: str },
+    Bool { is_true: bool },
+    /// A number, a list, a mapping or nothing. Pi takes none of them for text.
+    Other,
+}
+
+pub struct Frontmatter {
+    pub entries: Vec<(str, Value)>,
+    pub body: str,
+    /// What is wrong with the YAML. Nothing of the file is of use then.
+    pub problem: Option<str>,
+}
+
+/// The text of `key`, or "" for anything else.
+pub fn Frontmatter.text(f: Frontmatter, key: str) -> str {
+    for (name, value) in f.entries { if name == key && value is .Text { text } { return text.clone() } }
+    ""
+}
+
+pub fn Frontmatter.is_true(f: Frontmatter, key: str) -> bool {
+    f.entries.any({ entry => entry.0 == key && entry.1 is .Bool { is_true: true } })
+}
+
+/// Reads a whole file. Without a closed frontmatter all of it is the body.
+pub fn read(file: str) -> Frontmatter {
+    let text = pi_blood.coding_agent.settings.without_mark(file).replace("\r\n", "\n").replace("\r", "\n")
+    if !text.starts_with("---") { return Frontmatter { entries: [], body: text, problem: .None } }
+    let .Ok(end) = try text.find_from("\n---", 3) else { return Frontmatter { entries: [], body: text, problem: .None } }
+    let body = text[end + "\n---".len()..].trim()
+    if end < 5 { return Frontmatter { entries: [], body, problem: .None } }
+    let yaml = text[4..end].clone()
+    try {
+        Frontmatter { entries: read_entries(yaml.split("\n"))?, body, problem: .None }
+    } catch {
+        BadYaml { message, line } => Frontmatter { entries: [], body, problem: .Some("$message at line ${line + 1}") },
+    }
+}
+
+/// `line` counts from 0, from below the first `---`.
+priv struct BadYaml { message: str, line: u64 }
+
+priv fn read_entries(lines: Vec<str>) -> Vec<(str, Value)> fails { BadYaml } {
+    let entries: Vec<(str, Value)> = []
+    let at: u64 = 0
+    while at < lines.len() {
+        let line = lines[at].clone()
+        if is_blank(line) { at += 1; continue }
+        let .Some((key, value)) = split_key(line) else {
+            // All of it may be one text, which has no entries.
+            if entries.is_empty() { return [] }
+            fail BadYaml { message: "expected \"key: value\"", line: at }
+        }
+        if entries.any({ entry => entry.0 == key }) { fail BadYaml { message: "the key $key is there twice", line: at } }
+        let from = at
+        at += 1
+        while at < lines.len() && (lines[at].trim().is_empty() || lines[at].starts_with(" ") || value.is_empty() && lines[at].starts_with("- ")) { at += 1 }
+        entries.push((key, read_value(value, lines.slice(from + 1, at), from)?))
+    }
+    entries
+}
+
+priv fn is_blank(line: str) -> bool { line.trim().is_empty() || line.trim().starts_with("#") }
+
+/// The key of an entry and the text behind it, without a comment that stands there alone.
+priv fn split_key(line: str) -> Option<(str, str)> {
+    if line.starts_with(" ") || line.starts_with("- ") { return .None }
+    let at = (try line.find(": ")).ok() ?? line.len()
+    if at == line.len() {
+        if !line.trim_end().ends_with(":") { return .None }
+        at = line.trim_end().len() - 1
+    }
+    let key = line[..at].trim()
+    if key.len() >= 2 && (key.starts_with("\"") && key.ends_with("\"") || key.starts_with("'") && key.ends_with("'")) { key = key[1..key.len() - 1].clone() }
+    let rest = line[std.num.min(at + 1, line.len())..].trim()
+    .Some((key, if rest.starts_with("#") { "" } else { rest }))
+}
+
+/// `more` are the lines below that belong to the value.
+priv fn read_value(first: str, more: Vec<str>, line: u64) -> Value fails { BadYaml } {
+    if first.is_empty() {
+        let inner = [text.trim() for text in more if !is_blank(text)]
+        if inner.is_empty() || inner[0].starts_with("- ") || inner[0] == "-" || split_key(inner[0]).is_some() { return .Other }
+        return read_value(inner[0], inner.slice(1, inner.len()), line)?
+    }
+    let start = first.byte(0)
+    if start == '|' || start == '>' { return .Text { text: read_block(first, more) } }
+    if start == '"' || start == '\'' {
+        let all: Vec<str> = [first.clone()]
+        for text in more {
+            let last = all[all.len() - 1].trim_end()
+            // In double quotes a backslash at the end of a line takes the break away.
+            if start == '"' && last.ends_with("\\") && !last.ends_with("\\\\") { all[all.len() - 1] = "${last[..last.len() - 1]}${text.trim()}" } else { all.push(text.clone()) }
+        }
+        return .Text { text: read_quoted(folded(all), start, line)? }
+    }
+    if start == '[' || start == '{' {
+        let all = without_comment(std.text.join([first.clone(), std.text.join(more, " ")], " ")).trim()
+        if !all.ends_with(if start == '[' { "]" } else { "}" }) || closes_early(all) { fail BadYaml { message: "text that starts with ${first[..1]} needs quotes", line } }
+        return .Other
+    }
+    if start == '@' || start == '`' || start == '%' || start == '*' { fail BadYaml { message: "text cannot start with ${first[..1]} without quotes", line } }
+    if start == '&' || start == '!' { return .Other }
+    if first == "-" || first.starts_with("- ") { fail BadYaml { message: "a list cannot start behind its key", line } }
+    read_plain(first, more, line)?
+}
+
+/// Whether the first bracket of `text` is closed before its end, as in `[a] [b]`.
+priv fn closes_early(text: str) -> bool {
+    let depth: u64 = 0
+    for i in 0..text.len() {
+        match text.byte(i) {
+            '[' | '{' => depth += 1,
+            ']' | '}' => {
+                depth = depth.saturating_sub(1)
+                if depth == 0 { return i + 1 < text.len() }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+priv fn read_plain(first: str, more: Vec<str>, line: u64) -> Value fails { BadYaml } {
+    let parts: Vec<str> = [without_comment(first)]
+    for text in more {
+        if !text.trim().starts_with("#") { parts.push(without_comment(text)) }
+    }
+    for part in parts {
+        if part.contains(": ") || part.trim_end().ends_with(":") { fail BadYaml { message: "text with a colon needs quotes", line } }
+    }
+    let text = folded(parts)
+    match text {
+        "true" | "True" | "TRUE" => .Bool { is_true: true },
+        "false" | "False" | "FALSE" => .Bool { is_true: false },
+        "null" | "Null" | "NULL" | "~" => .Other,
+        _ => if is_number(text) { .Other } else { .Text { text } },
+    }
+}
+
+/// `text` up to a `#` behind a space.
+priv fn without_comment(text: str) -> str {
+    if (try text.find(" #")) is .Ok(at) { text[..at].trim_end().clone() } else { text.trim_end().clone() }
+}
+
+/// The lines as one, as YAML folds them: an empty line stays as a line break.
+priv fn folded(lines: Vec<str>) -> str {
+    let out = lines[0].trim()
+    let gaps: u64 = 0
+    for line in lines.slice(1, lines.len()) {
+        let text = line.trim()
+        if text.is_empty() { gaps += 1; continue }
+        out.push(if gaps == 0 { " " } else { "\n".repeat(gaps) })
+        out.push(text)
+        gaps = 0
+    }
+    out
+}
+
+priv fn is_number(text: str) -> bool {
+    let digits = if text.starts_with("-") || text.starts_with("+") { text[1..].clone() } else { text.clone() }
+    if digits is ".inf" | ".Inf" | ".INF" || text is ".nan" | ".NaN" | ".NAN" { return true }
+    if text.starts_with("0x") { return text.len() > 2 && has_only(text[2..], "0123456789abcdefABCDEF") }
+    if text.starts_with("0o") { return text.len() > 2 && has_only(text[2..], "01234567") }
+    let parts = digits.replace("E", "e").split("e")
+    if parts.len() > 2 { return false }
+    if parts.len() == 2 {
+        let power = if parts[1].starts_with("-") || parts[1].starts_with("+") { parts[1][1..].clone() } else { parts[1].clone() }
+        if power.is_empty() || !has_only(power, "0123456789") { return false }
+    }
+    let halves = parts[0].split(".")
+    halves.len() <= 2 && halves.any({ half => !half.is_empty() }) && halves.all({ half => has_only(half, "0123456789") })
+}
+
+priv fn has_only(text: str, allowed: str) -> bool {
+    for c in text.chars() { if !allowed.contains(std.text.from_scalar(c)) { return false } }
+    true
+}
+
+/// What stands in quotes at the start of `text`, where only a comment may follow.
+priv fn read_quoted(text: str, quote: u8, line: u64) -> str fails { BadYaml } {
+    let out = ""
+    let at: u64 = 1
+    while at < text.len() {
+        let next = at
+        while next < text.len() && text.byte(next) != quote && !(quote == '"' && text.byte(next) == '\\') { next += 1 }
+        out.push(text[at..next])
+        if next >= text.len() { break }
+        if text.byte(next) == '\\' {
+            at = read_escape(text, next + 1, mut out, line)?
+            continue
+        }
+        if quote == '\'' && next + 1 < text.len() && text.byte(next + 1) == quote {
+            out.push("'")
+            at = next + 2
+            continue
+        }
+        let rest = text[next + 1..].trim_end()
+        if !rest.is_empty() && !rest.starts_with(" #") { fail BadYaml { message: "there is more behind the closing quote", line } }
+        return out
+    }
+    fail BadYaml { message: "a quote is not closed", line }
+}
+
+/// Returns where the text goes on.
+priv fn read_escape(text: str, at: u64, mut out: str, line: u64) -> u64 fails { BadYaml } {
+    if at >= text.len() { fail BadYaml { message: "a quote is not closed", line } }
+    let digits: u64 = match text.byte(at) { 'x' => 2, 'u' => 4, 'U' => 8, _ => 0 }
+    if digits > 0 {
+        let end = at + 1 + digits
+        if end > text.len() || !std.text.is_char_boundary(text, end) || !has_only(text[at + 1..end], "0123456789abcdefABCDEF") { fail BadYaml { message: "an escape has no code", line } }
+        let code: u32 = 0
+        for c in text[at + 1..end].chars() { code = code.wrapping_mul(16) + digit_of(c) }
+        out.push(std.text.from_scalar(code))
+        return end
+    }
+    let shown = match text.byte(at) {
+        'n' => "\n", 't' => "\t", 'r' => "\r", '0' => "\0", 'a' => "\u{7}", 'b' => "\u{8}", 'e' => "\u{1b}", 'f' => "\u{c}", 'v' => "\u{b}",
+        '_' => "\u{a0}", 'N' => "\u{85}", '"' => "\"", '/' => "/", '\\' => "\\", ' ' => " ",
+        _ => fail BadYaml { message: "there is no such escape", line },
+    }
+    out.push(shown)
+    at + 1
+}
+
+priv fn digit_of(c: u32) -> u32 {
+    if c <= '9' { return c - '0' }
+    if c >= 'a' { c - 'a' + 10 } else { c - 'A' + 10 }
+}
+
+/// The text below `|`, which keeps its lines, or `>`, which folds them. `-` leaves out the last line
+/// break and `+` keeps all.
+priv fn read_block(header: str, more: Vec<str>) -> str {
+    let signs = without_comment(header)
+    let first = more.find_index({ line => !line.trim().is_empty() }) ?? more.len()
+    if first == more.len() { return "" }
+    let indent = more[first].len() - more[first].trim_start().len()
+    for c in ["1", "2", "3", "4", "5", "6", "7", "8", "9"] { if signs.contains(c) { indent = std.num.parse_u64(c) ?? indent } }
+    let lines = [if line.len() > indent { line[indent..].clone() } else { "" } for line in more]
+    let blank_end: u64 = 0
+    while lines[lines.len() - 1].is_empty() {
+        lines.truncate(lines.len() - 1)
+        blank_end += 1
+    }
+    let out = if signs.starts_with("|") { std.text.join(lines, "\n") } else { fold_block(lines) }
+    if signs.contains("-") { return out }
+    out.push("\n")
+    if signs.contains("+") { out.push("\n".repeat(blank_end)) }
+    out
+}
+
+/// Lines that are indented further keep their breaks.
+priv fn fold_block(lines: Vec<str>) -> str {
+    let out = lines[0].clone()
+    let gaps: u64 = 0
+    let deep = lines[0].starts_with(" ")
+    for line in lines.slice(1, lines.len()) {
+        if line.is_empty() { gaps += 1; continue }
+        let is_deep = line.starts_with(" ")
+        if deep || is_deep { out.push("\n".repeat(gaps + 1)) } else { out.push(if gaps == 0 { " " } else { "\n".repeat(gaps) }) }
+        out.push(line)
+        deep = is_deep
+        gaps = 0
+    }
+    out
+}

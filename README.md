@@ -139,7 +139,8 @@ Images in prompts and tool results are shown in Kitty, Ghostty, iTerm2 and WezTe
 `terminal.showImages` and `terminal.imageWidthCells` say whether and how wide.
 
 Where the terminal is known to open links (OSC 8), a click on a link, or on the path of a tool, opens it, and the
-address is not written out unless `markdown.showLinkUrls` is on. `terminal.hyperlinks` (`true`, `false`, `"auto"`) goes
+address is not written out unless `markdown.showLinkUrls` is on. `markdown.codeBlockIndent` is what the
+lines of code blocks start with, two spaces if not set. `terminal.hyperlinks` (`true`, `false`, `"auto"`) goes
 before `PI_HYPERLINKS` (`1`, `0`, `auto`), and that before what is found out. `terminal.trueColor` and `PI_TRUE_COLOR` do
 the same for 24-bit colors; without them the view uses 256.
 
@@ -295,8 +296,9 @@ Invalid JSON is reported.
 
 Project trust uses the nearest saved directory decision in the agent directory's `trust.json`, then
 `defaultProjectTrust` (`ask`, `always` or `never`). `ask` asks at the start of interactive mode, where an answer can
-also be for that run only, and skips protected resources elsewhere. Use `/trust` to save a decision for future runs. Context files and the initial `sessionDir`
-lookup do not require trust. Trust does not sandbox tools.
+also be for that run only, and skips protected resources elsewhere. A project without anything to protect is
+trusted, also with what it gets later: `/reload` then saves the decision. Use `/trust` to save a decision for future
+runs. Context files and the initial `sessionDir` lookup do not require trust. Trust does not sandbox tools.
 
 A request that fails for a reason that may pass, such as an overloaded provider, is sent again up to three
 times, after two, four and eight seconds. The `retry` settings change that, and with `retry.provider.maxRetries`
@@ -452,7 +454,9 @@ and 2, are rewritten as version 3 when a session continues, but not by `--fork` 
 In a terminal, `--session` asks before it forks a session of another directory, and what to do when the
 session's directory is gone. Elsewhere it refuses.
 
-An exported page holds the whole session, with its other branches folded. Read it before you share it.
+An exported page has a list of all entries with a search and filters, and the other branches folded. T folds thinking,
+O tool output and H shows messages that extensions hide; a button gives the session back as JSONL. The page holds all of
+the session, the system prompt and hidden messages too, so read it before you share it.
 
 Prompts are cached at the provider. `PI_CACHE_RETENTION=long` keeps Anthropic's for an hour instead of five
 minutes, at a higher price.
