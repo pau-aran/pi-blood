@@ -1,0 +1,204 @@
+/// When a conversation is compacted, and how. The rules are those of Pi (its docs/compaction.md).
+namespace pi_blood.coding_agent.conversation
+
+/// `retry` is whether the model is asked again. `messages` is the whole conversation after compaction, and
+/// `others` are `Session.other_messages`.
+pub struct Compacted {
+    pub summary: str,
+    pub first_kept_entry_id: str,
+    pub tokens_before: u64,
+    /// An estimate.
+    pub tokens_after: u64,
+    /// The files that the summarized part read and modified, for the session.
+    pub details: std.json.Value,
+    /// What the summary took.
+    pub usage: pi_blood.ai.message.Usage,
+    pub messages: Vec<pi_blood.ai.message.Message>,
+    pub others: Vec<pi_blood.coding_agent.session.OtherMessage>,
+    pub retry: bool = false,
+}
+
+/// Compacts after the last reply if that failed for lack of room or leaves little of it. Returns whether to
+/// ask again; the failed reply is then out of the context. That happens once, which `recovered` records.
+/// `ended` is whether the reply has just ended a run; else a prompt is about to start one.
+fn Conversation.make_room(mut c: Conversation, ended: bool, mut recovered: bool, cancel: std.tasks.CancelSource, report: Progress -> ()) -> bool
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    fails { ConversationError }
+{
+    if !c.auto_compact { return false }
+    let .Some(reply) = c.last_reply() else { return false }
+    if ended && reply.stop is .Aborted || c.session.is_reply_compacted() { return false }
+    let is_ours = reply.provider == c.model.provider && reply.model == c.model.id
+    let is_full = pi_blood.coding_agent.compaction.overfilled(reply, c.model.context_window) && !c.session.is_edited()
+    let is_cut = reply.stop is .Length && reply.usage.output < c.model.max_output
+    if is_ours && (overflowed(reply) || is_full || is_cut) {
+        if reply.stop is .Stop { let _ = c.auto_compact(.Overflow, false, cancel, report); return false }
+        if recovered {
+            let what = if is_cut && !is_full { "The reply was cut off again" } else { "The context is still too long" }
+            report(.CompactionEnd { reason: .Overflow, outcome: .Err("$what after one compaction. Try less context or a model with a larger window") })
+            return false
+        }
+        recovered = true
+        c.omit_attempt(report)?
+        return c.auto_compact(.Overflow, true, cancel, report)
+    }
+    let used = reply.usage.total_tokens()
+    if used == 0 || reply.stop is .Error || c.session.is_edited() { used = c.context_tokens()? }
+    if c.is_past(used) { let _ = c.auto_compact(.Threshold, false, cancel, report) }
+    false
+}
+
+/// Whether there is little room left before the next request of a run.
+fn Conversation.is_nearly_full(c: Conversation) -> bool fails { ConversationError } {
+    c.auto_compact && c.is_past(c.context_tokens()?)
+}
+
+fn Conversation.is_past(c: Conversation, tokens: u64) -> bool {
+    c.model.context_window > 0 && pi_blood.coding_agent.compaction.should_compact(tokens, c.model.context_window, c.budget.reserve)
+}
+
+fn Conversation.context_tokens(c: Conversation) -> u64 fails { ConversationError } {
+    c.session.context_tokens() catch { pi_blood.coding_agent.message_json.BadMessage { field } => fail bad_message(field) }
+}
+
+fn Conversation.last_reply(c: Conversation) -> Option<pi_blood.ai.message.Assistant> {
+    let i = c.messages.len()
+    while i > 0 {
+        i -= 1
+        if c.messages[i] is .Assistant(reply) { return .Some(reply.clone()) }
+    }
+    .None
+}
+
+/// Whether the request for `reply` was refused as too long.
+fn overflowed(reply: pi_blood.ai.message.Assistant) -> bool {
+    reply.stop is .Error && pi_blood.coding_agent.compaction.is_overflow(reply.error.clone() ?? "")
+}
+
+/// Takes the last reply, and what its tools said, out of the context. The session file keeps them.
+fn Conversation.omit_attempt(mut c: Conversation, report: Progress -> ())
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { ConversationError }
+{
+    let entries: Vec<std.json.Value> = []
+    for id in c.session.last_attempt() {
+        save(mut c.session, .Omission(id.clone()))?
+        entries.push(c.session.entries[c.session.entries.len() - 1].value.clone())
+    }
+    c.load_messages()?
+    report(.Omitted(entries))
+}
+
+/// Compacts and reports it. Returns whether it did. With nothing to summarise it reports nothing.
+fn Conversation.auto_compact(mut c: Conversation, reason: CompactionReason, retry: bool, cancel: std.tasks.CancelSource, report: Progress -> ()) -> bool
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+{
+    let started = false
+    let outcome: Result<Option<Compacted>, str> = try {
+        match c.plan_compaction()? {
+            .Some(plan) => {
+                started = true
+                report(.CompactionStart(reason))
+                .Ok(.Some(Compacted { retry, ..c.apply_plan(plan, "", cancel, report)? }))
+            },
+            .None => .Ok(.None),
+        }
+    } catch {
+        ConversationError { message } => .Err(message),
+    }
+    let done = outcome is .Ok(.Some(_))
+    match move outcome {
+        .Ok(.Some(compacted)) => report(.CompactionEnd { reason, outcome: .Ok(compacted) }),
+        .Ok(.None) => {},
+        .Err(message) => if started { report(.CompactionEnd { reason, outcome: .Err(message) }) },
+    }
+    done
+}
+
+/// Replaces all but the recent messages with a summary from the current model, which
+/// `instructions` can direct. When it fails or is cancelled the conversation stays as it was.
+/// `report` hears of the retries.
+pub fn Conversation.compact(mut c: Conversation, instructions: Option<str>, cancel: std.tasks.CancelSource, report: Progress -> ()) -> Compacted
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    fails { ConversationError }
+{
+    let .Some(plan) = c.plan_compaction()? else {
+        let entries = c.session.entries
+        let again = !entries.is_empty() && entries[entries.len() - 1].kind == "compaction"
+        fail ConversationError { message: if again { "The context has just been compacted" } else { "There is nothing to compact" } }
+    }
+    let extra = if instructions is .Some(text) { "\n\nThe user adds: $text" } else { "" }
+    c.apply_plan(plan, extra, cancel, report)?
+}
+
+struct CompactionPlan {
+    cut: pi_blood.coding_agent.session.Cut,
+    requests: pi_blood.coding_agent.compaction.Plan,
+    files: pi_blood.coding_agent.compaction.TouchedFiles,
+}
+
+fn Conversation.plan_compaction(c: Conversation) -> Option<CompactionPlan> fails { ConversationError } {
+    try {
+        let .Some(cut) = c.session.cut(c.budget.keep_recent)? else { return .None }
+        let history = [item.message.clone() for item in c.session.messages_of(cut.history.clone())?]
+        let opening = [item.message.clone() for item in c.session.messages_of(cut.opening.clone())?]
+        let files = pi_blood.coding_agent.compaction.TouchedFiles { read: [], modified: [] }
+        if c.session.last_compaction() is .Some(last) { files.add_details(last.value) }
+        for message in history { files.add_calls(message) }
+        for message in opening { files.add_calls(message) }
+        let previous: Option<str> = if c.summary is .Some(summary) { .Some(pi_blood.coding_agent.compaction.without_files(summary)) } else { .None }
+        .Some(CompactionPlan { cut, requests: pi_blood.coding_agent.compaction.plan(history, opening, previous), files })
+    } catch {
+        pi_blood.coding_agent.message_json.BadMessage { field } => fail bad_message(field),
+    }
+}
+
+/// `extra` goes behind the instructions of each summary request.
+fn Conversation.apply_plan(mut c: Conversation, plan: CompactionPlan, extra: str, cancel: std.tasks.CancelSource, report: Progress -> ()) -> Compacted
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    fails { ConversationError }
+{
+    let tokens_before = c.context_tokens()?
+    let usage = pi_blood.ai.message.Usage {}
+    let texts: Vec<Option<str>> = []
+    for request in [plan.requests.history.clone(), plan.requests.opening.clone()] {
+        let .Some(question) = request else { texts.push(.None); continue }
+        let part = summarise(c, question, extra, cancel, report)?
+        usage.add(part.usage)
+        texts.push(.Some(part.text))
+    }
+    let details = plan.files.details()
+    let summary = "${plan.requests.summary(texts[0], texts[1])}${plan.files.text()}"
+    save(mut c.session, .Compaction { summary: summary.clone(), first_kept: plan.cut.first_kept.clone(), tokens_before, details: details.clone(), usage: pi_blood.coding_agent.message_json.usage_value(usage) })?
+    c.load_messages()?
+    let tokens_after = c.session.estimated_tokens() ?? 0
+    Compacted { summary, first_kept_entry_id: plan.cut.first_kept.clone(), tokens_before, tokens_after, details, usage, messages: c.messages.clone(), others: c.session.other_messages() ?? [] }
+}
+
+struct Summary { text: str, usage: pi_blood.ai.message.Usage }
+
+/// The model's answer to `request`.
+fn summarise(c: Conversation, request: pi_blood.ai.message.Message, extra: str, cancel: std.tasks.CancelSource, report: Progress -> ()) -> Summary
+    needs { http.Client, std.sys.Clock, std.sys.Process, std.tasks.Tasks }
+    fails { ConversationError }
+{
+    let .User { content, timestamp } = request else { fail ConversationError { message: "There is nothing to summarise" } }
+    let question = pi_blood.ai.message.user_message("${pi_blood.ai.message.text_of(content)}$extra", timestamp)
+    let retries: u64 = 0
+    let reply = loop {
+        let reply = ask(c, pi_blood.coding_agent.compaction.SYSTEM_PROMPT, [question.clone()], [], cancel) { _ => () }
+        let again = pi_blood.ai.retry.wait_to_retry(c.retry_settings(), reply, retries, cancel) { wait => report(.SummaryRetry(.Wait(wait.clone()))) }
+        if !again { break reply }
+        retries += 1
+        report(.SummaryRetry(.Start))
+    }
+    if retries > 0 { report(.SummaryRetry(.Finished)) }
+    let summary = ""
+    for block in reply.content {
+        if block is .Text { text: part, .. } { summary.push(part) }
+    }
+    if !(reply.stop is .Stop) || summary.trim().is_empty() {
+        fail ConversationError { message: reply.error.clone() ?? "The model did not finish the summary" }
+    }
+    Summary { text: summary, usage: reply.usage }
+}

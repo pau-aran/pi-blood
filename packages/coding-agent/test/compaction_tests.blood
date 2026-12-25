@@ -36,116 +36,61 @@ fn text_of(m: pi_blood.ai.message.Message) -> str {
     }
 }
 
-test "context tokens without usage are estimated from the text" {
-    assert context_tokens([user("abcdefgh"), say("abcde")]) == 4
-}
-
-test "context tokens take the last usage and estimate only later messages" {
-    let used = pi_blood.ai.message.Usage { input: 100, output: 20, cache_read: 3, cache_write: 4 }
-    let messages = [user(filler(500)), reply([], used, .Stop), output(filler(10))]
-    assert context_tokens(messages) == 137
-}
-
-test "context tokens ignore the usage of failed and aborted replies" {
-    let used = pi_blood.ai.message.Usage { input: 100 }
-    assert context_tokens([user("abcd"), reply([], used, .Error), reply([], used, .Aborted)]) == 1
-}
-
 test "compaction starts only past the window minus the reserve" {
     assert !should_compact(800, 1000, 200)
     assert should_compact(801, 1000, 200)
     assert should_compact(1, 100, 200)
 }
 
-test "a short conversation is not compacted" {
-    assert plan([], .None, 10).is_none()
-    assert plan([user("hi"), say("hello")], .None, 1000).is_none()
-    assert plan([user(filler(100))], .None, 10).is_none()
-}
-
-test "the cut falls on the user message of a turn that fits the budget" {
-    let messages = [user("old"), say("ok"), user("one"), say(filler(3)), user("two"), say(filler(8))]
-    let Option.Some(p) = plan(messages, .None, 10) else { assert false; return }
-    assert p.first_kept == 2
-    assert p.turn_prefix.is_none()
-    assert p.history.is_some()
-}
-
-test "a tool result is never separated from its call" {
-    let messages = [user("one"), say("done"), user("two"), call("a.txt"), output(filler(50))]
-    let Option.Some(p) = plan(messages, .None, 10) else { assert false; return }
-    assert p.first_kept == 3
-}
-
-test "a turn over the budget is split at an assistant message" {
-    let messages = [user("old"), say("ok"), user("big"), call("a"), output(filler(50)), say(filler(10))]
-    let Option.Some(p) = plan(messages, .None, 10) else { assert false; return }
-    assert p.first_kept == 5
+test "each summary has its own request" {
+    let p = plan([user("old"), say("ok")], [user("big"), call("a"), output("x")], .None)
     let history = text_of(p.history ?? user(""))
-    let prefix = text_of(p.turn_prefix ?? user(""))
+    let opening = text_of(p.opening ?? user(""))
     assert history.contains("old") && !history.contains("big")
-    assert prefix.contains("[User]: big") && !prefix.contains("old")
-    assert p.summary(Option.Some("H"), Option.Some("P")) == "H\n\n## Current turn so far\nP"
+    assert opening.contains("[User]: big") && !opening.contains("old")
+    assert p.summary(.Some("H"), .Some("P")) == "H\n\n---\n\n**Turn Context (split turn):**\n\nP"
 }
 
 test "a split first turn carries the previous summary over" {
-    let messages = [call("a"), output(filler(50)), say(filler(10))]
-    let Option.Some(p) = plan(messages, Option.Some("earlier work"), 10) else { assert false; return }
-    assert p.first_kept == 2
+    let p = plan([], [call("a"), output("x")], .Some("earlier work"))
     assert p.history.is_none()
-    assert p.summary(.None, Option.Some("P")) == "earlier work\n\n## Current turn so far\nP"
+    assert p.summary(.None, .Some("P")).starts_with("earlier work\n\n---\n")
+    assert plan([], [call("a")], .None).summary(.None, .Some("P")).starts_with("No prior history.\n")
 }
 
 test "the request serialises the conversation and the previous summary" {
     let thought = pi_blood.ai.message.Block.Thinking { text: "secret", signature: "", redacted: false }
     let hmm = reply([thought, pi_blood.ai.message.Block.Text { text: "reading" }], pi_blood.ai.message.Usage {}, .Stop)
-    let messages = [user("fix it"), hmm, call("a.txt"), output("x"), user("next"), say(filler(20))]
-    let Option.Some(p) = plan(messages, Option.Some("earlier work"), 10) else { assert false; return }
+    let p = plan([user("fix it"), hmm, call("a.txt"), output("x")], [], .Some("earlier work"))
     let text = text_of(p.history ?? user(""))
     assert text.contains("[User]: fix it\n[Assistant]: reading\n[Assistant tool calls]: read({\"path\":\"a.txt\"})\n[Tool result]: x\n")
     assert text.contains("<previous-summary>\nearlier work\n</previous-summary>")
-    assert !text.contains("secret") && !text.contains("next")
+    assert !text.contains("secret") && p.opening.is_none()
 }
 
 test "long tool results are truncated in the request" {
     let long = filler(600)
     long.push("tail")
-    let messages = [user("a"), call("a"), output(long), user("b"), say(filler(20))]
-    let Option.Some(p) = plan(messages, .None, 10) else { assert false; return }
-    let text = text_of(p.history ?? user(""))
+    let text = text_of(plan([user("a"), call("a"), output(long)], [], .None).history ?? user(""))
     assert text.contains("[404 characters truncated]")
     assert !text.contains("tail")
 }
 
-test "the compacted conversation is the summary then the kept messages, without stale usage" {
-    let used = pi_blood.ai.message.Usage { input: 9000 }
-    let messages = [user("old"), say("ok"), user("new"), reply([], used, .Stop)]
-    let next = compacted(messages, 2, "SUM", 7)
-    assert next.len() == 3
-    assert text_of(next[0]).contains("SUM")
-    assert next[0] is .User { timestamp, .. } && timestamp == 7
-    assert text_of(next[1]) == "new"
-    assert context_tokens(next.view_of()) < 100
-}
-
-test "a tool batch over the budget is summarised when a later message can start the kept part" {
-    let batch = [user("old"), say("ok"), user("read"), call("a"), output(filler(50)), output(filler(50)), say("done"), user("next")]
-    let Option.Some(p) = plan(batch, .None, 10) else { assert false; return }
-    assert p.first_kept == 6
-    assert text_of(p.turn_prefix ?? user("")).contains("[Tool result]")
-    let Option.Some(q) = plan([user("read"), call("a"), output(filler(50)), user("next")], .None, 10) else { assert false; return }
-    assert q.first_kept == 3
-}
-
-test "a resumed summary reads exactly as the live one did" {
-    let entry = std.json.Value.parse(r#"{"role":"compactionSummary","summary":"SUM","timestamp":7}"#)?
-    let .Some(resumed) = pi_blood.coding_agent.message_json.from_value(entry)? else { assert false; return }
-    assert text_of(resumed) == text_of(compacted([], 0, "SUM", 7)[0])
-}
-
-test "kept replies lose their thinking, whose signature covers what the summary replaced" {
+test "kept replies lose their usage, and their thinking, whose signature covers what the summary replaced" {
     let thought = pi_blood.ai.message.Block.Thinking { text: "hm", signature: "sig", redacted: false }
-    let messages = [user("old"), reply([thought, pi_blood.ai.message.Block.Text { text: "new" }], pi_blood.ai.message.Usage {}, .Stop)]
-    let next = compacted(messages, 1, "SUM", 7)
-    assert next[1] is .Assistant { message } && message.content.len() == 1 && message.content[0] is .Text { .. }
+    let kept = kept_message(reply([thought, pi_blood.ai.message.Block.Text { text: "new" }], pi_blood.ai.message.Usage { input: 9000 }, .Stop))
+    assert kept is .Assistant { message } && message.content.len() == 1 && message.content[0] is .Text { .. } && message.usage.total_tokens() == 0
+}
+
+/// Provider errors with the verdict of Pi 1.11.0.
+test "the errors that Pi takes for an overflow are taken for one" {
+    provide { std.sys.SystemFs } {
+        let cases = std.json.Value.parse(std.sys.Fs.read_text("packages/coding-agent/test/testdata/overflow_errors.json")?)?
+        assert cases.len() > 30
+        for i in 0..cases.len() {
+            let .Some(item) = cases.at_view(i) else { assert false; return }
+            let error = item.get_view("error").and_then({ move v => v.as_str() }) ?? ""
+            assert "$error: ${is_overflow(error)}" == "$error: ${item.get_view("overflow").and_then({ move v => v.as_bool() }) ?? false}"
+        }
+    }
 }

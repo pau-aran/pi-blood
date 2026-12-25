@@ -19,68 +19,31 @@ const TOOL_RESULT_LIMIT: u64 = 2000
 /// What Pi counts for an image, in characters.
 const IMAGE_UNITS: u64 = 4800
 
+/// The requests for the summaries: of the finished turns, and of the first part of a turn that is split.
 pub struct Plan {
-    /// Index of the first message kept verbatim.
-    pub first_kept: u64,
-    /// Request for the summary of the finished turns; `None` when there are none.
     pub history: Option<pi_blood.ai.message.Message>,
-    /// Request for the summary of the start of a turn that had to be split.
-    pub turn_prefix: Option<pi_blood.ai.message.Message>,
+    pub opening: Option<pi_blood.ai.message.Message>,
     pub previous_summary: Option<str>,
 }
 
-/// The summary to store, from the model's replies to the plan's requests.
-pub fn Plan.summary(p: Plan, history: Option<str>, turn_prefix: Option<str>) -> str {
-    let text = history.clone() ?? p.previous_summary.clone() ?? ""
-    let Option.Some(prefix) = turn_prefix else { return text }
-    if !text.is_empty() { text.push("\n\n") }
-    text.push("## Current turn so far\n")
-    text.push(prefix)
-    text
+/// `history` and `opening` are what is to be summarized, and `previous_summary` is of what was before.
+pub fn plan(history: [pi_blood.ai.message.Message], opening: [pi_blood.ai.message.Message], previous_summary: Option<str>) -> Plan {
+    Plan {
+        history: if history.is_empty() && !opening.is_empty() { .None } else { .Some(history_request(history, previous_summary)) },
+        opening: if opening.is_empty() { .None } else { .Some(request(transcript(opening), TURN_PREFIX_INSTRUCTIONS)) },
+        previous_summary: previous_summary.clone(),
+    }
 }
 
-/// The last reported usage plus an estimate for the messages after it.
-pub fn context_tokens(messages: [pi_blood.ai.message.Message]) -> u64 {
-    loop (i: u64 = messages.len(), later: u64 = 0) {
-        if i == 0 { break later }
-        let used = reported_tokens(messages[i - 1])
-        if used > 0 { break used + later }
-        continue(i - 1, later + estimate_tokens(messages[i - 1]))
-    }
+/// The summary to store, from the replies to the requests. Its layout is Pi's.
+pub fn Plan.summary(p: Plan, history: Option<str>, opening: Option<str>) -> str {
+    let .Some(first_part) = opening else { return history.clone() ?? "" }
+    let before = history.clone() ?? p.previous_summary.clone() ?? "No prior history."
+    "$before\n\n---\n\n**Turn Context (split turn):**\n\n$first_part"
 }
 
 pub fn should_compact(context_tokens: u64, context_window: u64, reserve_tokens: u64) -> bool {
     context_tokens + reserve_tokens > context_window
-}
-
-/// `messages` are those since the last compaction's first kept message, without its
-/// summary message. `None` when there is nothing to summarise.
-pub fn plan(messages: [pi_blood.ai.message.Message], previous_summary: Option<str>, keep_recent_tokens: u64) -> Option<Plan> {
-    let cut = budget_cut(messages, keep_recent_tokens)
-    let start = turn_start(messages, cut)
-    let split = turn_tokens(messages, start) > keep_recent_tokens
-    let first_kept = if split { cut } else { start }
-    if first_kept == 0 { return .None }
-    let history: Option<pi_blood.ai.message.Message> = if start == 0 {
-        .None
-    } else {
-        .Some(history_request(messages[0..start], previous_summary))
-    }
-    let turn_prefix: Option<pi_blood.ai.message.Message> = if start == first_kept {
-        .None
-    } else {
-        .Some(request(transcript(messages[start..first_kept]), TURN_PREFIX_INSTRUCTIONS))
-    }
-    .Some(Plan { first_kept, history, turn_prefix, previous_summary: previous_summary.clone() })
-}
-
-/// The summary followed by the kept messages.
-pub fn compacted(messages: [pi_blood.ai.message.Message], first_kept: u64, summary: str, timestamp: u64) -> Vec<pi_blood.ai.message.Message> {
-    let next: Vec<pi_blood.ai.message.Message> = [pi_blood.ai.message.user_message(pi_blood.coding_agent.message_json.compaction_text(summary), timestamp)]
-    for i in first_kept..messages.len() {
-        next.push(kept_message(messages[i].clone()))
-    }
-    next
 }
 
 /// `m` as it stands behind a summary. Usage goes because it counted what the summary replaces, and
@@ -94,12 +57,6 @@ pub fn kept_message(move m: pi_blood.ai.message.Message) -> pi_blood.ai.message.
         },
         other => other,
     }
-}
-
-/// Whether a reply among `messages` says how much context there was, so that `context_tokens` is no mere estimate.
-pub fn is_measured(messages: [pi_blood.ai.message.Message]) -> bool {
-    for message in messages { if reported_tokens(message) > 0 { return true } }
-    false
 }
 
 /// Zero for anything but a completed reply that reported usage.
@@ -139,45 +96,6 @@ pub fn estimate_tokens(m: pi_blood.ai.message.Message) -> u64 {
 
 fn part_units(part: pi_blood.ai.message.Part) -> u64 {
     match part { .Text(text) => text_units(text), .Image { .. } => IMAGE_UNITS }
-}
-
-/// Where to cut so that about `keep` tokens remain, or 0.
-fn budget_cut(messages: [pi_blood.ai.message.Message], keep: u64) -> u64 {
-    loop (i: u64 = messages.len(), kept: u64 = 0) {
-        if i == 0 { break 0 }
-        let total = kept + estimate_tokens(messages[i - 1])
-        if total >= keep { break cut_near(messages, i - 1) }
-        continue(i - 1, total)
-    }
-}
-
-/// A tool result cannot start the kept part. The first later message that can is taken, so that a
-/// large batch of results gets summarised; when there is none, the call before `at` is.
-fn cut_near(messages: [pi_blood.ai.message.Message], at: u64) -> u64 {
-    for i in at..messages.len() {
-        if !(messages[i] is .ToolResult { .. }) { return i }
-    }
-    loop (i: u64 = at) {
-        if i == 0 || !(messages[i] is .ToolResult { .. }) { break i }
-        continue(i - 1)
-    }
-}
-
-/// The user message that opens the turn holding `at`, or 0.
-fn turn_start(messages: [pi_blood.ai.message.Message], at: u64) -> u64 {
-    loop (i: u64 = at) {
-        if i == 0 || messages[i] is .User { .. } { break i }
-        continue(i - 1)
-    }
-}
-
-fn turn_tokens(messages: [pi_blood.ai.message.Message], start: u64) -> u64 {
-    let total: u64 = 0
-    for i in start..messages.len() {
-        if i > start && messages[i] is .User { .. } { break }
-        total = total + estimate_tokens(messages[i])
-    }
-    total
 }
 
 fn history_request(messages: [pi_blood.ai.message.Message], previous_summary: Option<str>) -> pi_blood.ai.message.Message {
