@@ -89,6 +89,10 @@ milestone is done when every documented item in its pages has a test or is liste
 - **Images.** `inputLimits.images.resize` of `models.json`: every model gets Pi's default limits. The rotation that a
   photo's EXIF data asks for is not applied, and only the first picture of an animation survives making it smaller.
 
+- **Parallel calls.** Pi's `toolExecution` option and a tool's `executionMode: "sequential"` have their counterpart in
+  `agent.Order`, but no built-in tool needs it, and Pi has no setting for it. Results with `terminate`, which end the run
+  early, come only from extensions. Calls to one MCP server run one after another, as its connection takes one request at a time.
+
 ### Left out of milestone 11
 
 - **Commands.** `/share` and `/bug` upload to Pi's own services or a GitHub account. `/login` and `/logout`:

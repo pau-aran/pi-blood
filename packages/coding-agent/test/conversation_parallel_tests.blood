@@ -1,0 +1,159 @@
+namespace pi_blood.coding_agent.conversation
+
+/// A reply with several tool calls, each an id, a tool and its arguments.
+priv fn calls_at_once(batch: [(str, str, str)]) -> http.StubReply {
+    let blocks = [(
+        "{\"type\":\"tool_use\",\"id\":\"$id\",\"name\":\"$tool\",\"input\":{}}",
+        "{\"type\":\"input_json_delta\",\"partial_json\":${std.json.encode(arguments)}}",
+    ) for (id, tool, arguments) in batch]
+    stream_blocks(blocks, "tool_use", 0)
+}
+
+priv fn bash_arguments(script: str) -> str { "{\"command\":${std.json.encode(script)}}" }
+
+/// Leaves the file `mine` and says "met" once there is a file `other`.
+priv fn meeting_script(mine: str, other: str) -> str {
+    bash_arguments("touch $mine; for _ in $$(seq 200); do [ -e $other ] && echo met && exit; sleep 0.05; done; exit 1")
+}
+
+/// The results in the last request: ids and contents, in order.
+priv fn results_sent() -> str needs { http.ClientStubCtrl } fails { std.json.Bad, NotFound } {
+    let messages = std.json.Value.parse(sent(http.ClientStubCtrl.request_count() - 1)?)?
+    let lines: Vec<str> = []
+    if messages is .List { items } && items[items.len() - 1].get_view("content") is .Some(.List { items: results }) {
+        for i in 0..results.len() { lines.push("${results[i].get("tool_use_id")?.as_str() ?? ""}: ${results[i].get("content")?.encode()}") }
+    }
+    std.text.join(lines, " ")
+}
+
+test "commands of one reply overlap, and their events and results stay in order" {
+    let batch = [("c1", "bash", meeting_script("a", "b")), ("c2", "bash", meeting_script("b", "a"))]
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([calls_at_once(batch), says("Done")]) } {
+        let dir = std.r#test.TempDir.with_prefix("parallel")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = start_test(dir.path())?
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let misplaced: u64 = 0
+        let started: Vec<str> = []
+        let ended: Vec<str> = []
+        let answered: Vec<str> = []
+        assert c.run_turn("go", cancel) { event =>
+            match event {
+                .ToolStart(call) => started.push(call.id.clone()),
+                // An update belongs to a call that runs.
+                .ToolUpdate { call, partial } => if partial.call_id != call.id || !started.contains(call.id) || ended.contains(call.id) { misplaced += 1 },
+                .ToolEnd(result) => ended.push(result.call_id.clone()),
+                .ToolMessage(result) => {
+                    if ended.len() != 2 { misplaced += 1 }
+                    answered.push(result.call_id.clone())
+                },
+                _ => {},
+            }
+        }? == .Stop
+        assert misplaced == 0 && started == ["c1", "c2"] && answered == ["c1", "c2"]
+        assert ended == ["c1", "c2"] || ended == ["c2", "c1"]
+        assert results_sent()? == r#"c1: "met\n" c2: "met\n""#
+    }
+}
+
+test "changes to one file apply in the order of the calls, whatever name they use" {
+    let batch: Vec<(str, str, str)> = [("c0", "write", r#"{"path":"a.txt","content":"0"}"#)]
+    for n in 1u64..9 {
+        let name = if n % 2 == 0 { "a.txt" } else { "sub/../link.txt" }
+        batch.push(("c$n", "edit", "{\"path\":\"$name\",\"edits\":[{\"oldText\":\"${n - 1}\",\"newText\":\"$n\"}]}"))
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([calls_at_once(batch), says("Done")]) } {
+        let dir = std.r#test.TempDir.with_prefix("parallel")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all(dir.join("sub")?)?
+        std.sys.write_text(dir.join("a.txt")?, "old")?
+        std.sys.Fs.symlink("a.txt", dir.join("link.txt")?)?
+        let c = start_test(dir.path())?
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        assert c.run_turn("go", cancel) { _ => () }? == .Stop
+        assert std.sys.Fs.read_text(dir.join("a.txt")?)? == "8"
+        assert !sent(1)?.contains("\"is_error\":true")
+    }
+}
+
+test "cancelling a reply with several commands leaves no process behind" {
+    let batch = [("c1", "bash", bash_arguments(pi_blood.coding_agent.bash_tool.stubborn_script("one"))),
+        ("c2", "bash", bash_arguments("while [ ! -e one.ready ]; do sleep 0.01; done; ${pi_blood.coding_agent.bash_tool.stubborn_script("two")}"))]
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([calls_at_once(batch), says("never")]) } {
+        let dir = std.r#test.TempDir.with_prefix("parallel")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = start_test(dir.path())?
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let ready = dir.join("two.ready")?
+        scope {
+            let canceller = fork { pi_blood.coding_agent.bash_tool.cancel_when_exists(ready, cancel) }
+            let stop = try c.run_turn("wait", cancel) { _ => () }
+            std.tasks.Task.join_ok(move canceller)
+            assert stop is .Ok(.Aborted)
+        }
+        for name in ["one", "two"] {
+            let pids = std.sys.Fs.read_text(dir.join(name)?)?.lines()
+            assert pids.len() == 4 && pi_blood.coding_agent.bash_tool.count_survivors(pids) == 0
+        }
+        assert http.ClientStubCtrl.request_count() == 1
+        let aborted = [result.call_id.clone() for message in c.messages if message is .ToolResult(result) && pi_blood.ai.message.text_of(result.content).ends_with("Command aborted")]
+        assert aborted == ["c1", "c2"]
+    }
+}
+
+/// A server whose tool takes part in the meeting of `meeting_script`.
+priv layer MeetingServer(dir: str): pi_blood.coding_agent.mcp.Mcp needs { pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs } {
+    fn call(call: pi_blood.ai.message.ToolCall, cancel: std.tasks.CancelSource) -> Option<pi_blood.ai.message.ToolResult> { .Some(meet_command(dir, call)) }
+    ..
+}
+
+priv fn meet_command(dir: str, call: pi_blood.ai.message.ToolCall) -> pi_blood.ai.message.ToolResult needs { std.sys.Clock, std.sys.Fs } {
+    std.sys.Fs.make_dir_all(std.path.join(dir, "b")) ?? ()
+    for _ in 0u64..200 {
+        if std.sys.Fs.exists(std.path.join(dir, "a")) ?? false { return call.text_result("met", false, 0) }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    call.text_result("alone", true, 0)
+}
+
+test "a call to an MCP server overlaps a command" {
+    let batch = [("c1", "mcp__s__meet", "{}"), ("c2", "bash", meeting_script("a", "b"))]
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([calls_at_once(batch), says("Done")]) } {
+        let dir = std.r#test.TempDir.with_prefix("parallel")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = start_test(dir.path())?
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let prompts: Vec<str> = ["go"]
+        provide { pi_blood.coding_agent.mcp.Mcp.None, MeetingServer(dir.path()) } {
+            assert c.run(cancel, { => std.mem.take(mut prompts) }) { _ => () }? == .Stop
+        }
+        assert results_sent()? == r#"c1: "met" c2: "met\n""#
+    }
+}
+
+test "what is typed during a reply's calls waits until all of them have ended" {
+    let batch = [("c1", "bash", bash_arguments("true")), ("c2", "bash", bash_arguments("sleep 0.3"))]
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([calls_at_once(batch), says("Done")]) } {
+        let c = start_test("/")?
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let typed = std.sync.Atomic.new(true)
+        let seen = ""
+        let stop = provide { pi_blood.coding_agent.mcp.Mcp.None } {
+            c.run(cancel, { => if typed.swap(false, .AcqRel) { ["text"] } else { [] } }) { progress =>
+                if progress is .Agent(.ToolEnd(result)) {
+                    seen.push("end ")
+                    if result.call_id == "c1" { typed.store(true, .Release) }
+                }
+                if progress is .Agent(.ToolMessage(_)) { seen.push("answer ") }
+                if progress is .User(_) { seen.push("user ") }
+            }?
+        }
+        assert stop == .Stop
+        assert seen == "user end end answer answer user "
+    }
+}
