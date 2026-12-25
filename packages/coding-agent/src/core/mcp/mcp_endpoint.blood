@@ -1,0 +1,59 @@
+/// Turns a server's configuration into what the MCP client connects to.
+namespace pi_blood.coding_agent.mcp
+
+/// Resolves environment variables, commands, `~/` and relative directories. `session_dir` is where
+/// the conversation works.
+priv fn endpoint_of(server: ServerConfig, session_dir: str) -> pi_blood.mcp.Endpoint
+    needs { std.sys.Env, std.sys.Process }
+    fails { BadEntry }
+{
+    match server.transport {
+        .Stdio { command, args, env, cwd } => {
+            let whole = std.sys.Env.vars()
+            whole.append_move(resolve_all("env", env)?)
+            .Stdio { command: from_home(command), args: [from_home(arg) for arg in args], env: last_of_each(whole), cwd: std.path.join(session_dir, from_home(cwd)) }
+        },
+        .Http { url, headers } => .Http { url: url.clone(), headers: resolve_all("header", headers)? },
+    }
+}
+
+/// Without the pairs whose name comes again later.
+priv fn last_of_each(pairs: Vec<(str, str)>) -> Vec<(str, str)> {
+    let values = Map.new<str, str>()
+    for (name, value) in pairs { values.insert(name.clone(), value.clone()) }
+    values.into_entries()
+}
+
+priv fn from_home(path: str) -> str needs { std.sys.Env } {
+    if path.starts_with("~/") { "${std.sys.Env.var("HOME") ?? ""}${path[1..]}" } else { path.clone() }
+}
+
+priv fn resolve_all(what: str, pairs: Vec<(str, str)>) -> Vec<(str, str)> needs { std.sys.Env, std.sys.Process } fails { BadEntry } {
+    let out: Vec<(str, str)> = []
+    for (name, value) in pairs { out.push((name.clone(), resolve("$what \"$name\"", value)?)) }
+    out
+}
+
+/// `!command` stands for what the command prints, and `${NAME}` for an environment variable.
+priv fn resolve(what: str, value: str) -> str needs { std.sys.Env, std.sys.Process } fails { BadEntry } {
+    if value.starts_with("!") { return output_of(what, value[1..])? }
+    let parts = value.split("$${")
+    let out = parts[0].clone()
+    for part in parts.view_of()[1..] {
+        let end = part.find("}") ?? fail BadEntry { message: "$what has a $${ without its }" }
+        let name = part[..end].clone()
+        let .Some(found) = std.sys.Env.var(name) else { fail BadEntry { message: "$what needs the environment variable $name, which is not set" } }
+        out.push(found)
+        out.push(part[end + 1..])
+    }
+    out
+}
+
+priv fn output_of(what: str, script: str) -> str needs { std.sys.Process } fails { BadEntry } {
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    std.sys.timeout(mut cmd, 60_000_000_000)
+    let output = std.sys.Process.run(cmd) catch { _ => fail BadEntry { message: "$what: the command failed: $script" } }
+    output.stdout.trim()
+}

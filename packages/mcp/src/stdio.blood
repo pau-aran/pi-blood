@@ -1,0 +1,72 @@
+/// The stdio transport: a server process that reads and writes one message per line.
+namespace pi_blood.mcp
+
+/// How much of the server's stderr is kept to explain a failure.
+priv const STDERR_TAIL: u64 = 4096
+/// How long a server may take to exit once its stdin is closed, and again after SIGTERM.
+priv const EXIT_GRACE_NS: u64 = 2_000_000_000
+priv const SIGTERM: i32 = 15
+
+priv linear struct ServerProcess { child: std.sys.IoChild, stdout: std.bytes.Bytes, stderr: std.bytes.Bytes }
+
+/// In a session of its own, so that it cannot read the user's terminal and dies with its children.
+priv fn spawn(command: str, args: Vec<str>, env: Vec<(str, str)>, cwd: str) -> ServerProcess needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command(command)
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    std.sys.in_dir(mut cmd, cwd)
+    cmd.env = .Some(["$key=$value" for (key, value) in env])
+    let options = std.sys.SpawnOptions { own_group: true, detached: true, reset_sigpipe: true, stdin: .Pipe, stdout: .Capture, stderr: .Capture }
+    let child = std.sys.spawn_io(cmd, options) catch {
+        std.sys.IoError { kind, path } => fail Error.Closed("Cannot start $path: ${kind.message()}"),
+    }
+    ServerProcess { child, stdout: std.bytes.Bytes.new(), stderr: std.bytes.Bytes.new() }
+}
+
+priv fn write_message(mut p: ServerProcess, message: str) fails { Error } {
+    p.child.write_all("$message\n") catch { std.sys.IoError { .. } => fail connection_closed(mut p) }
+}
+
+/// The next message, waiting for it at most `wait_ns`. Lines that are not JSON are skipped.
+priv fn read_message(mut p: ServerProcess, wait_ns: u64) -> Option<std.json.Value> fails { Error } {
+    if p.stdout.view_of().find_byte(0, p.stdout.len(), '\n') == p.stdout.len() {
+        let count = try { p.child.read_stdout_within(mut p.stdout, wait_ns)? } catch {
+            // A child of the server can keep its stdout open after it has exited.
+            std.sys.IoError { kind: .TimedOut, .. } => {
+                if (p.child.try_wait() ?? .None).is_some() { fail connection_closed(mut p) }
+                return .None
+            },
+            std.sys.IoError { .. } => fail connection_closed(mut p),
+        }
+        keep_stderr(mut p)
+        if count == 0 { fail connection_closed(mut p) }
+    }
+    let end = p.stdout.view_of().find_byte(0, p.stdout.len(), '\n')
+    if end == p.stdout.len() { return .None }
+    let message = (try std.json.Value.parse_bytes(p.stdout.view_range(0, end))).ok()
+    p.stdout.consume(end + 1)
+    message
+}
+
+priv fn keep_stderr(mut p: ServerProcess) {
+    while (p.child.read_stderr_within(mut p.stderr, 0) ?? 0) > 0 {}
+    if p.stderr.len() > STDERR_TAIL { p.stderr.consume(p.stderr.len() - STDERR_TAIL) }
+}
+
+/// The server has gone, or closed its side. Its last words usually say why.
+priv fn connection_closed(mut p: ServerProcess) -> Error {
+    let _ = p.child.wait_within(100_000_000) ?? .None
+    keep_stderr(mut p)
+    let tail = std.text.from_utf8_lossy(p.stderr)
+    .Closed(if tail.trim().is_empty() { "The server closed the connection" } else { "The server closed the connection\n${tail.trim()}" })
+}
+
+/// Closes stdin, then sends SIGTERM, then kills what is left of the process group.
+priv fn stop(move p: ServerProcess) needs { std.sys.Process } {
+    let ServerProcess { child, stdout: _, stderr: _ } = move p
+    child.close_stdin()
+    if (child.wait_within(EXIT_GRACE_NS) ?? .None).is_none() {
+        std.sys.Process.kill(child.pid().to_u64(), SIGTERM) ?? ()
+        let _ = child.wait_within(EXIT_GRACE_NS) ?? .None
+    }
+    std.sys.IoChild.abort(move child)
+}

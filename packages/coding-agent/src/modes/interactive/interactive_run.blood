@@ -33,8 +33,8 @@ pub fn run(
     theme: Option<str> = .None,
 ) -> i32
     needs {
-        Terminal, http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals,
-        std.sys.Stdio, std.tasks.Tasks,
+        Terminal, http.Client, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random,
+        std.sys.Signals, std.sys.Stdio, std.tasks.Tasks,
     }
     fails { std.sys.IoError }
 {
@@ -54,38 +54,44 @@ pub fn run(
     apply_theme(mut state)
     show_warnings(mut state, file_warnings)
     let pending_trust = std.sync.Mutex.new(false)
+    let queue = std.sync.Mutex.new(Queue {})
     let shared = std.sync.Mutex.new(move conversation)
     let exit = std.tasks.CancelSource.new()
     defer exit.close()
     let status = try pi_blood.coding_agent.bash_tool.cancel_on_interrupt(exit) {
         with_worker(exit, { prompt, cancel, reporter =>
-            run_submission(shared, pending_trust, prompt, cancel, reporter)
+            run_submission(shared, pending_trust, queue, prompt, cancel, reporter)
         }) {
             prompts, latest_cancel, updates, wake =>
-                if perform(submit_prompt(mut state), prompts, latest_cancel) is .Quit { 0 } else {
-                    show_view(mut state, prompts, latest_cancel, updates, wake)
+                if respond(mut state, submit_prompt(mut state), queue, prompts, latest_cancel) is .Quit { 0 } else {
+                    show_view(mut state, queue, prompts, latest_cancel, updates, wake)
                 }
         }
     }
     let _ = std.sync.Mutex.into_inner(move pending_trust)
+    let _ = std.sync.Mutex.into_inner(move queue)
     let _ = std.sync.Mutex.into_inner(move shared)
     status?
 }
 
 /// The one place where the view runs a turn. It is on the worker task, which can only read what it
 /// captures, so the conversation comes in a `Mutex`.
-priv fn run_prompt(
+priv fn run_prompts(
     conversation: std.sync.Mutex<pi_blood.coding_agent.conversation.Conversation>,
-    prompt: str,
+    queue: std.sync.Mutex<Queue>,
+    prompts: Vec<str>,
     cancel: std.tasks.CancelSource,
     reporter: Reporter,
 )
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks, terminal.TermWakeSys }
+    needs { http.Client, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks, terminal.TermWakeSys }
 {
     try {
-        let prompts: Vec<str> = [prompt.clone()]
+        let first = prompts.clone()
         let _ = conversation.with { mut c =>
-            c.run(cancel, { => std.mem.take(mut prompts) }) { progress =>
+            let all = together(c.settings).steering
+            c.run(cancel, { =>
+                if first.is_empty() { take_steering(queue, all, reporter) } else { std.mem.take(mut first) }
+            }) { progress =>
                 if progress is .Agent(event) { send_update(reporter, .Agent(event.clone())) }
                 if progress.compaction_notice() is .Some(text) { send_update(reporter, .Notice(text)) }
             }?
@@ -146,6 +152,7 @@ priv fn with_worker(
 
 priv fn show_view(
     mut state: ViewState,
+    queue: std.sync.Mutex<Queue>,
     prompts: std.sync.Channel<str>,
     latest_cancel: std.sync.Mutex<std.tasks.CancelSource>,
     updates: std.sync.Channel<Update>,
@@ -164,12 +171,12 @@ priv fn show_view(
         { mut s, move update =>
             let exits = update is .Exit
             apply_update(mut s, move update)
-            if exits { tui.Action.Quit } else { perform(next_command(mut s), prompts, latest_cancel) }
+            if exits { tui.Action.Quit } else { respond(mut s, next_submission(mut s), queue, prompts, latest_cancel) }
         },
         { mut s, event, input =>
             let request = handle_input(mut s, event, input)
             if request is .Copy(text) { copy_text(text) }
-            perform(request, prompts, latest_cancel)
+            respond(mut s, request, queue, prompts, latest_cancel)
         },
     )
 }
@@ -189,7 +196,7 @@ priv fn perform(
             let _ = prompts.send(prompt.clone())
         },
         .Cancel => latest_cancel.with { source => source.cancel() },
-        .Copy(_) | .None => (),
+        .Queue { .. } | .Dequeue | .Copy(_) | .None => (),
     }
     .Redraw
 }
