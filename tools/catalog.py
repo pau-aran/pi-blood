@@ -34,14 +34,17 @@ def levels(m):
     return ",".join(out)
 
 def flags(m):
-    compat = dict(m.get("compat") or {})
-    if "allowedFallbackModels" in compat:
-        compat["allowedFallbackModels"] = [{"model": f["model"]} for f in compat["allowedFallbackModels"]]
-    return json.dumps(compat, separators=(",", ":")) if compat else ""
+    return json.dumps(m["compat"], separators=(",", ":")) if m.get("compat") else ""
+
+def facts(m):
+    """What only programs are told, or what is told as Pi writes it."""
+    headers = {k: v for k, v in (m.get("headers") or {}).items() if k not in OTHERS}
+    all = {"headers": headers, **{k: m.get(k) for k in ("thinkingLevelMap", "promptCache", "inputLimits")}}
+    return json.dumps({"type": "chat", **{k: v for k, v in all.items() if v}}, separators=(",", ":"))
 
 def main(package, target):
     data = os.path.join(package, "dist/providers/data")
-    seen, out = [], []
+    seen, known, out = [], [], []
     for provider in sorted(name[:-5] for name in os.listdir(data) if name.endswith(".json") and name[0] != "."):
         name = provider + ".json"
         if provider in SKIP: continue
@@ -54,11 +57,13 @@ def main(package, target):
                 if here != place: lines.append(here); place = here
                 compat = flags(m)
                 if compat and compat not in seen: seen.append(compat)
+                about = facts(m)
+                if about not in known: known.append(about)
                 tiers = "/".join(f"{t['inputTokensAbove']} {rates(t)}" for t in m["cost"].get("tiers", []))
                 fields = [m["id"], "" if m["name"] == m["id"] else m["name"], str(m["contextWindow"]), str(m["maxTokens"]), rates(m["cost"]), tiers,
-                          "i" if "image" in m["input"] else "", levels(m), str(seen.index(compat) + 1) if compat else ""]
+                          "i" if "image" in m["input"] else "", levels(m), str(seen.index(compat) + 1) if compat else "", str(known.index(about) + 1)]
                 assert not any("|" in f or "\n" in f or '"#' in f for f in fields), fields
-                lines.append("|".join(fields).rstrip("|"))
+                lines.append("|".join(fields))
         out.append((provider, lines))
     with open(target, "w") as f:
         f.write("/// Written by tools/catalog.py from the catalog of Pi 1.11.0: change that, not this.\n")
@@ -66,8 +71,11 @@ def main(package, target):
         f.write("/// The flags of the models, which refer to them by number, from 1.\n")
         f.write(f"priv const FLAG_SETS: [str; {len(seen)}] = [\n")
         for s in seen: f.write(f'    r#"{s}"#,\n')
+        f.write("]\n\n/// What programs are told of the models besides, by number too.\n")
+        f.write(f"priv const FACT_SETS: [str; {len(known)}] = [\n")
+        for s in known: f.write(f'    r#"{s}"#,\n')
         f.write("]\n\n/// The models of each provider. A line with `>` has the API, the address and the headers of those below it.\n")
-        f.write("/// The others have the id, name, context window, longest reply, rates, rates for long prompts, `i` for\n/// images, thinking levels and flags.\n")
+        f.write("/// The others have the id, name, context window, longest reply, rates, rates for long prompts, `i` for\n/// images, thinking levels, flags and facts.\n")
         f.write(f"priv const MODEL_LINES: [(str, str); {len(out)}] = [\n")
         for provider, lines in out:
             f.write(f'    ("{provider}", r#"' + "\n".join(lines) + '"#),\n')

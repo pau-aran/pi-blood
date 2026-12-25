@@ -1,0 +1,80 @@
+/// What a provider did besides replying that is good to know later, such as leaving out some of what it was
+/// sent. It is saved with the reply, by the names that Pi has for it.
+namespace pi_blood.ai.diagnostics
+
+/// Adds an entry to `reply`. `stamp` says when.
+pub fn note(mut reply: pi_blood.ai.message.Assistant, kind: str, details: std.json.Value, error: str = "") {
+    let o = std.json.object()
+    o.push("type", .Str(kind.clone()))
+    if !error.is_empty() {
+        let what = std.json.object()
+        what.push("message", .Str(error.clone()))
+        o.push("error", what.finish())
+    }
+    o.push("details", details)
+    reply.diagnostics.push(o.finish())
+}
+
+/// Puts the time in the entries that have none.
+pub fn stamp(mut reply: pi_blood.ai.message.Assistant, now_ms: u64) {
+    for at in 0..reply.diagnostics.len() {
+        let entry = reply.diagnostics[at].clone()
+        if entry.get_view("timestamp").is_some() { continue }
+        let .Object { keys, values } = entry else { continue }
+        let o = std.json.object()
+        for i in 0..keys.len() {
+            o.push(keys[i], values[i].clone())
+            if keys[i] == "type" { o.push("timestamp", std.json.Value.from_u64(now_ms)) }
+        }
+        reply.diagnostics[at] = o.finish()
+    }
+}
+
+/// An object with a single field.
+pub fn detail(name: str, value: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push(name, value)
+    o.finish()
+}
+
+/// The `fields` of each of what `list` says was changed. Those with other values than text are left out.
+/// `is_kept` tells which to list.
+pub fn transformations(list: std.json.Cursor, fields: [str], is_kept: std.json.Value -> bool) -> Option<std.json.Value> fails { std.json.Bad } {
+    let .List { items } = std.json.Value.parse(std.text.from_utf8_lossy(list.raw()?))? else { return .None }
+    let kept: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        if !items[i].is_object() || !is_kept(items[i]) { continue }
+        let o = std.json.object()
+        for name in fields { if items[i].get_view(name) is .Some(value) && value.as_str() is .Some(text) { o.push(name, .Str(text)) } }
+        kept.push(o.finish())
+    }
+    if kept.is_empty() { .None } else { .Some(detail("transformations", .List { items: kept.items })) }
+}
+
+/// What a provider did not pass on to the model of the thinking in earlier replies.
+pub struct Dropped { pub provider: str, pub count: u64, pub reasons: Vec<str> }
+
+/// What `reply` says was dropped from the request that brought it.
+pub fn dropped_thinking(reply: pi_blood.ai.message.Assistant) -> Option<Dropped> {
+    for entry in reply.diagnostics {
+        let (provider, name) = match text_in(entry, "type") {
+            "anthropic_input_transformations" => ("Anthropic", "thinking_dropped"),
+            "openai_input_transformations" => ("OpenAI", "reasoning"),
+            _ => continue,
+        }
+        let .Some(details) = entry.get_view("details") else { continue }
+        let .Some(changes) = details.get_view("transformations") else { continue }
+        let .List { items } = changes.to_owned() else { continue }
+        let found = Dropped { provider, count: 0, reasons: [] }
+        for i in 0..items.len() {
+            if text_in(items[i], "type") != name { continue }
+            found.count += 1
+            let reason = text_in(items[i], "reason")
+            if !reason.is_empty() && !found.reasons.contains(reason) { found.reasons.push(reason) }
+        }
+        if found.count > 0 { return .Some(found) }
+    }
+    .None
+}
+
+priv fn text_in(value: std.json.Value, name: str) -> str { if value.get_view(name) is .Some(found) { found.as_str() ?? "" } else { "" } }

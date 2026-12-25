@@ -140,7 +140,9 @@ Escape closes the search. The mouse selects text, also in the editor and below i
 copied. With `fullscreenCopyOnSelect` `false` Ctrl-X copies it instead. A click opens a link.
 
 With `"notices": {"cacheMisses": true}` the conversation says when much of a prompt that the cache should have is billed
-again, and with `"compactionCosts": true` what the summaries of compactions and branches cost.
+again, with `"cacheWarming": true` what it costs to keep prompts there, with `"compactionCosts": true` what the summaries
+of compactions and branches cost, and with `"reasoningDrops": true` when Anthropic or OpenAI leaves out thinking of earlier
+replies. `/session` adds up what was billed again.
 
 Below the editor are the directory, the git branch and the session's name, then the tokens sent (`↑`), received (`↓`),
 read from the cache (`R`) and written to it (`W`), the share of the last request that the cache had (`CH`), the cost, with `(sub)` if a subscription pays, and
@@ -248,7 +250,7 @@ that cannot be used is reported at startup and by `/reload`. Saving the file of 
 
 With `-p`, the last reply goes to stdout once every prompt has been answered. If it failed, the reason goes to stderr
 instead and the exit status is 1; it is 0 only when that reply is complete. Of tools, retries and compaction nothing is said. Ctrl-C, SIGTERM and SIGHUP
-abort the turn, kill the running command and exit with 130, 143 or 129; a second one does not wait for the turn to end. Piped stdin,
+abort the turn, kill the running command and exit with 130, 143 or 129, which for Ctrl-C is what a shell makes of the signal; a second one does not wait for the turn to end. Piped stdin,
 without the space around it, goes right in front of the first prompt; without any prompt nothing happens.
 
 When the model asks for several tools at once, they run at the same time. Only `edit` and `write` calls for the same
@@ -260,7 +262,7 @@ Several prompts run one after the other. `@path` puts a text file or an image in
 ./pi_blood -p @notes.txt "Summarize this" "Now list the open questions"
 ```
 
-With `--mode json`, the session header and then every event come out as JSON lines on stdout, for the same prompts. The exit status is 0 even if a reply failed: the events say so.
+With `--mode json`, the session header and then every event come out as JSON lines on stdout, for the same prompts. The exit status is 0 even if a reply failed: the events say so. It is 1 if there is no key to ask a model with.
 
 With `--mode rpc`, another program drives it: commands go in as JSON lines on stdin, and responses
 and events come out as JSON lines on stdout, in the format of
@@ -288,7 +290,9 @@ After an `abort`, queued messages stay queued until the next `prompt`; `clear_qu
 `images`. A new model or thinking level goes for the next request, also during a run; `compact` ends the run first. The
 queue modes and the two `set_auto` commands are kept in `settings.json`, as in Pi. Up to eight `bash` commands run
 beside each other, and `abort_bash` ends them all. Queries are answered at once, also during a run. Closing stdin, or SIGTERM,
-cancels what is running, kills its processes and exits; a second signal only kills the processes and exits.
+cancels what is running, kills its processes and exits; a second signal only kills the processes and exits. Once stdin is
+closed only answers are written, and no more events. Without a key for any model it starts with one named `unknown`, and a
+`prompt` fails.
 
 A prompt that starts with `/name` is replaced by the prompt template `name.md` from `.pi/prompts` in a trusted
 project or `prompts` in the agent directory, with its arguments filled in. The `prompts` setting lists more files
@@ -551,7 +555,8 @@ those to `openai`, `openrouter`, `meta` and `github-copilot` can be renewed too.
 That model is `ollama/qwen2.5-coder:7b`. The fields are those of
 [Pi's reference](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models-configuration.md), also for the image and decision models
 that [scripts](docs/codemode.md#models) call;
-[PLAN.md](PLAN.md) lists what is left out. Keys and headers are written as in `auth.json`, but their commands run for every request.
+[PLAN.md](PLAN.md) lists what is left out. As in Pi, one wrong value makes the whole file unused, and a provider with a model that
+cannot work, such as one without an `api`, is left out; a warning says why. Keys and headers are written as in `auth.json`, but their commands run for every request.
 
 Programs that `pi_blood` starts see `AI_AGENT=pi` and `PI_CODING_AGENT=true`. Commands of the model's `bash` tool also see
 `PI_SESSION_ID`, `PI_SESSION_FILE` if the session is saved, `PI_PROVIDER`, `PI_MODEL` and `PI_REASONING_LEVEL`.

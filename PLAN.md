@@ -70,8 +70,7 @@ milestone is done when every documented item in its pages has a test or is liste
 - `models.json`: `oauth`; the APIs `pi-decision` and `pi-image`, which are Pi's own service; and
   the parts of `inputLimits` that change no chat request in Pi either, such as `maxPerMessage`. `jpegQuality` is not heeded, as the
   image package chooses the quality.
-- Keeping the cache warm (`cache_warming.blood`): what earlier requests for it cost is not shown again when a session is resumed,
-  and extensions are not told.
+- Keeping the cache warm (`cache_warming.blood`): extensions are not told of it.
 - ChatGPT plans are asked over HTTP and not over a
   WebSocket, which Pi tries first. Requests with a sign-in say that pi_blood asks: Pi names GitHub's editor to Copilot and Anthropic's own
   program to Anthropic, and a provider may refuse a request that does not.
@@ -93,7 +92,8 @@ milestone is done when every documented item in its pages has a test or is liste
   that Pi sends to Anthropic for it. Nothing here changes them midway without starting the cache anew.
 - Message threads on api.anthropic.com, where a request names the last reply and carries only what is new. Every request
   here has the whole conversation, which the model reads the same way. `supportsMessageThreads` does nothing.
-- The diagnostics that Pi saves with a reply when it dropped strict schemas or Anthropic dropped thinking.
+- Of the diagnostics that Pi saves with a reply: the id of a request to Amazon whose reply broke off half-way, and those about
+  message threads and WebSockets, which are not used here.
 
 - What Pi moves once from its oldest versions: `oauth.json` and `apiKeys` in `settings.json` to `auth.json`, sessions
   beside the settings, and `commands` directories. Pi 1.11 does that itself when it starts, and pi_blood reads the result.
@@ -123,7 +123,7 @@ milestone is done when every documented item in its pages has a test or is liste
 - **Markdown.** Formulas and mermaid diagrams stay as they were written.
   Languages without rules of their own have the one color of a code block.
 - **Settings.** `/settings` has only settings that something here reads. Missing are
-  `transport`, `sessionShareDestination`, `cacheWarming`, `markdown.mermaid`, `collapseChangelog`, `warnings`, and of `notices` `cacheWarming` and `reasoningDrops`. A change during a turn counts from its end on.
+  `transport`, `sessionShareDestination`, `markdown.mermaid`, `collapseChangelog` and `warnings`. A change during a turn counts from its end on.
 - **Images.** In regular mode iTerm2 loses those that scroll into the history. None inside tmux, screen or Zellij, unless forced: they do not pass them on. iTerm2 cannot show part of an
   image, so one that is partly scrolled off is blank. Only the first frame of an animation is sent to Kitty.
 
@@ -131,9 +131,9 @@ milestone is done when every documented item in its pages has a test or is liste
 
 - **Changes during a run.** `get_entries` and its like show a change of model, level or name at once, but the session's file
   gets it only with the next message.
-- **RPC without a key.** Without a key for any model pi_blood does not start; Pi starts with a model named `unknown`.
-- **Models in RPC.** `promptCache` and `inputLimits` are not sent, and `thinkingLevelMap` leaves out a level that the
-  provider calls by its own name.
+- **SIGINT in RPC.** The exit status is 130, after the commands are killed. Pi dies of the signal and leaves a command running.
+- **Models in RPC.** The headers that Pi sends to Copilot to pass for GitHub's editor are not sent and so not listed. The fields come in Pi's usual
+  order, which there differs a little from model to model.
 - **Arguments in RPC.** An unknown thinking level, queue mode or `streamingBehavior`, an empty message and a line that is
   `null` get an error. Pi takes the first four as they are, and ends on the last.
 

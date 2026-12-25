@@ -1,0 +1,79 @@
+namespace pi_blood.ai.diagnostics
+
+/// The diagnostics of a reply from `id`, whose provider always answers with `answer`.
+priv fn saved(id: str, answer: http.StubReply) -> str fails { pi_blood.ai.provider.SetupError } {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig { default_reply: .Some(answer.clone()) }) } {
+        let tool = pi_blood.ai.message.ToolSpec { name: "t", description: "d", parameters: r#"{"type":"object","properties":{}}"#, strict: true }
+        let request = pi_blood.ai.provider.Request {
+            model: pi_blood.ai.provider.select_model(id)?, api_key: "k", tools: [tool], messages: [.User { content: [.Text("Hi")], timestamp: 0 }],
+        }
+        let reply = pi_blood.ai.provider.stream(request) { _ => () }
+        std.text.join([one.encode() for one in reply.diagnostics], "\n")
+    }
+}
+
+priv fn answer(status: u16, body: str, kind: str = "", id: str = "") -> http.StubReply fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    if !kind.is_empty() { headers.set("x-amzn-errortype", kind)? }
+    if !id.is_empty() { headers.set("x-amzn-requestid", id)? }
+    .Ok { status, headers, body: std.bytes.of_str(body) }
+}
+
+const CLAUDE: str = "anthropic/claude-opus-5"
+const START: str = r#"event: message_start
+data: {"type":"message_start","message":{"id":"m","model":"claude-opus-5","usage":{"input_tokens":1,"output_tokens":1},"input_transformations":[{"type":"thinking_dropped","path":"messages.1.content.0","reason":"model_mismatch","more":1}]}}
+
+"#
+const END: str = r#"event: message_stop
+data: {"type":"message_stop"}
+
+"#
+
+priv fn stop(more: str) -> str {
+    "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}$more,\"usage\":{\"output_tokens\":2}}\n\n"
+}
+
+test "thinking that Anthropic dropped is noted once, as it last said" {
+    let first = r#"{"type":"anthropic_input_transformations","timestamp":0,"details":{"transformations":[{"type":"thinking_dropped","path":"messages.1.content.0","reason":"model_mismatch"}]}}"#
+    assert saved(CLAUDE, answer(200, "$START${stop("")}$END")?)? == first
+    let later = saved(CLAUDE, answer(200, "$START${stop(r#","input_transformations":[{"type":"thinking_dropped","reason":"prefix"},7]"#)}$END")?)?
+    assert later == r#"{"type":"anthropic_input_transformations","timestamp":0,"details":{"transformations":[{"type":"thinking_dropped","reason":"prefix"}]}}"#
+    assert saved(CLAUDE, answer(200, "$START${stop(",\"input_transformations\":[]")}$END")?)? == "" && saved(CLAUDE, answer(200, START)?)? == ""
+}
+
+test "reasoning that OpenAI removed is noted, but not that of turns long over" {
+    let body = r#"event: response.completed
+data: {"response":{"id":"r","status":"completed","input_transformations":[{"type":"reasoning","id":"a","action":"removed","reason":"prefix_mismatch"},{"type":"reasoning","id":"b","action":"removed","reason":"turn_boundary"},{"type":"message","id":"c","action":"removed","reason":"x"},{"type":"reasoning","id":"d","action":"kept"}]}}
+
+"#
+    assert saved("openai/gpt-6.2-sol", answer(200, body)?)?
+        == r#"{"type":"openai_input_transformations","timestamp":0,"details":{"transformations":[{"type":"reasoning","id":"a","action":"removed","reason":"prefix_mismatch"}]}}"#
+    assert saved("openai/gpt-6.2-sol", answer(200, body.replace("prefix_mismatch", "turn_boundary"))?)? == ""
+}
+
+test "going without strict schemas is noted with the reason" {
+    let refusal = r#"{"type":"error","error":{"type":"invalid_request_error","message":"Too many strict tools (21)"}}"#
+    let noted = saved(CLAUDE, answer(400, refusal)?)?
+    assert noted.starts_with(r#"{"type":"anthropic_strict_tools_fallback","timestamp":0,"error":{"message":"#) && noted.contains("Too many strict tools (21)")
+    assert noted.ends_with(r#""details":{"reason":"strict_tool_limits_exceeded"}}"#)
+    let keyword = saved(CLAUDE, answer(400, refusal.replace("Too many strict tools (21)", "'x' is not supported, because it is not a JSON Schema keyword."))?)?
+    assert keyword.contains("strict_tool_schema_unsupported")
+    let broken = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"schema_enforcement_failed\"}}\n\n$END"
+    assert saved(CLAUDE, answer(200, broken)?)? == r#"{"type":"anthropic_strict_tools_fallback","timestamp":0,"details":{"reason":"schema_enforcement_failed"}}"#
+}
+
+test "a failure at Amazon is noted with what its support asks for" {
+    assert saved("amazon-bedrock/global.anthropic.claude-opus-5", answer(403, r#"{"message":"No"}"#, "AccessDeniedException:http://internal.amazon.com/", "r-1")?)?
+        == r#"{"type":"bedrock_response_failure","timestamp":0,"details":{"status":403,"errorCode":"AccessDeniedException","requestId":"r-1"}}"#
+    assert saved("amazon-bedrock/global.anthropic.claude-opus-5", answer(500, "", "Strange")?)?
+        == r#"{"type":"bedrock_response_failure","timestamp":0,"details":{"status":500}}"#
+}
+
+test "what was dropped is counted with each reason once" {
+    let reply = pi_blood.ai.provider.unfinished_reply("", "", "", 0)
+    assert dropped_thinking(reply).is_none()
+    note(mut reply, "anthropic_strict_tools_fallback", detail("reason", .Str("x")))
+    note(mut reply, "anthropic_input_transformations", std.json.Value.parse(r#"{"transformations":[{"type":"thinking_dropped","reason":"a"},{"type":"other","reason":"b"},{"type":"thinking_dropped","reason":"a"},{"type":"thinking_dropped"}]}"#)?)
+    let .Some(found) = dropped_thinking(reply) else { fail NotFound {} }
+    assert found.provider == "Anthropic" && found.count == 3 && found.reasons == ["a"]
+}
