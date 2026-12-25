@@ -67,6 +67,8 @@ pub fn run(move conversation: pi_blood.coding_agent.conversation.Conversation)
     let state = std.sync.Mutex.new(pi_blood.coding_agent.rpc.state_of(conversation))
     let cancels = std.sync.Mutex.new(new_cancels())
     let place = std.sync.Mutex.new(place_of(conversation))
+    // Taken last where other locks are held too.
+    let mirror = std.sync.Mutex.new(pi_blood.coding_agent.conversation.mirror_of(conversation))
     let shared = std.sync.Mutex.new(move conversation)
     let work_jobs = std.sync.Channel.unbounded<Job>()
     let bash_jobs = std.sync.Channel.unbounded<Job>()
@@ -80,8 +82,8 @@ pub fn run(move conversation: pi_blood.coding_agent.conversation.Conversation)
     provide { pi_blood.coding_agent.print_mode.InterruptibleOutput(output) } {
         scope {
             let worker = fork {
-                begin(state, cancels, shared)
-                while (try work_jobs.recv()).ok() is .Some(job) { do_work(state, cancels, shared, place, session_ready, move job) }
+                begin(state, cancels, mirror, shared)
+                while (try work_jobs.recv()).ok() is .Some(job) { do_work(state, cancels, mirror, shared, place, session_ready, move job) }
                 busy_tasks.count_down()
                 running_tasks.count_down()
             }
@@ -91,7 +93,7 @@ pub fn run(move conversation: pi_blood.coding_agent.conversation.Conversation)
             }
             // What the client says during a run, for extensions to see before it is queued.
             let doorkeeper = fork {
-                while (try asides.recv()).ok() is .Some(job) { take_aside(state, cancels, work_jobs, move job) }
+                while (try asides.recv()).ok() is .Some(job) { take_aside(state, cancels, mirror, work_jobs, move job) }
                 busy_tasks.count_down()
                 running_tasks.count_down()
             }
@@ -100,7 +102,7 @@ pub fn run(move conversation: pi_blood.coding_agent.conversation.Conversation)
                 running_tasks.count_down()
             }
             let reader = fork {
-                read_commands(state, shared, place, cancels, work_jobs, bash_jobs, asides, session_ready, output)
+                read_commands(state, shared, mirror, place, cancels, work_jobs, bash_jobs, asides, session_ready, output)
                 cancels.with { mut c => c.ended = true }
                 stop(cancels)
                 std.sync.Channel.close(asides)
@@ -122,6 +124,7 @@ pub fn run(move conversation: pi_blood.coding_agent.conversation.Conversation)
         let _saved = save_bash_execution(mut final_conversation, execution)
     }
     let _ = std.sync.Mutex.into_inner(move place)
+    let _ = std.sync.Mutex.into_inner(move mirror)
     close_cancels(std.sync.Mutex.into_inner(move cancels))
     std.sync.Channel.close_drain(move work_jobs) { move job => close_job(move job) }
     std.sync.Channel.close_drain(move bash_jobs) { move job => close_job(move job) }
@@ -193,6 +196,7 @@ priv fn write_update(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, req
 priv fn read_commands(
     state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>,
     conversation: std.sync.Mutex<pi_blood.coding_agent.conversation.Conversation>,
+    mirror: std.sync.Mutex<pi_blood.coding_agent.conversation.Mirror>,
     place: std.sync.Mutex<Place>,
     cancels: std.sync.Mutex<Cancels>,
     work_jobs: std.sync.Channel<Job>,
@@ -200,7 +204,7 @@ priv fn read_commands(
     asides: std.sync.Channel<Job>,
     session_ready: std.sync.Channel<()>,
     output: std.tasks.CancelSource,
-) needs { pi_blood.coding_agent.extensions.Extensions, std.sys.Fs, std.sys.Stdio } {
+) needs { pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     let lines = std.io.StdinLineReader.new(std.io.Options { max_line_bytes: 1 << 30 })
     while (lines.next_line_bytes() ?? .None) is .Some(line) {
         if pi_blood.coding_agent.rpc.ui_response(line) is .Some((id, given)) {
@@ -209,12 +213,12 @@ priv fn read_commands(
         }
         try {
             let request = pi_blood.coding_agent.rpc.decode(line)?
-            if answer_early(state, conversation, place, request) is .Some(record) {
+            if answer_early(state, conversation, mirror, place, request) is .Some(record) {
                 state.with { _ => write([record.clone()]) }
                 continue
             }
             let accepted = state.with { mut s =>
-                !output.is_cancelled() && accept(mut s, cancels, request, work_jobs, bash_jobs, asides)
+                !output.is_cancelled() && accept(mut s, cancels, mirror, request, work_jobs, bash_jobs, asides)
             }
             if output.is_cancelled() { return }
             if request.command.setting() is .Some((key, value)) { keep_setting(place.with { p => std.path.join(p.agent_dir, "settings.json") }, key, value) }
@@ -237,17 +241,18 @@ priv fn keep_setting(path: str, key: str, value: std.json.Value) needs { std.sys
 priv fn accept(
     mut s: pi_blood.coding_agent.rpc.State,
     cancels: std.sync.Mutex<Cancels>,
+    mirror: std.sync.Mutex<pi_blood.coding_agent.conversation.Mirror>,
     request: pi_blood.coding_agent.rpc.Request,
     work_jobs: std.sync.Channel<Job>,
     bash_jobs: std.sync.Channel<Job>,
     asides: std.sync.Channel<Job>,
-) -> bool needs { pi_blood.coding_agent.extensions.Extensions, std.sys.Stdio } {
+) -> bool needs { pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     if request.command.said().is_some() && request.mcp_argument().is_none() && !pi_blood.coding_agent.extensions.Extensions.cards().is_empty() {
         let job = Job { request: request.clone(), cancel: cancels.with { mut c => usable(mut c.work) }, stage: .Unseen }
         if s.is_working() { enqueue(asides, move job) } else { enqueue(work_jobs, move job) }
         return true
     }
-    let step = s.handle(request)
+    let step = handle(mut s, mirror, request)
     write(step.records)
     if !step.execute { return false }
     match request.command {
@@ -269,6 +274,22 @@ priv fn accept(
         },
     }
     true
+}
+
+/// Has the session show at once what `request` changes, also when the conversation takes it over later.
+priv fn handle(mut s: pi_blood.coding_agent.rpc.State, mirror: std.sync.Mutex<pi_blood.coding_agent.conversation.Mirror>, request: pi_blood.coding_agent.rpc.Request) -> pi_blood.coding_agent.rpc.Step
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+{
+    let step = s.handle(request)
+    let made = s.take_changes()
+    if !made.is_empty() {
+        mirror.with { mut m =>
+            for change in made {
+                m.change(change) catch { pi_blood.coding_agent.conversation.ConversationError { message } => std.sys.Stdio.eprintln(message) }
+            }
+        }
+    }
+    step
 }
 
 priv fn enqueue(queue: std.sync.Channel<Job>, move job: Job) {
@@ -391,6 +412,7 @@ priv fn save_bash_execution(mut c: pi_blood.coding_agent.conversation.Conversati
 priv fn do_work(
     state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>,
     cancels: std.sync.Mutex<Cancels>,
+    mirror: std.sync.Mutex<pi_blood.coding_agent.conversation.Mirror>,
     conversation: std.sync.Mutex<pi_blood.coding_agent.conversation.Conversation>,
     place: std.sync.Mutex<Place>,
     session_ready: std.sync.Channel<()>,
@@ -400,14 +422,14 @@ priv fn do_work(
 {
     conversation.with { mut c =>
         flush_bash(state, mut c)
-        take_changes(state, mut c)
+        take_changes(mirror, mut c)
         match job.stage {
-            .Accepted => do_request(state, cancels, mut c, place, job),
-            .Unseen => receive(state, cancels, mut c, job),
+            .Accepted => do_request(state, cancels, mirror, mut c, place, job),
+            .Unseen => receive(state, cancels, mirror, mut c, job),
             .Wake => cancels.with { mut k => k.awake = false },
         }
-        catch_up(state, cancels, mut c, job.cancel)
-        take_changes(state, mut c)
+        catch_up(state, cancels, mirror, mut c, job.cancel)
+        take_changes(mirror, mut c)
         flush_bash(state, mut c)
     }
     // Only now can the reading task look at the conversation again.
@@ -416,7 +438,7 @@ priv fn do_work(
 }
 
 /// Tells extensions that the session starts, now that the client can hear of what they do.
-priv fn begin(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, cancels: std.sync.Mutex<Cancels>, conversation: std.sync.Mutex<pi_blood.coding_agent.conversation.Conversation>)
+priv fn begin(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, cancels: std.sync.Mutex<Cancels>, mirror: std.sync.Mutex<pi_blood.coding_agent.conversation.Mirror>, conversation: std.sync.Mutex<pi_blood.coding_agent.conversation.Conversation>)
     needs { http.Client, pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
 {
     if pi_blood.coding_agent.extensions.Extensions.cards().is_empty() { return }
@@ -424,31 +446,31 @@ priv fn begin(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, cancels: s
     defer cancel.close()
     conversation.with { mut c =>
         c.meet_extensions("startup")
-        sync(state, c, true)
-        catch_up(state, cancels, mut c, cancel)
+        sync(state, mirror, c, true)
+        catch_up(state, cancels, mirror, mut c, cancel)
     }
 }
 
 /// Does what extensions have asked for in the meantime.
-priv fn catch_up(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, cancels: std.sync.Mutex<Cancels>, mut c: pi_blood.coding_agent.conversation.Conversation, cancel: std.tasks.CancelSource)
+priv fn catch_up(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, cancels: std.sync.Mutex<Cancels>, mirror: std.sync.Mutex<pi_blood.coding_agent.conversation.Mirror>, mut c: pi_blood.coding_agent.conversation.Conversation, cancel: std.tasks.CancelSource)
     needs { http.Client, pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
 {
     while c.catch_up(cancel, { progress => report(state, progress, cancel) }) {
         state.with { mut s => s.start_unasked() }
-        run_until_idle(state, cancels, mut c, cancel)
+        run_until_idle(state, cancels, mirror, mut c, cancel)
     }
-    if !pi_blood.coding_agent.extensions.Extensions.cards().is_empty() { sync(state, c, false) }
+    if !pi_blood.coding_agent.extensions.Extensions.cards().is_empty() { sync(state, mirror, c, false) }
     if c.wants_exit() { cancels.with { mut k => k.exits = true } }
 }
 
 /// Keeps the state up with what extensions do to the conversation.
-priv fn sync(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, c: pi_blood.coding_agent.conversation.Conversation, moved: bool) needs { std.sys.Stdio } {
+priv fn sync(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, mirror: std.sync.Mutex<pi_blood.coding_agent.conversation.Mirror>, c: pi_blood.coding_agent.conversation.Conversation, moved: bool) needs { std.sys.Stdio } {
     let fresh = pi_blood.coding_agent.rpc.state_of(c)
-    state.with { mut s => write(s.sync(move fresh, moved)) }
+    state.with { mut s => write(s.sync(move fresh, moved, mirror.with({ m => m.is_settled() }))) }
 }
 
 /// Lets extensions have what the client says while nothing runs, and starts a run with what is left.
-priv fn receive(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, cancels: std.sync.Mutex<Cancels>, mut c: pi_blood.coding_agent.conversation.Conversation, job: Job)
+priv fn receive(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, cancels: std.sync.Mutex<Cancels>, mirror: std.sync.Mutex<pi_blood.coding_agent.conversation.Mirror>, mut c: pi_blood.coding_agent.conversation.Conversation, job: Job)
     needs { http.Client, pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
 {
     let request = job.request
@@ -461,25 +483,25 @@ priv fn receive(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, cancels:
         moved = moved || progress is .Moved
         report(state, progress, job.cancel)
     }
-    sync(state, c, moved)
+    sync(state, mirror, c, moved)
     let starts = state.with { mut s =>
         let .Some(rest) = left else {
             write([request.handled()])
             return false
         }
-        let step = s.handle(request.saying(rest))
+        let step = handle(mut s, mirror, request.saying(rest))
         write(step.records)
         step.execute
     }
-    if starts { run_until_idle(state, cancels, mut c, job.cancel) }
+    if starts { run_until_idle(state, cancels, mirror, mut c, job.cancel) }
 }
 
 /// As in Pi, a command of an extension only runs when it is a prompt.
 priv fn not_queued(name: str) -> str { "Extension command \"/$name\" cannot be queued. Send it as a prompt" }
 
 /// The same during a run, when the conversation is not free: what a command asks of it waits.
-priv fn take_aside(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, cancels: std.sync.Mutex<Cancels>, work_jobs: std.sync.Channel<Job>, move job: Job)
-    needs { pi_blood.coding_agent.extensions.Extensions, std.sys.Stdio }
+priv fn take_aside(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, cancels: std.sync.Mutex<Cancels>, mirror: std.sync.Mutex<pi_blood.coding_agent.conversation.Mirror>, work_jobs: std.sync.Channel<Job>, move job: Job)
+    needs { pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio }
 {
     let request = job.request.clone()
     let (input, during) = request.command.said() ?? (pi_blood.coding_agent.conversation.Input { text: "" }, "")
@@ -502,7 +524,7 @@ priv fn take_aside(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, cance
             write([record.clone()])
             return false
         }
-        let step = s.handle(request)
+        let step = handle(mut s, mirror, request)
         write(step.records)
         step.execute
     }
@@ -539,6 +561,7 @@ priv fn serve_extensions(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>,
 priv fn do_request(
     state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>,
     cancels: std.sync.Mutex<Cancels>,
+    mirror: std.sync.Mutex<pi_blood.coding_agent.conversation.Mirror>,
     mut c: pi_blood.coding_agent.conversation.Conversation,
     place: std.sync.Mutex<Place>,
     job: Job,
@@ -558,40 +581,45 @@ priv fn do_request(
             let record = session_answer(c.history(), job.request, c.cwd())
             state.with { _ => write([record.clone()]) }
         },
-        _ => run_until_idle(state, cancels, mut c, job.cancel),
+        _ => run_until_idle(state, cancels, mirror, mut c, job.cancel),
     }
+}
+
+priv fn follow(mirror: std.sync.Mutex<pi_blood.coding_agent.conversation.Mirror>, session: pi_blood.coding_agent.session.Session) -> Vec<pi_blood.coding_agent.conversation.Change> needs { std.sys.Fs } {
+    mirror.with { mut m => m.sync(session) }
 }
 
 /// Applies what was changed outside of a run, or after its last look at the changes.
-priv fn take_changes(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, mut c: pi_blood.coding_agent.conversation.Conversation)
+priv fn take_changes(mirror: std.sync.Mutex<pi_blood.coding_agent.conversation.Mirror>, mut c: pi_blood.coding_agent.conversation.Conversation)
     needs { pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio }
 {
-    for change in state.with({ mut s => s.take_changes() }) {
+    for change in follow(mirror, c.history()) {
         c.change(change) catch { pi_blood.coding_agent.conversation.ConversationError { message } => std.sys.Stdio.eprintln(message) }
     }
+    let _ = follow(mirror, c.history())
 }
 
 /// Runs the prompt, and then what is queued. After an abort that needs a new way to cancel.
-priv fn run_until_idle(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, cancels: std.sync.Mutex<Cancels>, mut c: pi_blood.coding_agent.conversation.Conversation, first: std.tasks.CancelSource)
+priv fn run_until_idle(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, cancels: std.sync.Mutex<Cancels>, mirror: std.sync.Mutex<pi_blood.coding_agent.conversation.Mirror>, mut c: pi_blood.coding_agent.conversation.Conversation, first: std.tasks.CancelSource)
     needs { http.Client, pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
 {
-    let goes_on = run_agent(state, cancels, mut c, first)
+    let goes_on = run_agent(state, cancels, mirror, mut c, first)
     while goes_on {
         let cancel = cancels.with { k => k.work.share() }
-        goes_on = run_agent(state, cancels, mut c, cancel)
+        goes_on = run_agent(state, cancels, mirror, mut c, cancel)
         cancel.close()
     }
 }
 
 /// Returns whether queued messages ask for another run.
-priv fn run_agent(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, cancels: std.sync.Mutex<Cancels>, mut c: pi_blood.coding_agent.conversation.Conversation, cancel: std.tasks.CancelSource) -> bool
+priv fn run_agent(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, cancels: std.sync.Mutex<Cancels>, mirror: std.sync.Mutex<pi_blood.coding_agent.conversation.Mirror>, mut c: pi_blood.coding_agent.conversation.Conversation, cancel: std.tasks.CancelSource) -> bool
     needs { http.Client, pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
 {
     let stop = try {
-        let stop = c.run_inputs(cancel, { => begin_turn(state) }, { => state.with { s => s.has_queued() } }, { => state.with { mut s => s.take_changes() } }) { progress => report(state, progress, cancel) }?
+        let stop = c.run_inputs(cancel, { => begin_turn(state) }, { => state.with { s => s.has_queued() } }, { session, _ => follow(mirror, session) }) { progress => report(state, progress, cancel) }?
         // As in Pi, it only settles once nothing of the client's is left.
         if state.with({ s => s.has_queued() }) { stop } else {
-            c.settle(stop, cancel, { => begin_turn(state) }, { => state.with { s => s.has_queued() } }, { => state.with { mut s => s.take_changes() } }) { progress => report(state, progress, cancel) }?
+            c.settle(stop, cancel, { => begin_turn(state) }, { => state.with { s => s.has_queued() } }, { session, _ => follow(mirror, session) }) { progress => report(state, progress, cancel) }?
         }
     } catch {
         pi_blood.coding_agent.conversation.ConversationError { message } => {

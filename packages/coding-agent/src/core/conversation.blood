@@ -358,7 +358,7 @@ pub fn Conversation.run(
     needs { http.Client, pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
     fails { ConversationError }
 {
-    c.run_inputs(cancel, { => [Input { text: text.clone() } for text in incoming()] }, { => false }, { => [] }, report)?
+    c.run_inputs(cancel, { => [Input { text: text.clone() } for text in incoming()] }, { => false }, { _, _ => [] }, report)?
 }
 
 /// Runs until the model stops calling tools, and returns why it stopped. `cancel` ends it early,
@@ -367,7 +367,7 @@ pub fn Conversation.run(
 /// `incoming` is asked before every model request for the user messages to add, `/skill:name`
 /// expanded: the prompt first, then whatever is to steer the run between tool rounds.
 /// `waiting` is whether the caller has more for the model, for which it then runs this again.
-/// `changes` are taken before each message is saved and before each request.
+/// `changes` are taken before and after each message is saved, and before each request.
 /// A context that is nearly full is compacted before a request and after the last one. One that the
 /// provider refuses as too long is compacted and sent again, once. After a failure that may pass, the
 /// model is asked again as the `retry` settings say. A reply that is asked for again leaves the context.
@@ -379,7 +379,7 @@ pub fn Conversation.run_inputs(
     cancel: std.tasks.CancelSource,
     incoming: () -> Vec<Input>,
     waiting: () -> bool,
-    changes: () -> Vec<Change>,
+    changes: (pi_blood.coding_agent.session.Session, Option<Setup>) -> Vec<Change>,
     report: Progress -> (),
 ) -> pi_blood.ai.message.StopReason
     needs { http.Client, pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
@@ -404,7 +404,7 @@ priv fn Conversation.run_turns(
     cancel: std.tasks.CancelSource,
     incoming: () -> Vec<Input>,
     waiting: () -> bool,
-    changes: () -> Vec<Change>,
+    changes: (pi_blood.coding_agent.session.Session, Option<Setup>) -> Vec<Change>,
     report: Progress -> (),
 ) -> pi_blood.ai.message.StopReason
     needs { http.Client, pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
@@ -442,13 +442,15 @@ priv fn Conversation.run_turns(
         c.running = true
         c.begin_turn(mut run, cancel)
         c.tell_system(.None, report)?
-        for draft in drafts { c.add_draft(draft, cancel, report)? }
+        for draft in drafts { c.add_draft(draft, cancel, changes, report)? }
+        c.take_changes(changes)?
         // `switch_session` may have changed the directory since the last run.
         pi_blood.coding_agent.mcp.Mcp.enter(c.cwd, c.settings.trusted)
         adopt_servers()
         let offer = pi_blood.coding_agent.mcp.Mcp.offer(c.messages.view_of(), c.session.told().tool_names(), has_tool(c.tools.view_of(), pi_blood.coding_agent.codemode.NAME), cancel)
         for problem in offer.problems { report(.Problem(problem.clone())) }
         c.tell_system(.Some(offer.clone()), report)?
+        c.take_changes(changes)?
         let reason = if retries { "retry" } else if drafts.any({ draft => draft is .User(_) }) { "user" } else { "continuation" }
         let to = c.next_target(reason, failed, cancel, report)?
         retries = false
@@ -557,7 +559,7 @@ priv fn Conversation.run_round(
     mut c: Conversation,
     offer: pi_blood.coding_agent.mcp.Offer,
     to: Result<Target, str>,
-    changes: () -> Vec<Change>,
+    changes: (pi_blood.coding_agent.session.Session, Option<Setup>) -> Vec<Change>,
     cancel: std.tasks.CancelSource,
     on_event: pi_blood.ai.message.Event -> (),
 ) -> pi_blood.ai.message.StopReason
@@ -625,13 +627,11 @@ priv fn Conversation.run_round(
                         news = .ToolMessage(changed)
                         altered.push((saved, message.clone()))
                     }
-                    let made = changes()
                     let known = session.entries.len()
-                    match try save_after(mut session, made.view_of(), message) {
+                    match try save_after(mut session, changes, mut recorded, message) {
                         .Ok(_) => {
                             saved += 1
                             for at in known..session.entries.len() { pi_blood.coding_agent.extensions.Extensions.learn_entry(session.entries[at].value) }
-                            recorded.append_move(move made)
                         },
                         .Err(e) => {
                             failure = .Some(e)
@@ -656,20 +656,14 @@ priv fn Conversation.run_round(
     stop
 }
 
-/// Records `changes` and then `message`.
-priv fn save_after(mut session: pi_blood.coding_agent.session.Session, changes: [Change], message: pi_blood.ai.message.Message)
+/// Records what others have changed and then `message`.
+priv fn save_after(mut session: pi_blood.coding_agent.session.Session, changes: (pi_blood.coding_agent.session.Session, Option<Setup>) -> Vec<Change>, mut taken: Vec<Change>, message: pi_blood.ai.message.Message)
     needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
     fails { ConversationError }
 {
-    for change in changes { record_change(mut session, change)? }
+    record_changes(mut session, changes, mut taken)?
     save(mut session, .Message(message.clone()))?
-}
-
-priv fn Conversation.take_changes(mut c: Conversation, changes: () -> Vec<Change>)
-    needs { pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
-    fails { ConversationError }
-{
-    for change in changes() { c.change(change)? }
+    record_changes(mut session, changes, mut taken)?
 }
 
 /// Whether the model could call the tool in a script but was not offered it.
@@ -751,6 +745,8 @@ priv enum Record {
     BranchSummary { from: str, summary: str, details: std.json.Value, usage: std.json.Value },
     /// An entry of a kind that extensions add.
     Own { kind: str, fields: Vec<(str, std.json.Value)> },
+    /// An entry that a copy of the session has already.
+    Draft { entry: pi_blood.coding_agent.session.Entry },
 }
 
 priv fn save(mut session: pi_blood.coding_agent.session.Session, record: Record)
@@ -770,6 +766,7 @@ priv fn save(mut session: pi_blood.coding_agent.session.Session, record: Record)
             .Label { target, label } => session.append_label(target, label)?,
             .BranchSummary { from, summary, details, usage } => session.append_branch_summary(from, summary, details, usage)?,
             .Own { kind, fields } => session.append_fields(kind, fields)?,
+            .Draft(entry) => { session.append_draft(entry)?; "" },
         }
     } catch {
         std.sys.IoError { kind, path } => fail ConversationError { message: "Cannot save the session: $path: ${kind.message()}" },

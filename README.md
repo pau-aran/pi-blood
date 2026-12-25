@@ -285,10 +285,8 @@ and answers any other with an error:
 After an `abort`, queued messages stay queued until the next `prompt`; `clear_queue` removes them. Messages can have
 `images`. A new model or thinking level goes for the next request, also during a run; `compact` ends the run first. The
 queue modes and the two `set_auto` commands are kept in `settings.json`, as in Pi. Up to eight `bash` commands run
-beside each other, and `abort_bash` ends them all. Only queries for the entries of a session that is not saved wait for the
-end of a run. Closing stdin, or SIGTERM, cancels
-what is running, kills its processes and exits; a second signal
-only kills the processes and exits.
+beside each other, and `abort_bash` ends them all. Queries are answered at once, also during a run. Closing stdin, or SIGTERM,
+cancels what is running, kills its processes and exits; a second signal only kills the processes and exits.
 
 A prompt that starts with `/name` is replaced by the prompt template `name.md` from `.pi/prompts` in a trusted
 project or `prompts` in the agent directory, with its arguments filled in. The `prompts` setting lists more files
