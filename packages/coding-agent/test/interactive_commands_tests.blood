@@ -1,7 +1,20 @@
 namespace pi_blood.coding_agent.interactive
 
-/// Types each line and waits until its turn or command has ended.
+/// Types each line and waits until its turn or command has ended. Returns what is on screen in the end.
 priv fn run_lines(move script: Vec<http.StubReply>, lines: Vec<str>, cwd: str) -> str
+    needs {
+        std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks, std.os.Libc,
+        terminal.TermWakeCtlSys, terminal.TermWakeSys,
+    }
+    fails { std.Malformed, pi_blood.ai.provider.SetupError, pi_blood.coding_agent.conversation.ConversationError }
+{
+    let screens = run_keys(move script, ["$line\r" for line in lines], cwd)?
+    screens[screens.len() - 1].clone()
+}
+
+/// Sends the keys of each step and waits until what they started has ended. Returns the screen after
+/// each step.
+priv fn run_keys(move script: Vec<http.StubReply>, steps: Vec<str>, cwd: str) -> Vec<str>
     needs {
         std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks, std.os.Libc,
         terminal.TermWakeCtlSys, terminal.TermWakeSys,
@@ -10,13 +23,16 @@ priv fn run_lines(move script: Vec<http.StubReply>, lines: Vec<str>, cwd: str) -
 {
     let exit = std.tasks.CancelSource.new()
     defer exit.close()
-    with_conversation(exit, move script, { mut screen, prompts, latest_cancel, updates =>
-        for line in lines {
-            for request in send_keys(mut screen, "$line\r") { let _ = perform(request, prompts, latest_cancel) }
+    let screens: Vec<str> = []
+    let _ = with_conversation(exit, move script, { mut screen, prompts, latest_cancel, updates =>
+        for keys in steps {
+            for request in send_keys(mut screen, keys) { let _ = perform(request, prompts, latest_cancel) }
             while screen.state.running && (try updates.recv()).ok() is .Some(update) { apply_update(mut screen.state, update) }
             redraw(mut screen)
+            screens.push(screen.app.text())
         }
     }, cwd)?
+    screens
 }
 
 test "only a first word without another slash is a command" {
@@ -92,7 +108,7 @@ test "a command typed during a turn runs after it" {
     let screen = open_screen(80, 24)
     let _ = send_keys(mut screen, "wait\r")
     assert send_keys(mut screen, "/name later\r") == []
-    assert screen.app.contains("/name runs when the turn has ended")
+    assert screen.app.contains("/name later runs when the turn has ended")
     assert next_submission(mut screen.state) == .None
     end_turn(mut screen)
     assert next_submission(mut screen.state) == .Submit("/name later")
@@ -126,8 +142,8 @@ test "/name, /session and /model" {
         assert shown.contains("Name      My work\n") && shown.contains("Messages  2: 1 from you, 1 replies, 0 tool results")
         assert shown.contains("Cost      $$0.")
 
-        let switched = run_lines([], ["/model", "/model nonsense", "/model anthropic/claude-sonnet-5-6"], "/")?
-        assert switched.contains("Use it as /model <provider/model>")
+        let switched = run_lines([], ["/model nonsense", "/model anthropic/claude-sonnet-5-6"], "/")?
+        assert switched.contains("No model matches \"nonsense\"")
         assert switched.contains("The model is now anthropic/claude-sonnet-5-6")
         assert switched.contains("▌ ") && switched.contains("claude-sonnet-5-6 ·")
     }

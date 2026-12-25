@@ -1,0 +1,38 @@
+/// `!command` runs a command for the user and tells the model about it; `!!command` does not tell it.
+namespace pi_blood.coding_agent.interactive
+
+priv struct ShellLine { priv command: str, priv exclude: bool }
+
+priv fn read_shell(text: str) -> Option<ShellLine> {
+    let rest = (try std.text.strip_prefix(text.trim(), "!")).ok()?
+    let hidden = (try std.text.strip_prefix(rest, "!")).ok()
+    let exclude = hidden.is_some()
+    let command = (hidden ?? rest).trim()
+    if command.is_empty() { return .None }
+    .Some(ShellLine { command, exclude })
+}
+
+priv fn run_shell(
+    conversation: std.sync.Mutex<pi_blood.coding_agent.conversation.Conversation>,
+    line: ShellLine,
+    cancel: std.tasks.CancelSource,
+    reporter: Reporter,
+)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, terminal.TermWakeSys }
+{
+    let arguments = std.json.object()
+    arguments.push("command", .Str(line.command.clone()))
+    let call = pi_blood.ai.message.ToolCall { id: "", name: if line.exclude { "!!" } else { "!" }, arguments: arguments.finish() }
+    send_update(reporter, .Agent(.ToolStart(call.clone())))
+    try {
+        conversation.with { mut c =>
+            let outcome = provide { std.sys.Env.Fixed(c.env.clone()) } {
+                pi_blood.coding_agent.bash_tool.run_outcome(call, c.cwd(), cancel, c.settings.shell)
+            }
+            send_update(reporter, .Agent(.ToolEnd(outcome.result.clone())))
+            let _ = c.add_bash_execution(outcome.execution(line.command, line.exclude))?
+        }
+    } catch {
+        pi_blood.coding_agent.conversation.ConversationError { message } => send_update(reporter, .TurnFailed(message)),
+    }
+}

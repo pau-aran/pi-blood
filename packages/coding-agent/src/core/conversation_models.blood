@@ -59,15 +59,14 @@ pub fn Conversation.set_model(mut c: Conversation, name: str)
     c.use_model(c.registry.model(name)?)?
 }
 
-/// Reads the model files again, and switches to what `pattern` means as `--model` reads it, with the level in it.
+/// Switches to what `pattern` means as `--model` reads it, with the level in it.
 pub fn Conversation.pick_model(mut c: Conversation, pattern: str)
     needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
     fails { pi_blood.ai.provider.SetupError, ConversationError }
 {
-    c.registry = c.registry.reload(c.store().agent_dir)
     let choice = c.registry.choose(pattern)?
     c.use_model(choice.model)?
-    if choice.thinking is .Some(level) { c.set_thinking(level)? }
+    if choice.thinking is .Some(level) && !c.model.efforts.is_empty() { c.set_thinking(level)? }
 }
 
 priv fn Conversation.use_model(mut c: Conversation, model: pi_blood.ai.provider.Model)
@@ -81,18 +80,23 @@ priv fn Conversation.use_model(mut c: Conversation, model: pi_blood.ai.provider.
     c.model = model.clone()
 }
 
-/// Switches to the next model in scope, or without a scope the next with a key. Returns false if
-/// there is no other.
-pub fn Conversation.cycle_model(mut c: Conversation) -> bool
+/// The models whose provider has a key.
+pub fn Conversation.available_models(c: Conversation) -> Vec<pi_blood.ai.provider.Model> { c.registry.available() }
+
+/// Switches to the next or the previous model in scope, or without a scope among those with a key.
+/// Returns false if there is no other.
+pub fn Conversation.cycle_model(mut c: Conversation, forward: bool) -> bool
     needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
     fails { pi_blood.ai.provider.SetupError, ConversationError }
 {
-    let choices = if c.has_scope() { c.scope.clone() } else { [plain(model) for model in c.registry.available()] }
-    if choices.len() < 2 { return false }
-    let at = choices.find_index { choice => choice.model.provider == c.model.provider && choice.model.id == c.model.id }
-    let next = if at is .Some(i) { choices[(i + 1) % choices.len()].clone() } else { choices[0].clone() }
-    c.use_model(next.model)?
-    if next.thinking is .Some(level) { c.set_thinking(level)? }
+    let choices = if c.has_scope() { c.scope.clone() } else { [plain(model) for model in c.available_models()] }
+    let n = choices.len()
+    let found = choices.find_index { choice => choice.model.provider == c.model.provider && choice.model.id == c.model.id }
+    if n == 0 || (n == 1 && found.is_some()) { return false }
+    let next = if found is .Some(at) { (if forward { at + 1 } else { at + n - 1 }) % n } else if forward { 0 } else { n - 1 }
+    let choice = choices[next].clone()
+    c.use_model(choice.model)?
+    if choice.thinking is .Some(level) && !c.model.efforts.is_empty() { c.set_thinking(level)? }
     true
 }
 
@@ -101,28 +105,33 @@ pub fn Conversation.has_scope(c: Conversation) -> bool { !c.scope.is_empty() }
 
 /// The level in use: the one asked for, or the closest that the model has.
 pub fn Conversation.thinking(c: Conversation) -> pi_blood.ai.message.ThinkingLevel {
-    if c.model.effort(c.level) is .Some(effort) { effort.level } else { .Off }
+    if c.model.effort(c.thinking) is .Some(effort) { effort.level } else { .Off }
 }
 
-/// Asks for `level` from the next request on, and records that. Other models get it too.
+/// The levels to choose from; none for a model that does not think.
+pub fn Conversation.thinking_levels(c: Conversation) -> Vec<pi_blood.ai.message.ThinkingLevel> {
+    [effort.level for effort in c.model.efforts]
+}
+
+/// Thinks at `level` from now on, or at the closest that the model has, and records that.
 pub fn Conversation.set_thinking(mut c: Conversation, level: pi_blood.ai.message.ThinkingLevel)
     needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
     fails { ConversationError }
 {
-    if level == c.level { return }
-    save(mut c.session, .Thinking(level))?
-    c.level = level
+    if c.model.efforts.is_empty() { fail ConversationError { message: "${c.model.id} has no thinking levels" } }
+    let chosen = if c.model.effort(level) is .Some(effort) { effort.level } else { level }
+    if chosen == c.thinking { return }
+    save(mut c.session, .Thinking(chosen))?
+    c.thinking = chosen
 }
 
-/// Goes to the next level of the model, after the last to the first. Returns false if it has none.
-pub fn Conversation.cycle_thinking(mut c: Conversation) -> bool
+/// The next level, and after the last one the first.
+pub fn Conversation.cycle_thinking(mut c: Conversation)
     needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
     fails { ConversationError }
 {
-    let levels = [effort.level for effort in c.model.efforts]
-    if levels.is_empty() { return false }
+    let levels = c.thinking_levels()
     let now = c.thinking()
-    let at = levels.find_index { level => level == now } ?? 0
-    c.set_thinking(levels[(at + 1) % levels.len()])?
-    true
+    let at = levels.find_index({ level => level == now }) ?? 0
+    c.set_thinking(if levels.is_empty() { now } else { levels[(at + 1) % levels.len()] })?
 }

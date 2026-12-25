@@ -1,0 +1,70 @@
+namespace pi_blood.coding_agent.interactive
+
+test "only ! with a command after it is a shell command" {
+    for (text, command, exclude) in [("!ls -a", "ls -a", false), (" !! echo !x ", "echo !x", true), ("! ls", "ls", false)] {
+        let line = read_shell(text)
+        assert line is .Some(_)
+        if line is .Some(found) { assert found.command == command && found.exclude == exclude }
+    }
+    for text in ["!", "!! ", "ls !", ""] { assert read_shell(text).is_none() }
+}
+
+test "a ! command waits for a running turn" {
+    let screen = open_screen(80, 24)
+    assert send_keys(mut screen, "!ls\r") == [Request.Submit("!ls")]
+    assert !screen.app.contains("▌ !ls")
+    assert send_keys(mut screen, "!pwd\r") == []
+    assert screen.app.contains("!pwd runs when the turn has ended")
+    end_turn(mut screen)
+    assert next_submission(mut screen.state) == .Submit("!pwd")
+    assert !screen.app.contains("▌ !pwd")
+}
+
+/// `with_conversation` ends before its conversation can be looked at, so this keeps its own.
+test "the model hears of ! and not of !!, and the session keeps both" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+        http.Client.Stub(http.ClientStubConfig.empty()), pi_blood.coding_agent.conversation.ScriptedModel([]),
+    } {
+        let dir = std.r#test.TempDir.with_prefix("shell")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cwd = std.sys.Fs.resolve(dir.path())?
+        let c = pi_blood.coding_agent.conversation.start_test(cwd)?
+        c.settings.shell.prefix = "GREETING=hello"
+        let shared = std.sync.Mutex.new(move c)
+        let screen = open_screen(80, 24)
+        let exit = std.tasks.CancelSource.new()
+        defer exit.close()
+        let _ = with_worker(exit, { line, cancel, reporter =>
+            if read_shell(line) is .Some(shell) { run_shell(shared, shell, cancel, reporter) }
+        }) { prompts, latest_cancel, updates, _ =>
+            for line in ["!echo $$GREETING; touch here", "!!echo secret; exit 3"] {
+                for request in send_keys(mut screen, "$line\r") { let _ = perform(request, prompts, latest_cancel) }
+                receive_all(mut screen, updates)
+            }
+            0
+        }
+        assert screen.app.contains("● ! echo $$GREETING; touch here\n  hello") && (std.sys.Fs.exists(std.path.join(cwd, "here")) ?? false)
+        assert screen.app.contains("● !! echo secret; exit 3\n  secret")
+        let done = std.sync.Mutex.into_inner(move shared)
+        assert done.messages().len() == 1 && done.messages()[0] is .User { .. }
+        let entries = [entry.value.encode() for entry in done.history().entries if entry.kind == "message"]
+        assert entries.len() == 2
+        assert entries[0].contains(r#""role":"bashExecution","command":"echo $GREETING; touch here""#) && !entries[0].contains("excludeFromContext")
+        assert entries[1].contains(r#""exitCode":3"#) && entries[1].contains(r#""excludeFromContext":true"#)
+    }
+}
+
+test "Escape ends a ! command" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let exit = std.tasks.CancelSource.new()
+        defer exit.close()
+        let shown = with_conversation(exit, []) { mut screen, prompts, latest_cancel, updates =>
+            for request in send_keys(mut screen, "!sleep 300\r") { let _ = perform(request, prompts, latest_cancel) }
+            receive_until(mut screen, updates, "! sleep 300")
+            for request in send_keys(mut screen, "\u{1b}[27u") { let _ = perform(request, prompts, latest_cancel) }
+            receive_all(mut screen, updates)
+        }?
+        assert shown.contains("● ! sleep 300\n  Command aborted") && shown.contains("Cancelled")
+    }
+}
