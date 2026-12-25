@@ -1,0 +1,80 @@
+namespace pi_blood.coding_agent.interactive
+
+priv fn bindings_from(json: str, mut warnings: Vec<str>) -> Keybindings needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/agent")?
+    std.sys.write_text("/agent/keybindings.json", json)?
+    load_keybindings("/agent", mut warnings)
+}
+
+test "every default key has a meaning" {
+    for (_, defaults, _) in ACTIONS {
+        for name in defaults.split(" ") {
+            assert defaults.is_empty() || pi_blood.tui.parse_key(name).is_some()
+        }
+    }
+}
+
+test "keybindings.json replaces, adds and removes keys" {
+    provide { std.sys.MemFs } {
+        let warnings: Vec<str> = []
+        let screen = open_screen(80, 24)
+        screen.state.keys = bindings_from(r#"{"$schema": "x", "app.exit": "ctrl+q", "tui.editor.cursorLeft": ["alt+h", "left"], "tui.editor.cursorLineStart": []}"#, mut warnings)?
+        assert warnings.is_empty()
+        assert send_keys(mut screen, "\u{4}") == []
+        assert send_keys(mut screen, "ab\u{1b}hc\u{1}d\r") == [Request.Submit("acdb")]
+        assert send_keys(mut screen, "\u{11}") == [Request.Exit]
+        assert keys_label(screen.state.keys, "tui.editor.cursorLeft") == "Alt+H, Left"
+        assert keys_label(screen.state.keys, "tui.editor.cursorLineStart") == ""
+    }
+}
+
+test "mistakes in keybindings.json are reported and keep the default" {
+    provide { std.sys.MemFs } {
+        let warnings: Vec<str> = []
+        let keys = bindings_from(r#"{"app.exti": "ctrl+q", "app.exit": "ctrl+nope", "app.clear": 3, "app.interrupt": ["f1", "bad"]}"#, mut warnings)?
+        assert warnings.len() == 4
+        assert warnings[0] == "/agent/keybindings.json: there is no action \"app.exti\""
+        assert warnings[1] == "/agent/keybindings.json: app.exit: \"ctrl+nope\" is not a key"
+        assert keys_label(keys, "app.exit") == "Ctrl+D"
+        assert keys_label(keys, "app.clear") == "Ctrl+C"
+        assert keys_label(keys, "app.interrupt") == "F1"
+        let _ = bindings_from("{", mut warnings)?
+        assert warnings.len() == 5
+    }
+}
+
+test "Ctrl-C clears the editor before it cancels anything" {
+    let screen = open_screen(80, 24)
+    let _ = send_keys(mut screen, "one\r")
+    assert send_keys(mut screen, "two\u{3}") == []
+    assert screen.state.editor.is_empty()
+    assert screen.app.contains("Ctrl+C again to exit")
+    assert send_keys(mut screen, "x\u{7f}\u{3}") == [Request.Cancel]
+}
+
+test "the editor's documented keys work" {
+    let screen = open_screen(80, 24)
+    assert send_keys(mut screen, "b\u{2}a\u{6}c\u{1b}[1;5Dx\r") == [Request.Submit("xabc")]
+    assert send_keys(mut screen, "one two\u{17}\u{15}\u{19}\u{1b}y\u{1f}\u{1f}\r") == []
+    assert send_keys(mut screen, "\u{1b}[A") == []
+    assert screen.state.editor.text() == "xabc"
+}
+
+test "keys jump between prompts and to both ends" {
+    let screen = open_screen(40, 14)
+    for prompt in ["first", "second"] {
+        let _ = send_keys(mut screen, "$prompt\r")
+        for i in 1..=20 { receive(mut screen, .TextDelta("line $i\n\n")) }
+        end_turn(mut screen)
+    }
+    let _ = send_keys(mut screen, "\u{1b}[1;5A")
+    assert screen.app.row(0) == "▌ second"
+    let _ = send_keys(mut screen, "\u{1b}[1;5A")
+    assert screen.app.row(0) == "▌ first"
+    let _ = send_keys(mut screen, "\u{1b}[1;5B")
+    assert screen.app.row(0) == "▌ second"
+    let _ = send_keys(mut screen, "\u{1b}[1;5H")
+    assert screen.app.row(0) == "▌ first"
+    let _ = send_keys(mut screen, "\u{1b}[1;5F")
+    assert screen.state.top.is_none()
+}
