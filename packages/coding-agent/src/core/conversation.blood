@@ -7,7 +7,7 @@ pub struct Conversation {
     priv model: pi_blood.ai.provider.Model,
     pub settings: pi_blood.coding_agent.settings.Settings,
     priv budget: pi_blood.coding_agent.settings.Compaction,
-    priv api_key: str,
+    pub registry: pi_blood.coding_agent.registry.Registry,
     priv cwd: str,
     priv system: str,
     priv skills: Vec<pi_blood.coding_agent.skills.Skill>,
@@ -94,8 +94,8 @@ priv fn budget_for(settings: pi_blood.coding_agent.settings.Settings, model: pi_
 /// Tools work in `cwd`, an absolute path. Context files and skills are read once, here.
 /// `model_name` is anything `provider.select_model` reads; without one a resumed session keeps its
 /// model. A new session file is created only once the model and its key are known.
-pub fn start(model_name: Option<str>, cwd: str, move storage: Storage, move settings: pi_blood.coding_agent.settings.Settings) -> Conversation
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random }
+pub fn start(model_name: Option<str>, cwd: str, move storage: Storage, move settings: pi_blood.coding_agent.settings.Settings, move registry: pi_blood.coding_agent.registry.Registry) -> Conversation
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
     fails { pi_blood.ai.provider.SetupError, ConversationError }
 {
     let recorded: Option<str> = match storage {
@@ -105,16 +105,17 @@ pub fn start(model_name: Option<str>, cwd: str, move storage: Storage, move sett
     }
     let model = pi_blood.ai.provider.select_model(model_name.clone() ?? recorded.clone() ?? default_model(settings))?
     let budget = budget_for(settings, model)?
-    let api_key = pi_blood.ai.provider.api_key(model.provider)?
+    registry.unlock(model.provider)?
     let (session, messages, summary) = open_storage(move storage, cwd, model, recorded)?
     let pi_blood.coding_agent.context.Context { files, warnings } = pi_blood.coding_agent.context.load_context(agent_dir(), cwd)
     let pi_blood.coding_agent.skills.Skills { skills, warnings: skill_warnings } = pi_blood.coding_agent.skills.load_skills(home(), agent_dir(), cwd, settings.trusted, settings.skills)
     for warning in settings.warnings { warnings.push(warning.clone()) }
+    for warning in registry.warnings { warnings.push(warning.clone()) }
     for warning in move skill_warnings { warnings.push(warning) }
     let system = pi_blood.coding_agent.context.system_prompt(tools(), files, skills, today(), cwd)
     if !settings.enable_skill_commands { skills = [] }
     Conversation {
-        model, settings, budget, api_key, cwd: cwd.clone(), system, skills, env: std.sys.Env.snapshot(), messages, summary, session,
+        model, settings, budget, registry, cwd: cwd.clone(), system, skills, env: std.sys.Env.snapshot(), messages, summary, session,
         session_dir: .None, approval: .None, warnings,
     }
 }
@@ -315,7 +316,7 @@ priv fn Conversation.auto_compact(
     reason: CompactionReason,
     cancel: std.tasks.CancelSource,
     report: Progress -> (),
-) -> bool needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+) -> bool needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
     let .Some(plan) = c.plan_compaction() else { return false }
     report(.CompactionStart(reason))
     let outcome: Result<Compacted, str> = try { .Ok(c.apply_plan(plan, "", cancel)?) } catch {
@@ -329,7 +330,7 @@ priv fn Conversation.auto_compact(
 /// Replaces all but the recent messages with a summary from the current model, which
 /// `instructions` can direct. When it fails or is cancelled the conversation stays as it was.
 pub fn Conversation.compact(mut c: Conversation, instructions: Option<str>, cancel: std.tasks.CancelSource) -> Compacted
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
     fails { ConversationError }
 {
     let .Some(plan) = c.plan_compaction() else { fail ConversationError { message: "There is nothing to compact" } }
@@ -348,7 +349,7 @@ priv fn summary_len(c: Conversation) -> u64 {
 
 /// `extra` goes behind the instructions of each summary request.
 priv fn Conversation.apply_plan(mut c: Conversation, plan: pi_blood.coding_agent.compaction.Plan, extra: str, cancel: std.tasks.CancelSource) -> Compacted
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
     fails { ConversationError }
 {
     let tokens_before = pi_blood.coding_agent.compaction.context_tokens(c.messages.view_of())
@@ -369,7 +370,7 @@ priv struct Summary { text: str, usage: pi_blood.ai.message.Usage }
 
 /// The model's answer to `request`.
 priv fn summarise(c: Conversation, request: pi_blood.ai.message.Message, extra: str, cancel: std.tasks.CancelSource) -> Summary
-    needs { http.Client, std.sys.Clock, std.tasks.Tasks }
+    needs { http.Client, std.sys.Clock, std.sys.Process, std.tasks.Tasks }
     fails { ConversationError }
 {
     let .User { content, timestamp } = request else { fail ConversationError { message: "There is nothing to summarise" } }
@@ -399,16 +400,15 @@ priv fn bad_message(field: str) -> ConversationError {
 
 /// Switches to the model `name`, which is read as `start` reads it, and records that.
 pub fn Conversation.set_model(mut c: Conversation, name: str)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
     fails { pi_blood.ai.provider.SetupError, ConversationError }
 {
     let model = pi_blood.ai.provider.select_model(name)?
     let budget = budget_for(c.settings, model)?
-    let api_key = provide { std.sys.Env.Fixed(c.env.clone()) } { pi_blood.ai.provider.api_key(model.provider)? }
+    c.registry.unlock(model.provider)?
     save(mut c.session, .Model { provider: model.provider.clone(), id: model.id.clone() })?
     c.budget = budget
     c.model = model
-    c.api_key = api_key
 }
 
 pub fn Conversation.set_session_name(mut c: Conversation, name: str)
@@ -479,14 +479,20 @@ priv fn ask(
     tools: Vec<pi_blood.ai.message.ToolSpec>,
     cancel: std.tasks.CancelSource,
     emit: pi_blood.ai.message.Event -> (),
-) -> pi_blood.ai.message.Assistant needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+) -> pi_blood.ai.message.Assistant needs { http.Client, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let ready = c.registry.ready(c.model) catch {
+        pi_blood.ai.provider.SetupError { message } => {
+            let blank = pi_blood.ai.provider.Request { model: c.model.clone(), api_key: "", messages: [] }
+            return pi_blood.ai.message.Assistant { error: .Some(message), retryable: false, ..pi_blood.ai.provider.new_reply(blank) }
+        },
+    }
     scope {
         let request = std.tasks.scope_token()
         scope {
             let watcher = fork { forward_cancel(cancel, request)? }
             defer std.tasks.Task.cancel(move watcher)
             let question = pi_blood.ai.provider.Request {
-                model: c.model.clone(), api_key: c.api_key.clone(), system: system.clone(), messages: messages.clone(), tools: tools.clone(),
+                model: ready.model.clone(), api_key: ready.api_key.clone(), system: system.clone(), messages: messages.clone(), tools: tools.clone(),
                 long_cache: c.env.get("PI_CACHE_RETENTION") == .Some("long"),
             }
             pi_blood.ai.provider.stream(question, emit)
