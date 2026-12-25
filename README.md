@@ -174,7 +174,8 @@ messages behind asks whether to summarize them. Shift-L labels an entry, Ctrl-O 
 Ctrl-Right fold and unfold a branch or jump between branches, and Ctrl-X copies the entry.
 
 The other commands wait for a running turn to end. A line that starts with `!` is a shell command, whose output the
-model gets to see; with `!!` it does not. Copying uses `pbcopy`, `wl-copy`, `xclip` or `xsel`. Over SSH,
+model gets to see; with `!!` it does not. It runs at once, also beside a turn, whose end it then waits for to
+join the conversation. Copying uses `pbcopy`, `wl-copy`, `xclip` or `xsel`. Over SSH,
 with `PI_CLIPBOARD_OSC52=1` and where those are missing, it also asks the terminal, by OSC 52.
 
 The view is laid out as Pi's is. A header stays above the conversation: Pi's mark in three reds, the
