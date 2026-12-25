@@ -86,3 +86,39 @@ priv fn missing_directory_dialog(path: str, home: str, here: str) -> Dialog {
         ("Continue in $here (it asks again next time)", "$HERE $path"), ("Fork into $here (a new session, the old one stays)", "$FORK $path"), ("Cancel", ""),
     ], .Say("The session was not resumed"))
 }
+
+/// The user has agreed to an import.
+priv const YES: str = "--yes"
+
+/// Asks first, and once more when the directory of the session is gone. Returns what to tell the user.
+priv fn run_import_command(mut c: pi_blood.coding_agent.conversation.Conversation, argument: str, reporter: Reporter) -> str
+    needs { pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, terminal.TermWakeSys }
+    fails { pi_blood.coding_agent.conversation.ConversationError, pi_blood.ai.provider.SetupError }
+{
+    if argument.is_empty() { fail missing_argument("import <path>") }
+    let .Some(confirmed) = after_flag(argument, YES) else {
+        send_update(reporter, .Open(choice_dialog(.Import, "Import a session\nLeave this session and go on in a copy of $argument?", [("Yes", "$YES $argument"), ("No", "")], .Say("Nothing was imported"))))
+        return ""
+    }
+    let (forked, here) = (after_flag(confirmed, FORK), after_flag(confirmed, HERE))
+    let path = from_cwd(c, unquoted(forked.clone() ?? here.clone() ?? confirmed))
+    if forked.is_some() {
+        if c.go(.ForkFile(path))?.cancelled { return CALLED_OFF }
+        show_session(c, reporter)
+        return "Continuing a copy of the session"
+    }
+    let session = pi_blood.coding_agent.session.read(path) catch {
+        pi_blood.coding_agent.session.BadSession { reason, .. } => fail refusal("Could not import the session: $path: $reason"),
+        std.sys.IoError { kind, .. } => fail refusal("Could not import the session: $path: ${kind.message()}"),
+    }
+    let home = session.cwd.clone()
+    if here.is_none() && !(std.sys.Fs.exists(home) ?? false) {
+        let d = missing_directory_dialog(confirmed, home, c.cwd())
+        d.values = [if value.is_empty() { "" } else { "$YES $value" } for value in d.values]
+        send_update(reporter, .Open(Dialog { kind: .Import, leave: .Say("Nothing was imported"), ..d }))
+        return ""
+    }
+    if c.go(.Import { path, cwd: if here.is_some() { .Some(c.cwd()) } else { .None } })?.cancelled { return CALLED_OFF }
+    show_session(c, reporter)
+    "Continuing the imported session in ${c.cwd()}"
+}

@@ -34,6 +34,9 @@ These are whole programs in [`examples/sdk`](../examples/sdk), which the tests o
 | [`own_tools.blood`](../examples/sdk/src/own_tools.blood) | A chosen model, thinking level and system prompt, nothing on disk, and a tool of the program's own |
 | [`one_reply.blood`](../examples/sdk/src/one_reply.blood) | A single reply through `pi_blood.ai` |
 
+`blood build pi_blood.examples.sdk.minimal.main -o minimal` builds the first one. It allows HTTP without TLS and private addresses,
+which `http.Client` refuses by default, so that models on the user's own machine work.
+
 ## Conversations
 
 `pi_blood.coding_agent.conversation.start(model, cwd, storage, settings, registry, options)` makes a `Conversation`:

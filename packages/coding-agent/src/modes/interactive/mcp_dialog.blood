@@ -1,0 +1,197 @@
+/// The menus of `/mcp` and its sign-in, in the arrangement of Pi's.
+namespace pi_blood.coding_agent.interactive
+
+/// What a menu shows besides its items, and what its keys do.
+priv struct McpView {
+    priv details: Vec<str> = [],
+    priv problem: str = "",
+    /// In place of the items when there are none.
+    priv empty: str = "",
+    priv confirm: str = "",
+    priv cancel: str = "back",
+    /// What Escape asks for; it closes the first menu.
+    priv back: str = "",
+    /// Whether another menu was there before, so that it does not open again once the user has left.
+    priv is_next: bool = false,
+    priv signs_in: bool = false,
+    /// The page to sign in at, once the server has named it.
+    priv url: str = "",
+    priv is_copied: bool = false,
+}
+
+priv const MCP_ROWS: u64 = 12
+
+priv fn mcp_dialog(title: str, items: Vec<pi_blood.tui.PickerItem>, values: Vec<str>, view: McpView) -> Dialog {
+    let picker = pi_blood.tui.new_picker(title, items, MCP_ROWS)
+    picker.select(0)
+    Dialog { mcp: view.clone(), ..new_dialog(.Mcp, move picker, values) }
+}
+
+priv fn next_menu(d: Dialog) -> Dialog { Dialog { mcp: McpView { is_next: true, ..d.mcp.clone() }, ..d.clone() } }
+
+/// The servers, with `chosen` selected if it is one of them.
+priv fn servers_dialog(reports: Vec<pi_blood.coding_agent.mcp.Report>, chosen: str) -> Dialog {
+    let sorted = pi_blood.coding_agent.mcp.by_need(reports)
+    let items: Vec<pi_blood.tui.PickerItem> = []
+    for report in sorted {
+        let place = if report.config.saved_in != report.config.source { "user, project override" } else if report.config.from_project { "project" } else { "user" }
+        items.push(pi_blood.tui.PickerItem { text: report.config.name.clone(), detail: "${state_line(report)} · ${report.config.exposure.name()} · $place" })
+    }
+    let view = McpView { confirm: "manage", cancel: "close", empty: "There are no MCP servers. Add them to mcp.json in the agent directory or to .pi/mcp.json." }
+    let d = mcp_dialog("MCP servers", items, ["open ${report.config.name}" for report in sorted], view)
+    if sorted.find_index({ report => report.config.name == chosen }) is .Some(at) { d.picker.select(at) }
+    d
+}
+
+/// The state in a few words, with the first line of what went wrong.
+priv fn state_line(report: pi_blood.coding_agent.mcp.Report, with_reason: bool = true) -> str {
+    let text = report.status.state.describe()
+    if report.status.state is .Connected {
+        let n = report.status.tools.len()
+        return "$text · $n tool${if n == 1 { "" } else { "s" }}${if report.status.has_resources { " · resources" } else { "" }}"
+    }
+    text[..text.find(if with_reason { "\n" } else { ": " }) ?? text.len()].clone()
+}
+
+/// What can be done with a server. `problem` is why the last thing did not work.
+priv fn server_dialog(report: pi_blood.coding_agent.mcp.Report, place: McpPlace, problem: str) -> Dialog {
+    let server = report.config.clone()
+    let name = server.name.clone()
+    let state = report.status.state.clone()
+    let saved = "saved in the ${if server.saved_in != server.source || server.from_project { "project's" } else { "user's" }} mcp.json"
+    let is_shared = server.may_override(place.cwd, place.trusted)
+    let choices: Vec<(str, str, str)> = []
+    if !server.enabled {
+        choices.push(("Enable", saved, "enable $name"))
+        if is_shared { choices.push(("Enable in this project", "saved in the project's mcp.json", "enable $name --project")) }
+    } else {
+        if state is .NeedsSignIn { choices.push(("Sign in", "opens the browser", "login $name")) }
+        if state is .Connected { choices.push(("Tools", "${report.status.tools.len()} offered", "tools $name")) }
+        if !(state is .Connecting | .Disabled) { choices.push(("Reconnect", "", "reconnect $name")) }
+        if state is .Connected && server.transport is .Http { auth: .OAuth(_), .. } { choices.push(("Sign out", "deletes the saved credentials", "logout $name")) }
+        choices.push(("Exposure", server.exposure.name(), "exposure $name"))
+        choices.push(("Disable", saved, "disable $name"))
+        if is_shared { choices.push(("Disable in this project", "saved in the project's mcp.json", "disable $name --project")) }
+    }
+    let details: Vec<str> = [server.address(), "${if server.from_project { "project" } else { "user" }}: ${server.source}"]
+    if server.saved_in != server.source { details.push("project override: ${server.saved_in}") }
+    details.push("State: ${state_line(report, false)}")
+    let reason = match state { .Failed(message) | .Disconnected(message) => message.clone(), _ => "" }
+    let problems = [text.clone() for text in [problem.clone(), reason] if !text.is_empty()]
+    let items = [pi_blood.tui.PickerItem { text: label.clone(), detail: about.clone() } for (label, about, _) in choices]
+    let view = McpView { details, problem: std.text.join(problems, "\n"), confirm: "select", back: "back $name" }
+    mcp_dialog("MCP server $name", items, [wish.clone() for (_, _, wish) in choices], view)
+}
+
+/// What an exposure means for the model.
+priv fn exposure_meaning(exposure: pi_blood.coding_agent.mcp.Exposure) -> str {
+    match exposure {
+        .Codemode => "for scripts, which find the tools on their own",
+        .Deferred => "out of sight until tool_search finds them, then called as any tool",
+        .Direct => "declared to the model like the built-in tools",
+        .Hidden => "out of reach",
+    }
+}
+
+priv fn tools_dialog(report: pi_blood.coding_agent.mcp.Report) -> Dialog {
+    let server = report.config.clone()
+    let items: Vec<pi_blood.tui.PickerItem> = []
+    let is_mixed = false
+    for tool in report.status.tools {
+        let about = tool.description[..tool.description.find("\n") ?? tool.description.len()].trim()
+        let is_own = tool.exposure != server.exposure
+        if is_own { is_mixed = true }
+        items.push(pi_blood.tui.PickerItem { text: tool.remote.clone(), detail: if is_own { "[${tool.exposure.name()}] $about" } else { about } })
+    }
+    let details: Vec<str> = ["Exposure ${server.exposure.name()}: ${exposure_meaning(server.exposure)}"]
+    if is_mixed { details.push("Some tools have another one, in toolExposure.") }
+    let back = "open ${server.name}"
+    mcp_dialog("Tools of ${server.name}", items, [back.clone() for _ in report.status.tools], McpView { details, empty: "The server has no tools.", confirm: "back", back })
+}
+
+priv fn exposure_dialog(report: pi_blood.coding_agent.mcp.Report) -> Dialog {
+    let server = report.config.clone()
+    let offered: Vec<pi_blood.coding_agent.mcp.Exposure> = [.Codemode, .Deferred, .Direct]
+    let items = [pi_blood.tui.PickerItem { text: "${if exposure == server.exposure { "✓ " } else { "  " }}${exposure.name()}", detail: exposure_meaning(exposure) } for exposure in offered]
+    let values = [if exposure == server.exposure { "open ${server.name}" } else { "expose ${server.name} ${exposure.name()}" } for exposure in offered]
+    let view = McpView { details: ["Saved in ${server.saved_in}"], confirm: "save", back: "open ${server.name}" }
+    let d = mcp_dialog("Exposure of ${server.name}", items, values, view)
+    if offered.find_index({ exposure => exposure == server.exposure }) is .Some(at) { d.picker.select(at) }
+    d
+}
+
+/// `url` is empty until the server has named the page.
+priv fn mcp_sign_in(name: str, url: str) -> Dialog {
+    mcp_dialog("Sign in to $name", [], [], McpView { signs_in: true, url: url.clone(), confirm: "submit", cancel: "cancel" })
+}
+
+priv fn mcp_key(mut s: ViewState, mut d: Dialog, event: terminal.Event, key: tui.KeyEvent, mut request: Request) -> DialogStep {
+    let leaves = is_key(s.keys, "tui.select.cancel", event)
+    let chooses = is_key(s.keys, "tui.select.confirm", event)
+    if d.mcp.signs_in {
+        if leaves {
+            // The worker closes the dialog.
+            request = cancel_turn(mut s)
+        } else if chooses {
+            let address = d.picker.query.text().trim()
+            if address.starts_with("http://") {
+                d.picker.query.clear()
+                request = .Reply(address)
+            }
+        } else if is_key(s.keys, "app.message.copy", event) {
+            if !d.mcp.url.is_empty() {
+                d.mcp.is_copied = true
+                request = .Copy(d.mcp.url.clone())
+            }
+        } else if !d.mcp.url.is_empty() { type_into(mut d.picker.query, mut d.memory, s.keys, event, key) }
+        return .Stay
+    }
+    if leaves {
+        if d.mcp.back.is_empty() || s.running { return .Close(.None) }
+        request = run_quietly(mut s, "/mcp", "$MENU ${d.mcp.back}")
+    } else if chooses {
+        if !s.running && chosen_value(d) is .Some(wish) { request = run_quietly(mut s, "/mcp", "$MENU $wish") }
+    } else if is_key(s.keys, "tui.select.up", event) {
+        d.picker.step(false)
+    } else if is_key(s.keys, "tui.select.down", event) {
+        d.picker.step(true)
+    }
+    .Stay
+}
+
+priv fn mcp_panel(mut p: Page, d: Dialog) {
+    p.rule("accent")
+    p.title(d.picker.title, 1)
+    let can_confirm = if d.mcp.signs_in { !d.mcp.url.is_empty() } else { !d.values.is_empty() }
+    if d.mcp.signs_in {
+        mcp_sign_in_rows(mut p, d)
+    } else {
+        for line in d.mcp.details { p.text(line, "muted", 1) }
+        if !d.mcp.problem.is_empty() { for line in d.mcp.problem.split("\n") { p.text(line, "error", 1) } }
+        p.blank()
+        if d.values.is_empty() { p.text(d.mcp.empty, "muted", 1) } else { p.list(d.picker, 32, 32, "") }
+    }
+    p.blank()
+    let keys: Vec<pi_blood.tui.StyledText> = []
+    if can_confirm {
+        keys.append_move(p.key("tui.select.confirm", d.mcp.confirm))
+        keys.push(part(" • ", tui.Style {}))
+    }
+    keys.append_move(p.key("tui.select.cancel", d.mcp.cancel))
+    p.wrapped(keys, 1)
+    p.rule("accent")
+}
+
+priv fn mcp_sign_in_rows(mut p: Page, d: Dialog) {
+    p.blank()
+    if d.mcp.url.is_empty() {
+        p.text("Asking the server how to sign in...", "muted", 1)
+        return
+    }
+    p.text("Allow access in the browser. If it did not open, go to:", "muted", 1)
+    p.text(d.mcp.url, "accent", 1)
+    if d.mcp.is_copied { p.text("Copied the address", "success", 1) } else { p.wrapped(p.key("app.message.copy", "to copy"), 1) }
+    p.blank()
+    p.text("If the browser runs on another machine, paste the address that it ends at:", "muted", 1)
+    p.input(d.picker.query)
+}
