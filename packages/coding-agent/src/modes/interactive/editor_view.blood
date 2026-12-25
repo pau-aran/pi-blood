@@ -1,0 +1,119 @@
+/// The editor on the screen: its rows between two rules, its cursor, and what a click in it does.
+namespace pi_blood.coding_agent.interactive
+
+priv const LEAST_EDITOR_ROWS: u64 = 5
+priv const MOST_PADDING: u64 = 3
+
+/// What the settings say about the editor.
+@derive(Copy, Eq)
+priv struct EditorLook { priv padding: u64 = 0, priv real_cursor: bool = false }
+
+/// Where the editor was drawn, for clicks and for the terminal's own cursor.
+@derive(Copy)
+priv struct EditorPlace { priv top: u64 = 0, priv left: u64 = 0, priv rows: u64 = 0, priv caret_row: u64 = 0, priv caret_col: u64 = 0, priv is_shown: bool = false }
+
+/// The setting `showHardwareCursor` goes before `PI_HARDWARE_CURSOR`.
+priv fn editor_look(settings: pi_blood.coding_agent.settings.Settings) -> EditorLook needs { std.sys.Env } {
+    let cursor = setting_at(settings, "showHardwareCursor")
+    let padding = (try std.num.parse_u64(setting_at(settings, "editorPaddingX"))).ok() ?? 0
+    EditorLook {
+        padding: std.num.min(padding, MOST_PADDING),
+        real_cursor: if cursor.is_empty() { std.sys.Env.var("PI_HARDWARE_CURSOR") == .Some("1") } else { cursor == "true" },
+    }
+}
+
+/// What the editor has, with the text of its pastes.
+priv fn prompt_text(s: ViewState) -> str { s.editor.expanded() }
+
+/// The text takes at most three tenths of the screen.
+priv fn most_editor_rows(screen: u64) -> u64 { std.num.max(LEAST_EDITOR_ROWS, screen * 3 / 10) }
+
+priv fn editor_padding(s: ViewState, cols: u64) -> u64 { std.num.min(s.editor_look.padding, cols.saturating_sub(1) / 2) }
+
+/// The columns of a row of text. Without a margin, one is left for the cursor at its end.
+priv fn editor_width(s: ViewState, cols: u64) -> u64 {
+    let padding = editor_padding(s, cols)
+    std.num.max(cols.saturating_sub(padding * 2), 1).saturating_sub(if padding == 0 { 1 } else { 0 })
+}
+
+priv fn lay_out_editor(mut s: ViewState, cols: u64, screen: u64) -> pi_blood.tui.EditorPage {
+    let width = editor_width(s, cols)
+    s.editor.lay_out(width, most_editor_rows(screen))
+}
+
+/// Draws the rules and the text, whose upper rule is on row `top` of the screen.
+priv fn draw_editor(mut s: ViewState, page: pi_blood.tui.EditorPage, top: u64, mut v: tui.View<Update>) {
+    let padding = editor_padding(s, v.width().to_u64())
+    s.editor_place = EditorPlace {
+        top: top + 1, left: padding, rows: page.rows.len(), caret_row: top + 1 + page.caret_row, caret_col: padding + page.caret_col, is_shown: true,
+    }
+    draw_rule(s, activity_line(s), "↑", page.above, mut v)
+    for i in 0..page.rows.len() {
+        let row = page.rows[i]
+        let has_block = i == page.caret_row && !s.editor_look.real_cursor
+        let parts: Vec<pi_blood.tui.StyledText> = if has_block { with_block(row, page.caret_col, page.under) } else { [part(row, tui.Style {})] }
+        if padding > 0 { parts.insert(0, part(" ".repeat(padding), tui.Style {})) ?? () }
+        draw_header_row(parts, mut v)
+    }
+    draw_rule(s, .None, "↓", page.below, mut v)
+}
+
+/// `row` with the cursor as a block on `under`, or on a space at its end.
+priv fn with_block(row: str, col: u64, under: str) -> Vec<pi_blood.tui.StyledText> {
+    let at = byte_at_column(row, col)
+    let block = part(if under.is_empty() { " " } else { under }, tui.Style { reverse: true })
+    [part(row[..at].clone(), tui.Style {}), block, part(row[at + under.len()..].clone(), tui.Style {})]
+}
+
+priv fn byte_at_column(row: str, col: u64) -> u64 {
+    let at: u64 = 0
+    let used: u64 = 0
+    while at < row.len() && used < col {
+        let cluster = std.text.cluster_at(row, at)
+        used += cluster.width
+        at = cluster.end
+    }
+    at
+}
+
+/// Puts the cursor where the mouse was clicked in the editor.
+priv fn click_editor(mut s: ViewState, col: u64, row: u64) {
+    let place = s.editor_place
+    if s.dialog.is_some() || s.regular || !place.is_shown || row < place.top || row >= place.top + place.rows { return }
+    s.editor.place(row - place.top, col.saturating_sub(place.left))
+    if s.completion.menu.is_some() { s.completion = Completion {} }
+}
+
+/// Has the terminal's cursor follow the drawn one, for input methods, and shows it if the settings say so.
+priv fn place_cursor(mut g: terminal.Grid, mut e: terminal.Encoder, mut s: ViewState) {
+    let place = s.editor_place
+    let is_real = place.is_shown && s.editor_look.real_cursor
+    if !place.is_shown || (!is_real && !s.cursor_is_hidden) {
+        terminal.hide_cursor(mut g)
+        s.cursor_is_hidden = true
+        return
+    }
+    terminal.set_cursor(mut g, place.caret_col, place.caret_row, true)
+    if is_real { s.cursor_is_hidden = false } else {
+        // Its place is written, but not that it is to be seen.
+        e.cursor_known = true
+        e.cursor_shown = true
+    }
+}
+
+/// Without Kitty's protocol, Ctrl-J is a line feed, which the decoder cannot tell from Enter. Spells it as
+/// Kitty does in the bytes from `from` on, outside of pastes. Returns whether they end inside of one.
+priv fn spell_line_feeds(mut bytes: std.bytes.Bytes, from: u64, in_paste: bool) -> bool {
+    let pasting = in_paste
+    let out = std.bytes.Bytes.new()
+    let given = bytes.view_of()
+    for i in 0..given.len() {
+        let is_new = i >= from
+        if is_new && given[i] == '~' && i >= 5 && given[i - 5] == 27 && given[i - 4] == '[' && given[i - 3] == '2' && given[i - 2] == '0' {
+            pasting = given[i - 1] == '0'
+        }
+        if is_new && given[i] == '\n' && !pasting && (i == 0 || given[i - 1] != 27) { out.push_bytes(std.bytes.of_str("\u{1b}[106;5u")) } else { out.push_byte(given[i]) }
+    }
+    if out.len() != bytes.len() { bytes = out }
+    pasting
+}
