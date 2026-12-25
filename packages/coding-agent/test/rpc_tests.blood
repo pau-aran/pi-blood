@@ -23,6 +23,9 @@ test "every supported command decodes" {
         r#"{"type":"abort"}"#,
         r#"{"type":"new_session"}"#,
         r#"{"type":"clear_queue"}"#,
+        r#"{"type":"set_auto_compaction","enabled":false}"#,
+        r#"{"type":"set_auto_retry","enabled":true}"#,
+        r#"{"type":"abort_retry"}"#,
         r#"{"type":"cycle_model"}"#,
         r#"{"type":"get_available_models"}"#,
         r#"{"type":"set_thinking_level","level":"xhigh"}"#,
@@ -68,6 +71,7 @@ test "bad arguments are refused under the command's name" {
     assert refusal(r#"{"type":"steer","message":" \n"}"#).contains("The message is empty")
     assert refusal(r#"{"type":"prompt","message":"m","streamingBehavior":"later"}"#).contains("Invalid streamingBehavior")
     assert refusal(r#"{"type":"steer","message":"m","images":[{"type":"image"}]}"#).contains("Images are not supported")
+    assert refusal(r#"{"type":"set_auto_retry","enabled":"yes"}"#).contains("Missing field: enabled")
     assert refusal(r#"{"type":"set_thinking_level","level":"huge"}"#).contains("Invalid thinking level: huge")
     assert refusal(r#"{"type":"set_model","provider":"p"}"#).contains("Missing field: modelId")
     assert refusal(r#"{"type":"set_model","provider":"openai/fake","modelId":"x"}"#).contains("Invalid provider")
@@ -520,4 +524,38 @@ test "a model that does not think has only the level off, and cycling changes no
     let cycled = s.model_changed(decoded(r#"{"type":"cycle_thinking_level"}"#)?, test_model("m"), .Off)
     assert cycled == ["{\"type\":\"response\",\"command\":\"cycle_thinking_level\",\"success\":true,\"data\":null}\n"]
     assert s.model_changed(decoded(r#"{"type":"cycle_model"}"#)?, test_model("m"), .Off)[0].contains(r#""data":null"#)
+}
+
+priv fn waits(attempt: u64) -> pi_blood.coding_agent.conversation.Progress {
+    .RetryWait(pi_blood.ai.retry.Wait { attempt, max_attempts: 3, delay_ms: 2000, error: "529 overloaded" })
+}
+
+test "a retry ends the agent run and starts another" {
+    let s = idle()
+    let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
+    let records = start_turn(mut s, 1)
+    records.append_move(s.progress(.Agent(reply([], .Error)), false))
+    records.append_move(s.progress(waits(1), false))
+    records.append_move(start_turn(mut s, 2))
+    records.append_move(s.progress(.Agent(reply([.Text { text: "ok" }], .Stop)), false))
+    records.append_move(s.progress(.RetryEnd { attempt: 1, error: .None }, false))
+    records.append_move(s.after_run(.Stop).records.clone())
+    assert shape(records) == "agent_start turn_start message_start:user message_end:user message_start:assistant message_end:assistant turn_end agent_end auto_retry_start agent_start turn_start message_start:assistant message_end:assistant turn_end auto_retry_end agent_end agent_settled"
+    assert records[7].ends_with("\"willRetry\":true}\n") && records[15].ends_with("\"willRetry\":false}\n")
+    assert records[8] == "{\"type\":\"auto_retry_start\",\"attempt\":1,\"maxAttempts\":3,\"delayMs\":2000,\"errorMessage\":\"529 overloaded\"}\n"
+    assert records[14] == "{\"type\":\"auto_retry_end\",\"success\":true,\"attempt\":1}\n"
+}
+
+test "a retry given up reports the last error" {
+    let s = idle()
+    assert s.progress(.RetryEnd { attempt: 3, error: .Some("529 overloaded") }, false) == ["{\"type\":\"auto_retry_end\",\"success\":false,\"attempt\":3,\"finalError\":\"529 overloaded\"}\n"]
+}
+
+test "retries of a summary name what it is for" {
+    let s = idle()
+    let _ = send(mut s, r#"{"type":"compact"}"#)
+    let wait = pi_blood.ai.retry.Wait { attempt: 1, max_attempts: 3, delay_ms: 2000, error: "terminated" }
+    assert s.progress(.SummaryRetry(.Wait(wait)), false) == ["{\"type\":\"summarization_retry_scheduled\",\"attempt\":1,\"maxAttempts\":3,\"delayMs\":2000,\"errorMessage\":\"terminated\"}\n"]
+    assert s.progress(.SummaryRetry(.Start), false) == ["{\"type\":\"summarization_retry_attempt_start\",\"source\":\"compaction\",\"reason\":\"manual\"}\n"]
+    assert s.progress(.SummaryRetry(.Finished), false) == ["{\"type\":\"summarization_retry_finished\"}\n"]
 }

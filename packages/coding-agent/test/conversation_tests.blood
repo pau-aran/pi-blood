@@ -47,6 +47,8 @@ fn start_test(cwd: str, move storage: Storage = .Unsaved) -> Conversation
 {
     let c = provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("ANTHROPIC_API_KEY", "test-key")])?) } { start(.None, cwd, move storage, pi_blood.coding_agent.settings.load_settings("/", "/.pi/agent", cwd, .Some(false)), pi_blood.coding_agent.registry.load("/.pi/agent", std.sys.Env.snapshot()))? }
     c.session_dir = .Some(cwd.clone())
+    // Tests that want retries turn them on, with a short delay.
+    c.auto_retry = false
     c
 }
 
@@ -286,6 +288,9 @@ priv fn describe(progress: Progress) -> str {
         .Agent(_) => "",
         .CompactionStart(reason) => if reason == .Threshold { "threshold " } else { "overflow " },
         .CompactionEnd { outcome, .. } => if outcome.is_ok() { "compacted " } else { "failed " },
+        .RetryWait(wait) => "wait${wait.attempt}/${wait.max_attempts} ",
+        .RetryEnd { attempt, error } => if error is .Some(reason) { "gave-up$attempt:$reason " } else { "recovered$attempt " },
+        .SummaryRetry(step) => match step { .Wait(_) => "summary-wait ", .Start => "summary-again ", .Finished => "summary-done " },
         .Problem(_) => "problem ",
     }
 }
@@ -362,7 +367,7 @@ test "a refusal to summarise leaves the conversation whole" {
         let _ = run_long_turn(mut c)?
         let cancel = std.tasks.CancelSource.new()
         defer cancel.close()
-        assert (try c.compact(.None, cancel)) is .Err(ConversationError { message: "openai stopped the reply: refusal" })
+        assert (try c.compact(.None, cancel) { _ => () }) is .Err(ConversationError { message: "openai stopped the reply: refusal" })
         assert c.messages().len() == 4 && c.summary.is_none()
     }
 }
@@ -424,16 +429,16 @@ test "compact follows its instructions, builds on the last summary and is saved"
         let c = start_test(dir.path(), .New(dir.path()))?
         let cancel = std.tasks.CancelSource.new()
         defer cancel.close()
-        assert (try c.compact(.None, cancel)) is .Err(ConversationError { message: "There is nothing to compact" })
+        assert (try c.compact(.None, cancel) { _ => () }) is .Err(ConversationError { message: "There is nothing to compact" })
         let _ = run_long_turn(mut c)?
-        let done = c.compact(.Some("keep the port number"), cancel)?
+        let done = c.compact(.Some("keep the port number"), cancel) { _ => () }?
         assert sent(2)?.contains("keep the port number")
         assert done.summary == "Notes" && done.messages.len() == 3
         let path = pi_blood.coding_agent.session.latest(dir.path(), dir.path())? ?? ""
         assert pi_blood.coding_agent.session.open(path)?.context()?[1].entry_id == done.first_kept_entry_id
 
         let _ = c.run_turn(pi_blood.coding_agent.compaction.filler(25_000), cancel) { _ => () }?
-        assert c.compact(.None, cancel)?.summary == "More notes"
+        assert c.compact(.None, cancel) { _ => () }?.summary == "More notes"
         assert sent(4)?.contains("<previous-summary>\\nNotes\\n") && !sent(4)?.contains("compacted into")
         let resumed = start_test(dir.path(), .Resume(pi_blood.coding_agent.session.open(path)?))?
         assert resumed.messages().len() == 3 && resumed.summary == .Some("More notes")
@@ -447,7 +452,7 @@ test "a cancelled compaction changes nothing" {
         let cancel = std.tasks.CancelSource.new()
         defer cancel.close()
         provide { SilentModel(cancel) } {
-            assert (try c.compact(.None, cancel)) is .Err(ConversationError { message: "cancelled" })
+            assert (try c.compact(.None, cancel) { _ => () }) is .Err(ConversationError { message: "cancelled" })
         }
         assert c.messages().len() == 4 && c.summary.is_none()
     }
@@ -464,7 +469,7 @@ test "a session from Pi goes on here, and its entries stay as they were" {
         defer cancel.close()
         let _ = c.run_turn(pi_blood.coding_agent.compaction.filler(25_000), cancel) { _ => () }?
         assert sent(0)?.contains("newer summary") && sent(0)?.contains("last question") && !sent(0)?.contains("dropped question")
-        let _ = c.compact(.None, cancel)?
+        let _ = c.compact(.None, cancel) { _ => () }?
         assert std.sys.Fs.read_text(path)?.starts_with(std.sys.Fs.read_text(pi_blood.coding_agent.session.TREE)?)
 
         let resumed = start_test(dir.path(), .Resume(pi_blood.coding_agent.session.open(path)?))?
@@ -532,7 +537,7 @@ test "add_bash_execution saves bashExecution, respects excludeFromContext, and s
         let _ = run_long_turn(mut c)?
         let cancel = std.tasks.CancelSource.new()
         defer cancel.close()
-        let done = c.compact(.None, cancel)?
+        let done = c.compact(.None, cancel) { _ => () }?
         let path = pi_blood.coding_agent.session.latest(dir.path(), dir.path())? ?? ""
         assert pi_blood.coding_agent.session.open(path)?.context()?[1].entry_id == done.first_kept_entry_id
 
