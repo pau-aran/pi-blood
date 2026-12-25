@@ -57,7 +57,7 @@ test "streams thinking, text and tool calls" {
     let sse = provide { std.sys.Host } { std.sys.Fs.read(TOOL_CALLS_PATH)? }
     let want: Vec<str> = [
         "thinking+ [Look ]", "thinking+ [first é.]", "end", "text+ [Reading ]", "text+ [漢字 🩸.]", "end", "end", "end",
-        "thinking [Look first é.] sig",
+        "thinking [Look first é.] ",
         "text [Reading 漢字 🩸.]",
         r#"call aB3dE6gH9 read {"path":"é"}"#,
         "call zZ3dE6gH9 list {}",
@@ -92,11 +92,11 @@ test "finish reasons map to ours and unusable ones are errors" {
     assert decode([TEXT, "[DONE]"]) == "text+ [Hi]\ntext [Hi]\nusage 0 0 0\nerror the reply ended before it was complete again\n"
 }
 
-test "a call is dropped when it is cut short, and an error without its id" {
-    assert decode([CALL, finish("length")]) == "end\nusage 0 0 0\nlength -\n"
-    assert decode([CALL]) == "usage 0 0 0\nerror the reply ended before it was complete again\n"
-    assert decode([CALL.replace("\"id\":\"a\"", "\"id\":\"null\""), finish("tool_calls")]) == "end\nusage 0 0 0\nerror mistral sent an incomplete tool call\n"
-    assert decode([CALL, finish("tool_calls")]) == "end\ncall a read \"{\"\nusage 0 0 0\ntool_use -\n"
+test "a call whose arguments are cut has none, or what came before the stream broke, and one without an id gets one" {
+    let call = CALL.replace("\"{\"", "\"{\\\"path\\\":\\\"x\"")
+    assert decode([call.clone(), finish("length")]) == "end\ncall a read {}\nusage 0 0 0\nlength -\n"
+    assert decode([call]) == "call a read {\"path\":\"x\"}\nusage 0 0 0\nerror the reply ended before it was complete again\n"
+    assert decode([CALL.replace("\"id\":\"a\"", "\"id\":\"null\"").replace("\"{\"", "\"{}\""), finish("tool_calls")]) == "end\ncall ${call_id("call 0")} read {}\nusage 0 0 0\ntool_use -\n"
 }
 
 test "failures say what went wrong" {
@@ -129,22 +129,23 @@ test "encodes the prompt, history and tools" {
         .Assistant(reply),
         .ToolResult(pi_blood.ai.message.ToolResult { call_id: "aB3dE6gH9", tool_name: "read", content: [.Text("x.png"), image], is_error: false, timestamp: 0 }),
         .Assistant(foreign),
-        .ToolResult(pi_blood.ai.message.ToolResult { call_id: "toolu_1", tool_name: "read", content: [.Text("out")], is_error: false, timestamp: 0 }),
+        .ToolResult(pi_blood.ai.message.ToolResult { call_id: "toolu_1", tool_name: "read", content: [.Text(" out\n")], is_error: true, timestamp: 0 }),
         pi_blood.ai.message.user_message("Go on", 0),
     ]
     let tools: Vec<pi_blood.ai.message.ToolSpec> = [pi_blood.ai.message.ToolSpec { name: "read", description: "Read", parameters: r#"{"type":"object"}"# }]
     let id = call_id("toolu_1")
     assert id.len() == 9 && id != call_id("toolu_2")
     let want: Vec<str> = [
-        r#"{"model":"m","stream":true,"max_tokens":100,"prompt_cache_key":"s1","messages":[{"role":"system","content":"sys"},"#,
+        r#"{"model":"m","stream":true,"messages":[{"role":"system","content":"sys"},"#,
         r#"{"role":"user","content":[{"type":"text","text":"Look"},{"type":"image_url","image_url":"data:image/png;base64,AAAA"}]},"#,
-        r#"{"role":"assistant","content":[{"type":"thinking","thinking":[{"type":"text","text":"hm"}],"closed":true},{"type":"text","text":"Ok"}],"#,
-        r#""tool_calls":[{"id":"aB3dE6gH9","type":"function","function":{"name":"read","arguments":"{\"path\":\"x\"}"}}]},"#,
+        r#"{"role":"assistant","prefix":false,"content":[{"type":"thinking","thinking":[{"type":"text","text":"hm"}]},{"type":"text","text":"Ok"}],"#,
+        r#""tool_calls":[{"id":"aB3dE6gH9","type":"function","function":{"name":"read","arguments":"{\"path\":\"x\"}"},"index":0}]},"#,
         r#"{"role":"tool","content":[{"type":"text","text":"x.png"},{"type":"image_url","image_url":"data:image/png;base64,AAAA"}],"tool_call_id":"aB3dE6gH9","name":"read"},"#,
-        r#"{"role":"assistant","content":"Ok","tool_calls":[{"id":""#, id.clone(), r#"","type":"function","function":{"name":"read","arguments":"{}"}}]},"#,
-        r#"{"role":"tool","content":"out","tool_call_id":""#, id, r#"","name":"read"},"#,
-        r#"{"role":"assistant","content":"OK"},{"role":"user","content":"Go on"}],"#,
-        r#""tools":[{"type":"function","function":{"name":"read","description":"Read","parameters":{"type":"object"}}}]}"#,
+        r#"{"role":"assistant","prefix":false,"content":[{"type":"text","text":"Ok"}],"tool_calls":[{"id":""#, id.clone(), r#"","type":"function","function":{"name":"read","arguments":"{}"},"index":0}]},"#,
+        r#"{"role":"tool","content":[{"type":"text","text":"[error] out"}],"tool_call_id":""#, id, r#"","name":"read"},"#,
+        r#"{"role":"user","content":[{"type":"text","text":"Go on"}]}],"#,
+        r#""tools":[{"type":"function","function":{"name":"read","description":"Read","parameters":{"type":"object"},"strict":false}}],"#,
+        r#""max_tokens":100,"prompt_cache_key":"s1"}"#,
     ]
     assert encode_request(pi_blood.ai.provider.Request { system: "sys", tools, session_id: "s1", ..ask(history) })? == std.text.join(want, "")
 }
@@ -154,17 +155,36 @@ priv fn sent(name: str, level: pi_blood.ai.message.ThinkingLevel) -> str fails {
     let request = pi_blood.ai.provider.Request { model: pi_blood.ai.provider.select_model(name)?, api_key: "", messages: [], thinking: level }
     let body = std.json.Value.parse(encode_request(request)?)?
     let out: Vec<str> = []
-    for key in ["max_tokens", "reasoning_effort"] {
+    for key in ["max_tokens", "reasoning_effort", "prompt_mode"] {
         out.push(if body.get_view(key) is .Some(value) { value.encode() } else { "-" })
     }
     std.text.join(out, " ")
 }
 
-test "each model gets an effort it has, and a limit only if the prompt fits beside it" {
-    assert sent("mistral-large-4", .Medium)? == "262144 \"medium\""
-    assert sent("mistral-large-4", .Off)? == "262144 \"low\""
-    assert sent("mistral-5-flash", .Max)? == "256000 \"max\""
-    assert sent("mistral-medium-latest", .Off)? == "- \"none\""
-    assert sent("mistral-medium-latest", .Low)? == "- \"high\""
-    assert sent("mistral/codestral-latest", .High)? == "4096 -"
+test "each model gets an effort it has, and a limit that the prompt fits beside" {
+    assert sent("mistral-large-4", .Medium)? == "262144 \"medium\" -"
+    assert sent("mistral-large-4", .Off)? == "262144 \"low\" -"
+    assert sent("mistral-5-flash", .Max)? == "256000 \"max\" -"
+    assert sent("mistral-medium-latest", .Off)? == "258048 \"none\" -"
+    assert sent("mistral-medium-latest", .Low)? == "258048 \"high\" -"
+    assert sent("mistral/codestral-latest", .High)? == "4096 - -"
+}
+
+test "a model without names for its levels is only told to think" {
+    let level = pi_blood.ai.message.THINKING_LEVELS
+    let model = pi_blood.ai.provider.Model { efforts: [pi_blood.ai.provider.Effort { level: known, value: known.name() } for known in level[..5]], ..ask([]).model }
+    for (thinking, want) in [(pi_blood.ai.message.ThinkingLevel.High, true), (.Off, false)] {
+        let body = encode_request(pi_blood.ai.provider.Request { model: model.clone(), api_key: "", messages: [], thinking })?
+        assert !body.contains("reasoning_effort") && body.contains(r#""prompt_mode":"reasoning""#) == want
+    }
+}
+
+test "the session is named in a header, unless nothing is to be cached" {
+    for (cache, want) in [(pi_blood.ai.provider.CacheUse.Short, "s1"), (.No, "-")] {
+        provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let _ = stream(pi_blood.ai.provider.Request { session_id: "s1", cache, ..ask([]) }) { _ => () }
+            let sent = http.ClientStubCtrl.requests()
+            assert (sent[0].headers.get("x-affinity") ?? "-") == want && sent[0].headers.get("accept") == .Some("text/event-stream")
+        }
+    }
 }

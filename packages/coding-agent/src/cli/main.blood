@@ -98,6 +98,7 @@ pub fn main() -> u8 {
             if !words.is_empty() && words[0] == "auth" {
                 return pi_blood.coding_agent.auth_commands.run(words.slice(1, words.len()), pi_blood.coding_agent.conversation.agent_dir())
             }
+            if !words.is_empty() && pi_blood.coding_agent.package_commands.is_command(words[0]) { return run_packages(words) }
             try { run(with_extension_flags(words)?) } catch {
                 usage => answer_usage(move usage),
             }
@@ -167,6 +168,15 @@ priv fn run_mcp(words: Vec<str>) -> u8
     let agent_dir = pi_blood.coding_agent.conversation.agent_dir()
     let settings = pi_blood.coding_agent.settings.load_settings(pi_blood.coding_agent.conversation.home(), agent_dir, cwd, .None)
     pi_blood.coding_agent.mcp_commands.run(words, agent_dir, cwd, settings.trusted)
+}
+
+priv fn run_packages(words: Vec<str>) -> u8
+    needs { pi_blood.coding_agent.interactive.Terminal, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+{
+    let cwd = std.sys.Fs.resolve(".") catch { std.sys.IoError { kind, path } => return complain("$path: ${kind.message()}") }
+    pi_blood.coding_agent.package_commands.run(
+        words[0], words.slice(1, words.len()), pi_blood.coding_agent.conversation.home(), pi_blood.coding_agent.conversation.agent_dir(), cwd,
+    )
 }
 
 priv fn run(args: Args) -> u8
@@ -314,16 +324,22 @@ priv fn converse(
     let hub = pi_blood.coding_agent.extensions.open_hub(pi_blood.coding_agent.extensions.Facts { mode: mode_name(args), cwd: place.cwd.clone(), trusted: settings.trusted })
     defer pi_blood.coding_agent.extensions.close(move hub)
     let options = start_options(args)?
-    options.additions = start_extensions(args, settings, place.cwd, options, hub)?
+    let offer = pi_blood.coding_agent.conversation.read_offer(settings, place.cwd)
+    options.additions = start_extensions(args, offer, place.cwd, options, hub)?
+    options.offer = .Some(offer)
     let conversation = open_conversation(args, move place, move settings, move options)?
     defer farewell(hub)
     let cwd = conversation.cwd()
     let agent_dir = pi_blood.coding_agent.conversation.agent_dir()
-    let config = if args.no_mcp { pi_blood.coding_agent.mcp.Config { servers: [], errors: [], auto_enable_search: false, is_off: true } } else {
+    let has_mcp = !args.no_mcp && conversation.packages.has_builtin("builtin:mcp")
+    let config = if !has_mcp { pi_blood.coding_agent.mcp.Config { servers: [], errors: [], auto_enable_search: false, is_off: true } } else {
         pi_blood.coding_agent.mcp.load_config(agent_dir, cwd, conversation.settings.trusted)
     }
     let flags = tool_flags(args)
     flags.search_by_default = conversation.settings.default_tools.contains("tool_search")
+    if !conversation.packages.has_builtin("builtin:tool-search") {
+        flags.exclude_tools = .Some(if flags.exclude_tools is .Some(list) { "$list,tool_search" } else { "tool_search" })
+    }
     config.select_tools(flags)
     conversation.warnings.append_cloned(config.errors)
     // The modes ask to be called before any task starts, because a running thread would take their
@@ -354,7 +370,7 @@ priv fn mode_name(args: Args) -> str needs { std.sys.Stdio } {
 /// Starts the extensions of the session, and gives them their flags. As in Pi, one that fails ends the program.
 priv fn start_extensions(
     args: Args,
-    settings: pi_blood.coding_agent.settings.Settings,
+    offer: pi_blood.coding_agent.conversation.Offer,
     cwd: str,
     options: pi_blood.coding_agent.conversation.StartOptions,
     hub: pi_blood.coding_agent.extensions.Hub,
@@ -362,7 +378,7 @@ priv fn start_extensions(
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio }
     fails { Refused }
 {
-    let errors = hub.start(pi_blood.coding_agent.conversation.places_of(settings, cwd, options), true)
+    let errors = hub.start(pi_blood.coding_agent.conversation.places_of(offer.packages, cwd, options), true)
     if !errors.is_empty() {
         let text = std.text.join([error.text() for error in errors], "\n")
         fail Refused { reason: "$text\nTo start without it, use --no-extensions" }
@@ -396,7 +412,7 @@ priv fn run_interactive(args: Args) -> u8
     let status: i32 = 0
     let _ = converse(args, move place) { move conversation, servers, hub =>
         let cwd = conversation.cwd()
-        status = provide { pi_blood.coding_agent.extensions.Extensions.Running(hub), pi_blood.coding_agent.mcp.Mcp.Connected(servers) } { pi_blood.coding_agent.interactive.run(move conversation, cwd, texts, args.use_theme, picks, args.verbose)? }
+        status = provide { pi_blood.coding_agent.extensions.Extensions.Running(hub), pi_blood.coding_agent.mcp.Mcp.Connected(servers) } { pi_blood.coding_agent.interactive.run(move conversation, cwd, texts, args.use_theme, picks, args.verbose, args.tui_mode)? }
         0
     }?
     if status == pi_blood.coding_agent.interactive.ENDED_BY_SIGNAL { return 1 }

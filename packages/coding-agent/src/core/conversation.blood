@@ -47,6 +47,8 @@ pub struct Conversation {
     priv outbox: Outbox = Outbox {},
     /// Whether a run is going on.
     priv running: bool = false,
+    /// What the settings, the usual directories and packages offer.
+    pub packages: pi_blood.coding_agent.packages.Resources,
     /// What `start` was given, with paths that no longer depend on the directory. As in Pi, the model
     /// and level that it names go before those of the next session as well.
     priv options: StartOptions,
@@ -91,6 +93,20 @@ pub struct StartOptions {
     pub additions: Additions = Additions {},
     pub no_extensions: bool = false,
     pub extension_paths: Vec<str> = [],
+    /// What the settings and packages offer, if that has been read already.
+    pub offer: Option<Offer> = .None,
+}
+
+/// `warnings` says what is wrong with the packages.
+pub struct Offer { pub packages: pi_blood.coding_agent.packages.Resources, pub warnings: Vec<str> }
+
+/// Fetches missing packages first.
+pub fn read_offer(settings: pi_blood.coding_agent.settings.Settings, cwd: str) -> Offer needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let warnings: Vec<str> = []
+    let packages = pi_blood.coding_agent.packages.prepare(
+        pi_blood.coding_agent.packages.Places { home: home(), agent: agent_dir(), cwd: cwd.clone() }, settings.trusted, mut warnings,
+    )
+    Offer { packages, warnings }
 }
 
 /// Where a conversation is kept. `New` holds the directory for the session file. `Copy` continues a
@@ -216,33 +232,19 @@ pub fn start(
     } else {
         pi_blood.coding_agent.context.load_context(agent_dir(), cwd)
     }
-    let pi_blood.coding_agent.skills.Skills { skills, warnings: skill_warnings, issues } = pi_blood.coding_agent.skills.load_skills(
-        home(),
-        agent_dir(),
-        cwd,
-        settings.trusted,
-        settings.skills,
-        pi_blood.coding_agent.skills.LoadOptions {
-            discover: !options.no_skills,
-            extra_paths: kept.skill_paths.clone(), project_paths: settings.project_paths.clone(),
-        },
-    )
-    let script_warnings = settings.warnings.clone()
+    let Offer { packages, warnings: script_warnings } = options.offer.clone() ?? read_offer(settings, cwd)
+    kept.offer = .None
+    let loaded = pi_blood.coding_agent.skills.load_skills(if options.no_skills { [] } else { packages.enabled(.Skills) }, cwd, kept.skill_paths)
+    if !settings.trusted && !options.no_skills { pi_blood.coding_agent.skills.note_untrusted(mut loaded, home(), agent_dir(), cwd) }
+    let pi_blood.coding_agent.skills.Skills { skills, warnings: skill_warnings, issues } = move loaded
+    script_warnings.append_cloned(settings.warnings)
     script_warnings.append_cloned(registry.warnings)
     script_warnings.append_move(notes)
     warnings.append_cloned(script_warnings)
     for warning in move skill_warnings { warnings.push(warning) }
-    let pi_blood.coding_agent.prompt_templates.PromptTemplates { templates, warnings: template_warnings, issues: template_issues } =
-        pi_blood.coding_agent.prompt_templates.load_templates(
-            agent_dir(),
-            cwd,
-            pi_blood.coding_agent.prompt_templates.LoadOptions {
-                trust_project: settings.trusted,
-                discover: !options.no_prompt_templates,
-                configured: settings.prompts.clone(),
-                extra_paths: kept.prompt_template_paths.clone(), project_paths: settings.project_paths.clone(),
-            },
-        )
+    let prompts = pi_blood.coding_agent.prompt_templates.load_templates(if options.no_prompt_templates { [] } else { packages.enabled(.Prompts) }, cwd, kept.prompt_template_paths)
+    if !settings.trusted && !options.no_prompt_templates { pi_blood.coding_agent.prompt_templates.note_untrusted(mut prompts, agent_dir(), cwd) }
+    let pi_blood.coding_agent.prompt_templates.PromptTemplates { templates, warnings: template_warnings, issues: template_issues } = move prompts
     for warning in move template_warnings { warnings.push(warning) }
     for issue in move template_issues { issues.push(issue) }
     let overrides = pi_blood.coding_agent.system_prompt.load_overrides(
@@ -263,7 +265,7 @@ pub fn start(
     let prompt = pi_blood.coding_agent.context.PromptParts { files, skills: skills.clone(), custom: overrides.replace, append: overrides.append }
     if !settings.enable_skill_commands { skills = [] }
     Conversation {
-        context_paths, issues, owned,
+        context_paths, issues, owned, packages,
         auto_compact: budget.enabled, auto_retry: settings.retry.enabled,
         model, thinking, scope, settings, budget, registry, cwd: cwd.clone(), prompt, skills, tools, templates, env: std.sys.Env.snapshot(), messages, summary,
         session, session_dir: .None, approval: .None, warnings, script_warnings, options: kept,

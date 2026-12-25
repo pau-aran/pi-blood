@@ -11,6 +11,16 @@ priv fn listing(found: PromptTemplates) -> str {
     std.text.join(out, ",")
 }
 
+/// What is loaded for a user with these `settings`, from the project too if it is trusted.
+priv fn load(trusted: bool = true, settings: str = "{}") -> PromptTemplates needs { std.sys.Fs } {
+    let places = pi_blood.coding_agent.packages.Places { home: "/h", agent: "/agent", cwd: "/w" }
+    let project: Option<std.json.Value> = if trusted { .Some(std.json.object().finish()) } else { .None }
+    let user = std.json.Value.parse(settings) ?? .Null
+    let found = load_templates(pi_blood.coding_agent.packages.find_resources(places, user, project).enabled(.Prompts), "/w")
+    if !trusted { note_untrusted(mut found, "/agent", "/w") }
+    found
+}
+
 test "templates load direct .md children only, with project precedence and collision warning" {
     provide { std.sys.MemFs } {
         put("/w/.pi/prompts/review.md", "---\ndescription: Project review\nargument-hint: \"[focus]\"\n---\nProject: $1\n")?
@@ -18,7 +28,7 @@ test "templates load direct .md children only, with project precedence and colli
         put("/agent/prompts/review.md", "---\ndescription: User review\n---\nUser: $1\n")?
         put("/agent/prompts/explain.md", "First non-empty line\nSecond line\n")?
         put("/agent/prompts/notes.txt", "Not markdown\n")?
-        let found = load_templates("/agent", "/w", LoadOptions { trust_project: true })
+        let found = load()
         assert listing(found) == "review=Project review,explain=First non-empty line"
         assert found.templates[0].argument_hint == .Some("[focus]")
         assert found.templates[1].argument_hint.is_none()
@@ -31,7 +41,7 @@ test "untrusted project templates are skipped with one warning while user templa
     provide { std.sys.MemFs } {
         put("/w/.pi/prompts/proj.md", "Project prompt\n")?
         put("/agent/prompts/user.md", "User prompt\n")?
-        let found = load_templates("/agent", "/w", LoadOptions { trust_project: false })
+        let found = load(false)
         assert listing(found) == "user=User prompt"
         assert found.warnings == ["project prompt templates not loaded from /w/.pi/prompts: the project is not trusted"]
     }
@@ -43,7 +53,7 @@ test "explicit --prompt-template paths load files and directories even when disc
         put("/w/extra/a.md", "From dir\n")?
         put("/w/extra/sub/deep.md", "Nested ignored\n")?
         put("/w/single/one.md", "---\ndescription: Single\n---\nOne $1\n")?
-        let found = load_templates("/agent", "/w", LoadOptions { trust_project: true, discover: false, extra_paths: ["extra", "single/one.md", "missing.md"] })
+        let found = load_templates([], "/w", ["extra", "single/one.md", "missing.md"])
         assert listing(found) == "a=From dir,one=Single"
         assert found.warnings == ["prompt template path not found: /w/missing.md"]
     }
@@ -71,7 +81,7 @@ test "substitutions support positional, defaults, slices, $@ and $ARGUMENTS in a
 test "/name expands matching templates and leaves other input unchanged" {
     provide { std.sys.MemFs } {
         put("/agent/prompts/review.md", "---\ndescription: Review\n---\nFocus on $${1:-correctness}.\n")?
-        let found = load_templates("/agent", "/w", LoadOptions { trust_project: true })
+        let found = load()
         assert expand("/review", found.templates) == "Focus on correctness."
         assert expand("/review \"error handling\"", found.templates) == "Focus on error handling."
         assert expand("/review\nsecurity", found.templates) == "Focus on security."
@@ -91,15 +101,8 @@ test "the prompts setting adds files and whole directories, and its rules leave 
         put("/more/deep/er/draft-low.md", "Draft\n")?
         put("/one.md", "One\n")?
         put("/w/.pi/prompts/mine.md", "Mine\n")?
-        put("/w/.pi/settings.json", r#"{"prompts":["../missing.md"]}"#)?
-        put("/agent/settings.json", r#"{"prompts":["/more","/one.md","+prompts/kept.md","-prompts/dropped.md","!/**/draft-*.md"]}"#)?
-        let settings = pi_blood.coding_agent.settings.load_settings("/h", "/agent", "/w", .Some(true))
-        let options = LoadOptions { trust_project: true, configured: settings.prompts.clone() }
-        let found = load_templates("/agent", "/w", options)
-        assert listing(found) == "mine=Mine,kept=Kept,top=Top,low=Low,one=One"
-        assert found.warnings == ["prompt template path not found: /w/missing.md"]
-        options.discover = false
-        assert load_templates("/agent", "/w", options).templates.is_empty()
-        assert pi_blood.coding_agent.settings.load_settings("/h", "/agent", "/w", .Some(false)).prompts.len() == 5
+        let found = load(true, r#"{"prompts":["/more","/one.md","/gone.md","+prompts/kept.md","-prompts/dropped.md","!draft-*.md"]}"#)
+        assert listing(found) == "mine=Mine,low=Low,top=Top,one=One,kept=Kept"
+        assert found.warnings.is_empty()
     }
 }

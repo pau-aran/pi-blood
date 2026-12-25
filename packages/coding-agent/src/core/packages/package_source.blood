@@ -1,0 +1,136 @@
+/// Pi packages: where they come from, where they are kept, and what they contain (Pi's docs/packages.md).
+namespace pi_blood.coding_agent.packages
+
+/// What a `packages` entry names.
+pub enum Source {
+    /// Blood has no registry, so these are only read where Pi has installed them.
+    Npm { name: str },
+    /// `repo` is what git clones, and `path` where it goes below the host's directory.
+    Git { repo: str, host: str, path: str, reference: Option<str> },
+    Local { path: str },
+}
+
+/// Whose settings name a package. `Temporary` is for `--extension`.
+@derive(Copy, Eq)
+pub enum Scope { User, Project, Temporary }
+
+/// The directories that sources are resolved against.
+pub struct Places { pub home: str, pub agent: str, pub cwd: str }
+
+pub fn parse_source(text: str) -> Source {
+    if (try std.text.strip_prefix(text, "npm:")) is .Ok(spec) { return .Npm { name: npm_name(spec.trim()) } }
+    let trimmed = text.trim()
+    let url = trimmed.clone()
+    if (try std.text.strip_prefix(trimmed, "git:")) is .Ok(rest) { url = rest.trim() } else if !has_git_scheme(trimmed) { return .Local(text.clone()) }
+    git_source(url) ?? .Local(text.clone())
+}
+
+/// `@scope/name@1.2.3` without the version.
+priv fn npm_name(spec: str) -> str {
+    let start: u64 = if spec.starts_with("@") { 1 } else { 0 }
+    let at = spec.find_from("@", start) ?? spec.len()
+    spec[..at].clone()
+}
+
+priv fn has_git_scheme(url: str) -> bool {
+    let end = url.find("://") ?? return false
+    for scheme in ["https", "http", "ssh", "git"] { if std.text.eq_ignore_ascii_case(url[..end], scheme) { return true } }
+    false
+}
+
+/// Takes `https://host/path@ref`, `git@host:path@ref` and `host/path@ref`.
+priv fn git_source(url: str) -> Option<Source> {
+    let (prefix, rest, separator) = if has_git_scheme(url) {
+        let start = ((try url.find("://")).ok()?) + 3
+        (url[..start].clone(), url[start..].clone(), "/")
+    } else if url.starts_with("git@") {
+        ("", url.clone(), ":")
+    } else {
+        ("https://", url.clone(), "/")
+    }
+    let split = (try rest.find(separator)).ok()?
+    let authority = rest[..split].clone()
+    let path = rest[split + 1..].clone()
+    let reference: Option<str> = .None
+    if (try path.find("@")) is .Ok(at) && at > 0 && at + 1 < path.len() {
+        reference = .Some(path[at + 1..].clone())
+        path = path[..at].clone()
+    }
+    let repo = "$prefix$authority$separator$path"
+    let host = host_of(authority)
+    if prefix == "https://" && !has_git_scheme(url) && !host.contains(".") && host != "localhost" { return .None }
+    path = trimmed_path(path)
+    if !is_safe(host) || !is_safe(path) || host.contains("/") || !path.contains("/") { return .None }
+    .Some(.Git { repo, host, path, reference })
+}
+
+priv fn trimmed_path(path: str) -> str {
+    let out = path.clone()
+    while out.starts_with("/") { out = out[1..].clone() }
+    while out.ends_with("/") { out = out[..out.len() - 1].clone() }
+    if out.ends_with(".git") { out[..out.len() - 4].clone() } else { out }
+}
+
+/// The host in `user:password@host:port`.
+priv fn host_of(authority: str) -> str {
+    let start = if (try std.text.rfind(authority, "@")) is .Ok(at) { at + 1 } else { 0 }
+    let host = authority[start..].clone()
+    host[..host.find(":") ?? host.len()].clone()
+}
+
+/// Whether the clone stays below the directory for its host.
+priv fn is_safe(part: str) -> bool {
+    let decoded = part.replace("%2e", ".").replace("%2E", ".").replace("%2f", "/").replace("%2F", "/").replace("%5c", "\\").replace("%5C", "\\").replace("%00", "\0")
+    if part.is_empty() || decoded.contains("\\") || decoded.contains("\0") || decoded.starts_with("/") { return false }
+    for piece in decoded.split("/") { if piece == ".." { return false } }
+    true
+}
+
+/// The directory whose settings hold entries of `scope`; relative paths start there.
+pub fn Places.base(p: Places, scope: Scope) -> str {
+    match scope {
+        .User => p.agent.clone(),
+        .Project => std.path.join(p.cwd, ".pi"),
+        .Temporary => p.cwd.clone(),
+    }
+}
+
+/// Text that two entries share when they name the same package, whatever its version.
+pub fn Places.identity(p: Places, source: Source, base: str) -> str {
+    match source {
+        .Npm(name) => "npm:$name",
+        .Git { host, path, .. } => "git:$host/$path",
+        .Local(path) => "local:${local_path(p.home, base, path)}",
+    }
+}
+
+priv fn local_path(home: str, base: str, path: str) -> str {
+    let plain = (try std.text.strip_prefix(path.trim(), "file://")).ok() ?? path.trim()
+    pi_blood.coding_agent.settings.resolve_path(home, base, plain)
+}
+
+/// Where the package is, whether it is there or not.
+pub fn Places.installed_path(p: Places, source: Source, scope: Scope) -> str {
+    let base = p.base(scope)
+    match source {
+        .Local(path) => local_path(p.home, base, path),
+        .Npm(name) => if scope == .Temporary { p.temporary("npm", "", "node_modules/$name") } else { std.path.join(base, "npm/node_modules/$name") },
+        .Git { host, path, reference, .. } => {
+            if scope == .Temporary { p.temporary("git-$host", "$path${if reference is .Some(name) { "@$name" } else { "" }}", path) } else { std.path.join(base, "git/$host/$path") }
+        },
+    }
+}
+
+/// Where Pi caches what `--extension` names, so that the two share it.
+priv fn Places.temporary(p: Places, prefix: str, key: str, rest: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str("$prefix-$key").view_of())
+    let name = std.text.to_hex(digest[..4].to_vec())
+    std.path.join(p.agent, "tmp/extensions/$prefix/$name/$rest")
+}
+
+/// `source` as settings of `scope` keep it: a path is relative to their directory.
+pub fn Places.for_settings(p: Places, text: str, scope: Scope) -> str {
+    let .Local(path) = parse_source(text) else { return text.clone() }
+    let out = std.path.relative(p.base(scope), local_path(p.home, p.cwd, path))
+    if out.is_empty() { "." } else { out }
+}

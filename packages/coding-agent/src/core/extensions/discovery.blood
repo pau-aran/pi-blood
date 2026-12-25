@@ -9,17 +9,10 @@ pub struct Source {
     pub origin: pi_blood.coding_agent.resources.Origin,
 }
 
-/// Where to look.
+/// Where the extensions of a session are.
 pub struct Places {
-    pub agent_dir: str,
-    pub cwd: str,
-    pub trusted: bool,
-    /// Whether to look in the usual directories and the settings.
-    pub discover: bool = true,
-    /// The setting `extensions`, with absolute paths.
-    pub configured: Vec<str> = [],
-    /// Those of `configured` that the project's settings list.
-    pub project_paths: Vec<str> = [],
+    /// What the settings, the usual directories and packages offer, in the order of loading.
+    pub offered: Vec<pi_blood.coding_agent.resources.Located> = [],
     /// What `--extension` names, with absolute paths.
     pub extra: Vec<str> = [],
 }
@@ -34,46 +27,35 @@ pub struct LoadError { pub path: str, pub reason: str }
 /// For the user.
 pub fn LoadError.text(error: LoadError) -> str { "Failed to load extension \"${error.path}\": ${error.reason}" }
 
-/// The command line comes first, then the project, then the user, as in Pi.
+/// The command line comes first, as in Pi.
 pub fn find_extensions(places: Places) -> Found needs { std.sys.Fs } {
     let found = Found { sources: [], errors: [] }
     let seen = Set.new<str>()
-    for path in places.extra { add_named(path, [], .{ scope: .Path }, mut seen, mut found) }
-    if !places.discover { return found }
-    let project_dir = std.path.join(places.cwd, ".pi/extensions")
-    let user_dir = std.path.join(places.agent_dir, "extensions")
-    let is_same = resolved(project_dir) == resolved(user_dir)
-    if places.trusted && !is_same { add_directory(project_dir, places.configured, .{ scope: .Project, usual: true }, mut seen, mut found) }
-    for is_project in [true, false] {
-        for path in places.configured {
-            if path.starts_with("!") || path.starts_with("-") { continue }
-            let plain = (try std.text.strip_prefix(path, "+")).ok() ?? path.clone()
-            // MCP and tool search are part of the program here.
-            if plain.starts_with("builtin:") || places.project_paths.contains(path) != is_project { continue }
-            add_named(plain, places.configured, pi_blood.coding_agent.resources.configured_origin(path, places.project_paths), mut seen, mut found)
-        }
+    for path in places.extra { add_named(path, mut seen, mut found) }
+    // Scripts have been reported by those who listed them.
+    for item in places.offered {
+        if !pi_blood.coding_agent.packages.is_script(item.path) { add_source(item.path, item.origin.clone(), mut seen, mut found) }
     }
-    add_directory(user_dir, places.configured, .{ scope: .User, usual: true }, mut seen, mut found)
     found
 }
 
-/// A path that somebody wrote: an extension, or a directory of them.
-priv fn add_named(path: str, rules: Vec<str>, origin: pi_blood.coding_agent.resources.Origin, mut seen: Set<str>, mut found: Found) needs { std.sys.Fs } {
+/// A path on the command line: an extension, or a directory of them.
+priv fn add_named(path: str, mut seen: Set<str>, mut found: Found) needs { std.sys.Fs } {
+    let origin = pi_blood.coding_agent.resources.Origin { scope: .Path }
+    // MCP and tool search are part of the program here.
     if path.starts_with("builtin:") { return }
     if !((try std.sys.Fs.exists(path)).ok() ?? false) {
         found.errors.push(LoadError { path: path.clone(), reason: "Path does not exist: $path" })
-        return
-    }
-    if is_directory(path) && !is_package(path) {
+    } else if is_directory(path) && !is_package(path) {
         let nested = std.path.join(path, "extensions")
-        add_directory(if is_directory(nested) { nested } else { path.clone() }, rules, origin, mut seen, mut found)
-    } else if path.ends_with(".ts") || path.ends_with(".js") {
+        add_directory(if is_directory(nested) { nested } else { path.clone() }, origin, mut seen, mut found)
+    } else if pi_blood.coding_agent.packages.is_script(path) {
         found.errors.push(LoadError { path: path.clone(), reason: "Extensions are written in Blood here, not in TypeScript or JavaScript" })
-    } else { add_source(path, rules, origin, mut seen, mut found) }
+    } else { add_source(path, origin, mut seen, mut found) }
 }
 
 /// The extensions right below `dir`, by name.
-priv fn add_directory(dir: str, rules: Vec<str>, origin: pi_blood.coding_agent.resources.Origin, mut seen: Set<str>, mut found: Found) needs { std.sys.Fs } {
+priv fn add_directory(dir: str, origin: pi_blood.coding_agent.resources.Origin, mut seen: Set<str>, mut found: Found) needs { std.sys.Fs } {
     let names: Vec<str> = []
     for entry in (try std.sys.Fs.list(dir)).ok() ?? [] {
         if !entry.name.starts_with(".") { names.push(entry.name.clone()) }
@@ -81,12 +63,12 @@ priv fn add_directory(dir: str, rules: Vec<str>, origin: pi_blood.coding_agent.r
     names.sort()
     for name in names {
         let path = std.path.join(dir, name)
-        if if is_directory(path) { is_package(path) } else { name.ends_with(".blood") } { add_source(path, rules, origin, mut seen, mut found) }
+        if if is_directory(path) { is_package(path) } else { name.ends_with(".blood") } { add_source(path, origin.clone(), mut seen, mut found) }
     }
 }
 
-priv fn add_source(path: str, rules: Vec<str>, origin: pi_blood.coding_agent.resources.Origin, mut seen: Set<str>, mut found: Found) needs { std.sys.Fs } {
-    if pi_blood.coding_agent.skills.included(path, rules) && seen.insert(resolved(path)) { found.sources.push(Source { path: path.clone(), origin }) }
+priv fn add_source(path: str, move origin: pi_blood.coding_agent.resources.Origin, mut seen: Set<str>, mut found: Found) needs { std.sys.Fs } {
+    if seen.insert(resolved(path)) { found.sources.push(Source { path: path.clone(), origin }) }
 }
 
 priv fn is_package(dir: str) -> bool needs { std.sys.Fs } {

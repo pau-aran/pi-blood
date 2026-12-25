@@ -14,21 +14,12 @@ pub struct Settings {
     pub retry: Retry,
     pub shell: Shell,
     pub session_dir: Option<str>,
-    pub skills: Vec<str>,
     pub enable_skill_commands: bool,
-    /// Prompt template files and directories, with the rules that leave some out.
-    pub prompts: Vec<str>,
     /// The tools that `defaultTools` enables, or else the usual ones.
     pub default_tools: Vec<str>,
-    /// Extension files and directories, with the rules that leave some out.
-    pub extensions: Vec<str> = [],
-    /// Theme files and directories, with the rules that leave some out.
-    pub themes: Vec<str>,
     /// Empty when it is not set.
     pub theme: str,
     pub warnings: Vec<str>,
-    /// Those of `skills`, `prompts`, `themes` and `extensions` that the project's own settings list.
-    pub project_paths: Vec<str> = [],
 }
 
 pub struct Shell { pub path: str = "bash", pub prefix: str = "" }
@@ -62,9 +53,9 @@ pub fn read_object(path: str) -> std.json.Value needs { std.sys.Fs } fails { Inv
 }
 
 /// Rereads the file immediately before it replaces one key. A dot in `key` leads into an object.
-/// Never overwrites malformed files.
-pub fn write_setting(path: str, key: str, value: std.json.Value) needs { std.sys.Fs } fails { InvalidSetting, std.sys.IoError } {
-    let text = "${std.json.encode_pretty(with_setting(read_object(path)?, key, value))}\n"
+/// Never overwrites malformed files. `ending` follows the JSON.
+pub fn write_setting(path: str, key: str, value: std.json.Value, ending: str = "") needs { std.sys.Fs } fails { InvalidSetting, std.sys.IoError } {
+    let text = "${std.json.encode_pretty(with_setting(read_object(path)?, key, value))}$ending"
     std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
     std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of())?
 }
@@ -72,13 +63,18 @@ pub fn write_setting(path: str, key: str, value: std.json.Value) needs { std.sys
 priv fn with_setting(old: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
     let end = key.find(".") ?? key.len()
     let first = key[..end].clone()
+    let changed = if end == key.len() { value.clone() } else { with_setting(field(old, first), key[end + 1..], value) }
     let out = std.json.object()
     if old is .Object { keys, values } {
-        for i in 0..keys.len() {
-            if keys[i] != first { out.push(keys[i].clone(), values[i].clone()) }
-        }
+        // It stays where it was.
+        let at: u64 = 0
+        while at < keys.len() && keys[at] != first { at += 1 }
+        for i in 0..at { out.push(keys[i].clone(), values[i].clone()) }
+        out.push(first, changed)
+        for i in at + 1..keys.len() { out.push(keys[i].clone(), values[i].clone()) }
+    } else {
+        out.push(first, changed)
     }
-    out.push(first, if end == key.len() { value.clone() } else { with_setting(field(old, first), key[end + 1..], value) })
     out.finish()
 }
 
@@ -200,13 +196,10 @@ pub fn load_settings(home: str, agent: str, cwd: str, approval: Option<bool>) ->
         if listed.is_array() { tools = pi_blood.coding_agent.tool_selection.apply_setting(strings(listed), move tools) }
     }
     let own = layer(home, dir, project, true)
-    let project_paths: Vec<str> = []
-    if trusted { for key in ["skills", "prompts", "themes", "extensions"] { project_paths.append_cloned(strings(field(own, key))) } }
     let v = if trusted { merge(global, own, true) } else { global }
-    let skills = strings(field(v, "skills"))
     let modes: Vec<str> = ["one-at-a-time", "all"]
     Settings {
-        trusted, ask, default_project_trust: policy, warnings, skills, project_paths,
+        trusted, ask, default_project_trust: policy, warnings,
         provider: string(v, "defaultProvider"), model: string(v, "defaultModel"),
         thinking: choice(v, "defaultThinkingLevel", ["medium", "off", "minimal", "low", "high", "xhigh", "max"]),
         thinking_budgets: thinking_budgets(field(v, "thinkingBudgets")),
@@ -214,7 +207,7 @@ pub fn load_settings(home: str, agent: str, cwd: str, approval: Option<bool>) ->
         retry: retry_settings(v),
         shell: Shell { path: expand_home(home, string(v, "shellPath") ?? "bash"), prefix: string(v, "shellCommandPrefix") ?? "" },
         session_dir: if session.is_empty() { .None } else { .Some(resolve_path(home, cwd, session)) },
-        extensions: strings(field(v, "extensions")), prompts: strings(field(v, "prompts")), default_tools: tools, themes: strings(field(v, "themes")), theme: string(v, "theme") ?? "",
+        default_tools: tools, theme: string(v, "theme") ?? "",
         enable_skill_commands: field(v, "enableSkillCommands").as_bool() ?? true,
         values: v,
     }
