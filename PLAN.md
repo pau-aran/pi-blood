@@ -65,12 +65,12 @@ milestone is done when every documented item in its pages has a test or is liste
 
 - `auth.json`: OAuth credentials are passed over until the decision on subscription sign-in. With them go
   `auth print-bearer-token`, `--no-browser`, `ANTHROPIC_OAUTH_TOKEN`, Anthropic's workload identity federation and Radius.
-- `models.json`: image and decision models and their overrides, which only `codemode` can call; `oauth`; `inputLimits`;
+- `models.json`: image and decision models and their overrides, which only `codemode` can call; `oauth`; `inputLimits`, which changes no request in Pi either;
   `promptCache`, as caches are not kept warm; and `cost.imageOutput`.
-- Providers without a module of their own: Ant Ling, GitHub Copilot, Moonshot China, OpenCode, TypeSafe, Kimi, Meta, MiniMax, Qwen
-  and Xiaomi. `models.json` can add those that speak a known API. OpenRouter's list of the models that a key may use is not fetched.
+- Providers that only sign in with a subscription: GitHub Copilot, OpenAI Codex, Google AI Ultra and Radius; and TypeSafe, which has
+  no chat models. OpenRouter's list of the models that a key may use is not fetched.
 - Models: `rank` and `label`, which only extensions set, and catalog updates from pi.dev (`pi update --models`): the
-  list of built-in models is part of the program, and other ids of a provider work without being on it.
+  list of built-in models is part of the program (`tools/catalog.py` writes it), and other ids of a provider work without being on it.
 - Environment: `PI_OFFLINE`, `PI_SKIP_VERSION_CHECK`, `PI_SELF_UPDATE_COMMAND`, `PI_PACKAGE_DIR` and `PI_RADIUS_GATEWAY` are
   about services and packages that are not here. `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` and the setting
   `httpProxy` do nothing, as Blood's HTTP client has no proxy support. The clipboard and `trash` programs do not get the markers.
@@ -102,8 +102,7 @@ milestone is done when every documented item in its pages has a test or is liste
   `tui.input.copy` and `tui.altScreen.search*`: the view has no selection or search of its own. Ctrl-V pastes no
   images or files on macOS, which has no command for them, and takes only the formats that models do.
 - **Themes.** `system` uses the terminal's 16 colors by their numbers, as Pi does for a terminal that
-  answers no queries, instead of building colors from the palette. A changed theme file is not noticed while
-  running. `mdCodeBlockBorder`, `syntax*`, `toolDiff*`, `scrollbar*`, `searchMatch*` and `export.*` are checked
+  answers no queries, instead of building colors from the palette. `mdCodeBlockBorder`, `syntax*`, `toolDiff*`, `scrollbar*`, `searchMatch*` and `export.*` are checked
   but have nothing to color yet: code is not highlighted, and exported pages keep their own style.
 - **Sessions.** `/resume` lists the sessions of every directory together, those of this one without a path, instead of
   switching between the two with a key. Deleting one removes the file; there is no `trash`.

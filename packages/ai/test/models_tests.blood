@@ -11,12 +11,12 @@ priv fn efforts(name: str) -> str fails { SetupError } {
 }
 
 test "a level that a model lacks becomes the closest one it has, and never turns thinking off" {
-    assert efforts("claude-opus-5-6")? == "minimal=low minimal=low low=low medium=medium high=high xhigh=xhigh max=max"
-    assert efforts("claude-opus-4-6")? == "off= minimal=low low=low medium=medium high=high high=high max=max"
+    assert efforts("claude-opus-5-6")? == "low=low low=low low=low medium=medium high=high xhigh=xhigh max=max"
+    assert efforts("claude-opus-4-6")? == "off= minimal=low low=low medium=medium high=high max=max max=max"
     assert efforts("claude-haiku-4-5")? == "off= minimal=low low=low medium=medium high=high high=high high=high"
     assert efforts("gpt-6.3-astra")? == "low=low low=low low=low medium=medium high=high xhigh=xhigh max=max"
     assert efforts("gpt-6-luna")? == "off=none low=low low=low medium=medium high=high xhigh=xhigh max=max"
-    assert efforts("gpt-next")? == "- - - - - - -"
+    assert efforts("gpt-4.1")? == "- - - - - - -"
 }
 
 priv fn cost_of(name: str, usage: pi_blood.ai.message.Usage) -> f64 fails { SetupError } {
@@ -26,9 +26,9 @@ priv fn cost_of(name: str, usage: pi_blood.ai.message.Usage) -> f64 fails { Setu
 }
 
 test "a reply costs its tokens at the model's rates" {
-    let usage = pi_blood.ai.message.Usage { input: 1000, output: 100, cache_read: 10_000, cache_write: 300, cache_write_1h: 100, reasoning: 50 }
+    let usage = pi_blood.ai.message.Usage { input: 1000, output: 100, cache_read: 10_000, cache_write: 300, cache_write_1h: 100, reasoning: .Some(50) }
     assert std.f64.round(cost_of("claude-opus-5-6", usage)?) == 4000.0 + 2000.0 + 2000.0 + 1000.0 + 800.0
-    assert cost_of("claude-next", usage)? == 0.0
+    assert cost_of("claude-next", usage)? == cost_of("claude-opus-5-5", usage)?
     assert std.f64.round(cost_of("gemini-3.1-pro-preview", usage)?) == 2000.0 + 1200.0 + 2000.0 + 400.0
 }
 
@@ -40,17 +40,33 @@ test "a long prompt has its own rates for the whole request" {
     assert std.f64.round(cost_of("gemini-3.1-pro-preview", long)?) == 800_004.0 + 18_000.0 + 28_800.0
 }
 
-test "every listed model has a price, limits and an API" {
+test "every provider has its usual model in the catalog, and every model limits and an API" {
+    let all = known_models()
+    assert all.len() == 1665
     for provider in providers() {
-        assert find_provider(provider.id).is_some()
-        assert !provider.listed.is_empty() || select_model("${provider.id}/org/m:free")?.id == "org/m:free"
-        for id in provider.listed {
-            let m = select_model("${provider.id}/$id")?
-            assert m.provider == provider.id && m.id == id && m.context_window > 128_000
-            // Mistral has models that do not think.
-            assert !m.efforts.is_empty() || provider.id == "mistral"
-            assert m.rates.input > 0.0 || id.starts_with("gemma-")
-            assert provider.prefix.is_empty() || !id.starts_with(provider.prefix) || select_model(id)?.id == id
-        }
+        assert all.any { m => m.provider == provider.id && m.id == provider.usual }
+        assert !provider.variables.is_empty() && find_provider(provider.id).is_some()
     }
+    for m in all {
+        assert find_provider(m.provider).is_some() && !m.name.is_empty() && m.context_window > 0 && m.max_output > 0
+        assert m.api is "anthropic-messages" | "openai-completions" | "openai-responses" | "azure-openai-responses"
+            | "google-generative-ai" | "google-vertex" | "mistral-conversations" | "bedrock-converse-stream"
+    }
+}
+
+test "a line of the catalog says all about a model" {
+    let m = select_model("claude-haiku-5-5")?
+    assert m.name == "Claude Haiku 5.5" && m.base_url == "https://api.anthropic.com" && m.images
+    assert m.context_window == 1_000_000 && m.max_output == 128_000 && m.rates.cache_write == 0.125
+    assert m.rate_tiers.len() == 1 && m.rate_tiers[0].input_above == 100_000 && m.rate_tiers[0].rates.output == 2.5
+    assert m.flag("supportsStrictTools")
+    let nvidia = select_model("nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b")?
+    assert nvidia.headers.len() == 1 && nvidia.headers[0].0 == "NVCF-POLL-SECONDS"
+}
+
+test "a model that is not in the catalog is taken to be like the provider's usual one" {
+    let usual = select_model("claude-opus-5-5")?
+    let next = select_model("claude-next")?
+    assert next.id == "claude-next" && next.name == "claude-next" && next.max_output == usual.max_output && next.rates.input == usual.rates.input
+    assert select_model("openrouter/org/m:free")?.id == "org/m:free"
 }

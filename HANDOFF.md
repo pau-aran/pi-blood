@@ -34,9 +34,9 @@ REAL_PI=/tmp/realpi/node_modules/.bin/pi python3 tools/compare/capture.py dark /
   with its colors to `<out>-<name>.json`. Each argument after the output prefix is
   `name|keys|seconds to wait`.
 - Diff the printed text first, then the colors in the JSON.
-- `capture.py` forces a full repaint before each dump, because the `pyte` emulator mishandled one
-  of our partial updates (a tool panel came out blank). That was never checked in a real
-  terminal: it may be a real drawing bug of ours.
+- `pyte` ignores the sequences that scroll part of the screen (`CSI S` and `CSI T`), which `tui` sends when
+  the transcript moves. That once made a tool panel come out blank; `capture.py` now adds them, and
+  the screen after partial updates is the same as after a full repaint. It was never our bug.
 
 ## Compared so far, and what was not
 
@@ -59,11 +59,7 @@ Not yet compared with the real Pi, so assume differences:
 
 ## Known differences in the interactive view
 
-- **Footer.** Pi adds the git branch and the session name after the directory, `CH<n>%` (cache hit
-  rate) when a cache was used, and a billing label for subscriptions. It colors the context
-  figure as a warning above 70% and as an error above 90%, and shows `?` after a compaction until
-  the next reply. Pi's context figure adds an estimate for messages after the last reply; ours
-  is the last reply's usage only.
+- **Footer.** Pi adds a billing label for subscriptions, which are out of scope.
 - **Code.** Our highlighter is one small scanner for every language (keywords, strings, numbers,
   comments, defined names). Pi highlights per language and also colors parameters and types.
 - **Tools.** The path of a tool is in the theme's `accent`, which is red here and purple in Pi's
@@ -119,7 +115,6 @@ From comparing `pi --help` and Pi's `slash-commands.md` with ours, and the lists
 - Tests that failed once under load and passed alone: `an aborted command cannot outrun the kill
   by starting more jobs`, `Escape ends a turn that is running a command`, `Alt-Up and Escape put
   queued prompts back in the editor`, `only a tool that ran has a duration`.
-- The blank tool panel under `pyte`, described above.
 - Traced and fixed: the context figure was 5.2% where Pi showed 5.3%. Pi rounds to one decimal;
   we cut. We now round.
 
@@ -127,7 +122,6 @@ From comparing `pi --help` and Pi's `slash-commands.md` with ours, and the lists
 
 - The status line and the "Verified" section of `PLAN.md` still describe 2026-12-24 and
   milestones 1 to 6. "Left out of milestone 11" still says code is not highlighted.
-- `VERSION` in `modes/interactive/chrome.blood` is a constant `0.1.0`.
 
 ## Working notes
 

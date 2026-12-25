@@ -1,0 +1,403 @@
+/// What the panel of a tool call says: the call, then as much of the result as is of interest, in the
+/// form that suits each tool.
+namespace pi_blood.coding_agent.interactive
+
+/// Rows of a command's output that are shown until all of it is asked for, its last ones.
+priv const COMMAND_ROWS: u64 = 5
+priv const OTHER_ROWS: u64 = 5
+priv const WRITE_LINES: u64 = 10
+priv const ERROR_LINES: u64 = 10
+priv const GREP_LINES: u64 = 15
+priv const LIST_LINES: u64 = 20
+priv const MAX_ARGUMENTS: u64 = 100
+
+/// The panel of one tool call while it is made.
+priv struct Panel {
+    priv rows: pi_blood.tui.StyledRows,
+    priv width: u64,
+    priv theme: pi_blood.coding_agent.theme.Theme,
+    priv display: Display,
+}
+
+priv fn Panel.style(p: Panel, role: str) -> tui.Style { p.theme.style(role) }
+
+priv fn Panel.bold(p: Panel, text: str, role: str) -> pi_blood.tui.StyledText {
+    pi_blood.tui.span(text, tui.Style { bold: true, ..p.style(role) })
+}
+
+priv fn Panel.span(p: Panel, text: str, role: str) -> pi_blood.tui.StyledText { pi_blood.tui.span(text, p.style(role)) }
+
+priv fn Panel.gap(mut p: Panel) { p.rows.rows.push([]) }
+
+priv fn Panel.text(mut p: Panel, text: str, role: str) {
+    let span = p.span(text, role)
+    pi_blood.tui.push_spans(mut p.rows, [span])
+}
+
+/// `lead (key to expand)`, where `lead` says how much is hidden.
+priv fn Panel.hint(mut p: Panel, lead: str) {
+    let spans = hint_spans(p.theme, "... ($lead", p.display.output_key)
+    pi_blood.tui.push_spans(mut p.rows, spans)
+}
+
+/// `hint` cut to one row, for a panel that counts rows and not lines.
+priv fn Panel.hint_row(mut p: Panel, lead: str) {
+    let spans = hint_spans(p.theme, "... ($lead", p.display.output_key)
+    pi_blood.tui.push_cut_spans(mut p.rows, spans)
+}
+
+/// `lead, key to expand)`; just `lead)` without a key for it.
+priv fn hint_spans(theme: pi_blood.coding_agent.theme.Theme, lead: str, key: str, action: str = "to expand") -> Vec<pi_blood.tui.StyledText> {
+    let muted = theme.style("muted")
+    if key.is_empty() { return [pi_blood.tui.span("$lead)", muted)] }
+    [pi_blood.tui.span("$lead, ", muted), pi_blood.tui.span(key, theme.style("dim")), pi_blood.tui.span(" $action)", muted)]
+}
+
+priv fn push_tool(mut r: pi_blood.tui.StyledRows, entry: Entry, width: u64, theme: pi_blood.coding_agent.theme.Theme, display: Display) {
+    let p = Panel { width, rows: std.mem.replace(mut r, pi_blood.tui.new_rows(0)), theme: theme.clone(), display: display.clone() }
+    let .Some(call) = entry.call.clone() else { return }
+    match call.name {
+        "read" => push_read(mut p, entry, call.arguments),
+        "bash" | "!" | "!!" => push_command(mut p, entry, call.arguments),
+        "edit" => push_edit(mut p, entry, call.arguments),
+        "write" => push_write(mut p, entry, call.arguments),
+        "grep" => push_grep(mut p, entry, call.arguments),
+        "find" => push_find(mut p, entry, call.arguments),
+        "ls" => push_ls(mut p, entry, call.arguments),
+        name if is_mcp_tool(name) => push_other(mut p, entry, call),
+        _ => push_unknown(mut p, entry, call),
+    }
+    let Panel { rows, .. } = move p
+    r = rows
+}
+
+/// A text argument: the text, empty when it is left out, or `.None` when it is something else.
+priv fn text_of_argument(arguments: std.json.Value, key: str) -> Option<str> {
+    let .Some(value) = arguments.get_view(key) else { return .Some("") }
+    if value.is_null() { return .Some("") }
+    value.as_str().map({ move text => pi_blood.tui.plain_text(text) })
+}
+
+/// A number argument as text, empty when it is left out.
+priv fn number_of_argument(arguments: std.json.Value, key: str) -> str {
+    let .Some(value) = arguments.get_view(key) else { return "" }
+    if value.is_null() { return "" }
+    value.as_str() ?? value.encode()
+}
+
+/// A path in the color of a link, dots where there is none yet.
+priv fn Panel.path(p: Panel, path: Option<str>, fallback: str = "") -> pi_blood.tui.StyledText {
+    let .Some(given) = path else { return p.span("[invalid arg]", "error") }
+    let shown = if given.is_empty() { fallback.clone() } else { given }
+    if shown.is_empty() { return p.span("...", "toolOutput") }
+    p.span(from_home(shown, p.display.home), "accent")
+}
+
+priv fn from_home(path: str, home: str) -> str {
+    if !home.is_empty() && home != "/" && (path == home || path.starts_with("$home/")) { "~${path[home.len()..]}" } else { path.clone() }
+}
+
+/// What the entry says as one text, with a line for each image that the terminal cannot show.
+priv fn shown_output(entry: Entry, display: Display) -> str {
+    let text = pi_blood.tui.plain_text(entry.text)
+    if display.shows_pictures { return text }
+    for note in entry.image_notes { text = if text.is_empty() { note.clone() } else { "$text\n$note" } }
+    text
+}
+
+/// The first `limit` of `lines`, and how many more there are.
+priv fn Panel.first_lines(mut p: Panel, lines: Vec<str>, limit: u64, role: str) {
+    let count = if p.display.full_output { lines.len() } else { std.num.min(lines.len(), limit) }
+    for i in 0..count { p.text(lines[i], role) }
+    if count < lines.len() { p.hint("${lines.len() - count} more lines") }
+}
+
+/// `lines` without the empty ones at the end.
+priv fn without_blank_end(move lines: Vec<str>) -> Vec<str> {
+    while !lines.is_empty() && lines[lines.len() - 1].is_empty() { lines.truncate(lines.len() - 1) }
+    lines
+}
+
+priv fn detail(entry: Entry, key: str) -> Option<std.json.Value> {
+    let .Some(details) = entry.details else { return .None }
+    details.get_view(key).map({ move v => v.to_owned() })
+}
+
+priv fn count_in(value: std.json.Value, key: str) -> u64 { value.get_view(key).and_then({ move v => v.as_u64() }) ?? 0 }
+
+/// The byte limit in KB with one decimal.
+priv fn byte_limit(cut: std.json.Value) -> str {
+    let bytes = count_in(cut, "maxBytes")
+    let tenths = (if bytes == 0 { 51200 } else { bytes }) * 10 / 1024
+    "${tenths / 10}.${tenths % 10}KB"
+}
+
+priv fn push_edit(mut p: Panel, entry: Entry, arguments: std.json.Value) {
+    pi_blood.tui.push_spans(mut p.rows, [p.bold("edit", "toolTitle"), p.span(" ", "toolTitle"), p.path(text_of_argument(arguments, "path"))])
+    if entry.kind == .ToolFailed && !entry.text.is_empty() {
+        p.gap()
+        p.text(shown_output(entry, p.display), "error")
+    }
+    if entry.kind == .ToolOk && detail(entry, "diff").and_then({ move diff => diff.as_str() }) is .Some(diff) {
+        p.gap()
+        for line in diff_rows(diff, p.theme) { pi_blood.tui.push_spans(mut p.rows, line) }
+    }
+}
+
+priv fn push_write(mut p: Panel, entry: Entry, arguments: std.json.Value) {
+    let path = text_of_argument(arguments, "path")
+    pi_blood.tui.push_spans(mut p.rows, [p.bold("write", "toolTitle"), p.span(" ", "toolTitle"), p.path(path)])
+    match text_of_argument(arguments, "content") {
+        .None => {
+            p.gap()
+            p.text("[invalid content arg - expected string]", "error")
+        },
+        .Some(content) => if !content.is_empty() {
+            p.gap()
+            let lines = without_blank_end(content.split("\n"))
+            let count = if p.display.full_output { lines.len() } else { std.num.min(lines.len(), WRITE_LINES) }
+            p.source(lines, count, path ?? "")
+            if count < lines.len() { p.hint("${lines.len() - count} more lines, ${lines.len()} total") }
+        },
+    }
+    if entry.kind == .ToolFailed && !entry.text.is_empty() {
+        p.gap()
+        p.text(shown_output(entry, p.display), "error")
+    }
+}
+
+/// The first `count` of `lines` in the colors of the language that the name of the file tells.
+priv fn Panel.source(mut p: Panel, lines: Vec<str>, count: u64, path: str) {
+    let language = language_of(path)
+    let colors = p.theme.markdown()
+    for i in 0..count {
+        match language {
+            .Some(name) => pi_blood.tui.push_spans(mut p.rows, pi_blood.tui.code_spans(lines[i], name, colors)),
+            .None => p.text(lines[i], "toolOutput"),
+        }
+    }
+}
+
+/// `:first-last` of the lines a `read` asks for, or nothing.
+priv fn line_range(arguments: std.json.Value) -> str {
+    let from = arguments.get_view("offset").and_then({ move v => v.as_i64() })
+    let count = arguments.get_view("limit").and_then({ move v => v.as_i64() })
+    if from.is_none() && count.is_none() { return "" }
+    let first = from ?? 1
+    if count is .Some(lines) && first < 1 << 40 && lines < 1 << 40 { ":$first-${first + lines - 1}" } else { ":$first" }
+}
+
+/// What a file tells an agent, by its name: the kind and what to call it.
+priv fn known_file(path: str, dir: str) -> Option<(str, str)> {
+    let whole = std.path.join(dir, path)
+    let parts = whole.split("/")
+    let name = parts[parts.len() - 1].clone()
+    if name == "SKILL.md" && parts.len() > 1 { return .Some(("skill", parts[parts.len() - 2].clone())) }
+    if ["AGENTS.md", "AGENTS.override.md", "CLAUDE.md"].to_vec().contains(name) {
+        return .Some(("resource", (try std.text.strip_prefix(whole, "$dir/")).ok() ?? whole))
+    }
+    .None
+}
+
+priv fn push_read(mut p: Panel, entry: Entry, arguments: std.json.Value) {
+    let path = text_of_argument(arguments, "path")
+    let range = p.span(line_range(arguments), "warning")
+    let known = if p.display.full_output || (path ?? "").is_empty() { Option<(str, str)>.None } else { known_file(path ?? "", p.display.dir) }
+    let expand = p.span(in_brackets(p.display.output_key, "to expand"), "dim")
+    let title: Vec<pi_blood.tui.StyledText> = match known {
+        .Some(("skill", name)) => [p.bold("[skill] ", "customMessageLabel"), p.span(name, "customMessageText"), range, expand],
+        .Some((kind, name)) => [p.bold("read $kind", "toolTitle"), p.span(" ", "toolTitle"), p.span(name, "accent"), range, expand],
+        .None => [p.bold("read", "toolTitle"), p.span(" ", "toolTitle"), p.path(path), range],
+    }
+    pi_blood.tui.push_spans(mut p.rows, title)
+    let blind = detail(entry, "imageUnsupportedByModel").and_then({ move model => model.as_str() })
+    let has_failed = entry.kind == .ToolFailed
+    if entry.kind != .ToolRunning && (p.display.full_output || has_failed) {
+        p.gap()
+        let lines = without_blank_end(shown_output(entry, p.display).split("\n"))
+        if has_failed || entry.image_notes.len() > 0 { p.first_lines(lines, ERROR_LINES, "toolOutput") } else { p.source(lines, lines.len(), path ?? "") }
+        if detail(entry, "truncation") is .Some(cut) {
+            p.text(if cut.get_view("firstLineExceedsLimit").and_then({ move v => v.as_bool() }) ?? false {
+                "[First line exceeds ${byte_limit(cut)} limit]"
+            } else if is_cut_by_lines(cut) {
+                "[Truncated: showing ${count_in(cut, "outputLines")} of ${count_in(cut, "totalLines")} lines (${count_in(cut, "maxLines")} line limit)]"
+            } else {
+                "[Truncated: ${count_in(cut, "outputLines")} lines shown (${byte_limit(cut)} limit)]"
+            }, "warning")
+        }
+    }
+    if blind is .Some(model) {
+        p.gap()
+        p.text("[$model does not support images; it saw a placeholder instead]", "warning")
+    }
+}
+
+priv fn is_cut_by_lines(cut: std.json.Value) -> bool { cut.get_view("truncatedBy").and_then({ move v => v.as_str() }) == .Some("lines") }
+
+priv fn push_command(mut p: Panel, entry: Entry, arguments: std.json.Value) {
+    let command = match text_of_argument(arguments, "command") {
+        .None => p.bold("[invalid arg]", "error"),
+        .Some("") => p.bold("...", "toolOutput"),
+        .Some(text) => p.bold(text, "toolTitle"),
+    }
+    let seconds = number_of_argument(arguments, "timeout")
+    let limit = if seconds.is_empty() || seconds == "0" { "" } else { " (timeout ${seconds}s)" }
+    pi_blood.tui.push_spans(mut p.rows, [p.bold(if entry.call is .Some(call) && call.name != "bash" { "${call.name} " } else { "$$ " }, "toolTitle"), command, p.span(limit, "muted")])
+    let output = shown_output(entry, p.display).trim().clone()
+    let cut = detail(entry, "truncation")
+    let file = detail(entry, "fullOutputPath").and_then({ move path => path.as_str() })
+    let problem = detail(entry, "fullOutputError").and_then({ move why => why.as_str() })
+    if entry.kind != .ToolRunning && cut.is_some() { output = without_footer(output, file ?? problem ?? "") }
+    if !output.is_empty() {
+        p.gap()
+        p.last_rows(output, COMMAND_ROWS, "toolOutput")
+    }
+    let notes: Vec<str> = []
+    if file is .Some(path) { notes.push("Full output: $path") } else if problem is .Some(why) { notes.push("Could not save the full output: $why") }
+    if cut is .Some(found) { notes.push(cut_note(found)) }
+    if !notes.is_empty() {
+        p.gap()
+        p.text("[${std.text.join(notes, ". ")}]", "warning")
+    }
+    if entry.kind == .ToolRunning && entry.started_ns is .Some(start) {
+        p.gap()
+        p.text("Elapsed ${duration((p.display.now_ns - start) / 1_000_000)}", "muted")
+    }
+    if entry.kind != .ToolRunning && entry.took is .Some(ms) {
+        p.gap()
+        p.text("Took ${duration(ms)}", "muted")
+    }
+}
+
+priv fn cut_note(cut: std.json.Value) -> str {
+    if is_cut_by_lines(cut) { "Truncated: showing ${count_in(cut, "outputLines")} of ${count_in(cut, "totalLines")} lines" } else {
+        "Truncated: ${count_in(cut, "outputLines")} lines shown (${byte_limit(cut)} limit)"
+    }
+}
+
+/// The output without a note for the model at its end that names `mark`, which the panel gives in its
+/// own words.
+priv fn without_footer(output: str, mark: str) -> str {
+    let parts = output.split("\n\n")
+    let last = parts[parts.len() - 1].clone()
+    if mark.is_empty() || !last.trim().starts_with("[") || !last.ends_with("]") || !last.contains(mark) { return output.clone() }
+    output[..output.len() - last.len()].trim_end().clone()
+}
+
+/// The last `limit` rows of `text` as it is wrapped, below how many more there are.
+priv fn Panel.last_rows(mut p: Panel, text: str, limit: u64, role: str) {
+    let whole = pi_blood.tui.new_rows(p.width)
+    pi_blood.tui.push_spans(mut whole, [p.span(text, role)])
+    let hidden = if p.display.full_output { 0 } else { whole.rows.len().saturating_sub(limit) }
+    if hidden > 0 { p.hint_row("$hidden earlier lines") }
+    for i in hidden..whole.rows.len() { p.rows.rows.push(whole.rows[i].clone()) }
+}
+
+/// `4.2s` below a minute, then `1m 30s` and `2h 3m 4s`.
+priv fn duration(ms: u64) -> str {
+    let tenths = (ms + 50) / 100
+    if ms < 60_000 { return "${tenths / 10}.${tenths % 10}s" }
+    let seconds = ms / 1000
+    if seconds < 3600 { return "${seconds / 60}m ${seconds % 60}s" }
+    "${seconds / 3600}h ${seconds / 60 % 60}m ${seconds % 60}s"
+}
+
+priv fn push_grep(mut p: Panel, entry: Entry, arguments: std.json.Value) {
+    let pattern = match text_of_argument(arguments, "pattern") {
+        .Some(text) => p.span("/$text/", "accent"),
+        .None => p.span("[invalid arg]", "error"),
+    }
+    let place = match text_of_argument(arguments, "path") {
+        .Some(path) => p.span(if path.is_empty() { "." } else { from_home(path, p.display.home) }, "toolOutput"),
+        .None => p.span("[invalid arg]", "error"),
+    }
+    let glob = text_of_argument(arguments, "glob") ?? ""
+    let limit = number_of_argument(arguments, "limit")
+    let rest = "${if glob.is_empty() { "" } else { " ($glob)" }}${if limit.is_empty() { "" } else { " limit $limit" }}"
+    pi_blood.tui.push_spans(mut p.rows, [p.bold("grep", "toolTitle"), p.span(" ", "toolTitle"), pattern, p.span(" in ", "toolOutput"), place, p.span(rest, "toolOutput")])
+    p.listing(entry, GREP_LINES, "matchLimitReached", "matches")
+}
+
+priv fn push_find(mut p: Panel, entry: Entry, arguments: std.json.Value) {
+    let pattern = match text_of_argument(arguments, "pattern") {
+        .Some(text) => p.span(text, "accent"),
+        .None => p.span("[invalid arg]", "error"),
+    }
+    let place = match text_of_argument(arguments, "path") {
+        .Some(path) => p.span(if path.is_empty() { "." } else { from_home(path, p.display.home) }, "toolOutput"),
+        .None => p.span("[invalid arg]", "error"),
+    }
+    let limit = number_of_argument(arguments, "limit")
+    let rest = if limit.is_empty() { "" } else { " (limit $limit)" }
+    pi_blood.tui.push_spans(mut p.rows, [p.bold("find", "toolTitle"), p.span(" ", "toolTitle"), pattern, p.span(" in ", "toolOutput"), place, p.span(rest, "toolOutput")])
+    p.listing(entry, LIST_LINES, "resultLimitReached", "results")
+}
+
+priv fn push_ls(mut p: Panel, entry: Entry, arguments: std.json.Value) {
+    let limit = number_of_argument(arguments, "limit")
+    let rest = if limit.is_empty() { "" } else { " (limit $limit)" }
+    pi_blood.tui.push_spans(mut p.rows, [p.bold("ls", "toolTitle"), p.span(" ", "toolTitle"), p.path(text_of_argument(arguments, "path"), "."), p.span(rest, "toolOutput")])
+    p.listing(entry, LIST_LINES, "entryLimitReached", "entries")
+}
+
+/// The start of what a search found, and which limits it met.
+priv fn Panel.listing(mut p: Panel, entry: Entry, lines: u64, limit_key: str, things: str) {
+    let output = shown_output(entry, p.display).trim().clone()
+    if !output.is_empty() {
+        p.gap()
+        p.first_lines(output.split("\n"), lines, "toolOutput")
+    }
+    let notes: Vec<str> = []
+    if detail(entry, limit_key).and_then({ move v => v.as_u64() }) is .Some(limit) { notes.push("$limit $things limit") }
+    if detail(entry, "truncation") is .Some(cut) { notes.push("${byte_limit(cut)} limit") }
+    if detail(entry, "linesTruncated").is_some() { notes.push("some lines truncated") }
+    if !notes.is_empty() { p.text("[Truncated: ${std.text.join(notes, ", ")}]", "warning") }
+}
+
+/// The tools of MCP servers, and those that find them.
+priv fn is_mcp_tool(name: str) -> bool { name.starts_with("mcp__") || name == "tool_search" || name.starts_with("list_mcp_") || name == "read_mcp_resource" }
+
+/// A tool that is not there: the call as it was sent.
+priv fn push_unknown(mut p: Panel, entry: Entry, call: pi_blood.ai.message.ToolCall) {
+    let sent = (try std.json.format_pretty(call.arguments.encode())).ok() ?? ""
+    pi_blood.tui.push_spans(mut p.rows, [p.bold(pi_blood.tui.plain_text(call.name), "toolTitle")])
+    p.gap()
+    p.text(pi_blood.tui.plain_text(sent), "text")
+    let output = shown_output(entry, p.display)
+    if !output.is_empty() { p.text(output, "text") }
+}
+
+/// Any other tool, such as one of an MCP server, by its name and all its arguments.
+priv fn push_other(mut p: Panel, entry: Entry, call: pi_blood.ai.message.ToolCall) {
+    let name = p.bold(pi_blood.tui.plain_text(tool_label(call.name)), "toolTitle")
+    let pairs: Vec<(str, std.json.Value)> = []
+    if call.arguments is .Object { keys, values } {
+        for i in 0..keys.len() { pairs.push((keys[i].clone(), values[i].clone())) }
+    }
+    if p.display.full_output {
+        pi_blood.tui.push_spans(mut p.rows, [name])
+        for (key, value) in pairs {
+            let text = value.as_str() ?? (try std.json.format_pretty(value.encode())).ok() ?? ""
+            p.text("  $key: ${pi_blood.tui.plain_text(text).replace("\n", "\n    ")}", "muted")
+        }
+    } else {
+        let line = pi_blood.tui.plain_text(std.text.join(["$key=${value.encode()}" for (key, value) in pairs], " "))
+        if line.len() > MAX_ARGUMENTS { line = "${line[..line.floor_char_boundary(MAX_ARGUMENTS - 3)]}..." }
+        pi_blood.tui.push_spans(mut p.rows, [name, p.span(if line.is_empty() { "" } else { " $line" }, "muted")])
+    }
+    let output = shown_output(entry, p.display).trim().clone()
+    if output.is_empty() { return }
+    p.gap()
+    let whole = pi_blood.tui.new_rows(p.width)
+    pi_blood.tui.push_spans(mut whole, [p.span(output, if entry.kind == .ToolFailed { "error" } else { "toolOutput" })])
+    let count = if p.display.full_output { whole.rows.len() } else { std.num.min(whole.rows.len(), OTHER_ROWS) }
+    for i in 0..count { p.rows.rows.push(whole.rows[i].clone()) }
+    if count < whole.rows.len() { p.hint_row("${whole.rows.len() - count} more lines") }
+}
+
+/// `server/tool` for a tool of an MCP server.
+priv fn tool_label(name: str) -> str {
+    let parts = name.split("__")
+    if parts.len() < 3 || parts[0] != "mcp" { return name.clone() }
+    "${parts[1]}/${name[5 + parts[1].len() + 2..]}"
+}
