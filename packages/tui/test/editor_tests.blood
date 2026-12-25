@@ -1,0 +1,166 @@
+namespace pi_blood.tui
+
+priv fn editor_with(text: str) -> Editor {
+    let e = new_editor()
+    e.insert(text)
+    e
+}
+
+priv fn keys(mut e: Editor, commands: [Edit]) { for command in commands { e.edit(command) } }
+
+test "deletions next to each other come back as one, and older ones after it" {
+    let e = editor_with("one two three")
+    keys(mut e, [.DeleteWordBackward, .DeleteToLineStart])
+    assert e.is_empty()
+    keys(mut e, [.Yank, .LineStart, .DeleteWordForward])
+    assert e.text() == " two three"
+    keys(mut e, [.Yank])
+    assert e.text() == "one two three"
+    keys(mut e, [.YankPop])
+    assert e.text() == "one two three two three" && e.caret() == 13
+    keys(mut e, [.Left, .YankPop])
+    assert e.caret() == 12
+    keys(mut e, [.Undo])
+    assert e.text() == "one two three"
+}
+
+test "undo takes back a word at a time" {
+    let e = new_editor()
+    for c in ["o", "n", "e", " ", "t", "w", "o"] { e.type_text(c) }
+    keys(mut e, [.Undo])
+    assert e.text() == "one"
+    keys(mut e, [.Undo, .Undo])
+    assert e.is_empty()
+    e.insert("sent")
+    e.finish()
+    keys(mut e, [.Undo])
+    assert e.is_empty()
+    e.insert("kept")
+    e.clear()
+    keys(mut e, [.Undo])
+    assert e.text() == "kept"
+}
+
+test "a jump goes to a character on either side" {
+    let e = editor_with("a.b\nc.d")
+    let jumps: Vec<(Edit, u32, u64)> = [(.JumpBackward, '.', 5), (.JumpBackward, '.', 1), (.JumpForward, 'd', 6), (.JumpForward, 'a', 6)]
+    for (command, to, at) in jumps {
+        e.edit(command)
+        assert e.is_jumping()
+        e.finish_jump(.Some(to))
+        assert e.caret() == at && !e.is_jumping()
+    }
+    // The same key again gives it up.
+    keys(mut e, [.JumpForward, .JumpForward])
+    assert !e.is_jumping()
+}
+
+test "up and down go through the history and back to the draft" {
+    let e = editor_with("draft")
+    for text in ["first", "second\nline", "first", " "] { e.remember(text) }
+    // First to the start of the row, then to older prompts, each with the cursor at its start.
+    keys(mut e, [.Up])
+    assert e.text() == "draft" && e.caret() == 0
+    keys(mut e, [.Up])
+    assert e.text() == "first" && e.caret() == 0
+    keys(mut e, [.Up, .Up])
+    assert e.text() == "second\nline" && e.caret() == 0
+    keys(mut e, [.Down])
+    assert e.text() == "second\nline" && e.caret() == 7
+    keys(mut e, [.Down])
+    assert e.text() == "first" && e.caret() == 5
+    keys(mut e, [.Down])
+    assert e.text() == "draft" && e.caret() == 0
+    keys(mut e, [.Down])
+    assert e.caret() == 5
+    keys(mut e, [.HistoryPrevious])
+    e.type_text("!")
+    keys(mut e, [.HistoryNext])
+    assert e.text() == "!first"
+}
+
+test "words end at marks, spaces and lines" {
+    let e = editor_with("foo.bar(x)  don't\nlast")
+    let stops: Vec<u64> = []
+    for _ in 0..12 {
+        e.edit(.WordLeft)
+        stops.push(e.caret())
+    }
+    assert stops == [18, 17, 16, 15, 12, 9, 8, 7, 4, 3, 0, 0]
+    stops = []
+    for _ in 0..12 {
+        e.edit(.WordRight)
+        stops.push(e.caret())
+    }
+    assert stops == [3, 4, 7, 8, 9, 10, 15, 16, 17, 18, 22, 22]
+}
+
+test "rows break between words, after their spaces, and inside words that are too long" {
+    let cases: Vec<(str, u64, Vec<str>)> = [
+        ("one two three", 8, ["one two ", "three"]),
+        ("one  two", 4, ["one ", " two"]),
+        ("abcdefgh ij", 5, ["abcde", "fgh ", "ij"]),
+        ("中文字符", 5, ["中文", "字符"]),
+        ("a 中文", 4, ["a 中", "文"]),
+        ("a\n\nb", 9, ["a", "", "b"]),
+        ("", 9, [""]),
+    ]
+    for (text, width, rows) in cases {
+        let e = editor_with(text)
+        assert e.lay_out(width, 20).rows == rows && e.height(width) == rows.len()
+    }
+}
+
+test "the cursor keeps its column over shorter rows" {
+    let e = editor_with("long line here\nab\nanother line")
+    keys(mut e, [.Up])
+    assert e.caret() == 17
+    keys(mut e, [.Up])
+    assert e.caret() == 12
+    keys(mut e, [.Down, .Left, .Down])
+    assert e.caret() == 19
+    // Rows of one line count as well.
+    let e = editor_with("aaaa bbbb cccc")
+    let _ = e.lay_out(5, 5)
+    keys(mut e, [.Up])
+    assert e.caret() == 9
+    keys(mut e, [.Up])
+    assert e.caret() == 4
+    keys(mut e, [.PageDown])
+    assert e.caret() == 14
+}
+
+test "a marker is one character for the cursor, also where it takes several rows" {
+    let e = editor_with("x\n")
+    e.paste(std.text.join(["row $i" for i in 1..=12], "\n"))
+    e.insert("yz\nlast")
+    let page = e.lay_out(8, 20)
+    assert page.rows == ["x", "[paste ", "#1 +12 ", "lines]yz", "last"]
+    keys(mut e, [.LineStart, .Right, .Up])
+    // It stops once, at the start.
+    assert e.caret() == 2
+    keys(mut e, [.Up])
+    assert e.caret() == 1
+    keys(mut e, [.Down])
+    assert e.caret() == 2
+    keys(mut e, [.Down])
+    assert e.caret() == 26
+    keys(mut e, [.WordLeft, .WordLeft, .WordLeft])
+    assert e.caret() == 22 && e.lay_out(40, 20).under == "y"
+    keys(mut e, [.Left])
+    assert e.caret() == 2 && e.lay_out(40, 20).under == "[paste #1 +12 lines]" && e.lay_out(8, 20).under == "["
+}
+
+test "the page moves with the cursor" {
+    let e = editor_with(std.text.join(["$i" for i in 1..=9], "\n"))
+    let page = e.lay_out(10, 5)
+    assert page.above == 4 && page.below == 0 && page.caret_row == 4 && page.caret_col == 1
+    keys(mut e, [.Up, .Up])
+    let page = e.lay_out(10, 5)
+    assert page.above == 4 && page.caret_row == 2
+    keys(mut e, [.PageUp])
+    let page = e.lay_out(10, 5)
+    assert page.rows == ["2", "3", "4", "5", "6"] && page.above == 1 && page.below == 3
+    e.place(2, 9)
+    assert e.caret() == 7
+}

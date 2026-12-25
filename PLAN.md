@@ -104,7 +104,8 @@ milestone is done when every documented item in its pages has a test or is liste
 - **Commands.** `/share` and `/bug` upload to Pi's own services or a GitHub account. `/changelog` and `/llama`: Pi's release notes, and a provider that is
   out of scope. `/debug` writes a file for Pi's developers.
 - **Keys.** The Windows and WSL defaults: Windows is out of scope, and WSL is not told apart. The mouse selects only in
-  the conversation, where Pi also takes the editor and the footer. Ctrl-V pastes no
+  the conversation, where Pi also takes the editor and the footer. Words of Chinese and
+  Japanese are not told apart by a dictionary: the keys for words take a run of such characters as one. Ctrl-V pastes no
   images or files on macOS, which has no command for them, and takes only the formats that models do.
   Without Kitty's keyboard protocol Ctrl-J submits, because Blood's terminal input does not tell its byte from Enter.
 - **Themes.** `system` uses the terminal's 16 colors by their numbers, as Pi does for a terminal that
@@ -112,7 +113,7 @@ milestone is done when every documented item in its pages has a test or is liste
   but have nothing to color yet: exported pages keep their own style.
 - **Markdown.** Formulas and mermaid diagrams stay as they were written.
   Languages without rules of their own have the one color of a code block.
-- **Settings.** `/settings` has only settings that something here reads. Missing are `showHardwareCursor`, `outputPad`, `terminal.clearOnShrink`,
+- **Settings.** `/settings` has only settings that something here reads. Missing are `outputPad`, `terminal.clearOnShrink`,
   `transport`, `sessionShareDestination`, `cacheWarming`, `markdown.mermaid`, `collapseChangelog`, `warnings` and `notices`. A change during a turn counts from its end on.
 - **Images.** None in regular mode, where the view does not know its place on the screen. None inside tmux, screen or Zellij, unless forced: they do not pass them on. iTerm2 cannot show part of an
   image, so one that is partly scrolled off is blank. Only the first frame of an animation is sent to Kitty.
