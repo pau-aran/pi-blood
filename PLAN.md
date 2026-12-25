@@ -131,7 +131,7 @@ milestone is done when every documented item in its pages has a test or is liste
 
 - **Changes during a run.** `get_entries` and its like show a change of model, level or name at once, but the session's file
   gets it only with the next message.
-- **RPC without a key.** Without a key for any model pi_blood does not start; Pi starts with a model named `unknown`.
+- **SIGINT in RPC.** The exit status is 130, after the commands are killed. Pi dies of the signal and leaves a command running.
 - **Models in RPC.** The headers that Pi sends to Copilot to pass for GitHub's editor are not sent and so not listed. The fields come in Pi's usual
   order, which there differs a little from model to model.
 - **Arguments in RPC.** An unknown thinking level, queue mode or `streamingBehavior`, an empty message and a line that is

@@ -104,6 +104,7 @@ pub fn run(move conversation: pi_blood.coding_agent.conversation.Conversation)
             let reader = fork {
                 read_commands(state, shared, mirror, place, cancels, work_jobs, bash_jobs, asides, session_ready, output)
                 cancels.with { mut c => c.ended = true }
+                state.with { mut s => s.end_events() }
                 stop(cancels)
                 std.sync.Channel.close(asides)
                 std.sync.Channel.close(work_jobs)
@@ -195,6 +196,9 @@ priv fn stop(cancels: std.sync.Mutex<Cancels>) {
 priv fn write(records: Vec<str>) needs { std.sys.Stdio } {
     std.sys.Stdio.write_out(std.text.join(records, "")) ?? ()
 }
+
+/// The same with events of the session, which nobody is told of once the client has closed stdin. As in Pi.
+priv fn write_events(s: pi_blood.coding_agent.rpc.State, records: Vec<str>) needs { std.sys.Stdio } { write(s.wanted(records)) }
 
 /// Holds `state`, as every writer does, so that records do not mix.
 priv fn write_update(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, request: pi_blood.coding_agent.rpc.Request, chunk: str) needs { std.sys.Stdio } {
@@ -472,9 +476,9 @@ priv fn catch_up(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, cancels
 }
 
 /// Keeps the state up with what extensions do to the conversation.
-priv fn sync(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, mirror: std.sync.Mutex<pi_blood.coding_agent.conversation.Mirror>, c: pi_blood.coding_agent.conversation.Conversation, moved: bool) needs { std.sys.Stdio } {
+priv fn sync(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, mirror: std.sync.Mutex<pi_blood.coding_agent.conversation.Mirror>, c: pi_blood.coding_agent.conversation.Conversation, moved: bool) needs { std.sys.Process, std.sys.Stdio } {
     let fresh = pi_blood.coding_agent.rpc.state_of(c)
-    state.with { mut s => write(s.sync(move fresh, moved, mirror.with({ m => m.is_settled() }))) }
+    state.with { mut s => write_events(s, s.sync(move fresh, moved, mirror.with({ m => m.is_settled() }))) }
 }
 
 /// Lets extensions have what the client says while nothing runs, and starts a run with what is left.
@@ -631,7 +635,7 @@ priv fn run_agent(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, cancel
         }
     } catch {
         pi_blood.coding_agent.conversation.ConversationError { message } => {
-            state.with { mut s => write(s.run_failed(message)) }
+            state.with { mut s => write_events(s, s.run_failed(message)) }
             pi_blood.ai.message.StopReason.Error
         },
     }
@@ -644,7 +648,7 @@ priv fn run_agent(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, cancel
             k.leaving
         }
         let step = s.after_run(if aborted { .Aborted } else { stop }, leaving)
-        write(step.records)
+        write_events(s, step.records)
         step.execute
     }
 }
@@ -653,14 +657,14 @@ priv fn begin_turn(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>) -> Ve
     let now = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
     state.with { mut s =>
         let turn = s.begin_turn(now)
-        write(turn.records)
+        write_events(s, turn.records)
         turn.inputs
     }
 }
 
 priv fn report(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, progress: pi_blood.coding_agent.conversation.Progress, cancel: std.tasks.CancelSource) needs { std.sys.Random, std.sys.Stdio } {
     if progress is .Problem(message) { tell(state, message, "warning") }
-    state.with { mut s => write(s.progress(progress, cancel.is_cancelled())) }
+    state.with { mut s => write_events(s, s.progress(progress, cancel.is_cancelled())) }
 }
 
 /// The run that stood in the way has ended by now, along with `cancel`.
@@ -676,7 +680,7 @@ priv fn compact_now(
 {
     if !state.with({ s => s.interrupts_run() }) { return compact(state, mut c, request, instructions, cancel) }
     let renewed = state.with { mut s =>
-        write(s.begin_compaction())
+        write_events(s, s.begin_compaction())
         cancels.with { mut k => if k.leaving { k.work.share() } else { usable(mut k.work) } }
     }
     compact(state, mut c, request, instructions, renewed)
@@ -695,5 +699,5 @@ priv fn compact(
     let outcome: Result<pi_blood.coding_agent.conversation.Compacted, str> = try { .Ok(c.compact(instructions, cancel) { progress => report(state, progress, cancel) }?) } catch {
         pi_blood.coding_agent.conversation.ConversationError { message } => .Err(message),
     }
-    state.with { mut s => write(s.compaction_ended(request, outcome, cancel.is_cancelled())) }
+    state.with { mut s => write_events(s, s.compaction_ended(request, outcome, cancel.is_cancelled())) }
 }
