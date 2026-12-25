@@ -355,7 +355,8 @@ pub fn Conversation.run_inputs(
         let offer = pi_blood.coding_agent.mcp.Mcp.offer(c.messages.view_of(), cancel)
         for problem in offer.problems { report(.Problem(problem.clone())) }
         let stop = c.run_round(offer, cancel) { event => report(.Agent(event.clone())) }?
-        if stop is .Error && c.wait_to_retry(attempt, cancel, { wait =>
+        let too_long = overflowed(c)
+        if stop is .Error && !too_long && c.wait_to_retry(attempt, cancel, { wait =>
             attempt = wait.attempt
             report(.RetryWait(wait.clone()))
         }) { continue }
@@ -363,9 +364,10 @@ pub fn Conversation.run_inputs(
             report(.RetryEnd { attempt, error: if stop is .Error | .Aborted { c.last_error() } else { .None } })
             attempt = 0
         }
-        if c.auto_compact && stop is .Error && !recovered && overflowed(c) {
+        if c.auto_compact && too_long && !recovered {
             recovered = true
-            if !c.auto_compact(.Overflow, cancel, report) { return stop }
+            // A reply that came through all the same needs no other.
+            if !c.auto_compact(.Overflow, cancel, report) || stop is .Stop { return stop }
         } else if !(stop is .ToolUse && c.ends_with_tool_result()) {
             return stop
         }
@@ -484,15 +486,10 @@ priv fn Conversation.is_nearly_full(c: Conversation) -> bool {
     pi_blood.coding_agent.compaction.should_compact(used, c.model.context_window, c.budget.reserve)
 }
 
-/// Whether the last request was refused because the context is too long. OpenAI documents an error
-/// code for that. Anthropic documents only this message, under the type of every invalid request:
-/// https://platform.claude.com/docs/en/build-with-claude/context-windows
-/// https://developers.openai.com/api/docs/guides/error-codes
 priv fn overflowed(c: Conversation) -> bool {
     if c.messages.is_empty() { return false }
     let .Assistant(reply) = c.messages[c.messages.len() - 1] else { return false }
-    let error = reply.error.clone() ?? ""
-    error.contains("prompt is too long") || error.contains("context_length_exceeded")
+    pi_blood.ai.failure.is_too_long(reply, c.model.context_window)
 }
 
 /// Compacts and reports it. Returns whether it did. With nothing to summarise it reports nothing.
@@ -700,7 +697,9 @@ priv fn ask(
                 timeout_ms: c.settings.retry.provider_timeout_ms,
                 long_cache: c.registry.env_of(c.model.provider).get("PI_CACHE_RETENTION") == .Some("long"),
             }
-            pi_blood.ai.provider.stream(question, emit)
+            let retry = c.settings.retry
+            let again = pi_blood.ai.retry.ProviderSettings { max_retries: retry.provider_max_retries, max_delay_ms: retry.provider_max_retry_delay_ms }
+            pi_blood.ai.retry.stream(again, question, emit)
         }
     }
 }

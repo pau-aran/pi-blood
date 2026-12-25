@@ -73,7 +73,7 @@ pub fn stream(
         "openai-responses" | "azure-openai-responses" => pi_blood.ai.openai.stream(request, on_event)?,
         other => pi_blood.ai.message.Assistant { error: .Some("no support for the API $other"), retryable: false, ..new_reply(request) },
     }
-    reply.retryable = reply.retryable && reply.stop is .Error
+    if reply.stop is .Error { reply.retryable = reply.retryable || pi_blood.ai.failure.may_pass(reply.error.clone() ?? "") } else { reply.retryable = false }
     reply.duration_ms = .Some((std.sys.Clock.now() - started) / 1_000_000)
     reply.usage.cost = request.model.cost(reply.usage)
     reply.thinking = if request.model.effort(request.thinking) is .Some(effort) { .Some(effort.level) } else { .None }
@@ -89,7 +89,7 @@ pub fn new_reply(request: Request) -> pi_blood.ai.message.Assistant needs { std.
 }
 
 /// Why a request brought no complete reply. `retryable` is as in `Assistant`.
-pub struct Failure { pub stop: pi_blood.ai.message.StopReason, pub error: str, pub retryable: bool = false }
+pub struct Failure { pub stop: pi_blood.ai.message.StopReason, pub error: str, pub retryable: bool = false, pub refusal: Option<pi_blood.ai.message.Refusal> = .None }
 
 /// The messages of `request` as its API accepts them back, whatever a resumed session holds: thinking
 /// only from the same provider and API and, but for Mistral, signed, images only for a model that sees them, arguments that are
@@ -246,7 +246,13 @@ pub fn exchange_bytes(
     let all = headers.clone()
     for header in request.model.headers { all.push(header.clone()) }
     let post = prepared(request, http.ClientRequest.post("${request.model.base_url}$path$query").with_json_body(body), all)?
-    let opened = http.Client.open(post) catch { e => fail client_failure(e) }
+    let opened = http.Client.open(post) catch {
+        e => {
+            let failure = client_failure(e)
+            if failure.retryable { failure.refusal = .Some(pi_blood.ai.message.Refusal {}) }
+            fail failure
+        },
+    }
     let (status, reply_headers, handle) = http.OpenedResponse.into_parts(move opened)
     defer http.Client.close_body_quiet(move handle)
     if status != 200 { fail read_error(name, status, reply_headers, mut handle)? }
@@ -307,27 +313,41 @@ priv fn read_error(name: str, status: u16, headers: http.ClientHeaders, mut hand
         data.push_bytes(chunk.data)
         if chunk.done { break }
     }
-    let passes = status is 408 | 409 | 429 || status >= 500
-    let retryable = if headers.get("x-should-retry") is .Some(advice) { advice == "true" } else { passes && !is_spent(std.text.from_utf8_lossy(data)) }
-    let failure = reported_error(name, std.json.Cursor.new(data)) ?? plain_error(name, status, std.json.Cursor.new(data)) ?? Failure { stop: .Error, error: "$name returned HTTP $status" }
-    Failure { retryable, ..failure }
+    let failure = reported_error(name, std.json.Cursor.new(data), "HTTP $status, ") ?? plain_error(name, status, std.json.Cursor.new(data))
+        ?? unread_error(name, status, std.text.from_utf8_lossy(data))
+    let passes = match headers.get("x-should-retry") {
+        .Some("true") => true,
+        .Some("false") => false,
+        _ => status is 408 | 409 | 429 || status >= 500,
+    }
+    let refusal: Option<pi_blood.ai.message.Refusal> = if passes { .Some(pi_blood.ai.message.Refusal { wait_ms: asked_wait(headers) }) } else { .None }
+    Failure { refusal, ..failure }
 }
 
-/// Whether an error is about money or Google's quota for a day. Those come as HTTP 429 too, but
-/// waiting does not help:
-/// https://developers.openai.com/api/docs/guides/error-codes
-/// https://platform.claude.com/docs/en/api/errors
-priv fn is_spent(body: str) -> bool {
-    body.contains("spend_limit") || body.contains("usage_limit") || body.contains("credit_balance") || body.contains("insufficient_quota") || body.contains("PerDay")
+/// The start of a body that is not JSON, unless it is a page.
+priv fn unread_error(name: str, status: u16, body: str) -> Failure {
+    let said = body.trim()
+    let shown = if said.is_empty() || said.starts_with("<") { "" } else { ": ${said[..said.floor_char_boundary(400)]}" }
+    Failure { stop: .Error, error: "$name returned HTTP $status$shown" }
+}
+
+/// How long the provider asks to be left alone.
+priv fn asked_wait(headers: http.ClientHeaders) -> Option<u64> {
+    for (name, unit) in [("retry-after-ms", 1.0f64), ("retry-after", 1000.0)] {
+        let .Some(text) = headers.get(name) else { continue }
+        let count = std.num.parse_f64(text.trim()) ?? -1.0
+        if count >= 0.0 { return .Some((count * unit).to_u64()) }
+    }
+    .None
 }
 
 /// Reads the `error` object that the providers send. OpenAI's `code` says more than its `type`, but
 /// can be missing or null; Anthropic has only the `type`. Google's `code` is the HTTP status, and it
-/// has the kind in `status`.
-pub fn reported_error(name: str, data: std.json.Cursor) -> Failure fails { std.json.Bad } {
+/// has the kind in `status`. `before` goes in front of the kind.
+pub fn reported_error(name: str, data: std.json.Cursor, before: str = "") -> Failure fails { std.json.Bad } {
     let error = data.field("error")?
     let kind = error.opt_str("status")? ?? error.opt_str("code")? ?? error.field("type")?.as_str()?
-    Failure { stop: .Error, error: "$name error: ${error.field("message")?.as_str()?} ($kind)", retryable: is_passing(kind) }
+    Failure { stop: .Error, error: "$name error: ${error.field("message")?.as_str()?} ($before$kind)" }
 }
 
 /// Reads an error that is only a `message`, as Mistral and Amazon send them, or Mistral's `detail`.
@@ -335,12 +355,4 @@ priv fn plain_error(name: str, status: u16, data: std.json.Cursor) -> Failure fa
     let message = data.opt_str("message") ?? .None
     let said = message ?? std.text.from_utf8_lossy(data.field("detail")?.raw()?)
     Failure { stop: .Error, error: "$name error: $said (HTTP $status)" }
-}
-
-/// Whether `kind`, a provider's name for an error inside a reply, means that asking again can work.
-pub fn is_passing(kind: str) -> bool {
-    kind is "api_error" | "overloaded_error" | "rate_limit_error" | "timeout_error"
-        | "rate_limit_exceeded" | "server_error" | "server_is_overloaded" | "slow_down"
-        // https://ai.google.dev/gemini-api/docs/troubleshooting
-        | "RESOURCE_EXHAUSTED" | "UNAVAILABLE" | "INTERNAL" | "DEADLINE_EXCEEDED"
 }

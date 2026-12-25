@@ -124,7 +124,8 @@ milestone is done when every documented item in its pages has a test or is liste
 - **Streaming.** A tool call arrives whole, as one `toolcall_delta`, and `message_update` has no usage until the reply ends.
 - **Second signal.** Pi's RPC mode exits at once on a second signal. Ours first ends the commands that still run, so
   that none is left behind.
-- **Retries.** `retry.provider.maxRetries` and `maxRetryDelayMs`: requests are repeated by the conversation only.
+- **Retries.** A reply cut at the output limit is not compacted and asked again, unless the context left no room for any reply.
+  `retry-after` as a date is not read, only as a number.
 
 ### Left out of milestone 13
 
