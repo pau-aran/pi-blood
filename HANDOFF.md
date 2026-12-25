@@ -86,8 +86,6 @@ From comparing `pi --help` and Pi's `slash-commands.md` with ours, and the lists
 - **Interactive:** search in the transcript, copy of a selection, `!` commands beside a running
   turn, theme files reloaded when they change, `/resume` switching between this directory and
   all, `trash` on delete, `@image` arguments in interactive mode.
-- **Streaming:** tool calls arrive whole instead of as deltas; `message_update` has no usage
-  until the end.
 - Everything under "Left out of milestone N" in `PLAN.md`. Each entry there has its reason;
   several reasons are limits of Blood (no proxy support, no RSA signing).
 
