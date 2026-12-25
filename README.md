@@ -550,7 +550,8 @@ those to `openai`, `openrouter`, `meta` and `github-copilot` can be renewed too.
 That model is `ollama/qwen2.5-coder:7b`. The fields are those of
 [Pi's reference](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models-configuration.md), also for the image and decision models
 that [scripts](docs/codemode.md#models) call;
-[PLAN.md](PLAN.md) lists what is left out. Keys and headers are written as in `auth.json`, but their commands run for every request.
+[PLAN.md](PLAN.md) lists what is left out. As in Pi, one wrong value makes the whole file unused, and a provider with a model that
+cannot work, such as one without an `api`, is left out; a warning says why. Keys and headers are written as in `auth.json`, but their commands run for every request.
 
 Programs that `pi_blood` starts see `AI_AGENT=pi` and `PI_CODING_AGENT=true`. Commands of the model's `bash` tool also see
 `PI_SESSION_ID`, `PI_SESSION_FILE` if the session is saved, `PI_PROVIDER`, `PI_MODEL` and `PI_REASONING_LEVEL`.

@@ -132,8 +132,8 @@ milestone is done when every documented item in its pages has a test or is liste
 - **Changes during a run.** `get_entries` and its like show a change of model, level or name at once, but the session's file
   gets it only with the next message.
 - **RPC without a key.** Without a key for any model pi_blood does not start; Pi starts with a model named `unknown`.
-- **Models in RPC.** `promptCache` and `inputLimits` are not sent, and `thinkingLevelMap` leaves out a level that the
-  provider calls by its own name.
+- **Models in RPC.** The headers that Pi sends to Copilot to pass for GitHub's editor are not sent and so not listed. The fields come in Pi's usual
+  order, which there differs a little from model to model.
 - **Arguments in RPC.** An unknown thinking level, queue mode or `streamingBehavior`, an empty message and a line that is
   `null` get an error. Pi takes the first four as they are, and ends on the last.
 - **Images.** `@image` arguments work with `-p` and `--mode json`; interactive mode refuses them.
