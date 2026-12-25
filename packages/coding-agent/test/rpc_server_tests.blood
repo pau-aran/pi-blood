@@ -208,7 +208,7 @@ test "an abort that comes after the last reply leaves the queue alone" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         provide { std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig { default_reply: .Some(pi_blood.coding_agent.conversation.says("Hello")) }) } {
             let conversation = pi_blood.coding_agent.conversation.start_test("/")?
-            let state = pi_blood.coding_agent.rpc.State.new(conversation.model().to_owned(), session_info(conversation), [])
+            let state = pi_blood.coding_agent.rpc.state_of(conversation)
             for line in [r#"{"type":"prompt","message":"go"}"#, r#"{"type":"follow_up","message":"later"}"#] {
                 let _ = state.handle(pi_blood.coding_agent.rpc.decode(line)?)
             }
@@ -225,7 +225,7 @@ test "an abort before the first model request still emits turn_end" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         provide { std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
             let conversation = pi_blood.coding_agent.conversation.start_test("/")?
-            let state = pi_blood.coding_agent.rpc.State.new(conversation.model().to_owned(), session_info(conversation), [])
+            let state = pi_blood.coding_agent.rpc.state_of(conversation)
             let _ = state.handle(pi_blood.coding_agent.rpc.decode(r#"{"type":"prompt","message":"go"}"#)?)
             let shared = std.sync.Mutex.new(move state)
             let cancel = std.tasks.CancelSource.new()
@@ -282,7 +282,7 @@ test "bash runs without a run, reaches the next prompt, and a bad line ends noth
             let records = serve("/", .Unsaved, [pi_blood.coding_agent.conversation.says("Seen")], [
                 ("", r#"{"id":"b","type":"bash","command":"echo marker"}"#),
                 (r#""exitCode":0"#, "nope"),
-                ("", r#"{"id":"u","type":"juggle"}"#),
+                ("", r#"{"id":"u","type":"dance"}"#),
                 ("", r#"{"id":"s","type":"bash","command":"sleep 300"}"#),
                 ("", r#"{"id":"q","type":"bash","command":"echo queued"}"#),
                 ("", r#"{"id":"a","type":"abort_bash"}"#),
@@ -290,7 +290,7 @@ test "bash runs without a run, reaches the next prompt, and a bad line ends noth
                 ("agent_settled", ""),
             ])?
             assert records[2].starts_with(r#"{"type":"response","command":"parse","success":false,"error":"Failed to parse command: "#)
-            assert answer(records, "u").contains("Unknown command: juggle")
+            assert answer(records, "u").contains("Unknown command: dance")
             assert answer(records, "a").contains(r#""success":true"#)
             assert answer(records, "s").contains(r#""cancelled":true"#)
             assert answer(records, "q").contains(r#""output":"queued\n""#)
@@ -398,28 +398,31 @@ test "bash output during a run is saved as bashExecution right after the run" {
     }
 }
 
-test "the model and the thinking level can be listed, set and cycled" {
+test "models and thinking levels are listed, set and cycled" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         provide { std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
             let records = serve("/", .Unsaved, [pi_blood.coding_agent.conversation.says("Hi")], [
-                ("", r#"{"id":"models","type":"get_available_models"}"#),
-                ("", r#"{"id":"bad","type":"set_thinking_level","level":"huge"}"#),
-                ("", r#"{"id":"max","type":"set_thinking_level","level":"max"}"#),
-                (r#""id":"max""#, r#"{"id":"next","type":"cycle_thinking_level"}"#),
-                (r#""id":"next""#, r#"{"id":"model","type":"cycle_model"}"#),
-                (r#""id":"model""#, r#"{"id":"levels","type":"get_available_thinking_levels"}"#),
-                ("", r#"{"id":"state","type":"get_state"}"#),
+                ("", r#"{"id":"m","type":"get_available_models"}"#),
+                ("", r#"{"id":"l","type":"get_available_thinking_levels"}"#),
+                ("", r#"{"id":"s","type":"set_thinking_level","level":"high"}"#),
+                (r#""id":"s""#, r#"{"id":"c","type":"cycle_thinking_level"}"#),
+                (r#""id":"c""#, r#"{"id":"n","type":"cycle_model"}"#),
+                (r#""id":"n""#, r#"{"id":"b","type":"set_model","provider":"invalid","modelId":"m"}"#),
+                (r#""id":"b""#, r#"{"id":"g","type":"get_state"}"#),
                 ("", r#"{"type":"prompt","message":"go"}"#),
                 ("agent_settled", ""),
             ])?
-            assert answer(records, "models").contains(r#""id":"claude-sonnet-5-6""#) && !answer(records, "models").contains(r#""provider":"openai""#)
-            assert answer(records, "bad").contains("Invalid thinking level: huge")
-            assert records.contains("{\"type\":\"thinking_level_changed\",\"level\":\"max\"}\n")
-            assert answer(records, "max").contains(r#""success":true}"#)
-            assert answer(records, "next").contains(r#""data":{"level":"minimal"}"#)
-            assert answer(records, "model").contains(r#""data":{"model":{"id":"claude-fable-5-2""#) && answer(records, "model").contains(r#""thinkingLevel":"minimal","isScoped":false"#)
-            assert answer(records, "levels").contains(r#""levels":["#) && answer(records, "state").contains(r#""thinkingLevel":"minimal""#)
-            assert asked(0).contains("claude-fable-5-2") && asked(0).contains(r#""effort":"low""#)
+            let models = std.json.Value.parse(answer(records, "m"))?.get("data")?.get("models")?
+            assert models.len() > 5 && models.at_view(0).and_then({ move first => first.get_view("id") }).and_then({ move id => id.as_str() }) == .Some("claude-opus-5-6")
+            assert answer(records, "m").contains(r#""provider":"anthropic""#) && !answer(records, "m").contains(r#""provider":"openai""#)
+            assert answer(records, "l").contains(r#""data":{"levels":["minimal","low","medium","high","xhigh","max"]}"#)
+            assert records.contains("{\"type\":\"thinking_level_changed\",\"level\":\"high\"}\n")
+            assert answer(records, "s") == "{\"id\":\"s\",\"type\":\"response\",\"command\":\"set_thinking_level\",\"success\":true}\n"
+            assert answer(records, "c").contains(r#""data":{"level":"xhigh"}"#)
+            assert answer(records, "n").contains(r#""data":{"model":{"id":"claude-fable-5-2""#)
+            assert answer(records, "n").contains(r#""thinkingLevel":"xhigh","isScoped":false}"#)
+            assert answer(records, "b").contains(r#""success":false"#)
+            assert answer(records, "g").contains(r#""thinkingLevel":"xhigh""#)
         }
     }
 }
