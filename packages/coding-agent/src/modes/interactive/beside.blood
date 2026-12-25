@@ -1,0 +1,157 @@
+/// Commands during a turn. The worker has the conversation then, so they work on a copy of it, and the turn takes
+/// over what they have changed between two of its messages.
+namespace pi_blood.coding_agent.interactive
+
+/// The copy, which has no messages until it is needed, and the session as it is with those changes.
+priv struct StandIn {
+    priv conversation: pi_blood.coding_agent.conversation.Conversation,
+    priv mirror: pi_blood.coding_agent.conversation.Mirror,
+}
+
+priv fn stand_in_of(c: pi_blood.coding_agent.conversation.Conversation) -> StandIn {
+    StandIn { conversation: c.stand_in(), mirror: pi_blood.coding_agent.conversation.mirror_of(c) }
+}
+
+/// How long keys wait for a dialog that is about to open.
+priv const DIALOG_WAIT_NS: u64 = 2_000_000_000
+
+/// Whether a turn has the conversation, and not only a command that is over at once.
+priv fn is_in_turn(s: ViewState) -> bool { s.running && !(s.activity is .None | .Reloading) }
+
+/// Runs a command beside the turn.
+priv fn run_beside(mut s: ViewState, text: str) -> Request {
+    s.beside += 1
+    .Beside(text.clone())
+}
+
+/// Calls off the command that is asking something, whoever runs it.
+priv fn cancel_command(mut s: ViewState) -> Request { if s.beside > 0 { .StopBeside } else { cancel_turn(mut s) } }
+
+/// Takes the choices of the user from `status`, and leaves what the turn itself reports.
+priv fn take_choices(mut s: ViewState, status: Status) {
+    let now = s.status.clone()
+    take_status(mut s, Status { usage: now.usage, cache_hit: now.cache_hit, gauge: now.gauge, routed: now.routed, ..status.clone() })
+}
+
+/// Whether the command has to wait for the end of the turn, which the view then does not let finish.
+priv fn ends_turn(reporter: Reporter, command: str) -> bool needs { terminal.TermWakeSys } {
+    if reporter.is_beside { send_update(reporter, .Leave(command.clone())) }
+    reporter.is_beside
+}
+
+/// What the turn is to record and go by. `now` is what can be chosen, if the turn itself can have changed that.
+priv fn hand_over(queue: std.sync.Mutex<Queue>, own: pi_blood.coding_agent.session.Session, now: Option<pi_blood.coding_agent.conversation.Setup>) -> Vec<pi_blood.coding_agent.conversation.Change>
+    needs { std.sys.Fs }
+{
+    queue.with { mut q =>
+        if q.stand_in.is_empty() { return [] }
+        if now is .Some(setup) && q.stand_in[0].mirror.is_settled() { q.stand_in[0].conversation.set_up(setup) }
+        q.stand_in[0].mirror.sync(own)
+    }
+}
+
+/// Has the conversation take over what is left of that, and the copy follow it. Returns what went wrong.
+priv fn settle_beside(conversation: std.sync.Mutex<pi_blood.coding_agent.conversation.Conversation>, queue: std.sync.Mutex<Queue>) -> Option<str>
+    needs { pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
+{
+    conversation.with { mut c =>
+        let problem = try c.take_changes({ own, now => hand_over(queue, own, now) })
+        let how = together(c.settings)
+        let has_stand_in = queue.with { mut q =>
+            q.how = how
+            !q.stand_in.is_empty()
+        }
+        if has_stand_in {
+            let copy = c.stand_in()
+            queue.with { mut q => if q.stand_in[0].mirror.is_settled() { q.stand_in[0].conversation = copy } }
+        }
+        if problem is .Err(error) { .Some(error.message.clone()) } else { .None }
+    }
+}
+
+/// Runs `body` beside a task that runs the commands it is sent.
+@inline
+priv fn assisting(
+    queue: std.sync.Mutex<Queue>, updates: std.sync.Channel<Update>, wake: terminal.WakeChannel, body: (std.sync.Channel<str>, std.sync.Mutex<std.tasks.CancelSource>) -> i32,
+) -> i32
+    needs { http.Client, pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks, terminal.TermWakeSys }
+{
+    let waker = wake.waker()
+    let commands = std.sync.Channel.unbounded<str>()
+    let stop = std.sync.Mutex.new(std.tasks.CancelSource.new())
+    let status = 0i32
+    scope {
+        let helper = fork {
+            let reporter = Reporter { updates: updates.sink(), waker, is_beside: true }
+            while (try commands.recv()).ok() is .Some(text) {
+                let cancel = stop.with { source => source.share() }
+                assist(queue, text, cancel, reporter)
+                std.tasks.CancelSource.close(move cancel)
+                send_update(reporter, .BesideDone)
+            }
+            close_reporter(move reporter)
+        }
+        status = body(commands, stop)
+        stop.with { source => source.cancel() }
+        std.sync.Channel.close(commands)
+        std.tasks.Task.join_ok(move helper)
+    }
+    std.sync.Channel.release(move commands)
+    std.tasks.CancelSource.close(std.sync.Mutex.into_inner(move stop))
+    status
+}
+
+/// Passes on what a key press asks of that task.
+priv fn beside_request(request: Request, commands: std.sync.Channel<str>, stop: std.sync.Mutex<std.tasks.CancelSource>) {
+    match request {
+        .Beside(text) => {
+            let finished = stop.with { mut source => std.mem.replace(mut source, std.tasks.CancelSource.new()) }
+            std.tasks.CancelSource.close(move finished)
+            let _ = commands.send(text.clone())
+        },
+        .StopBeside => stop.with { source => source.cancel() },
+        _ => (),
+    }
+}
+
+/// Runs a command on a copy of the conversation, and hands over what it has changed.
+priv fn assist(queue: std.sync.Mutex<Queue>, text: str, cancel: std.tasks.CancelSource, reporter: Reporter)
+    needs { http.Client, pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks, terminal.TermWakeSys }
+{
+    let .Some(typed) = read_builtin(text) else { return }
+    try {
+        let copy = queue.with { q => q.stand_in[0].conversation.with_session(q.stand_in[0].mirror.session)? }
+        let known = copy.history().entries.len()
+        let conversation = std.sync.Mutex.new(copy)
+        if typed.name == "mcp" { run_mcp_command(conversation, queue, typed.argument, cancel, reporter) } else if typed.name == "login" {
+            run_login_command(conversation, queue, typed.argument, cancel, reporter)
+        } else { run_command(conversation, typed, cancel, reporter) }
+        let done = std.sync.Mutex.into_inner(move conversation)
+        // One that only opens a dialog has chosen nothing.
+        if typed.argument.is_empty() || typed.name == "mcp" { return }
+        queue.with { mut q =>
+            q.stand_in[0].mirror.take_over(done, known)?
+            q.stand_in[0].conversation.set_up(done.setup())
+            q.how = together(done.settings)
+        }
+    } catch {
+        pi_blood.coding_agent.conversation.ConversationError { message } => send_update(reporter, .TurnFailed(message)),
+    }
+}
+
+/// Keys that follow a command which opens a dialog are for the dialog, so nothing else happens until it is there.
+priv fn wait_for_dialog(mut s: ViewState, updates: std.sync.Channel<Update>, take: (mut ViewState, move Update) -> tui.Action) -> tui.Action needs { std.sys.Clock } {
+    let last = tui.Action.Redraw
+    let since = std.sys.Clock.now()
+    let had_dialog = s.dialog.is_some()
+    while s.opens_dialog && (had_dialog || s.dialog.is_none()) && std.sys.Clock.now() - since < DIALOG_WAIT_NS {
+        let .Ok(update) = updates.try_recv() else {
+            std.time.sleep(std.time.millis(1))
+            continue
+        }
+        last = take(mut s, move update)
+        if last is .Quit { break }
+    }
+    s.opens_dialog = false
+    last
+}

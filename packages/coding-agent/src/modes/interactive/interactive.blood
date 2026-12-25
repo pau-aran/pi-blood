@@ -34,6 +34,11 @@ priv enum Update {
     Delivered { text: str },
     /// What the footer shows, after anything that can change it.
     Status { status: Status },
+    /// What of it the user has chosen during a turn.
+    Choices { status: Status },
+    /// A command beside the turn is over, or needs the end of the turn.
+    BesideDone,
+    Leave { command: str },
     /// The next step of a sign-in, or its end.
     SignIn { event: Option<pi_blood.ai.oauth.Event> },
     /// How full the context is, during a turn.
@@ -77,7 +82,7 @@ priv enum Update {
 
 /// What a key press asks the caller to do.
 @derive(Eq, Show)
-priv enum Request { None, Submit { prompt: str }, RunShell { line: str }, StopShell, Queue { text: str, delivery: Delivery }, Dequeue, ListServers, ListFiles { listing: Listing }, Copy { text: str }, OpenLink { url: str }, Reply { text: str }, Visit { url: str, code: str }, Save { key: str, value: bool }, PasteClipboard, EditOutside, Suspend, Aside { aside: Aside }, Cancel, Exit }
+priv enum Request { None, Submit { prompt: str }, Beside { command: str }, StopBeside, RunShell { line: str }, StopShell, Queue { text: str, delivery: Delivery }, Dequeue, ListServers, ListFiles { listing: Listing }, Copy { text: str }, OpenLink { url: str }, Reply { text: str }, Visit { url: str, code: str }, Save { key: str, value: bool }, PasteClipboard, EditOutside, Suspend, Aside { aside: Aside }, Cancel, Exit }
 
 @derive(Copy, Eq)
 priv enum EntryKind { User, Skill, Shell, Kept, Compaction, Branch, Thinking, Assistant, ToolRunning, ToolOk, ToolFailed, Error, Warning, Notice, Facts, Hotkeys, Begun, Own }
@@ -191,6 +196,11 @@ priv struct ViewState {
     priv external_editor: str = "",
     /// Commands and prompts to run when the turn has ended.
     priv after_turn: Vec<str> = [],
+    /// How many commands run beside the turn, and whether the first of `after_turn` is not to wait for its usual end.
+    priv beside: u64 = 0,
+    priv leaves_turn: bool = false,
+    /// Whether the command that was just sent may open a dialog.
+    priv opens_dialog: bool = false,
     priv last_reply: str = "",
     priv added: Added = Added {},
     /// Where in `transcript` the text goes that the model is writing.
@@ -291,6 +301,7 @@ priv fn show_warnings(mut s: ViewState, warnings: Vec<str>) {
 }
 
 priv fn apply_update(mut s: ViewState, move update: Update) {
+    if update is .Open(_) | .Began(_) | .TurnDone | .BesideDone { s.opens_dialog = false }
     match move update {
         .Agent(event) => apply_event(mut s, event),
         .Notice(text) => s.transcript.push(Entry { kind: .Notice, text }),
@@ -324,6 +335,16 @@ priv fn apply_update(mut s: ViewState, move update: Update) {
             s.retries = 0
         },
         .Status(status) => take_status(mut s, status),
+        .Choices(status) => take_choices(mut s, status),
+        .BesideDone => {
+            s.beside -= 1
+            // The turn may have ended without its changes.
+            s.added.has_news = true
+        },
+        .Leave(command) => {
+            s.after_turn.insert(0, command) ?? ()
+            s.leaves_turn = true
+        },
         .Gauge(gauge) => s.status.gauge = gauge,
         .Branch(name) => s.branch = pi_blood.tui.printable(name),
         .Theme(theme) => {

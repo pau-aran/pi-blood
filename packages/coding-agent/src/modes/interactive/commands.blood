@@ -98,7 +98,7 @@ priv fn takes_argument(name: str) -> bool { name is "login" | "model" | "thinkin
 priv const AS_PROMPT: str = "\u{1}"
 
 /// Handles a submitted command in the view, which passes on those that need the conversation.
-/// During a turn those wait until it has ended; a new or compacted session does not let it finish.
+/// During a turn those run beside it; what goes to another session or point does not let it finish.
 priv fn submit_command(mut s: ViewState, typed: Typed, delivery: Delivery) -> Request {
     let is_builtin = has_command(builtin_commands(), typed.name)
     // As in Pi, what is no command is a prompt.
@@ -152,14 +152,19 @@ priv fn take_line(mut s: ViewState) -> str {
     text
 }
 
-/// Sends a command to the worker, after the turn if there is one.
+/// Runs a command, beside the turn if there is one.
 priv fn run_or_wait(mut s: ViewState, text: str) -> Request {
+    if is_in_turn(s) {
+        s.opens_dialog = true
+        return run_beside(mut s, text)
+    }
     if s.running {
         s.after_turn.push(text.clone())
         say(mut s, pi_blood.tui.printable("$text runs when the turn has ended"))
         return .None
     }
     s.running = true
+    s.opens_dialog = true
     .Submit(text.clone())
 }
 
@@ -172,6 +177,7 @@ priv fn run_quietly(mut s: ViewState, command: str, argument: str) -> Request {
 
 /// Like `run_or_wait`, but without a word.
 priv fn run_silently(mut s: ViewState, text: str) -> Request {
+    if is_in_turn(s) { return run_beside(mut s, text) }
     if s.running {
         s.after_turn.push(text.clone())
         return .None
@@ -191,6 +197,7 @@ priv fn copy_reply(mut s: ViewState) -> Request {
 
 /// The next command or prompt that waited for the turn to end.
 priv fn next_submission(mut s: ViewState) -> Request {
+    if std.mem.replace(mut s.leaves_turn, false) && s.running { return cancel_turn(mut s) }
     if s.running { return .None }
     if s.after_turn.is_empty() {
         if !std.mem.replace(mut s.added.has_news, false) { return .None }
@@ -221,6 +228,7 @@ priv fn run_submission(
     needs { http.Client, pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks, terminal.TermWakeSys }
 {
     let ended: Option<pi_blood.ai.message.StopReason> = .None
+    if settle_beside(conversation, queue) is .Some(problem) { send_update(reporter, .TurnFailed(problem)) }
     if run_added(conversation, queue, text, cancel, reporter) {
     } else if pi_blood.coding_agent.mcp.read_command(text) is .Some(argument) {
         run_mcp_command(conversation, queue, argument, cancel, reporter)
@@ -231,9 +239,10 @@ priv fn run_submission(
     } else {
         ended = run_prompts(conversation, queue, [text.replace(AS_PROMPT, "")], cancel, reporter)
     }
-    let how = conversation.with { c => together(c.settings) }
+    // It may have changed the settings, or the session.
+    let _ = settle_beside(conversation, queue)
     loop {
-        while take_next(queue, how, cancel, reporter) is .Some(texts) {
+        while take_next(queue, cancel, reporter) is .Some(texts) {
             if run_prompts(conversation, queue, texts, cancel, reporter) is .Some(stop) { ended = .Some(stop) }
         }
         let again = settle_added(conversation, queue, ended, cancel, reporter)
@@ -289,13 +298,16 @@ priv fn execute_command(
         "model" => run_model_command(mut c, argument, reporter)?,
         "thinking" => run_thinking_command(mut c, argument, reporter)?,
         "new" => {
+            if ends_turn(reporter, "/new") { return "" }
             if c.go(.New(.None))?.cancelled { return CALLED_OFF }
             show_session(c, reporter)
             send_update(reporter, .Show { kind: .Begun, text: "✓ Started a new session" })
             ""
         },
         "clone" => {
-            if c.go(.Clone)?.cancelled { return CALLED_OFF }
+            // Without what the turn still adds when it is aborted.
+            if ends_turn(reporter, "/clone ${c.history().leaf ?? ""}") { return "" }
+            if c.clone_at(argument)?.cancelled { return CALLED_OFF }
             show_session(c, reporter)
             "This is a copy of the session"
         },
@@ -312,6 +324,7 @@ priv fn execute_command(
             ""
         },
         "compact" => {
+            if ends_turn(reporter, "/compact $argument") { return "" }
             send_update(reporter, .Began(.Compacting(.None)))
             let done = c.compact(if argument.is_empty() { .None } else { .Some(argument.clone()) }, cancel) { progress =>
                 report_progress(progress, reporter)

@@ -122,7 +122,7 @@ milestone is done when every documented item in its pages has a test or is liste
 - **Markdown.** Formulas and mermaid diagrams stay as they were written.
   Languages without rules of their own have the one color of a code block.
 - **Settings.** `/settings` has only settings that something here reads. Missing are
-  `transport`, `sessionShareDestination`, `markdown.mermaid`, `collapseChangelog` and `warnings`. A change during a turn counts from its end on.
+  `transport`, `sessionShareDestination`, `markdown.mermaid`, `collapseChangelog` and `warnings`.
 - **Images.** In regular mode iTerm2 loses those that scroll into the history. None inside tmux, screen or Zellij, unless forced: they do not pass them on. iTerm2 cannot show part of an
   image, so one that is partly scrolled off is blank. Only the first frame of an animation is sent to Kitty.
 

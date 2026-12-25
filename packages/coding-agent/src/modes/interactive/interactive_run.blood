@@ -4,7 +4,12 @@ namespace pi_blood.coding_agent.interactive
 priv const PENDING_UPDATES: u64 = 256
 
 /// Sends what a running turn reports to the view.
-priv linear struct Reporter { priv updates: std.sync.Sink<Update>, priv waker: terminal.Waker }
+priv linear struct Reporter {
+    priv updates: std.sync.Sink<Update>,
+    priv waker: terminal.Waker,
+    /// Whether it is for a command beside the turn.
+    priv is_beside: bool = false,
+}
 
 /// Waits while the view is behind. Events sent after the view has closed are dropped.
 priv fn send_update(r: Reporter, move update: Update) needs { terminal.TermWakeSys } {
@@ -13,7 +18,7 @@ priv fn send_update(r: Reporter, move update: Update) needs { terminal.TermWakeS
 }
 
 priv fn close_reporter(move r: Reporter) {
-    let Reporter { updates, waker: _ } = move r
+    let Reporter { updates, .. } = move r
     std.sync.Sink.release(move updates)
 }
 
@@ -61,7 +66,7 @@ pub fn run(
     state.themes.light = pi_blood.coding_agent.theme.background_is_light(std.sys.Env.var("COLORFGBG") ?? "") ?? false
     apply_preferences(mut state, load_preferences(conversation))
     fill_in(mut state, prompts, pick_session)
-    let queue = std.sync.Mutex.new(Queue {})
+    let queue = std.sync.Mutex.new(Queue { stand_in: [stand_in_of(conversation)], how: together(conversation.settings) })
     let asides = std.sync.Channel.unbounded<Aside>()
     let applied = std.sync.Mutex.new(0u64)
     let place = std.sync.Mutex.new(place_of(conversation))
@@ -79,15 +84,16 @@ pub fn run(
                 shelling(shared, place, latest_cancel, updates, wake) { lines, stop =>
                     shell_request(first, lines, stop)
                     if respond(mut state, first, queue, prompts, latest_cancel) is .Quit { 0 } else {
-                        ticking(watched, updates, wake) { keeping_up(shared, updates, wake) { watching(watched, updates, wake) { attending(asides, applied, updates, wake) {
-                            show_view(mut state, exit, queue, prompts, latest_cancel, updates, wake, watched, lines, stop, asides, applied)
-                        } } } }
+                        assisting(queue, updates, wake) { commands, halt => ticking(watched, updates, wake) { keeping_up(shared, updates, wake) { watching(watched, updates, wake) { attending(asides, applied, updates, wake) {
+                            show_view(mut state, exit, queue, prompts, latest_cancel, updates, wake, watched, lines, stop, asides, applied, commands, halt)
+                        } } } } }
                     }
                 }
         }
     }
     std.sync.Channel.release(move asides)
     let _ = std.sync.Mutex.into_inner(move applied)
+    if settle_beside(shared, queue) is .Some(problem) { std.sys.Stdio.eprintln(problem) }
     if status is .Ok(0) && shared.with({ c => resume_command(c) }) is .Some(command) {
         std.sys.Stdio.write_out("\u{1b}[2mTo go on with this session:\u{1b}[22m\n$command\n") ?? ()
     }
@@ -133,17 +139,17 @@ priv fn run_prompts(
     try {
         let first = prompts.clone()
         let _ = conversation.with { mut c =>
-            let all = together(c.settings).steering
             let f = following(c)
-            let stop = c.run(cancel, { =>
-                if first.is_empty() { take_steering(queue, all, reporter) } else { std.mem.take(mut first) }
-            }) { progress => follow(mut f, progress, queue, reporter) }?
+            let stop = c.run_inputs(cancel, { =>
+                inputs_of(if first.is_empty() { take_steering(queue, reporter) } else { std.mem.take(mut first) })
+            }, { => false }, { own, now => hand_over(queue, own, now) }) { progress => follow(mut f, progress, queue, reporter) }?
             if f.ran { ended = .Some(stop) }
             if f.moved { show_session(c, reporter) }
         }
     } catch {
         pi_blood.coding_agent.conversation.ConversationError { message } => send_update(reporter, .TurnFailed(message)),
     }
+    if settle_beside(conversation, queue) is .Some(problem) { send_update(reporter, .TurnFailed(problem)) }
     conversation.with { c => show_status(c, reporter) }
     ended
 }
@@ -211,6 +217,8 @@ priv fn show_view(
     stop: std.sync.Mutex<std.tasks.CancelSource>,
     asides: std.sync.Channel<Aside>,
     applied: std.sync.Mutex<u64>,
+    commands: std.sync.Channel<str>,
+    halt: std.sync.Mutex<std.tasks.CancelSource>,
 ) -> i32
     needs { pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Random, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys }
 {
@@ -234,19 +242,7 @@ priv fn show_view(
                 watch_for(watched, s)
                 picture_frame(mut s, updates, wake)
             },
-            { mut s, move update =>
-                if update is .ShowPictures {
-                    write_aside(show_pictures(mut s))
-                    return tui.Action.None
-                }
-                let exits = update is .Exit
-                let is_wish = update is .Wish(_)
-                if update is .Tick && shows_servers(s) { refresh_menu(mut s, pi_blood.coding_agent.mcp.Mcp.reports(0, exit), pi_blood.coding_agent.mcp.Mcp.errors()) }
-                apply_update(mut s, move update)
-                serve_added(mut s)
-                if is_wish { applied.with { mut count => count += 1 } }
-                if exits { tui.Action.Quit } else { respond(mut s, next_submission(mut s), queue, prompts, latest_cancel) }
-            },
+            { mut s, move update => take_update(mut s, move update, exit, queue, prompts, latest_cancel, applied) },
             { mut s, event, input =>
                 s.now_ms = std.sys.Clock.now() / 1_000_000
                 note_event(mut s, event)
@@ -273,7 +269,10 @@ priv fn show_view(
                 }
                 shell_request(request, lines, stop)
                 settle_later(mut s, updates, wake)
-                respond(mut s, request, queue, prompts, latest_cancel)
+                beside_request(request, commands, halt)
+                let action = respond(mut s, request, queue, prompts, latest_cancel)
+                if !s.opens_dialog { return action }
+                wait_for_dialog(mut s, updates) { mut s, move update => take_update(mut s, move update, exit, queue, prompts, latest_cancel, applied) }
             },
         )
         restart_pictures(mut state, was_regular)
@@ -288,6 +287,26 @@ priv fn show_view(
         edit_prompt(mut state, exit)
         if exit.is_cancelled() { return 0 }
     }
+}
+
+/// Applies `update`, and goes on with what it makes possible.
+priv fn take_update(
+    mut s: ViewState, move update: Update, exit: std.tasks.CancelSource, queue: std.sync.Mutex<Queue>, prompts: std.sync.Channel<str>, latest_cancel: std.sync.Mutex<std.tasks.CancelSource>,
+    applied: std.sync.Mutex<u64>,
+) -> tui.Action
+    needs { pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Stdio }
+{
+    if update is .ShowPictures {
+        write_aside(show_pictures(mut s))
+        return .None
+    }
+    let exits = update is .Exit
+    let is_wish = update is .Wish(_)
+    if update is .Tick && shows_servers(s) { refresh_menu(mut s, pi_blood.coding_agent.mcp.Mcp.reports(0, exit), pi_blood.coding_agent.mcp.Mcp.errors()) }
+    apply_update(mut s, move update)
+    serve_added(mut s)
+    if is_wish { applied.with { mut count => count += 1 } }
+    if exits { .Quit } else { respond(mut s, next_submission(mut s), queue, prompts, latest_cancel) }
 }
 
 priv fn perform(
@@ -305,7 +324,7 @@ priv fn perform(
             let _ = prompts.send(prompt.clone())
         },
         .Cancel => latest_cancel.with { source => source.cancel() },
-        .Queue { .. } | .Dequeue | .ListServers | .ListFiles(_) | .Copy(_) | .OpenLink(_) | .Reply(_) | .Visit { .. } | .Save { .. } | .PasteClipboard | .Suspend | .RunShell(_) | .StopShell | .Aside(_) | .None => (),
+        .Queue { .. } | .Dequeue | .ListServers | .ListFiles(_) | .Copy(_) | .OpenLink(_) | .Reply(_) | .Visit { .. } | .Save { .. } | .PasteClipboard | .Suspend | .RunShell(_) | .StopShell | .Aside(_) | .Beside(_) | .StopBeside | .None => (),
     }
     .Redraw
 }

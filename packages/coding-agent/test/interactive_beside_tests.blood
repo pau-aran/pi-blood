@@ -1,0 +1,122 @@
+namespace pi_blood.coding_agent.interactive
+
+/// Handles `keys` as the running view does, and follows what comes of them until `is_done`.
+priv fn type_beside(
+    mut screen: Screen, keys: str, queue: std.sync.Mutex<Queue>, prompts: std.sync.Channel<str>, latest_cancel: std.sync.Mutex<std.tasks.CancelSource>, updates: std.sync.Channel<Update>,
+    commands: std.sync.Channel<str>, halt: std.sync.Mutex<std.tasks.CancelSource>, is_done: Screen -> bool,
+) {
+    for request in send_keys(mut screen, keys) {
+        beside_request(request, commands, halt)
+        let _ = respond(mut screen.state, request, queue, prompts, latest_cancel)
+    }
+    redraw(mut screen)
+    while !is_done(screen) && (try updates.recv()).ok() is .Some(update) {
+        apply_update(mut screen.state, update)
+        let _ = respond(mut screen.state, next_submission(mut screen.state), queue, prompts, latest_cancel)
+        redraw(mut screen)
+    }
+}
+
+/// Types the keys of each step once the one before has shown its text, from a prompt on whose command waits for the
+/// file `go`. Returns the screen after each step, and the last one when everything has ended.
+priv fn run_beside_turn(move script: Vec<http.StubReply>, steps: Vec<(str, str)>, go: str) -> Vec<str>
+    needs {
+        http.Client, http.ClientStubCtrl, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks, std.os.Libc,
+        terminal.TermWakeCtlSys, terminal.TermWakeSys,
+    }
+    fails { std.Malformed, pi_blood.ai.provider.SetupError, pi_blood.coding_agent.conversation.ConversationError }
+{
+    let exit = std.tasks.CancelSource.new()
+    defer exit.close()
+    let screens: Vec<str> = []
+    let screen = open_screen(100, 40)
+    provide { pi_blood.coding_agent.conversation.ScriptedModel(script), pi_blood.coding_agent.extensions.Extensions.None, pi_blood.coding_agent.mcp.Mcp.None } {
+        let first = pi_blood.coding_agent.conversation.start_test("/")?
+        let queue = std.sync.Mutex.new(Queue { stand_in: [stand_in_of(first)] })
+        let shared = std.sync.Mutex.new(move first)
+        let _ = with_worker(exit, { prompt, cancel, reporter => run_submission(shared, queue, prompt, cancel, reporter) }) { prompts, latest_cancel, updates, wake =>
+            assisting(queue, updates, wake) { commands, halt =>
+                for (keys, text) in steps {
+                    type_beside(mut screen, keys, queue, prompts, latest_cancel, updates, commands, halt) { screen => screen.state.beside == 0 && screen.app.contains(text) }
+                    screens.push(screen.app.text())
+                }
+                std.sys.write_text(go, "") ?? ()
+                type_beside(mut screen, "", queue, prompts, latest_cancel, updates, commands, halt) { screen => !screen.state.running && screen.state.beside == 0 }
+                0
+            }
+        }
+        let _ = std.sync.Mutex.into_inner(move shared)
+        let _ = std.sync.Mutex.into_inner(move queue)
+    }
+    screens.push(screen.app.text())
+    screens
+}
+
+priv fn waits_for(go: str) -> http.StubReply { pi_blood.coding_agent.conversation.calls("bash", "{\"command\":\"until [ -e $go ]; do sleep 0.05; done; echo ready\"}") }
+
+test "what is chosen during a turn shows at once and counts from the next request on" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("beside")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let go = dir.join("go")?
+        let screens = run_beside_turn([waits_for(go), pi_blood.coding_agent.conversation.says("Done")], [
+            ("start\r", " $$ until"), ("/model anthropic/claude-haiku-5-5\r", "The model is now anthropic/claude-haiku-5-5"), ("/name Plan\r", "now named \"Plan\""),
+            ("/thinking high\r\r", "The thinking level is now high"), ("/session\r", "Name: "), ("\u{c}", "✓ claude-haiku-5-5"), ("\u{1b}[27u", "── "),
+        ], go)?
+        for screen in screens[..5] { assert screen.contains("Working") }
+        assert screens[1].contains("claude-haiku-5-5 •") && screens[2].contains(" • Plan\n") && screens[3].contains("claude-haiku-5-5 • high")
+        assert screens[7].contains("Done") && screens[7].contains(" • Plan\n") && screens[7].contains("claude-haiku-5-5 • high")
+        assert http.ClientStubCtrl.request_count() == 2
+        assert !pi_blood.coding_agent.rpc_server.asked(0).contains("claude-haiku-5-5") && pi_blood.coding_agent.rpc_server.asked(1).contains(r#""model":"claude-haiku-5-5""#)
+    }
+}
+
+test "/fork lists the prompts during a turn, which ends when one is chosen" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let screens = run_beside_turn([waits_for("/no/such/file")], [("start\r", " $$ until"), ("/fork\r", "Fork from Message"), ("\r", "Continuing in a new session")], "/no/such/file")?
+        assert screens[1].contains(" Elapsed ") && screens[1].contains("› start\n")
+        assert !screens[2].contains("Working") && !screens[2].contains(" $$ until") && screens[2].contains("\nstart\n")
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "/clone during a turn copies the session without the aborted reply" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let screens = run_beside_turn([waits_for("/no/such/file")], [("start\r", " $$ until"), ("/clone\r", "This is a copy of the session")], "/no/such/file")?
+        assert !screens[1].contains("Working") && screens[1].contains(" $$ until") && !screens[1].contains("Operation aborted")
+    }
+}
+
+test "a sign-in during a turn is given up without the turn" {
+    let screen = open_screen(80, 24)
+    let _ = send_keys(mut screen, "one\r")
+    assert send_keys(mut screen, "/login groq\r") == [Request.Beside("/login groq")]
+    apply_update(mut screen.state, .Open(sign_in_dialog("Login to Groq", [])))
+    redraw(mut screen)
+    assert send_keys(mut screen, "\u{1b}[27u") == [Request.StopBeside] && !screen.state.cancelling && screen.state.dialog.is_none()
+    apply_update(mut screen.state, .BesideDone)
+    assert send_keys(mut screen, "\u{1b}[27u") == [Request.Cancel]
+}
+
+test "keys wait for the dialog that a command opens, but not for ever" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let screen = open_screen(80, 24)
+        let updates = std.sync.Channel.new<Update>(4)
+        defer std.sync.Channel.release(move updates)
+        assert send_keys(mut screen, "/fork\r") == [Request.Submit("/fork")] && screen.state.opens_dialog
+        scope {
+            let worker = fork {
+                let _ = updates.send(.Open(new_dialog(.Fork, pi_blood.tui.new_picker("", [pi_blood.tui.PickerItem { text: "first" }]), ["e1"])))
+                let _ = updates.send(.TurnDone)
+            }
+            let _ = wait_for_dialog(mut screen.state, updates) { mut s, move update => apply_update(mut s, move update); tui.Action.Redraw }
+            assert screen.state.dialog.is_some() && screen.state.running && !screen.state.opens_dialog
+            std.tasks.Task.join_ok(move worker)
+        }
+        while updates.try_recv() is .Ok(update) { apply_update(mut screen.state, update) }
+        assert send_keys(mut screen, "\r") == [Request.Submit("/fork e1")]
+        // Nothing opens here.
+        apply_update(mut screen.state, .TurnDone)
+        assert !screen.state.opens_dialog
+    }
+}

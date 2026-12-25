@@ -209,7 +209,8 @@ In the tree, choosing a prompt puts it back in the editor and choosing anything 
 messages behind asks whether to summarize them. Shift-L labels an entry, Ctrl-O changes what is shown, Ctrl-Left and
 Ctrl-Right fold and unfold a branch or jump between branches, and Ctrl-X copies the entry.
 
-The other commands wait for a running turn to end. A line that starts with `!` is a shell command, whose output the
+During a turn the other commands run at once as well: a model, a thinking level or a setting counts from the next
+request on, and going to another session or point of the tree aborts the turn once it is chosen. A line that starts with `!` is a shell command, whose output the
 model gets to see; with `!!` it does not. It runs at once, also beside a turn, whose end it then waits for to
 join the conversation. Copying uses `pbcopy`, `wl-copy`, `xclip` or `xsel`. Over SSH,
 with `PI_CLIPBOARD_OSC52=1` and where those are missing, it also asks the terminal, by OSC 52.
