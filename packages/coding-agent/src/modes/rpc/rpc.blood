@@ -12,7 +12,12 @@ pub enum Command {
     Steer { message: str },
     FollowUp { message: str },
     Abort,
-    NewSession,
+    ClearQueue,
+    /// `parent` is the session file to record as the origin of the new one.
+    NewSession { parent: Option<str> },
+    SwitchSession { path: str },
+    Fork { entry_id: str },
+    Clone,
     GetState,
     GetMessages,
     SetModel { provider: str, model_id: str },
@@ -20,6 +25,10 @@ pub enum Command {
     GetLastAssistantText,
     SetSessionName { name: str },
     GetSessionStats,
+    GetForkMessages,
+    GetEntries { since: Option<str> },
+    GetTree,
+    ExportHtml { output: Option<str> },
     Bash { command: str, exclude: bool },
     AbortBash,
 }
@@ -28,6 +37,16 @@ pub struct Request { pub id: Option<std.json.Value>, pub name: str, pub command:
 
 /// A line that is no command this program serves. Write `record` as the answer.
 pub struct Rejected { pub record: str }
+
+/// Whether what follows `c` is for another session.
+pub fn Command.changes_session(c: Command) -> bool {
+    c is .NewSession { .. } | .SwitchSession { .. } | .Fork { .. } | .Clone
+}
+
+/// Whether the entries of the session are all that it takes to answer `c`.
+pub fn Command.reads_session(c: Command) -> bool {
+    c is .GetForkMessages | .GetEntries { .. } | .GetTree | .ExportHtml { .. }
+}
 
 priv struct BadCommand { error: str }
 
@@ -48,6 +67,12 @@ pub fn decode(line: [u8]) -> Request fails { Rejected } {
 
 pub fn Request.ok(r: Request, data: Option<std.json.Value>) -> str {
     response(r.id, .Some(r.name.clone()), .Ok(data.clone()))
+}
+
+/// Like `ok`, with `data` already encoded.
+pub fn Request.ok_encoded(r: Request, data: str) -> str {
+    let record = r.ok(.None)
+    "${record[..record.len() - 2]},\"data\":$data}\n"
 }
 
 pub fn Request.failed(r: Request, error: str) -> str {
@@ -80,6 +105,11 @@ priv fn command_from(name: str, v: std.json.Value) -> Command fails { BadCommand
         },
         "compact" => .Compact { instructions: opt_str(v, "customInstructions") },
         "set_session_name" => .SetSessionName { name: required(v, "name")? },
+        "new_session" => .NewSession { parent: opt_str(v, "parentSession") },
+        "switch_session" => .SwitchSession { path: required(v, "sessionPath")? },
+        "fork" => .Fork { entry_id: required(v, "entryId")? },
+        "get_entries" => .GetEntries { since: opt_str(v, "since") },
+        "export_html" => .ExportHtml { output: opt_str(v, "outputPath") },
         "bash" => .Bash { command: required(v, "command")?, exclude: opt_bool(v, "excludeFromContext") },
         _ => fail BadCommand { error: "Unknown command: $name" },
     }
@@ -89,7 +119,10 @@ priv fn command_from(name: str, v: std.json.Value) -> Command fails { BadCommand
 priv fn bare_command(name: str) -> Option<Command> {
     match name {
         "abort" => .Some(.Abort),
-        "new_session" => .Some(.NewSession),
+        "clear_queue" => .Some(.ClearQueue),
+        "clone" => .Some(.Clone),
+        "get_fork_messages" => .Some(.GetForkMessages),
+        "get_tree" => .Some(.GetTree),
         "get_state" => .Some(.GetState),
         "get_messages" => .Some(.GetMessages),
         "get_last_assistant_text" => .Some(.GetLastAssistantText),
@@ -197,6 +230,15 @@ pub fn State.is_busy(s: State) -> bool {
     s.running || s.compacting || s.bash_count > 0
 }
 
+/// Whether the conversation is taken by a run or a compaction.
+pub fn State.is_working(s: State) -> bool {
+    s.running || s.compacting
+}
+
+pub fn State.session_file(s: State) -> Option<str> {
+    s.session.file.clone()
+}
+
 /// Answers what the state alone can answer, and queues prompts.
 pub fn State.handle(mut s: State, r: Request) -> Step {
     if query(s, r.command) is .Some(data) { return answered(r.ok(.Some(data))) }
@@ -205,6 +247,7 @@ pub fn State.handle(mut s: State, r: Request) -> Step {
         .Steer { message } => queue(mut s, r, message, .Steer),
         .FollowUp { message } => queue(mut s, r, message, .FollowUp),
         .Abort => abort(mut s, r),
+        .ClearQueue => clear_queue(mut s, r),
         .Compact { .. } => compact(mut s, r),
         .SetSessionName { name } => if name.trim().is_empty() { answered(r.failed("Session name cannot be empty")) } else { execute([]) },
         .Bash { .. } => {
@@ -248,6 +291,16 @@ priv fn abort(mut s: State, r: Request) -> Step {
     if !s.running && !s.compacting { return answered(r.ok(.None)) }
     s.aborts.push(r.ok(.None))
     execute([])
+}
+
+priv fn clear_queue(mut s: State, r: Request) -> Step {
+    let had_some = pending_count(s) > 0
+    let data = object([("steering", strings(s.steering.view_of())), ("followUp", strings(s.follow_up.view_of()))])
+    s.steering = []
+    s.follow_up = []
+    let records: Vec<str> = if had_some { [queue_update(s)] } else { [] }
+    records.push(r.ok(.Some(data)))
+    Step { records, execute: false }
 }
 
 priv fn compact(mut s: State, r: Request) -> Step {
@@ -550,10 +603,21 @@ priv fn pending_count(s: State) -> u64 {
     s.steering.len() + s.follow_up.len()
 }
 
-/// Answers `new_session` with an empty conversation under the same model. Nothing may be running.
-pub fn State.new_session(mut s: State, r: Request, move session: SessionInfo) -> str {
-    s = State.new(s.model.clone(), move session, [])
-    r.ok(.Some(object([("cancelled", .Bool(false))])))
+/// Answers a command that has moved the conversation to another session. `text` is the message that
+/// a fork took back. Nothing may be running.
+pub fn State.session_changed(
+    mut s: State,
+    r: Request,
+    move model: pi_blood.ai.provider.Model,
+    move session: SessionInfo,
+    move messages: Vec<pi_blood.ai.message.Message>,
+    text: Option<str>,
+) -> str {
+    s = State.new(move model, move session, move messages)
+    let fields: Vec<(str, std.json.Value)> = []
+    if text is .Some(taken) { fields.push(("text", .Str(taken.clone()))) }
+    fields.push(("cancelled", .Bool(false)))
+    r.ok(.Some(object(move fields)))
 }
 
 /// Answers `set_model` once the server has switched to `model`.

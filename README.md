@@ -51,6 +51,7 @@ In a terminal, `pi_blood` opens the interactive view and asks the prompt, if the
 | Alt-Up | Put prompts that are still waiting back in the editor; cancelling does that too |
 | Shift-Enter, Ctrl-J | New line |
 | Up, Down | Move, and past the first or last line go through the prompts sent before |
+| Tab | Complete the command or path before the cursor |
 | Escape | Cancel the turn and kill the running command |
 | Ctrl-C | Clear the editor, or cancel if it is empty; twice in a row exits |
 | Ctrl-D | Exit when the editor is empty |
@@ -63,6 +64,10 @@ The keys, their action names and `keybindings.json` in the agent directory follo
 [Pi's keybindings](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/keybindings.md),
 with the editor's word, delete, yank and undo keys. A value replaces the default, and an empty list turns
 the action off. Mistakes in the file are reported at startup.
+
+Typing `/` lists the commands, and `@` searches the files of the directory, without those that `.gitignore`
+names. Up, Down and Tab or Enter choose, and Escape closes the list. `autocompleteMaxVisible` in the settings is
+its height, from 3 to 20.
 
 A line that starts with `/` is a command:
 
@@ -119,10 +124,18 @@ and events come out as JSON lines on stdout, in the format of
 (echo '{"type":"prompt","message":"Hello"}'; sleep 20) | ./pi_blood --mode rpc --no-session
 ```
 
-It serves `prompt`, `steer`, `follow_up`, `abort`, `new_session`, `compact`, `set_model`,
-`set_session_name`, `get_state`, `get_messages`, `get_last_assistant_text`, `get_session_stats`, `bash` and
-`abort_bash`. Any other command is answered with an error, and so is a prompt with images. During a run,
-`set_model` and `set_session_name` take effect when it ends. Closing stdin, or SIGTERM, cancels
+It serves these commands of [Pi's list](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/rpc-commands.md),
+and answers any other with an error:
+
+- `prompt`, `steer`, `follow_up`, `abort`, `clear_queue`, `compact`
+- `set_model`
+- `get_state`, `get_messages`, `get_last_assistant_text`, `get_session_stats`
+- `new_session`, `switch_session`, `fork`, `clone`, `set_session_name`
+- `get_fork_messages`, `get_entries`, `get_tree`, `export_html`
+- `bash`, `abort_bash`
+
+A prompt with images is refused. During a run, `set_model` and `set_session_name` take effect when it ends, and so
+do queries for entries when the session is not saved. Closing stdin, or SIGTERM, cancels
 what is running, kills its processes and exits. A second signal exits at once.
 
 A prompt that starts with `/name` is replaced by the prompt template `name.md` from `.pi/prompts` in a trusted
