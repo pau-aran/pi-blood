@@ -132,7 +132,7 @@ and events come out as JSON lines on stdout, in the format of
 It serves these commands of [Pi's list](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/rpc-commands.md),
 and answers any other with an error:
 
-- `prompt`, `steer`, `follow_up`, `abort`, `clear_queue`
+- `prompt`, `steer`, `follow_up`, `abort`, `clear_queue`, `set_steering_mode`, `set_follow_up_mode`
 - `compact`, `set_auto_compaction`, `set_auto_retry`, `abort_retry`
 - `set_model`, `cycle_model`, `get_available_models`
 - `set_thinking_level`, `cycle_thinking_level`, `get_available_thinking_levels`
@@ -141,8 +141,9 @@ and answers any other with an error:
 - `get_fork_messages`, `get_entries`, `get_tree`, `export_html`
 - `bash`, `abort_bash`
 
-A prompt with images is refused. During a run, a new model, thinking level or session name and the two `set_auto` commands take effect when it ends, and so
-do queries for entries when the session is not saved. Closing stdin, or SIGTERM, cancels
+An `abort` lets queued messages go on; send `clear_queue` first to keep them back. A prompt with images is
+refused. During a run, a new model, thinking level or session name and the two `set_auto` commands take effect
+when it ends, and so do queries for entries when the session is not saved. Closing stdin, or SIGTERM, cancels
 what is running, kills its processes and exits. A second signal exits at once.
 
 A prompt that starts with `/name` is replaced by the prompt template `name.md` from `.pi/prompts` in a trusted
@@ -187,7 +188,9 @@ with 1 if one does not work or an entry is invalid; `--json` is for programs.
 
 The model sees tools with `"exposure": "direct"` at once and finds all others with `tool_search`,
 because there is no codemode here. `--exclude-tools` and entries of `--tools` that start with `mcp__` choose among
-MCP tools too. A `--tools` list without such entries has to name `tool_search` for the model to find them. What a server logs goes to `~/.pi/agent/mcp.log`. Not supported yet: `/mcp`.
+MCP tools too. A `--tools` list without such entries has to name `tool_search` for the model to find them. What a server logs goes to
+`~/.pi/agent/mcp.log`. A session that goes on in another directory gets the servers of that project in place of the
+earlier ones. Not supported yet: `/mcp`.
 
 A server over HTTP that wants a sign-in needs nothing in `mcp.json`. `login` opens its page in the browser and
 waits for the answer on this machine; if the browser runs elsewhere, paste the address it ends at. Tokens are
