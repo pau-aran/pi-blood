@@ -1,0 +1,65 @@
+namespace pi_blood.coding_agent.interactive
+
+priv fn edited_with(command: str, text: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let exit = std.tasks.CancelSource.new()
+    defer exit.close()
+    edit_outside(command, text, "/", exit) catch {
+        NotEdited { reason } => reason,
+        std.sys.IoError { path, .. } => path,
+    }
+}
+
+test "Ctrl-G asks for the editor and Ctrl-Z to suspend, and the prompt stays" {
+    let screen = open_screen(80, 24)
+    assert send_keys(mut screen, "draft\u{7}\u{1a}") == [Request.EditOutside, Request.Suspend]
+    assert screen.state.editor.text() == "draft"
+}
+
+test "the setting goes before VISUAL, EDITOR and nano" {
+    for (configured, env, command) in [
+        ("code --wait", [("VISUAL", "vim"), ("EDITOR", "ed")], "code --wait"), ("", [("VISUAL", "vim"), ("EDITOR", "ed")], "vim"),
+        (" ", [("VISUAL", ""), ("EDITOR", "ed")], "ed"), ("", [("VISUAL", ""), ("EDITOR", "")], "nano"),
+    ] {
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from(env)?) } { assert editor_command(configured) == command }
+    }
+}
+
+test "the editor gets the prompt in a file and its change comes back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert edited_with("sed -i s/old/new/", "old\nlines\n") == "new\nlines"
+        assert edited_with("true", "") == ""
+        let screen = open_screen(80, 24)
+        let _ = send_keys(mut screen, "an old plan")
+        screen.state.dir = "/"
+        screen.state.external_editor = "sed -i s/old/new/"
+        let exit = std.tasks.CancelSource.new()
+        defer exit.close()
+        edit_prompt(mut screen.state, exit)
+        assert screen.state.editor.text() == "an new plan" && screen.state.transcript.is_empty()
+    }
+}
+
+test "a failing editor leaves the prompt as it is" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("editor")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let script = dir.join("editor.sh")?
+        std.sys.write_text(script, "echo changed > \"$$1\"\nexit 3\n")?
+        assert edited_with("sh $script", "old") == "The editor exited with code 3, so the prompt is unchanged"
+        assert edited_with("/no/such/editor", "old").starts_with("Cannot start the editor \"/no/such/editor\": ")
+    }
+}
+
+test "the end of the program ends the editor" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("editor")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let script = dir.join("editor.sh")?
+        std.sys.write_text(script, "exec sleep 300\n")?
+        let exit = std.tasks.CancelSource.new()
+        defer exit.close()
+        exit.cancel()
+        let edited: Option<str> = try edit_outside("sh $script", "old", "/", exit)
+        assert edited.is_none()
+    }
+}

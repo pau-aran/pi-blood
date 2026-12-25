@@ -60,6 +60,8 @@ In a terminal, `pi_blood` opens the interactive view and asks the prompt, if the
 | Shift-Tab | Next thinking level, which the color of the editor's border shows |
 | Ctrl-O | Show tool output in full, or cut to its last lines |
 | Ctrl-T | Show or hide thinking, also in later sessions (`hideThinkingBlock` in the settings) |
+| Ctrl-G | Edit the prompt in the `externalEditor` of the settings, `$VISUAL`, `$EDITOR` or `nano` |
+| Ctrl-Z | Suspend; `fg` in the shell goes on. The turn stops meanwhile, but not the commands it runs |
 | Page Up, Page Down, mouse wheel | Scroll; Ctrl-Home and Ctrl-End go to the ends, Ctrl-Up and Ctrl-Down to a prompt |
 
 The keys, their action names and `keybindings.json` in the agent directory follow

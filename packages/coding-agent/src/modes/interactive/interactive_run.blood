@@ -17,8 +17,8 @@ priv fn close_reporter(move r: Reporter) {
     std.sync.Sink.release(move updates)
 }
 
-/// What drawing on the user's terminal takes.
-pub bundle Terminal = { std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys }
+/// What drawing on the user's terminal and leaving it for a while takes.
+pub bundle Terminal = { std.os.Libc, std.sys.ProcSys, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys }
 
 /// What `run` returns when SIGINT, SIGTERM or SIGHUP ended it. Ctrl-C is a key here, not a signal.
 pub const ENDED_BY_SIGNAL: i32 = -1
@@ -43,6 +43,7 @@ pub fn run(
     show_warnings(mut state, conversation.warnings)
     state.commands = resource_commands(conversation)
     state.visible_choices = visible_choices(conversation.settings)
+    state.external_editor = external_editor(conversation.settings)
     state.hide_thinking = hides_thinking(conversation.settings)
     state.thinking = conversation.thinking()
     let _ = state.editor.paste(prompt)
@@ -67,7 +68,7 @@ pub fn run(
         }) {
             prompts, latest_cancel, updates, wake =>
                 if respond(mut state, submit_prompt(mut state), queue, prompts, latest_cancel) is .Quit { 0 } else {
-                    show_view(mut state, queue, prompts, latest_cancel, updates, wake)
+                    show_view(mut state, exit, queue, prompts, latest_cancel, updates, wake)
                 }
         }
     }
@@ -153,37 +154,47 @@ priv fn with_worker(
     status
 }
 
+/// Shows the view until the user exits, with breaks for an editor of theirs.
 priv fn show_view(
     mut state: ViewState,
+    exit: std.tasks.CancelSource,
     queue: std.sync.Mutex<Queue>,
     prompts: std.sync.Channel<str>,
     latest_cancel: std.sync.Mutex<std.tasks.CancelSource>,
     updates: std.sync.Channel<Update>,
     wake: terminal.WakeChannel,
 ) -> i32
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys }
 {
     let config = tui.RunConfig { title: "pi-blood" }
     let caps = terminal.caps_from_env()
-    let runtime = tui.Runtime.new<Update>(80, 24, ui.tokens.Theme.Dark, caps, config)
-    // What lies behind the view has no color of its own, so that the terminal's shows.
-    runtime.set_theme(state.theme.widgets(caps.color))
-    tui.run(
-        mut runtime, mut state, config, wake, updates,
-        { mut s, mut v => draw_view(mut s, mut v) },
-        { mut s, move update =>
-            let exits = update is .Exit
-            apply_update(mut s, move update)
-            if exits { tui.Action.Quit } else { respond(mut s, next_submission(mut s), queue, prompts, latest_cancel) }
-        },
-        { mut s, event, input =>
-            let request = handle_input(mut s, event, input)
-            if request is .Copy(text) { copy_text(text) }
-            if request is .Save { key, value } { save_toggle(mut s, pi_blood.coding_agent.conversation.agent_dir(), key, value) }
-            if request is .ListFiles(listing) { receive_files(mut s, listing, list_files(listing, pi_blood.coding_agent.conversation.home(), s.dir)) }
-            respond(mut s, request, queue, prompts, latest_cancel)
-        },
-    )
+    loop {
+        let runtime = tui.Runtime.new<Update>(80, 24, ui.tokens.Theme.Dark, caps, config)
+        // What lies behind the view has no color of its own, so that the terminal's shows.
+        runtime.set_theme(state.theme.widgets(caps.color))
+        let leaves = false
+        let status = tui.run(
+            mut runtime, mut state, config, wake, updates,
+            { mut s, mut v => draw_view(mut s, mut v) },
+            { mut s, move update =>
+                let exits = update is .Exit
+                apply_update(mut s, move update)
+                if exits { tui.Action.Quit } else { respond(mut s, next_submission(mut s), queue, prompts, latest_cancel) }
+            },
+            { mut s, event, input =>
+                let request = handle_input(mut s, event, input)
+                if request is .Copy(text) { copy_text(text) }
+                if request is .Save { key, value } { save_toggle(mut s, pi_blood.coding_agent.conversation.agent_dir(), key, value) }
+                if request is .ListFiles(listing) { receive_files(mut s, listing, list_files(listing, pi_blood.coding_agent.conversation.home(), s.dir)) }
+                leaves = request is .EditOutside
+                if request is .Suspend { suspend() }
+                respond(mut s, request, queue, prompts, latest_cancel)
+            },
+        )
+        if !leaves || status != 0 { return status }
+        edit_prompt(mut state, exit)
+        if exit.is_cancelled() { return 0 }
+    }
 }
 
 priv fn perform(
@@ -192,7 +203,7 @@ priv fn perform(
     latest_cancel: std.sync.Mutex<std.tasks.CancelSource>,
 ) -> tui.Action {
     match request {
-        .Exit => return .Quit,
+        .Exit | .EditOutside => return .Quit,
         .Submit(prompt) => {
             let finished = latest_cancel.with { mut source =>
                 std.mem.replace(mut source, std.tasks.CancelSource.new())
@@ -201,7 +212,7 @@ priv fn perform(
             let _ = prompts.send(prompt.clone())
         },
         .Cancel => latest_cancel.with { source => source.cancel() },
-        .Queue { .. } | .Dequeue | .ListFiles(_) | .Copy(_) | .Save { .. } | .None => (),
+        .Queue { .. } | .Dequeue | .ListFiles(_) | .Copy(_) | .Save { .. } | .Suspend | .None => (),
     }
     .Redraw
 }
