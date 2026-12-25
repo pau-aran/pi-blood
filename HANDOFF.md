@@ -50,7 +50,6 @@ Not yet compared with the real Pi, so assume differences:
 - Completion menus for `/`, `@` and paths; the queue shown while a turn runs; `!` commands.
 - Images.
 - The light theme, the `system` theme, and narrow terminals.
-- Print mode, `--mode json` and RPC mode output, byte for byte against Pi for the same script.
 
 ## Known differences in the interactive view
 
