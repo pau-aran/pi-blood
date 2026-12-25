@@ -12,12 +12,37 @@ pub struct Skill {
 
 pub struct Skills { pub skills: Vec<Skill>, pub warnings: Vec<str> }
 
+pub struct LoadOptions {
+    pub discover: bool = true,
+    pub extra_paths: Vec<str> = [],
+}
+
 /// Loads every skill visible from `cwd`. On a name collision the earlier location wins:
-/// `cwd/.pi/skills`, `.agents/skills` from `cwd` up to the repository root, then the user's.
+/// `cwd/.pi/skills`, `.agents/skills` from `cwd` up to the repository root, then the user's,
+/// then explicit `extra_paths`. When `discover` is false (`--no-skills`), only `extra_paths` load.
 /// The first two belong to the project and are read only with `trust_project` (Pi's
-/// docs/security.md). Configured paths have already passed the same trust check.
-pub fn load_skills(home: str, agent_dir: str, cwd: str, trust_project: bool, configured: Vec<str> = []) -> Skills needs { std.sys.Fs } {
+/// docs/security.md). `configured` paths have already passed the same trust check, and `!` and `-`
+/// entries there exclude skills. `--no-skills` leaves them out too.
+pub fn load_skills(
+    home: str,
+    agent_dir: str,
+    cwd: str,
+    trust_project: bool,
+    configured: Vec<str> = [],
+    options: LoadOptions = LoadOptions {},
+) -> Skills needs { std.sys.Fs } {
     let found = Skills { skills: [], warnings: [] }
+    let seen = Set.new<str>()
+    if options.discover { discover(home, agent_dir, cwd, trust_project, configured, mut seen, mut found) }
+    for raw in options.extra_paths {
+        load_extra(resolve_from(cwd, raw), mut seen, mut found)
+    }
+    found
+}
+
+priv fn discover(home: str, agent_dir: str, cwd: str, trust_project: bool, configured: Vec<str>, mut seen: Set<str>, mut found: Skills)
+    needs { std.sys.Fs }
+{
     let user: Vec<str> = [std.path.join(agent_dir, "skills"), std.path.join(home, ".agents/skills")]
     let roots = project_roots(cwd, [resolved(root) for root in user])
     if !trust_project && !roots.is_empty() {
@@ -29,7 +54,6 @@ pub fn load_skills(home: str, agent_dir: str, cwd: str, trust_project: bool, con
         if path.starts_with("!") || path.starts_with("-") { continue }
         roots.push((try std.text.strip_prefix(path, "+")).ok() ?? path.clone())
     }
-    let seen = Set.new<str>()
     for root in roots {
         if (try std.sys.Fs.stat(root)) is .Ok(info) && info.kind is .File {
             if included(root, configured) { add_skill(root, mut found) }
@@ -37,7 +61,22 @@ pub fn load_skills(home: str, agent_dir: str, cwd: str, trust_project: bool, con
             scan(root, configured, mut seen, mut found)
         }
     }
-    found
+}
+
+priv fn resolve_from(cwd: str, raw: str) -> str {
+    if std.path.is_abs(raw) { std.path.normalize(raw) } else { std.path.normalize(std.path.join(cwd, raw)) }
+}
+
+priv fn load_extra(path: str, mut seen: Set<str>, mut found: Skills) needs { std.sys.Fs } {
+    let .Ok(meta) = try std.sys.Fs.stat(path) else {
+        found.warnings.push("skill path not found: $path")
+        return
+    }
+    if meta.kind is .Dir {
+        scan(path, [], mut seen, mut found)
+    } else {
+        add_skill(path, mut found)
+    }
 }
 
 /// The project's skill directories that exist. Those of the user, which the walk up from a
@@ -96,13 +135,13 @@ priv fn scan(dir: str, configured: Vec<str>, mut seen: Set<str>, mut found: Skil
 priv fn add_skill(path: str, mut found: Skills) needs { std.sys.Fs } {
     let text = (try std.sys.Fs.read_text(path)).ok().unwrap_or("")
     let (front, _) = split_frontmatter(text) ?? (Vec.new<str>(), "")
-    let description = field(front, "description")
+    let description = frontmatter_field(front, "description")
     if description.is_empty() {
         found.warnings.push("skipped $path: no readable frontmatter description")
         return
     }
-    let name = field(front, "name")
-    if name.is_empty() { name = dir_name(path) }
+    let name = frontmatter_field(front, "name")
+    if name.is_empty() { name = fallback_name(path) }
     for other in found.skills {
         if other.name == name {
             found.warnings.push("skipped $path: skill \"$name\" already loaded from ${other.path}")
@@ -111,13 +150,17 @@ priv fn add_skill(path: str, mut found: Skills) needs { std.sys.Fs } {
     }
     if !valid_name(name) { found.warnings.push("$path: invalid skill name \"$name\"") }
     if char_count(description) > 1024 { found.warnings.push("$path: description is over 1024 characters") }
-    let manual = std.text.eq_ignore_ascii_case(field(front, "disable-model-invocation"), "true")
+    let manual = std.text.eq_ignore_ascii_case(frontmatter_field(front, "disable-model-invocation"), "true")
     found.skills.push(Skill { name, description, path: path.clone(), disable_model_invocation: manual })
 }
 
-priv fn dir_name(path: str) -> str {
+priv fn fallback_name(path: str) -> str {
+    let base = std.path.file_name(path) ?? ""
+    if !base.is_empty() && base != "SKILL.md" {
+        return if base.ends_with(".md") { base[0..base.len() - 3].clone() } else { base }
+    }
     let parts = path.split("/")
-    parts[parts.len() - 2].clone()
+    if parts.len() >= 2 { parts[parts.len() - 2].clone() } else { base }
 }
 
 priv fn valid_name(name: str) -> bool {
@@ -136,7 +179,7 @@ priv fn char_count(s: str) -> u64 {
 }
 
 /// The frontmatter lines and the body after the closing `---`.
-priv fn split_frontmatter(text: str) -> Option<(Vec<str>, str)> {
+pub fn split_frontmatter(text: str) -> Option<(Vec<str>, str)> {
     let unmarked = if text.starts_with("\u{FEFF}") { text["\u{FEFF}".len()..text.len()].clone() } else { text.clone() }
     let lines = unmarked.replace("\r\n", "\n").split("\n")
     if lines.len() < 2 || lines[0].trim_end() != "---" { return .None }
@@ -149,9 +192,9 @@ priv fn split_frontmatter(text: str) -> Option<(Vec<str>, str)> {
     .None
 }
 
-/// The value of a top-level `key:`, or "". Covers the YAML that skill frontmatter uses:
+/// The value of a top-level `key:`, or "". Covers the YAML that skill and template frontmatter use:
 /// plain, quoted, continued, and `|` / `>` block scalars.
-priv fn field(lines: [str], key: str) -> str {
+pub fn frontmatter_field(lines: [str], key: str) -> str {
     let prefix = "$key:"
     let parts: Vec<str> = []
     let inside = false

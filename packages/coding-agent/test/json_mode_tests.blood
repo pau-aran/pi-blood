@@ -1,0 +1,108 @@
+namespace pi_blood.coding_agent.json_mode
+
+priv struct Captured { status: u8, records: Vec<str>, err: str }
+
+priv fn run_json(
+    dir: str,
+    move storage: pi_blood.coding_agent.conversation.Storage,
+    move replies: Vec<http.StubReply>,
+    prompts: Vec<str>,
+) -> Captured
+    needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
+    fails { std.Malformed, std.sys.IoError, pi_blood.ai.provider.SetupError, pi_blood.coding_agent.conversation.ConversationError }
+{
+    provide {
+        std.sys.Stdio.Capture,
+        http.Client.Stub(http.ClientStubConfig { chunk_size: 7 }),
+        pi_blood.coding_agent.conversation.ScriptedModel(replies),
+    } {
+        let conversation = pi_blood.coding_agent.conversation.start_test(dir, move storage)?
+        let status = run(mut conversation, prompts)?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let records = if out.is_empty() { Vec.new<str>() } else { ["$line\n" for line in out.lines()] }
+        Captured { status, records, err: std.sys.Stdio.Capture.stderr_text()? }
+    }
+}
+
+test "emits a v3 session header and exits 0 even with no prompts or --no-session" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let unsaved = run_json("/tmp/work", .Unsaved, [], [])?
+        assert unsaved.status == 0 && unsaved.err == "" && unsaved.records.len() == 1
+        let header = std.json.Value.parse(unsaved.records[0])?
+        assert header.get_view("type").and_then({ move v => v.as_str() }) == .Some("session")
+        assert header.get_view("version").and_then({ move v => v.as_u64() }) == .Some(3)
+        assert header.get_view("cwd").and_then({ move v => v.as_str() }) == .Some("/tmp/work")
+        assert header.get_view("id").and_then({ move v => v.as_str() }).is_some()
+        assert header.get_view("timestamp").and_then({ move v => v.as_str() }).is_some()
+
+        let dir = std.r#test.TempDir.with_prefix("json_sess")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let saved = run_json(dir.path(), .New(dir.path()), [], [])?
+        assert saved.status == 0 && saved.records.len() == 1
+        let saved_header = std.json.Value.parse(saved.records[0])?
+        assert saved_header.get_view("type").and_then({ move v => v.as_str() }) == .Some("session")
+        assert saved_header.get_view("cwd").and_then({ move v => v.as_str() }) == .Some(dir.path())
+    }
+}
+
+test "streams session header followed by RPC-shaped events for text and tool calls without response records" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let replies: Vec<http.StubReply> = [
+            pi_blood.coding_agent.conversation.calls("bash", r#"{"command":"echo hi"}"#),
+            pi_blood.coding_agent.conversation.says("Done"),
+        ]
+        let got = run_json("/", .Unsaved, replies, ["go"])?
+        assert got.status == 0 && got.err == ""
+        assert pi_blood.coding_agent.rpc.shape(got.records) == "session agent_start turn_start message_start:user message_end:user message_start:assistant message_update:toolcall_start message_update:toolcall_delta message_update:toolcall_end message_end:assistant tool_execution_start tool_execution_end message_start:toolResult message_end:toolResult turn_end turn_start message_start:assistant message_update:text_start message_update:text_delta message_update:text_end message_end:assistant turn_end agent_end agent_settled"
+    }
+}
+
+test "multiple prompts emit one session header and sequential agent runs" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let replies: Vec<http.StubReply> = [
+            pi_blood.coding_agent.conversation.says("One"),
+            pi_blood.coding_agent.conversation.says("Two"),
+        ]
+        let got = run_json("/", .Unsaved, replies, ["first", "second"])?
+        assert got.status == 0 && got.err == ""
+        let one = "agent_start turn_start message_start:user message_end:user message_start:assistant message_update:text_start message_update:text_delta message_update:text_end message_end:assistant turn_end agent_end agent_settled"
+        assert pi_blood.coding_agent.rpc.shape(got.records) == "session $one $one"
+    }
+}
+
+test "a failed model request emits error events and exits 1, and stops remaining prompts" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let replies: Vec<http.StubReply> = [.Ok { status: 502, body: [] }, pi_blood.coding_agent.conversation.says("Skipped")]
+        let got = run_json("/", .Unsaved, replies, ["first", "second"])?
+        assert got.status == 1 && got.err == ""
+        assert pi_blood.coding_agent.rpc.shape(got.records) == "session agent_start turn_start message_start:user message_end:user message_start:assistant message_end:assistant turn_end agent_end agent_settled"
+    }
+}
+
+test "a closed stdout ends the run with status 1" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        provide {
+            std.sys.Stdio.BrokenPipe,
+            http.Client.Stub(http.ClientStubConfig { default_reply: .Some(pi_blood.coding_agent.conversation.says("Hello")) }),
+        } {
+            let conversation = pi_blood.coding_agent.conversation.start_test("/")?
+            assert run(mut conversation, ["hi"])? == 1
+        }
+    }
+}
+
+test "compaction emits compaction_start and compaction_end events on stdout" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let prompts: Vec<str> = ["one", pi_blood.coding_agent.compaction.filler(25_000)]
+        let script: Vec<http.StubReply> = [
+            pi_blood.coding_agent.conversation.says("First"),
+            pi_blood.coding_agent.conversation.fills_context(),
+            pi_blood.coding_agent.conversation.says("Notes"),
+            pi_blood.coding_agent.conversation.says("Done"),
+        ]
+        let got = run_json("/", .Unsaved, script, prompts)?
+        assert got.status == 0 && got.err == ""
+        let shaped = pi_blood.coding_agent.rpc.shape(got.records)
+        assert shaped.contains("compaction_start") && shaped.contains("compaction_end")
+    }
+}

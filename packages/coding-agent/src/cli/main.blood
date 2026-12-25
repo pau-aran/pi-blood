@@ -3,9 +3,9 @@ namespace pi_blood.coding_agent
 /// A terminal coding agent.
 @derive(cli.Command)
 pub struct Args {
-    @cli.Command(short: "p", help: "Run the prompt, write the reply to stdout and exit")
+    @cli.Command(short: "p", help: "Run the prompts, write the replies to stdout and exit")
     print: bool,
-    @cli.Command(value_name: "MODE", conflicts: "print,prompt", help: "rpc: take JSON commands on stdin and write JSON records to stdout")
+    @cli.Command(value_name: "MODE", help: "Output mode: text (default), json, or rpc")
     mode: Option<str>,
     @cli.Command(value_name: "ID", help: "Model to use, such as claude-sonnet-5-6 or openai/<id> [default: claude-opus-5-6]")
     model: Option<str>,
@@ -31,14 +31,28 @@ pub struct Args {
     no_approve: bool,
     @cli.Command(short: "t", value_name: "LIST", last_wins: true, allow_hyphen_values: true, help: "Comma-separated tools or * patterns, or +name/-name changes to defaults")
     tools: Option<str>,
-    @cli.Command(long: "exclude-tools", value_name: "LIST", last_wins: true, help: "Comma-separated tool names or * patterns to disable (-xt)")
+    @cli.Command(alias: "-xt", value_name: "LIST", last_wins: true, help: "Comma-separated tool names or * patterns to disable")
     exclude_tools: Option<str>,
-    @cli.Command(long: "no-builtin-tools", help: "Disable default built-in tools (-nbt)")
+    @cli.Command(alias: "-nbt", help: "Disable default built-in tools")
     no_builtin_tools: bool,
-    @cli.Command(long: "no-tools", help: "Disable all tools (-nt)")
+    @cli.Command(alias: "-nt", help: "Disable all tools")
     no_tools: bool,
-    @cli.Command(positional: true, help: "What to ask; piped stdin goes in front of it")
-    prompt: Option<str>,
+    @cli.Command(value_name: "PATH", help: "Load a skill file or directory (repeatable)")
+    skill: Vec<str>,
+    @cli.Command(alias: "-ns", help: "Disable discovered skills; explicit --skill paths still load")
+    no_skills: bool,
+    @cli.Command(alias: "-nc", help: "Disable AGENTS.md / CLAUDE.md context file discovery")
+    no_context_files: bool,
+    @cli.Command(value_name: "PATH", help: "Load a prompt template file or directory (repeatable)")
+    prompt_template: Vec<str>,
+    @cli.Command(alias: "-np", help: "Disable discovered prompt templates; explicit --prompt-template paths still load")
+    no_prompt_templates: bool,
+    @cli.Command(value_name: "TEXT_OR_PATH", help: "Replace the default system prompt with text or a file")
+    system_prompt: Option<str>,
+    @cli.Command(value_name: "TEXT_OR_PATH", help: "Append text or a file to the system prompt (repeatable)")
+    append_system_prompt: Vec<str>,
+    @cli.Command(positional: true, help: "Prompts and @file attachments; piped stdin goes in front of the first")
+    messages: Vec<str>,
 }
 
 /// Why nothing was asked.
@@ -53,43 +67,14 @@ pub fn main() -> u8 {
 }
 
 priv fn parse_args(words: Vec<str>) -> Args fails { cli.Usage } {
-    cli.parse_versioned<Args>("pi_blood", "0.1.0", normalize_args(words))?
-}
-
-/// Rewrites Pi's multi-letter short tool flags (`-xt`, `-nbt`, `-nt`) before `--`.
-priv fn normalize_args(words: Vec<str>) -> Vec<str> {
-    let out: Vec<str> = []
-    let expect_value = false
     let literal = false
+    let given: Vec<str> = []
     for word in words {
-        if literal || expect_value {
-            expect_value = false
-            out.push(word.clone())
-            continue
-        }
-        if word == "--" {
-            literal = true
-            out.push(word.clone())
-            continue
-        }
-        let rewritten = rewrite_tool_flag(word)
-        expect_value = takes_value(rewritten)
-        out.push(rewritten)
+        literal = literal || word == "--"
+        // An alias cannot hold its value, unlike a long flag.
+        given.push(if !literal && word.starts_with("-xt=") { "--exclude-tools${word[3..]}" } else { word.clone() })
     }
-    out
-}
-
-priv fn rewrite_tool_flag(word: str) -> str {
-    if word == "-xt" { return "--exclude-tools" }
-    if word.starts_with("-xt=") { return "--exclude-tools${word[3..]}" }
-    if word == "-nbt" { return "--no-builtin-tools" }
-    if word == "-nt" { return "--no-tools" }
-    word.clone()
-}
-
-priv fn takes_value(flag: str) -> bool {
-    flag == "-t" || flag == "--tools" || flag == "--exclude-tools" || flag == "--mode" || flag == "--model" || flag == "--session"
-        || flag == "--session-id" || flag == "--fork" || flag == "--session-dir" || flag == "-n" || flag == "--name" || flag == "--export"
+    cli.parse_versioned<Args>("pi_blood", "0.1.0", given)?
 }
 
 priv fn selected_tools(args: Args) -> Vec<str> fails { Refused } {
@@ -116,17 +101,25 @@ priv fn run(args: Args) -> u8
 {
     try {
         if args.export is .Some(path) {
-            let output = pi_blood.coding_agent.session.export_html(pi_blood.coding_agent.session.read(path)?, args.prompt)?
+            let output_path: Option<str> = if args.messages.is_empty() { .None } else { .Some(args.messages[0].clone()) }
+            let output = pi_blood.coding_agent.session.export_html(pi_blood.coding_agent.session.read(path)?, output_path)?
             std.sys.Stdio.write_out("$output\n")?
             return 0
         }
-        if args.mode is .Some(mode) { return run_rpc(args, mode)? }
+        match args.mode {
+            .Some("rpc") => return run_rpc(args)?,
+            .Some("json") => return run_json(args)?,
+            .Some("text") | .None => {},
+            .Some(other) => fail Refused { reason: "Unknown mode \"$other\": expected text, json, or rpc" },
+        }
         if is_interactive(args) { return run_interactive(args)? }
-        let prompt = full_prompt(args)?
-        let conversation = open_conversation(args)?
-        pi_blood.coding_agent.print_mode.run(mut conversation, prompt)?
+        let place = choose_place(args)?
+        let prompts = print_prompts(place.cwd, args)?
+        let conversation = open_conversation(args, move place)?
+        pi_blood.coding_agent.print_mode.run(mut conversation, prompts)?
     } catch {
         Refused { reason } => complain(reason),
+        pi_blood.coding_agent.input_args.BadInput { reason } => complain(reason),
         pi_blood.ai.provider.SetupError { message } => complain(message),
         pi_blood.coding_agent.conversation.ConversationError { message } => complain(message),
         pi_blood.coding_agent.session.BadSession { path, reason } => complain("$path: $reason"),
@@ -136,12 +129,42 @@ priv fn run(args: Args) -> u8
     }
 }
 
-/// As in Pi, a redirected stdin or stdout implies `-p`.
-priv fn is_interactive(args: Args) -> bool needs { std.sys.Stdio } {
-    !args.print && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+priv fn start_options(args: Args) -> pi_blood.coding_agent.conversation.StartOptions fails { Refused } {
+    pi_blood.coding_agent.conversation.StartOptions {
+        tools: .Some(selected_tools(args)?),
+        no_context_files: args.no_context_files,
+        no_skills: args.no_skills,
+        skill_paths: args.skill.clone(),
+        no_prompt_templates: args.no_prompt_templates,
+        prompt_template_paths: args.prompt_template.clone(),
+        system_prompt: args.system_prompt.clone(),
+        append_system_prompt: args.append_system_prompt.clone(),
+    }
 }
 
-priv fn run_rpc(args: Args, mode: str) -> u8
+/// As in Pi, a redirected stdin or stdout implies `-p`. JSON and RPC modes never ask the user.
+priv fn is_interactive(args: Args) -> bool needs { std.sys.Stdio } {
+    let text = args.mode.is_none() || args.mode == .Some("text")
+    text && !args.print && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+}
+
+priv fn run_json(args: Args) -> u8
+    needs {
+        http.Client, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio,
+        std.tasks.Tasks,
+    }
+    fails {
+        Refused, pi_blood.coding_agent.input_args.BadInput, std.sys.IoError, std.Malformed, pi_blood.coding_agent.session.BadSession,
+        pi_blood.ai.provider.SetupError, pi_blood.coding_agent.conversation.ConversationError,
+    }
+{
+    let place = choose_place(args)?
+    let prompts = pi_blood.coding_agent.input_args.build_prompts(place.cwd, read_piped()?, args.messages)?
+    let conversation = open_conversation(args, move place)?
+    pi_blood.coding_agent.json_mode.run(mut conversation, prompts)?
+}
+
+priv fn run_rpc(args: Args) -> u8
     needs {
         http.Client, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio,
         std.tasks.Tasks,
@@ -151,8 +174,12 @@ priv fn run_rpc(args: Args, mode: str) -> u8
         pi_blood.coding_agent.conversation.ConversationError,
     }
 {
-    if mode != "rpc" { fail Refused { reason: "Unknown mode \"$mode\": only rpc is supported" } }
-    let conversation = open_conversation(args)?
+    if args.print { fail Refused { reason: "--print cannot be used with --mode rpc" } }
+    if pi_blood.coding_agent.input_args.has_file_args(args.messages) {
+        fail Refused { reason: "@file arguments are not supported in RPC mode" }
+    }
+    if !args.messages.is_empty() { fail Refused { reason: "Prompt arguments are not supported in RPC mode" } }
+    let conversation = open_conversation(args, choose_place(args)?)?
     let cwd = conversation.cwd()
     pi_blood.coding_agent.rpc_server.run(move conversation, cwd)?
     0
@@ -164,13 +191,16 @@ priv fn run_interactive(args: Args) -> u8
         std.sys.Signals, std.sys.Stdio, std.tasks.Tasks,
     }
     fails {
-        Refused, std.sys.IoError, std.os.Errno, pi_blood.coding_agent.session.BadSession, pi_blood.ai.provider.SetupError,
-        pi_blood.coding_agent.conversation.ConversationError,
+        Refused, pi_blood.coding_agent.input_args.BadInput, std.sys.IoError, std.os.Errno, pi_blood.coding_agent.session.BadSession,
+        pi_blood.ai.provider.SetupError, pi_blood.coding_agent.conversation.ConversationError,
     }
 {
-    let conversation = open_conversation(args)?
+    let place = choose_place(args)?
+    let prompts = pi_blood.coding_agent.input_args.build_prompts(place.cwd, "", args.messages)?
+    let initial = if prompts.is_empty() { "" } else { prompts[0].clone() }
+    let conversation = open_conversation(args, move place)?
     let cwd = conversation.cwd()
-    let status = pi_blood.coding_agent.interactive.run(move conversation, cwd, args.prompt.clone() ?? "")?
+    let status = pi_blood.coding_agent.interactive.run(move conversation, cwd, initial)?
     if status == pi_blood.coding_agent.interactive.ENDED_BY_SIGNAL { return 1 }
     if status != 0 { fail std.os.Errno { code: status } }
     0
@@ -181,8 +211,17 @@ priv fn complain(reason: str) -> u8 needs { std.sys.Stdio } {
     1
 }
 
-/// The conversation that the session flags ask for.
-priv fn open_conversation(args: Args) -> pi_blood.coding_agent.conversation.Conversation
+/// The directory and session that the session flags ask for. Nothing is written yet.
+priv fn choose_place(args: Args) -> Choice
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+    fails { Refused, std.sys.IoError, pi_blood.coding_agent.session.BadSession }
+{
+    let here = std.sys.Fs.resolve(".")?
+    choose_storage(args, session_store(given_session_dir(args, here), here), here)?
+}
+
+/// Starts the conversation in `place`, with everything else that the flags ask for.
+priv fn open_conversation(args: Args, move place: Choice) -> pi_blood.coding_agent.conversation.Conversation
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio }
     fails {
         Refused, std.sys.IoError, pi_blood.coding_agent.session.BadSession, pi_blood.ai.provider.SetupError,
@@ -191,12 +230,11 @@ priv fn open_conversation(args: Args) -> pi_blood.coding_agent.conversation.Conv
 {
     let name = (args.name.clone() ?? "").replace("\n", " ").trim()
     if args.name.is_some() && name.is_empty() { fail Refused { reason: "--name needs a name" } }
-    let tools = selected_tools(args)?
-    let here = std.sys.Fs.resolve(".")?
-    let session_dir = given_session_dir(args, here)
-    let Choice { cwd, storage } = choose_storage(args, session_store(session_dir, here), here)?
+    let options = start_options(args)?
+    let session_dir = given_session_dir(args, std.sys.Fs.resolve(".")?)
+    let Choice { cwd, storage } = place
     let settings = configuration(args, cwd)?
-    let conversation = pi_blood.coding_agent.conversation.start(args.model, cwd, move storage, move settings, .Some(tools))?
+    let conversation = pi_blood.coding_agent.conversation.start(args.model, cwd, move storage, move settings, options)?
     conversation.session_dir = session_dir
     conversation.approval = approval(args)
     if !name.is_empty() { conversation.set_session_name(name)? }
@@ -214,7 +252,7 @@ priv fn configuration(args: Args, cwd: str) -> pi_blood.coding_agent.settings.Se
     let home = pi_blood.coding_agent.conversation.home()
     let agent = pi_blood.coding_agent.conversation.agent_dir()
     let settings = pi_blood.coding_agent.settings.load_settings(home, agent, cwd, approval(args))
-    if !settings.ask || args.mode.is_some() || !is_interactive(args) { return settings }
+    if !settings.ask || !is_interactive(args) { return settings }
     if !pi_blood.coding_agent.trust.needs_approval(home, cwd) { return settings }
     std.sys.Stdio.eprintln(pi_blood.coding_agent.trust.question(cwd))
     let input = std.bytes.Bytes.new()
@@ -229,18 +267,21 @@ priv fn configuration(args: Args, cwd: str) -> pi_blood.coding_agent.settings.Se
     pi_blood.coding_agent.settings.load_settings(home, agent, cwd, .Some(yes))
 }
 
-/// Piped stdin, then the prompt argument.
-priv fn full_prompt(args: Args) -> str needs { std.sys.Stdio } fails { Refused, std.sys.IoError, std.Malformed } {
-    let piped = !std.sys.Stdio.is_tty(0)
+priv fn read_piped() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    if std.sys.Stdio.is_tty(0) { return "" }
     let input = std.bytes.Bytes.new()
-    if piped {
-        while std.sys.Stdio.read_in(mut input)? > 0 {}
+    while std.sys.Stdio.read_in(mut input)? > 0 {}
+    input.to_str()?
+}
+
+/// Piped stdin, `@file` attachments, and message arguments for print mode.
+priv fn print_prompts(cwd: str, args: Args) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { Refused, pi_blood.coding_agent.input_args.BadInput, std.sys.IoError, std.Malformed }
+{
+    let prompts = pi_blood.coding_agent.input_args.build_prompts(cwd, read_piped()?, args.messages)?
+    if prompts.is_empty() || (prompts.len() == 1 && prompts[0].trim().is_empty()) {
+        fail Refused { reason: "There is no prompt; to type one, use a terminal and leave out -p" }
     }
-    let prompt = input.to_str()?
-    if args.prompt is .Some(text) {
-        if !prompt.is_empty() && !prompt.ends_with("\n") { prompt.push("\n") }
-        prompt.push(text)
-    }
-    if prompt.trim().is_empty() { fail Refused { reason: "There is no prompt; to type one, use a terminal and leave out -p" } }
-    prompt
+    prompts
 }

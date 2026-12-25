@@ -21,7 +21,15 @@ export ANTHROPIC_API_KEY=...
 git diff | ./pi_blood -p "Review this change"
 ```
 
-OpenAI models read `OPENAI_API_KEY` instead. Blood's TLS is unaudited, so use a separate key with a low spending limit.
+Each provider has its own key. Models are named `<provider>/<id>`; the ids that start as shown need no provider.
+
+| Provider | Key | Ids |
+|---|---|---|
+| `anthropic` | `ANTHROPIC_API_KEY` | `claude-*` |
+| `openai` | `OPENAI_API_KEY` | `gpt-*` |
+| `google` | `GEMINI_API_KEY` | `gemini-*` |
+
+Blood's TLS is unaudited, so use a separate key with a low spending limit.
 
 The model can use `read`, `bash`, `edit` and `write` in the current directory, without asking first.
 `grep`, `find` and `ls` are off until a tool option turns them on; they skip what `.gitignore` names.
@@ -31,12 +39,18 @@ In a terminal, `pi_blood` opens the interactive view and asks the prompt, if the
 | Key | Action |
 |---|---|
 | Enter | Send the prompt; while a turn runs, it stays in the editor |
-| Shift-Enter, Alt-Enter | New line |
+| Shift-Enter, Ctrl-J | New line |
+| Up, Down | Move, and past the first or last line go through the prompts sent before |
 | Escape | Cancel the turn and kill the running command |
-| Ctrl-C | The same; twice in a row exits |
+| Ctrl-C | Clear the editor, or cancel if it is empty; twice in a row exits |
 | Ctrl-D | Exit when the editor is empty |
 | Ctrl-X | Copy the last reply |
-| Page Up, Page Down, mouse wheel | Scroll |
+| Page Up, Page Down, mouse wheel | Scroll; Ctrl-Home and Ctrl-End go to the ends, Ctrl-Up and Ctrl-Down to a prompt |
+
+The keys, their action names and `keybindings.json` in the agent directory follow
+[Pi's keybindings](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/keybindings.md),
+with the editor's word, delete, yank and undo keys. A value replaces the default, and an empty list turns
+the action off. Mistakes in the file are reported at startup.
 
 A line that starts with `/` is a command:
 
@@ -54,7 +68,7 @@ A line that starts with `/` is a command:
 | `/trust` | Decide whether to trust the project from the next run on |
 | `/hotkeys` | Show the keyboard shortcuts |
 | `/quit` | Exit |
-| `/skill:name [text]` | Send the skill's instructions and the text |
+| `/skill:name [text]`, `/template [text]` | Send the skill's or the prompt template's text |
 
 The other commands wait for a running turn to end. Copying uses `pbcopy`, `wl-copy`, `xclip` or `xsel`. Over SSH,
 with `PI_CLIPBOARD_OSC52=1` and where those are missing, it also asks the terminal, by OSC 52.
@@ -63,6 +77,14 @@ With `-p`, the reply streams to stdout; tool calls and errors go to stderr. Ctrl
 and kills the running command. In both modes SIGTERM, SIGHUP and closing the terminal do that too,
 and `pi_blood` then exits with status 1. The exit status is 0 only when the reply is complete. Piped stdin
 goes in front of the prompt.
+
+Several prompts run one after the other. `@path` puts a text file in front of the first one, and `--` ends the options:
+
+```sh
+./pi_blood -p @notes.txt "Summarize this" "Now list the open questions"
+```
+
+With `--mode json`, the session header and then every event come out as JSON lines on stdout, for the same prompts.
 
 With `--mode rpc`, another program drives it: commands go in as JSON lines on stdin, and responses
 and events come out as JSON lines on stdout, in the format of
@@ -77,6 +99,10 @@ It serves `prompt`, `steer`, `follow_up`, `abort`, `new_session`, `compact`, `se
 `abort_bash`. Any other command is answered with an error, and so is a prompt with images. During a run,
 `set_model` and `set_session_name` take effect when it ends. Closing stdin, or SIGTERM, cancels
 what is running, kills its processes and exits. A second signal exits at once.
+
+A prompt that starts with `/name` is replaced by the prompt template `name.md` from `.pi/prompts` in a trusted
+project or `prompts` in the agent directory, with its arguments filled in. `SYSTEM.md` in the same two
+directories replaces the default system prompt, and `APPEND_SYSTEM.md` adds to it.
 
 `AGENTS.md` files and skills are read from the places Pi reads them, and a prompt that starts with
 `/skill:name` loads that skill unless `enableSkillCommands` is false. Pi Blood reads `settings.json`
@@ -95,8 +121,8 @@ happens, print mode on stderr.
 | Option | Meaning |
 |---|---|
 | `-p`, `--print` | Run the prompt and exit; implied when stdin or stdout is redirected |
-| `--mode rpc` | Serve JSON commands on stdin; takes no prompt |
-| `--model <id>` | `claude-*`, `gpt-*`, `anthropic/<id>` or `openai/<id>`; defaults to the resumed model, then settings, then `claude-opus-5-6` |
+| `--mode <mode>` | `text`, the default; `json`: write events as JSON lines; `rpc`: serve JSON commands on stdin, without a prompt |
+| `--model <id>` | `<provider>/<id>`, or an id that starts as in the table above; defaults to the resumed model, then settings, then `claude-opus-5-6` |
 | `-c`, `--continue` | Continue the newest session of the current directory |
 | `--session <path or id>` | Continue a session in the directory it belongs to. The start of an id is enough |
 | `--session-id <id>` | Continue the session of the current directory with this id, or start it |
@@ -109,6 +135,13 @@ happens, print mode on stderr.
 | `-xt`, `--exclude-tools <list>` | Turn these tools off; `*` works here too |
 | `-nbt`, `--no-builtin-tools` | Start from no built-in tools; `--tools` can add some |
 | `-nt`, `--no-tools` | No tools, except those `--tools` names |
+| `--skill <path>` | Also load this skill file or directory. Repeatable |
+| `-ns`, `--no-skills` | Load only the skills of `--skill` |
+| `--prompt-template <path>` | Also load this template file or directory. Repeatable |
+| `-np`, `--no-prompt-templates` | Load only the templates of `--prompt-template` |
+| `-nc`, `--no-context-files` | Do not read `AGENTS.md` files |
+| `--system-prompt <text or file>` | Replace the default system prompt |
+| `--append-system-prompt <text or file>` | Add to the system prompt. Repeatable |
 | `-a`, `--approve` | Trust project settings and skills for this run |
 | `--no-approve` | Skip protected project settings and skills for this run |
 
