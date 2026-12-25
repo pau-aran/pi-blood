@@ -1,259 +1,230 @@
-/// Streaming OpenAI-compatible Chat Completions. The registry selects this API and
-/// resolves model overrides. Message has no system turns and ToolSpec has only JSON
-/// Schema functions, so mid-conversation additions and grammar tools are not represented.
+/// Streaming OpenAI-compatible Chat Completions, decoded as Pi does. The request is built in
+/// openai_completions_request.blood.
 namespace pi_blood.ai.openai_completions
 
-priv struct PendingCall { priv index: u64, priv id: str = "", priv name: str = "", priv arguments: str = "" }
+/// A call that is still coming in: what the provider calls it, and the place of its block.
+priv struct OpenCall { priv index: Option<u64>, priv id: str, priv at: u64 }
 
 priv struct Decoder {
-    priv reply: pi_blood.ai.message.Assistant,
-    priv calls: Vec<PendingCall> = [],
+    priv b: pi_blood.ai.reply_stream.Builder,
+    priv provider: str,
+    /// Where the usage of OpenRouter says what the reply cost.
+    priv bills: bool = false,
+    priv calls: Vec<OpenCall> = [],
+    priv text: Option<u64> = .None,
+    priv thinking: Option<u64> = .None,
+    /// What to replay with the thinking besides its text.
     priv field: str = "",
-    priv text: str = "",
+    priv opaque: str = "",
+    priv details: Vec<std.json.Value> = [],
     priv reason: str = "",
     priv done: bool = false,
     priv failed: bool = false,
 }
 
 priv fn Decoder.abort(mut d: Decoder, stop: pi_blood.ai.message.StopReason, error: str, retryable: bool = false) {
-    d.reply.retryable = retryable
+    d.b.reply.retryable = retryable
     d.failed = true
     d.done = true
-    d.reply.stop = stop
-    d.reply.error = .Some(error.clone())
+    d.b.reply.stop = stop
+    d.b.reply.error = .Some(error.clone())
 }
 
-priv fn Decoder.push(mut d: Decoder, data: str) -> Vec<pi_blood.ai.message.Event> {
-    let events: Vec<pi_blood.ai.message.Event> = []
-    if d.done { return events }
+priv fn Decoder.push(mut d: Decoder, data: str) {
+    if d.done { return }
     if data.trim() == "[DONE]" {
         d.done = true
-        return events
-    }
-    let bytes = std.bytes.of_str(data)
-    d.chunk(std.json.Cursor.new(bytes), mut events) catch {
-        std.json.Bad { .. } => d.abort(.Error, "malformed Chat Completions event"),
-    }
-    events
-}
-
-priv fn Decoder.chunk(mut d: Decoder, data: std.json.Cursor, mut events: Vec<pi_blood.ai.message.Event>) fails { std.json.Bad } {
-    if data.opt_field("error")? is .Some(error) {
-        d.abort(.Error, error.as_str() ?? error.field("message")?.as_str()?)
         return
     }
-    if data.opt_field("usage")? is .Some(usage) {
+    let bytes = std.bytes.of_str(data)
+    d.chunk(std.json.Cursor.new(bytes)) catch {
+        std.json.Bad { .. } => d.abort(.Error, "malformed Chat Completions event"),
+    }
+}
+
+priv fn Decoder.chunk(mut d: Decoder, data: std.json.Cursor) fails { std.json.Bad } {
+    if data.opt_field("error")? is .Some(error) {
+        let said = error.as_str() ?? error.field("message")?.as_str()?
+        let kind = error.opt_str("code") ?? .None
+        d.abort(.Error, said, if kind is .Some(name) { pi_blood.ai.provider.is_passing(name) } else { false })
+        return
+    }
+    d.b.reply.identify(data.opt_str("id")?, data.opt_str("model")?)
+    let billed = data.opt_field("usage")?
+    if billed is .Some(usage) {
         d.usage(usage)?
     } else if data.opt_field("x_groq")? is .Some(groq) {
         if groq.opt_field("usage")? is .Some(usage) { d.usage(usage)? }
     }
-    d.reply.identify(data.opt_str("id")?, data.opt_str("model")?)
     let .Some(choices) = data.opt_field("choices")? else { return }
     let .Some(choice) = choices.next_elem()? else { return }
-    if choice.opt_field("delta")? is .Some(delta) { d.delta(delta, mut events)? }
+    // Moonshot has it here.
+    if billed.is_none() && choice.opt_field("usage")? is .Some(usage) { d.usage(usage)? }
     // Usage can arrive in a separate chunk after finish_reason.
-    if choice.opt_str("finish_reason")? is .Some(reason) {
-        d.reply.raw_stop = .Some(reason.clone())
+    if choice.opt_str("finish_reason")? is .Some(reason) && !reason.is_empty() {
+        d.b.reply.raw_stop = .Some(reason.clone())
         d.reason = reason
     }
+    if choice.opt_field("delta")? is .Some(delta) { d.delta(delta)? }
 }
 
+/// The counts replace those of an earlier chunk. Cache reads are in one of three places.
 priv fn Decoder.usage(mut d: Decoder, usage: std.json.Cursor) fails { std.json.Bad } {
-    let u = d.reply.usage.clone()
-    u.reasoning = .Some(u.reasoning ?? 0)
-    if usage.opt_field("completion_tokens_details")? is .Some(details) {
-        u.reasoning = .Some(details.u64_or("reasoning_tokens", u.reasoning ?? 0)?)
-    }
-    u.cache_read = usage.u64_or("prompt_cache_hit_tokens", u.cache_read)?
+    let u = pi_blood.ai.message.Usage {}
+    let read = Option<u64>.None
     if usage.opt_field("prompt_tokens_details")? is .Some(details) {
-        u.cache_read = details.u64_or("cached_tokens", u.cache_read)?
-        u.cache_write = details.u64_or("cache_write_tokens", u.cache_write)?
+        read = details.opt_u64("cached_tokens")?
+        u.cache_write = details.u64_or("cache_write_tokens", 0)?
     }
-    if usage.opt_u64("prompt_tokens")? is .Some(tokens) {
-        u.input = tokens.saturating_sub(u.cache_read).saturating_sub(u.cache_write)
-    }
-    u.output = usage.u64_or("completion_tokens", u.output)?
-    d.reply.usage = u
+    u.cache_read = read ?? usage.opt_u64("prompt_cache_hit_tokens")? ?? usage.opt_u64("cached_tokens")? ?? 0
+    u.input = usage.u64_or("prompt_tokens", 0)?.saturating_sub(u.cache_read).saturating_sub(u.cache_write)
+    u.output = usage.u64_or("completion_tokens", 0)?
+    let thought: u64 = 0
+    if usage.opt_field("completion_tokens_details")? is .Some(details) { thought = details.u64_or("reasoning_tokens", 0)? }
+    u.reasoning = .Some(if thought > 0 { thought } else { usage.u64_or("reasoning_tokens", 0)? })
+    if d.bills { pi_blood.ai.provider.read_billed(mut u, usage) }
+    d.b.reply.usage = u
 }
 
-priv fn Decoder.delta(mut d: Decoder, delta: std.json.Cursor, mut events: Vec<pi_blood.ai.message.Event>) fails { std.json.Bad } {
-    for key in ["reasoning_content", "reasoning", "reasoning_text", "thinking", "content"] {
+/// Some proxies put reasoning and the answer into one delta; the reasoning came first. A provider
+/// that has it under two names sends the same twice.
+priv fn Decoder.delta(mut d: Decoder, delta: std.json.Cursor) fails { std.json.Bad } {
+    for key in ["reasoning_content", "reasoning", "reasoning_text"] {
         let .Some(text) = delta.opt_str(key)? else { continue }
         if text.is_empty() { continue }
-        if d.field != key && !d.text.is_empty() {
-            d.flush()
-            events.push(.ThinkingDelta(""))
+        d.field = if key == "reasoning" && d.provider == "opencode-go" { "reasoning_content" } else { key.clone() }
+        d.b.extend(d.think(d.field), text)
+        break
+    }
+    if delta.opt_str("reasoning_opaque")? is .Some(opaque) && !opaque.is_empty() {
+        let _ = d.think("")
+        d.opaque = opaque
+    }
+    if delta.opt_field("reasoning_details")? is .Some(details) {
+        if std.json.Value.parse(std.text.from_utf8_lossy(details.raw()?))? is .List { items } {
+            for i in 0..items.len() {
+                if replayable_detail(items[i]) is .Some(known) {
+                    let _ = d.think("")
+                    append_detail(mut d.details, known)
+                }
+            }
         }
-        d.field = key.clone()
-        d.text.push(text)
-        events.push(if key == "content" { .TextDelta(text) } else { .ThinkingDelta(text) })
+    }
+    if delta.opt_str("content")? is .Some(text) && !text.is_empty() {
+        let at = d.text ?? d.b.start(.Text { text: "" })
+        d.text = .Some(at)
+        d.b.extend(at, text)
     }
     let .Some(calls) = delta.opt_field("tool_calls")? else { return }
     while calls.next_elem()? is .Some(part) { d.call_part(part)? }
 }
 
+/// The place of the thinking block.
+priv fn Decoder.think(mut d: Decoder, field: str) -> u64 {
+    let at = d.thinking ?? d.b.start(.Thinking { text: "", signature: field.clone(), redacted: false })
+    d.thinking = .Some(at)
+    at
+}
+
+/// Providers tell the calls of a reply apart by `index`, by `id`, or both.
 priv fn Decoder.call_part(mut d: Decoder, part: std.json.Cursor) fails { std.json.Bad } {
-    let index = part.u64_or("index", 0)?
-    let i: u64 = 0
-    while i < d.calls.len() && d.calls[i].index != index { i += 1 }
-    if i == d.calls.len() { d.calls.push(PendingCall { index }) }
-    if part.opt_str("id")? is .Some(id) { d.calls[i].id = id }
+    let index = part.opt_u64("index")?
+    let id = part.opt_str("id")? ?? ""
+    let name = ""
+    let more = ""
     if part.opt_field("function")? is .Some(f) {
-        if f.opt_str("name")? is .Some(name) { d.calls[i].name.push(name) }
-        if f.opt_str("arguments")? is .Some(args) { d.calls[i].arguments.push(args) }
+        name = f.opt_str("name")? ?? ""
+        more = f.opt_str("arguments")? ?? ""
     }
-}
-
-priv fn Decoder.flush(mut d: Decoder) {
-    if d.text.is_empty() { return }
-    let text = std.mem.take(mut d.text)
-    if d.field == "content" {
-        d.reply.content.push(.Text { text })
+    let found = d.find_call(index, id)
+    let at = if found is .Some(i) {
+        if d.calls[i].index.is_none() { d.calls[i].index = index }
+        if !id.is_empty() { d.calls[i].id = id.clone() }
+        d.calls[i].at
     } else {
-        d.reply.content.push(.Thinking { text, signature: d.field.clone(), redacted: false })
+        let at = d.b.start(.Call(pi_blood.ai.message.ToolCall { id: id.clone(), name: name.clone(), arguments: std.json.object().finish() }))
+        d.calls.push(OpenCall { index, id: id.clone(), at })
+        at
     }
+    d.b.identify(at, id, name)
+    d.b.extend(at, more)
 }
 
-priv fn Decoder.finish(move d: Decoder, required: bool) -> pi_blood.ai.message.Assistant {
-    d.flush()
-    if d.failed || (required && d.reason.is_empty()) { return d.reply }
-    d.reply.retryable = false
-    match d.reason {
-        "length" => d.reply.stop = .Length,
-        "stop" | "" | "tool_calls" | "function_call" => d.finish_calls(),
-        _ => {
-            d.reply.error = .Some("Chat Completions stopped: ${d.reason}")
-            return d.reply
+priv fn Decoder.find_call(d: Decoder, index: Option<u64>, id: str) -> Option<u64> {
+    if index.is_some() {
+        for i in 0..d.calls.len() { if d.calls[i].index == index { return .Some(i) } }
+    }
+    if id.is_empty() { return .None }
+    for i in 0..d.calls.len() { if d.calls[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The stream is over: ends the blocks, all of which stayed open until now, and settles why it stopped.
+/// `required` is whether the provider always gives a reason.
+priv fn Decoder.close(mut d: Decoder, required: bool) {
+    if d.thinking is .Some(at) {
+        if !d.details.is_empty() {
+            d.b.set_signature(at, std.json.Value.List { items: d.details.clone().items }.encode())
+        } else if !d.opaque.is_empty() {
+            let o = std.json.object()
+            if !d.field.is_empty() { o.push("field", string(d.field)) }
+            o.push("reasoning_opaque", string(d.opaque))
+            d.b.set_signature(at, o.finish().encode())
+        }
+    }
+    if d.failed { return }
+    for at in 0..d.b.reply.content.len() { d.b.end(at) }
+    // Without a reason the reply stays as unfinished as it began.
+    if d.reason.is_empty() && required { return }
+    d.b.reply.retryable = false
+    d.b.reply.error = .None
+    d.b.reply.stop = match d.reason {
+        "length" => .Length,
+        "stop" | "end" => .Stop,
+        "tool_calls" | "function_call" => .ToolUse,
+        "" => if d.calls.is_empty() { .Stop } else { .ToolUse },
+        reason => {
+            d.abort(.Error, "${d.provider} stopped the reply: $reason", reason is "error" | "network_error")
+            return
         },
     }
-    if d.reply.stop != .Error { d.reply.error = .None }
-    d.reply
 }
 
-priv fn Decoder.finish_calls(mut d: Decoder) {
-    d.reply.stop = if d.calls.is_empty() { .Stop } else { .ToolUse }
-    for c in d.calls {
-        if c.name.is_empty() || c.id.is_empty() {
-            d.reply.stop = .Error
-            d.reply.error = .Some("incomplete tool call")
-            return
-        }
-        let arguments = std.json.Value.parse(c.arguments) ?? std.json.Value.Str { value: c.arguments.clone() }
-        d.reply.content.push(.Call(pi_blood.ai.message.ToolCall { id: c.id.clone(), name: c.name.clone(), arguments }))
-    }
-}
-
-
-/// What the encoder needs of a request. No effort means a non-reasoning model; "off" disables thinking on a reasoning model.
-/// base_url includes the API version, not /chat/completions. budget is in tokens
-/// (zero omits it); cache_retention is "none", "short" or "long".
-priv struct Config {
-    pub provider: str,
-    pub base_url: str,
-    pub model: str,
-    pub max_tokens: u64,
-    pub api_key: str = "",
-    pub compat: std.json.Value = .Null,
-    pub effort: str = "",
-    /// What to send for the effort "off", if anything.
-    pub off_value: str = "",
-    pub budget: u64 = 0,
-    pub session_id: str = "",
-    pub cache_retention: str = "short",
-}
-
-priv fn config_of(r: pi_blood.ai.provider.Request) -> Config {
-    let m = r.model
-    let c = Config {
-        provider: m.provider.clone(),
-        base_url: m.base_url.clone(),
-        model: m.wire_name(),
-        max_tokens: m.max_output,
-        api_key: r.api_key.clone(),
-        compat: m.compat.clone(),
-        session_id: r.session_id.clone(),
-        cache_retention: if r.long_cache { "long" } else { "short" },
-    }
-    if m.effort(r.thinking) is .Some(effort) {
-        c.effort = if effort.level is .Off { "off" } else { effort.value.clone() }
-        if effort.level is .Off { c.off_value = effort.value.clone() }
-        c.budget = r.budget(effort.level)
-    }
-    c
-}
-
-priv fn Config.flag(c: Config, key: str, fallback: bool) -> bool {
-    let .Some(v) = c.compat.get_view(key) else { return fallback }
-    v.as_bool() ?? fallback
-}
-
-priv fn Config.setting(c: Config, key: str, fallback: str) -> str {
-    let .Some(v) = c.compat.get_view(key) else { return fallback.clone() }
-    v.as_str() ?? fallback.clone()
-}
-
-priv fn string(s: str) -> std.json.Value { .Str(s.clone()) }
-
-priv fn field(key: str, value: std.json.Value) -> std.json.Value {
-    let o = std.json.object()
-    o.push(key, value)
-    o.finish()
-}
-
-priv fn encode_request(
-    c: Config,
-    system: str,
-    history: Vec<pi_blood.ai.message.Message>,
-    tools: Vec<pi_blood.ai.message.ToolSpec>,
-) -> std.json.Value fails { std.json.Bad } {
-    let body = std.json.object()
-    body.push("model", string(c.model))
-    body.push("stream", .Bool(true))
-    let openai = c.base_url.starts_with("https://api.openai.com/")
-    if c.flag("supportsStore", openai) { body.push("store", .Bool(false)) }
-    if c.flag("supportsUsageInStreaming", true) { body.push("stream_options", field("include_usage", .Bool(true))) }
-    let limit = c.setting("maxTokensField", if openai { "max_completion_tokens" } else { "max_tokens" })
-    body.push(limit, std.json.Value.from_u64(c.max_tokens))
-    c.routing(mut body)
-    let marker = c.cache(mut body, openai)
-    if !c.effort.is_empty() { c.thinking(mut body) }
-    body.push("messages", encode_messages(c, system, history, marker))
-    if !tools.is_empty() || (c.flag("requiresToolsWithToolHistory", false) && history.any { m => m is .ToolResult(_) }) {
-        body.push("tools", encode_tools(c, tools, marker)?)
-    }
-    body.finish()
-}
-
-priv fn encode_tools(c: Config, tools: Vec<pi_blood.ai.message.ToolSpec>, marker: std.json.Value) -> std.json.Value fails { std.json.Bad } {
-    let items: Vec<std.json.Value> = []
-    for tool in tools {
-        let f = std.json.object()
-        f.push("name", string(tool.name))
-        f.push("description", string(tool.description))
-        f.push("parameters", std.json.Value.parse(tool.parameters)?)
-        if c.flag("supportsStrictMode", false) { f.push("strict", .Bool(false)) }
-        let spec = std.json.object()
-        spec.push("type", string("function"))
-        spec.push("function", f.finish())
-        if items.len() + 1 == tools.len() && !marker.is_null() { spec.push("cache_control", marker) }
-        items.push(spec.finish())
-    }
-    .List { items: items.items }
-}
-
-/// Stream one reply. Transport failures and invalid events are returned on the assistant.
+/// Streams one reply. Transport failures and invalid events come back in it.
 pub fn stream(
     request: pi_blood.ai.provider.Request,
     on_event: pi_blood.ai.message.Event -> () fails E,
 ) -> pi_blood.ai.message.Assistant needs { http.Client, std.sys.Clock } fails E {
-    let d = Decoder { reply: pi_blood.ai.provider.new_reply(request) }
+    let reply = pi_blood.ai.provider.new_reply(request)
+    let blank = reply.clone()
     let config = config_of(request)
+    let d = Decoder {
+        b: pi_blood.ai.reply_stream.builder(reply), provider: request.model.provider.clone(), bills: pi_blood.ai.provider.is_open_router(request.model),
+    }
+    receive(request, config, blank, mut d, on_event)?
+    d.close(reports_finish(config))
+    for change in d.b.take_events() { on_event(change)? }
+    pi_blood.ai.reply_stream.Builder.finish(move d.b)
+}
+
+/// Fills `d` with what arrives.
+priv fn receive(
+    request: pi_blood.ai.provider.Request,
+    config: Config,
+    blank: pi_blood.ai.message.Assistant,
+    mut d: Decoder,
+    on_event: pi_blood.ai.message.Event -> () fails E,
+) needs { http.Client } fails E {
     let headers = request_headers(config)
     let slash = if config.base_url.ends_with("/") { "" } else { "/" }
     try {
         let body = request.with_sampling(encode_request(config, request.system, pi_blood.ai.provider.replayable(request), request.tools)?).encode()
-        pi_blood.ai.provider.exchange(request, "${slash}chat/completions", headers, body) { event =>
-            for delta in d.push(event.data) { on_event(delta)? }
+        pi_blood.ai.provider.exchange_from(request, "${slash}chat/completions", headers, body) { arrival =>
+            match arrival {
+                .Open => on_event(pi_blood.ai.reply_stream.open(blank))?,
+                .Event(event) => d.push(event.data),
+            }
+            for change in d.b.take_events() { on_event(change)? }
             d.done
         }?
     } catch {
@@ -261,268 +232,4 @@ pub fn stream(
         pi_blood.ai.provider.Failure { stop, error, retryable } => d.abort(stop, error, retryable),
         _ => ?,
     }
-    Decoder.finish(move d, config.flag("supportsFinishReason", true))
-}
-
-priv fn Config.thinking_format(c: Config) -> str {
-    let explicit = c.setting("thinkingFormat", "")
-    if !explicit.is_empty() { return explicit }
-    for (host, format) in [
-        ("openrouter.ai", "openrouter"), ("deepseek.com", "deepseek"), ("together.xyz", "together"),
-        ("together.ai", "together"), ("baseten.co", "baseten"), ("api.z.ai", "zai"),
-        ("bigmodel.cn", "zai"), ("dashscope", "qwen"),
-    ] {
-        if c.base_url.contains(host) { return format.clone() }
-    }
-    "openai"
-}
-
-priv fn Config.thinking(c: Config, mut body: std.json.ObjectBuilder) {
-    let enabled = c.effort != "off"
-    let format = c.thinking_format()
-    let state = string(if enabled { "enabled" } else { "disabled" })
-    match format {
-        "openrouter" => body.push("reasoning", if enabled { field("effort", string(c.effort)) } else { field("enabled", .Bool(false)) }),
-        "deepseek" | "ant-ling" | "zai" => body.push("thinking", field("type", state)),
-        "together" => body.push("reasoning", field("enabled", .Bool(enabled))),
-        "string-thinking" => body.push("thinking", state),
-        "qwen" => body.push("enable_thinking", .Bool(enabled)),
-        "qwen-chat-template" => {
-            let kwargs = std.json.object()
-            kwargs.push("enable_thinking", .Bool(enabled))
-            kwargs.push("preserve_thinking", .Bool(true))
-            body.push("chat_template_kwargs", kwargs.finish())
-        },
-        "baseten" | "chat-template" => c.template(mut body, format == "baseten"),
-        _ => {},
-    }
-    c.effort_fields(mut body, format)
-}
-
-priv fn Config.effort_fields(c: Config, mut body: std.json.ObjectBuilder, format: str) {
-    let effort = match format {
-        "openai" | "deepseek" | "ant-ling" | "together" | "baseten" => true,
-        _ => false,
-    }
-    if effort && c.flag("supportsReasoningEffort", !c.base_url.contains("api.x.ai")) {
-        let value = if c.effort == "off" { c.off_value.clone() } else { c.effort.clone() }
-        if !value.is_empty() { body.push("reasoning_effort", string(value)) }
-    }
-    if c.effort == "off" { return }
-    let legacy = if c.flag("supportsThinkingTokenBudget", false) { "thinking_token_budget" } else { "" }
-    let budget = c.setting("thinkingTokenBudgetField", legacy)
-    if !budget.is_empty() && c.budget > 0 { body.push(budget, std.json.Value.from_u64(c.budget)) }
-}
-
-priv fn Config.template(c: Config, mut body: std.json.ObjectBuilder, baseten: bool) {
-    let (key, wire) = if baseten { ("chatTemplateArgs", "chat_template_args") } else { ("chatTemplateKwargs", "chat_template_kwargs") }
-    if c.compat.get_view(key) is .Some(template) { body.push(wire, c.resolve(template)) }
-}
-
-priv fn Config.resolve(c: Config, value: std.json.Value) -> std.json.Value {
-    if value is .Object { keys, values } {
-        if value.get_view("$$var") is .Some(variable) {
-            match variable.as_str() ?? "" {
-                "thinking.enabled" => return .Bool(c.effort != "off"),
-                "thinking.effort" => return string(c.effort),
-                "thinking.budget" => return std.json.Value.from_u64(c.budget),
-                _ => {},
-            }
-        }
-        let o = std.json.object()
-        for i in 0..keys.len() { o.push(keys[i], c.resolve(values[i])) }
-        return o.finish()
-    }
-    value.clone()
-}
-
-priv fn encode_messages(c: Config, system: str, history: Vec<pi_blood.ai.message.Message>, marker: std.json.Value) -> std.json.Value {
-    let items: Vec<std.json.Value> = []
-    if !system.is_empty() { items.push(message(c.system_role(), text_content(system, marker))) }
-    let after_tool = false
-    let pending = marker.clone()
-    let last = history.len()
-    while last > 0 && !has_text(history[last - 1]) { last -= 1 }
-    for i in 0..history.len() {
-        let cache = if i + 1 == last { std.mem.replace(mut pending, std.json.Value.Null) } else { std.json.Value.Null }
-        let m = history[i]
-        match m {
-            .User { content, .. } => {
-                if after_tool && c.flag("requiresAssistantAfterToolResult", c.base_url.contains("mistral.ai")) {
-                    items.push(message("assistant", string("OK")))
-                }
-                items.push(message("user", parts(content, cache)))
-            },
-            .ToolResult(result) => items.push(tool_result(c, result, cache)),
-            .Assistant(reply) => items.push(assistant(c, reply.content, cache)),
-        }
-        after_tool = m is .ToolResult(_)
-    }
-    .List { items: items.items }
-}
-
-priv fn Config.system_role(c: Config) -> str {
-    let developer = !c.effort.is_empty() && c.flag("supportsDeveloperRole", c.base_url.starts_with("https://api.openai.com/"))
-    if developer { "developer" } else { "system" }
-}
-
-priv fn has_text(m: pi_blood.ai.message.Message) -> bool {
-    match m {
-        .User { content, .. } => content.any { p => p is .Text(_) },
-        .ToolResult(result) => result.content.any { p => p is .Text(_) },
-        .Assistant(reply) => reply.content.any { b => b is .Text { .. } },
-    }
-}
-
-priv fn tool_result(c: Config, result: pi_blood.ai.message.ToolResult, marker: std.json.Value) -> std.json.Value {
-    let tool = std.json.object()
-    tool.push("role", string("tool"))
-    tool.push("tool_call_id", string(result.call_id))
-    if c.flag("requiresToolResultName", c.base_url.contains("mistral.ai")) { tool.push("name", string(result.tool_name)) }
-    tool.push("content", parts(result.content, marker))
-    tool.finish()
-}
-
-priv fn message(role: str, content: std.json.Value) -> std.json.Value {
-    let m = std.json.object()
-    m.push("role", string(role))
-    m.push("content", content)
-    m.finish()
-}
-
-priv fn parts(content: Vec<pi_blood.ai.message.Part>, marker: std.json.Value) -> std.json.Value {
-    if !content.any({ p => p is .Image { .. } }) { return text_content(pi_blood.ai.message.text_of(content), marker) }
-    let items: Vec<std.json.Value> = []
-    let pending = marker.clone()
-    let last = content.len()
-    while last > 0 && content[last - 1] is .Image { .. } { last -= 1 }
-    for i in 0..content.len() {
-        match content[i] {
-            .Text(text) => items.push(text_part(text, if i + 1 == last { std.mem.replace(mut pending, std.json.Value.Null) } else { .Null })),
-            .Image { data, mime_type } => {
-                let o = std.json.object()
-                o.push("type", string("image_url"))
-                o.push("image_url", field("url", string("data:$mime_type;base64,$data")))
-                items.push(o.finish())
-            },
-        }
-    }
-    .List { items: items.items }
-}
-
-priv fn assistant(c: Config, blocks: Vec<pi_blood.ai.message.Block>, marker: std.json.Value) -> std.json.Value {
-    let text = ""
-    let reasoning = ""
-    let key = "reasoning_content"
-    let as_text = c.flag("requiresThinkingAsText", c.base_url.contains("mistral.ai"))
-    let calls: Vec<std.json.Value> = []
-    for block in blocks {
-        match block {
-            .Text { text: part, .. } => text.push(part),
-            .Thinking { text: part, signature, redacted } => {
-                if redacted { continue }
-                if as_text {
-                    text.push("<thinking>$part</thinking>")
-                } else {
-                    reasoning.push(part)
-                    key = reasoning_key(signature)
-                }
-            },
-            .Call(call) => calls.push(tool_call(call)),
-        }
-    }
-    let m = std.json.object()
-    m.push("role", string("assistant"))
-    let nullable = !c.flag("requiresNonNullAssistantContent", false)
-    m.push("content", if text.is_empty() && nullable { .Null } else { text_content(text, marker) })
-    if !calls.is_empty() { m.push("tool_calls", .List { items: calls.items }) }
-    c.replay_reasoning(mut m, key, reasoning)
-    m.finish()
-}
-
-/// A session signature must never be able to set arbitrary message properties.
-priv fn reasoning_key(signature: str) -> str {
-    match signature {
-        "reasoning" | "reasoning_text" | "thinking" => signature.clone(),
-        _ => "reasoning_content",
-    }
-}
-
-priv fn Config.replay_reasoning(c: Config, mut m: std.json.ObjectBuilder, key: str, reasoning: str) {
-    if !reasoning.is_empty() {
-        m.push(key, string(reasoning))
-        if key == "reasoning_content" { return }
-    }
-    if !c.effort.is_empty() && c.effort != "off" && c.flag("requiresReasoningContentOnAssistantMessages", c.base_url.contains("deepseek.com")) {
-        m.push("reasoning_content", string(""))
-    }
-}
-
-priv fn tool_call(call: pi_blood.ai.message.ToolCall) -> std.json.Value {
-    let f = std.json.object()
-    f.push("name", string(call.name))
-    f.push("arguments", string(call.arguments.encode()))
-    let o = std.json.object()
-    o.push("id", string(call.id))
-    o.push("type", string("function"))
-    o.push("function", f.finish())
-    o.finish()
-}
-
-priv fn request_headers(c: Config) -> Vec<(str, str)> {
-    let headers: Vec<(str, str)> = []
-    if !c.api_key.is_empty() { headers.push(("authorization", "Bearer ${c.api_key}")) }
-    let router = c.base_url.contains("://openrouter.ai/")
-    if c.session_id.is_empty() || !c.flag("sendSessionAffinityHeaders", router) { return headers }
-    let format = c.setting("sessionAffinityFormat", if router { "openrouter" } else { "openai" })
-    if format == "openrouter" {
-        headers.push(("x-session-id", c.session_id.clone()))
-    } else {
-        if format == "openai" { headers.push(("session_id", c.session_id.clone())) }
-        headers.push(("x-client-request-id", c.session_id.clone()))
-        headers.push(("x-session-affinity", c.session_id.clone()))
-    }
-    headers
-}
-
-priv fn Config.routing(c: Config, mut body: std.json.ObjectBuilder) {
-    if c.compat.get_view("openRouterRouting") is .Some(routing) { body.push("provider", routing) }
-    if c.compat.get_view("vercelGatewayRouting") is .Some(routing) { body.push("providerOptions", field("gateway", routing)) }
-    if c.compat.get_view("vllmPriority") is .Some(priority) { body.push("priority", priority) }
-    if c.flag("zaiToolStream", false) { body.push("tool_stream", .Bool(true)) }
-}
-
-priv fn Config.long_cache(c: Config) -> bool {
-    let supported = c.base_url.starts_with("https://api.openai.com/") || c.provider == "anthropic"
-    c.cache_retention == "long" && c.flag("supportsLongCacheRetention", supported)
-}
-
-priv fn Config.cache(c: Config, mut body: std.json.ObjectBuilder, openai: bool) -> std.json.Value {
-    if c.cache_retention == "none" { return .Null }
-    let long = c.long_cache()
-    let mode = c.setting("promptCacheKeyMode", "auto")
-    let send_key = mode == "enabled" || (mode == "auto" && (openai || long))
-    if send_key && !c.session_id.is_empty() { body.push("prompt_cache_key", string(c.session_id)) }
-    if c.setting("cacheControlFormat", "") != "anthropic" {
-        if long { body.push("prompt_cache_retention", string("24h")) }
-        return .Null
-    }
-    let marker = std.json.object()
-    marker.push("type", string("ephemeral"))
-    if long { marker.push("ttl", string("1h")) }
-    marker.finish()
-}
-
-priv fn text_content(text: str, marker: std.json.Value) -> std.json.Value {
-    if marker.is_null() { return string(text) }
-    let items: Vec<std.json.Value> = [text_part(text, marker)]
-    .List { items: items.items }
-}
-
-priv fn text_part(text: str, marker: std.json.Value) -> std.json.Value {
-    let o = std.json.object()
-    o.push("type", string("text"))
-    o.push("text", string(text))
-    if !marker.is_null() { o.push("cache_control", marker) }
-    o.finish()
 }

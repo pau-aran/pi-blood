@@ -1,0 +1,106 @@
+/// The subset of JSON Schema that providers take when they are to hold a model to it.
+/// https://platform.openai.com/docs/guides/structured-outputs#supported-schemas
+/// https://platform.claude.com/docs/en/build-with-claude/structured-outputs#json-schema-limitations
+namespace pi_blood.ai.strict_schema
+
+/// Whether `key` is a keyword that no strict mode has, or that Anthropic's does not have.
+priv fn is_refused(key: str, anthropic: bool) -> bool {
+    match key {
+        "$$ref" | "$$defs" | "definitions" | "allOf" | "oneOf" | "patternProperties" | "dependentSchemas" | "dependencies" => true,
+        "unevaluatedProperties" | "propertyNames" | "contains" | "prefixItems" | "not" | "if" | "then" | "else" => true,
+        "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" | "multipleOf" | "minItems" | "maxItems" => anthropic,
+        "uniqueItems" | "minContains" | "maxContains" | "minProperties" | "maxProperties" | "format" => anthropic,
+        _ => false,
+    }
+}
+
+/// `schema` with every property required and no others allowed; one that was optional can be null
+/// instead. `.None` if it says something that strict modes cannot.
+pub fn of(schema: std.json.Value, anthropic: bool = false) -> Option<std.json.Value> {
+    if !(schema.get_view("type") is .Some(kind) && kind.as_str() == .Some("object")) { return .None }
+    node(schema, anthropic)
+}
+
+priv fn node(schema: std.json.Value, anthropic: bool) -> Option<std.json.Value> {
+    let .Object { keys, values } = schema else { return .None }
+    for i in 0..keys.len() {
+        if is_refused(keys[i], anthropic) { return .None }
+    }
+    let kind = if schema.get_view("type") is .Some(name) { name.as_str() ?? "" } else { "" }
+    if kind.is_empty() && schema.get_view("anyOf").is_none() && schema.get_view("enum").is_none() && schema.get_view("type").is_none() { return .None }
+    let is_object = kind == "object"
+    if !is_object && schema.get_view("properties").is_some() { return .None }
+    let o = std.json.object()
+    for i in 0..keys.len() {
+        match keys[i] {
+            "items" => o.push("items", node(values[i], anthropic)?),
+            "anyOf" => o.push("anyOf", variants(values[i], anthropic)?),
+            "properties" => o.push("properties", properties(schema, values[i], anthropic)?),
+            "required" if is_object => o.push("required", names(schema)),
+            "additionalProperties" if values[i].as_bool() != .Some(false) => return .None,
+            "additionalProperties" => {},
+            _ => o.push(keys[i], values[i].clone()),
+        }
+    }
+    if is_object {
+        if schema.get_view("required").is_none() { o.push("required", names(schema)) }
+        o.push("additionalProperties", .Bool(false))
+    }
+    .Some(o.finish())
+}
+
+/// Every property of `schema`.
+priv fn names(schema: std.json.Value) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    if schema.get_view("properties") is .Some(all) && all.to_owned() is .Object { keys, .. } {
+        for i in 0..keys.len() { out.push(.Str(keys[i].clone())) }
+    }
+    .List { items: out.items }
+}
+
+priv fn variants(list: std.json.Value, anthropic: bool) -> Option<std.json.Value> {
+    let .List { items } = list else { return .None }
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        let item = items[i].clone()
+        if item.get_view("properties").is_some() || item.get_view("items").is_some() { return .None }
+        if item.get_view("type") is .Some(kind) && kind.as_str() is .Some("object" | "array") { return .None }
+        out.push(node(item, anthropic)?)
+    }
+    if out.is_empty() { .None } else { .Some(.List { items: out.items }) }
+}
+
+priv fn properties(schema: std.json.Value, all: std.json.Value, anthropic: bool) -> Option<std.json.Value> {
+    let .Object { keys, values } = all else { return .None }
+    let required: Vec<str> = []
+    if schema.get_view("required") is .Some(list) && list.to_owned() is .List { items } {
+        for i in 0..items.len() { required.push(items[i].as_str() ?? "") }
+    }
+    let o = std.json.object()
+    for i in 0..keys.len() {
+        let property = node(values[i], anthropic)?
+        if !required.contains(keys[i]) && !takes_null(property) {
+            let null = std.json.object()
+            null.push("type", .Str("null"))
+            let either: Vec<std.json.Value> = [property, null.finish()]
+            let optional = std.json.object()
+            optional.push("anyOf", .List { items: either.items })
+            property = optional.finish()
+        }
+        o.push(keys[i], property)
+    }
+    .Some(o.finish())
+}
+
+priv fn takes_null(schema: std.json.Value) -> bool {
+    if schema.get_view("type") is .Some(kind) {
+        if kind.as_str() == .Some("null") { return true }
+        if kind.to_owned() is .List { items } {
+            for i in 0..items.len() { if items[i].as_str() == .Some("null") { return true } }
+        }
+    }
+    if schema.get_view("anyOf") is .Some(list) && list.to_owned() is .List { items } {
+        for i in 0..items.len() { if takes_null(items[i]) { return true } }
+    }
+    false
+}

@@ -1,127 +1,104 @@
 namespace pi_blood.ai.anthropic
 
-/// The content block being streamed. `kind` is Anthropic's block type, empty between blocks;
-/// `text` also collects thinking and tool-call JSON.
-priv struct OpenBlock { kind: str = "", id: str = "", name: str = "", text: str = "", signature: str = "" }
-
-/// Turns the events of one Messages API stream into a reply.
+/// Turns the events of one Messages API stream into a reply. `open` pairs the number that Anthropic
+/// gave each unfinished block with its place in the reply.
 priv struct Decoder {
-    priv reply: pi_blood.ai.message.Assistant,
-    priv open: OpenBlock = OpenBlock {},
-    priv bad_call: bool = false,
+    priv b: pi_blood.ai.reply_stream.Builder,
+    priv provider: str,
+    /// Where the usage of OpenRouter says what the reply cost.
+    priv bills: bool = false,
+    priv open: Vec<(u64, u64)> = [],
     priv done: bool = false,
 }
 
-/// The text or thinking delta that `event` carries. A finished block, of any kind, is reported by a
-/// `ThinkingDelta` without text; no other delta is empty. Once the reply is done, events are ignored.
-priv fn Decoder.push(mut d: Decoder, event: http.SseEvent) -> Option<pi_blood.ai.message.Event> {
-    if d.done { return .None }
-    let blocks = d.reply.content.len()
-    let delta = try { d.apply(event)? } catch {
-        std.json.Bad { .. } => {
-            d.fail_reply(.Error, "${d.reply.provider} sent a malformed ${event.event} event")
-            .None
-        },
-    }
-    if d.reply.content.len() > blocks { return .Some(.ThinkingDelta("")) }
-    if delta is .Some(.TextDelta("") | .ThinkingDelta("")) { return .None }
-    delta
-}
-
-/// The reply so far. An unfinished tool call is dropped.
-priv fn Decoder.finish(move d: Decoder) -> pi_blood.ai.message.Assistant {
-    if d.open.kind != "tool_use" { d.close_block() }
-    d.reply
-}
-
 priv fn Decoder.fail_reply(mut d: Decoder, stop: pi_blood.ai.message.StopReason, error: str, retryable: bool = false) {
-    d.reply.stop = stop
-    d.reply.retryable = retryable
-    d.reply.error = .Some(error.clone())
+    d.b.reply.stop = stop
+    d.b.reply.retryable = retryable
+    d.b.reply.error = .Some(error.clone())
     d.done = true
 }
 
-priv fn Decoder.apply(mut d: Decoder, event: http.SseEvent) -> Option<pi_blood.ai.message.Event> fails { std.json.Bad } {
+/// Once the reply is done, events are ignored.
+priv fn Decoder.push(mut d: Decoder, event: http.SseEvent) {
+    if d.done { return }
+    d.apply(event) catch {
+        std.json.Bad { .. } => d.fail_reply(.Error, "${d.provider} sent a malformed ${event.event} event"),
+    }
+}
+
+priv fn Decoder.apply(mut d: Decoder, event: http.SseEvent) fails { std.json.Bad } {
     let data = std.json.Cursor.new(event.data)
     match event.event {
         "message_start" => {
             let message = data.field("message")?
-            d.reply.identify(message.opt_str("id")?, message.opt_str("model")?)
-            read_usage(mut d.reply.usage, message.field("usage")?)?
+            d.b.reply.identify(message.opt_str("id")?, message.opt_str("model")?)
+            d.b.reply.usage.cache_write_1h = .Some(0)
+            read_usage(mut d.b.reply.usage, message.field("usage")?)?
         },
-        "content_block_start" => { d.open = open_block(data.field("content_block")?)? },
-        "content_block_delta" => return d.apply_delta(data.field("delta")?)?,
-        "content_block_stop" => d.close_block(),
+        "content_block_start" => d.start_block(data.field("index")?.as_u64()?, data.field("content_block")?)?,
+        "content_block_delta" => {
+            if d.place(data.field("index")?.as_u64()?) is .Some(at) { d.apply_delta(at, data.field("delta")?)? }
+        },
+        "content_block_stop" => {
+            let index = data.field("index")?.as_u64()?
+            if d.place(index) is .Some(at) {
+                d.b.end(at)
+                d.open = d.open.filter { pair => pair.0 != index }
+            }
+        },
         "message_delta" => d.apply_stop(data)?,
-        "message_stop" => { d.done = true },
+        "message_stop" => d.done = true,
         "error" => {
-            let failure = pi_blood.ai.provider.reported_error(d.reply.provider, data)?
+            let failure = pi_blood.ai.provider.reported_error(d.provider, data)?
             d.fail_reply(failure.stop, failure.error, failure.retryable)
         },
         _ => {},
     }
+}
+
+priv fn Decoder.place(d: Decoder, index: u64) -> Option<u64> {
+    for (known, at) in d.open { if known == index { return .Some(at) } }
     .None
 }
 
-priv fn open_block(block: std.json.Cursor) -> OpenBlock fails { std.json.Bad } {
-    OpenBlock {
-        kind: block.field("type")?.as_str()?,
-        id: block.str_or("id", "")?,
-        name: block.str_or("name", "")?,
-        text: "",
-        signature: block.str_or("data", "")?,
-    }
-}
-
-priv fn Decoder.apply_delta(mut d: Decoder, delta: std.json.Cursor) -> Option<pi_blood.ai.message.Event> fails { std.json.Bad } {
-    match delta.field("type")?.as_str()? {
-        "text_delta" => {
-            let text = delta.field("text")?.as_str()?
-            d.open.text.push(text)
-            return .Some(.TextDelta(text))
-        },
-        "thinking_delta" => {
-            let text = delta.field("thinking")?.as_str()?
-            d.open.text.push(text)
-            return .Some(.ThinkingDelta(text))
-        },
-        "input_json_delta" => d.open.text.push(delta.field("partial_json")?.as_str()?),
-        "signature_delta" => d.open.signature.push(delta.field("signature")?.as_str()?),
-        _ => {},
-    }
-    .None
-}
-
-priv fn Decoder.close_block(mut d: Decoder) {
-    let OpenBlock { kind, id, name, text, signature } = std.mem.replace(mut d.open, OpenBlock {})
-    match kind {
-        "text" => d.reply.content.push(.Text { text }),
-        "thinking" => d.reply.content.push(.Thinking { text, signature, redacted: false }),
-        "redacted_thinking" => d.reply.content.push(.Thinking { text, signature, redacted: true }),
+priv fn Decoder.start_block(mut d: Decoder, index: u64, block: std.json.Cursor) fails { std.json.Bad } {
+    let started = match block.field("type")?.as_str()? {
+        "text" => pi_blood.ai.message.Block.Text { text: block.str_or("text", "")? },
+        "thinking" => pi_blood.ai.message.Block.Thinking { text: block.str_or("thinking", "")?, signature: block.str_or("signature", "")?, redacted: false },
+        "redacted_thinking" => pi_blood.ai.message.Block.Thinking { text: "[Reasoning redacted]", signature: block.field("data")?.as_str()?, redacted: true },
         "tool_use" => {
-            let input = if text.is_empty() { "{}" } else { text }
-            try {
-                let arguments = std.json.Value.parse(input)?
-                d.reply.content.push(.Call(pi_blood.ai.message.ToolCall { id, name, arguments }))
-            } catch { std.json.Bad { .. } => { d.bad_call = true } }
+            let input = if block.opt_field("input")? is .Some(known) { std.json.Value.parse(std.text.from_utf8_lossy(known.raw()?))? } else { std.json.object().finish() }
+            pi_blood.ai.message.Block.Call(pi_blood.ai.message.ToolCall { id: block.field("id")?.as_str()?, name: block.field("name")?.as_str()?, arguments: input })
         },
+        _ => return,
+    }
+    d.open.push((index, d.b.start(started)))
+}
+
+priv fn Decoder.apply_delta(mut d: Decoder, at: u64, delta: std.json.Cursor) fails { std.json.Bad } {
+    match delta.field("type")?.as_str()? {
+        "text_delta" => d.b.extend(at, delta.field("text")?.as_str()?),
+        "thinking_delta" => d.b.extend(at, delta.field("thinking")?.as_str()?),
+        "input_json_delta" => d.b.extend(at, delta.field("partial_json")?.as_str()?),
+        "signature_delta" => d.b.sign(at, delta.field("signature")?.as_str()?),
         _ => {},
     }
 }
 
-/// Hitting the token limit can cut a call's JSON short; the dropped call is an error only when
-/// Anthropic says the tools should run.
 priv fn Decoder.apply_stop(mut d: Decoder, data: std.json.Cursor) fails { std.json.Bad } {
-    if data.opt_field("usage")? is .Some(usage) { read_usage(mut d.reply.usage, usage)? }
-    let reason = data.field("delta")?.field("stop_reason")?.as_str()?
-    d.reply.raw_stop = .Some(reason.clone())
-    d.reply.error = .None
+    if data.opt_field("usage")? is .Some(usage) {
+        read_usage(mut d.b.reply.usage, usage)?
+        if d.bills { pi_blood.ai.provider.read_billed(mut d.b.reply.usage, usage) }
+    }
+    let .Some(reason) = data.field("delta")?.opt_str("stop_reason")? else { return }
+    d.b.reply.raw_stop = .Some(reason.clone())
+    d.b.reply.error = .None
     match reason {
-        "end_turn" | "stop_sequence" => { d.reply.stop = .Stop },
-        "max_tokens" | "model_context_window_exceeded" => { d.reply.stop = .Length },
-        "tool_use" if !d.bad_call => { d.reply.stop = .ToolUse },
-        "tool_use" => d.fail_reply(.Error, "${d.reply.provider} sent a tool call whose arguments are not valid JSON"),
-        _ => d.fail_reply(.Error, "${d.reply.provider} stopped the reply: $reason"),
+        // The model wants to go on, which it does when it is asked again.
+        "end_turn" | "stop_sequence" | "pause_turn" => d.b.reply.stop = .Stop,
+        "max_tokens" | "model_context_window_exceeded" => d.b.reply.stop = .Length,
+        "tool_use" => d.b.reply.stop = .ToolUse,
+        _ => d.fail_reply(.Error, "${d.provider} stopped the reply: $reason"),
     }
 }
 
@@ -131,237 +108,50 @@ priv fn read_usage(mut u: pi_blood.ai.message.Usage, data: std.json.Cursor) fail
     u.output = data.opt_u64("output_tokens")? ?? u.output
     u.cache_read = data.opt_u64("cache_read_input_tokens")? ?? u.cache_read
     u.cache_write = data.opt_u64("cache_creation_input_tokens")? ?? u.cache_write
-    if data.opt_field("cache_creation")? is .Some(kept) { u.cache_write_1h = kept.u64_or("ephemeral_1h_input_tokens", 0)? }
+    if data.opt_field("cache_creation")? is .Some(kept) { u.cache_write_1h = .Some(kept.u64_or("ephemeral_1h_input_tokens", 0)?) }
     if data.opt_field("output_tokens_details")? is .Some(details) { if details.opt_u64("thinking_tokens")? is .Some(tokens) { u.reasoning = .Some(tokens) } }
 }
 
-/// Fails when a tool's `parameters` is not JSON.
-priv fn encode_request(request: pi_blood.ai.provider.Request) -> str fails { std.json.Bad } {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("model", request.model.id)
-    w.field_u64("max_tokens", request.model.max_output)
-    w.field_bool("stream", true)
-    let messages = pi_blood.ai.provider.replayable(request)
-    if request.effort_from(messages.view_of()) is .Some(effort) { write_thinking(mut w, request, effort) }
-    // Caches up to the last block, which the next request finds again. The mark on the system prompt
-    // lets a new or compacted conversation reuse that and the tools.
-    write_cache_control(mut w, request)
-    if !request.system.is_empty() { write_system(mut w, request) }
-    if !request.tools.is_empty() { write_tools(mut w, request.tools)? }
-    write_messages(mut w, request, messages)
-    w.end_object()
-    std.json.Writer.finish(move w)
-}
-
-/// https://platform.claude.com/docs/en/build-with-claude/prompt-caching
-priv fn write_cache_control(mut w: std.json.Writer, request: pi_blood.ai.provider.Request) {
-    w.key("cache_control")
-    w.begin_object()
-    w.field_str("type", "ephemeral")
-    if request.long_cache && request.model.flag("supportsLongCacheRetention", true) { w.field_str("ttl", "1h") }
-    w.end_object()
-}
-
-priv fn write_system(mut w: std.json.Writer, request: pi_blood.ai.provider.Request) {
-    w.key("system")
-    w.begin_array()
-    w.begin_object()
-    w.field_str("type", "text")
-    w.field_str("text", request.system)
-    write_cache_control(mut w, request)
-    w.end_object()
-    w.end_array()
-}
-
-/// Newer models take an effort, older ones a budget; each kind refuses the other's request.
-/// https://platform.claude.com/docs/en/build-with-claude/thinking/reference/configuration
-priv fn write_thinking(mut w: std.json.Writer, request: pi_blood.ai.provider.Request, effort: pi_blood.ai.provider.Effort) {
-    let adaptive = request.model.flag("forceAdaptiveThinking")
-    let off = effort.level is .Off
-    w.key("thinking")
-    w.begin_object()
-    w.field_str("type", if off { "disabled" } else if adaptive { "adaptive" } else { "enabled" })
-    if !off && !adaptive { w.field_u64("budget_tokens", request.budget(effort.level)) }
-    if !off { w.field_str("display", "summarized") }
-    if !off && checks_thinking(request.model) {
-        w.key("block_binding")
-        w.begin_object()
-        w.field_str("prefix_mismatch_behavior", "drop_block")
-        w.end_object()
+/// The betas a request needs. A model whose headers name some gets just those.
+priv fn betas(request: pi_blood.ai.provider.Request) -> str {
+    let names: Vec<str> = []
+    if !request.tools.is_empty() && !eager_tools(request.model) { names.push("fine-grained-tool-streaming-2025-05-14") }
+    let thinks = request.model.effort(request.thinking) is .Some(effort) && effort.level != .Off
+    if thinks && !request.model.flag("forceAdaptiveThinking") { names.push("interleaved-thinking-2025-05-14") }
+    if checks_thinking(request.model) {
+        names.push("mid-conversation-output-config-2026-07-01")
+        names.push("thinking-binding-controls-2026-08-01")
     }
-    w.end_object()
-    if !off && adaptive { write_effort(mut w, effort.value) }
+    std.text.join(names, ",")
 }
 
-/// Whether the model refuses thinking once anything before it changed: the system prompt, the tools
-/// or a message. Within a run nothing does, but a session can resume with another date or `AGENTS.md`.
-/// Anthropic then drops the thinking that no longer fits, if asked to, and keeps the rest:
-/// https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks
-priv fn checks_thinking(model: pi_blood.ai.provider.Model) -> bool {
-    model.flag("supportsMidConvoEffort")
-}
-
-priv fn write_tools(mut w: std.json.Writer, tools: Vec<pi_blood.ai.message.ToolSpec>) fails { std.json.Bad } {
-    w.key("tools")
-    w.begin_array()
-    for tool in tools {
-        w.begin_object()
-        w.field_str("name", tool.name)
-        w.field_str("description", tool.description)
-        w.field_raw("input_schema", tool.parameters)?
-        w.end_object()
-    }
-    w.end_array()
-}
-
-/// Anthropic wants the results of one turn's calls together in one user message.
-priv fn write_messages(mut w: std.json.Writer, request: pi_blood.ai.provider.Request, messages: Vec<pi_blood.ai.message.Message>) {
-    w.key("messages")
-    w.begin_array()
-    let in_results = false
-    let effort = effort_value(request, messages.view_of())
-    for i in 0..messages.len() {
-        let m = messages[i]
-        let is_result = m is .ToolResult(_)
-        if in_results && !is_result { end_message(mut w) }
-        if is_result && !in_results { begin_message(mut w, "user") }
-        in_results = is_result
-        match m {
-            .User { content, .. } => {
-                write_prompt(mut w, content)
-                let next = effort_value(request, messages[i + 1..])
-                if next != effort { write_effort_change(mut w, next) }
-                effort = next
-            },
-            .Assistant(reply) => write_reply(mut w, reply),
-            .ToolResult(result) => write_result(mut w, result),
-        }
-    }
-    if in_results { end_message(mut w) }
-    w.end_array()
-}
-
-priv fn effort_value(request: pi_blood.ai.provider.Request, messages: [pi_blood.ai.message.Message]) -> str {
-    if request.effort_from(messages) is .Some(effort) { effort.value } else { "" }
-}
-
-/// https://platform.claude.com/docs/en/build-with-claude/effort-per-message
-priv fn write_effort_change(mut w: std.json.Writer, effort: str) {
-    begin_message(mut w, "system")
-    w.end_array()
-    write_effort(mut w, effort)
-    w.end_object()
-}
-
-priv fn write_effort(mut w: std.json.Writer, effort: str) {
-    w.key("output_config")
-    w.begin_object()
-    w.field_str("effort", effort)
-    w.end_object()
-}
-
-priv fn begin_message(mut w: std.json.Writer, role: str) {
-    w.begin_object()
-    w.field_str("role", role)
-    w.key("content")
-    w.begin_array()
-}
-
-priv fn end_message(mut w: std.json.Writer) {
-    w.end_array()
-    w.end_object()
-}
-
-priv fn write_prompt(mut w: std.json.Writer, content: Vec<pi_blood.ai.message.Part>) {
-    begin_message(mut w, "user")
-    for part in content { write_part(mut w, part) }
-    end_message(mut w)
-}
-
-priv fn write_reply(mut w: std.json.Writer, reply: pi_blood.ai.message.Assistant) {
-    begin_message(mut w, "assistant")
-    for block in reply.content { write_block(mut w, block) }
-    end_message(mut w)
-}
-
-priv fn write_text(mut w: std.json.Writer, text: str) {
-    w.begin_object()
-    w.field_str("type", "text")
-    w.field_str("text", text)
-    w.end_object()
-}
-
-priv fn write_part(mut w: std.json.Writer, part: pi_blood.ai.message.Part) {
-    match part {
-        .Text(text) => write_text(mut w, text),
-        .Image { data, mime_type } => {
-            w.begin_object()
-            w.field_str("type", "image")
-            w.key("source")
-            w.begin_object()
-            w.field_str("type", "base64")
-            w.field_str("media_type", mime_type)
-            w.field_str("data", data)
-            w.end_object()
-            w.end_object()
-        },
-    }
-}
-
-priv fn write_block(mut w: std.json.Writer, block: pi_blood.ai.message.Block) {
-    match block {
-        .Text { text, .. } => write_text(mut w, text),
-        .Thinking { text, signature, redacted } => {
-            w.begin_object()
-            w.field_str("type", if redacted { "redacted_thinking" } else { "thinking" })
-            if !redacted { w.field_str("thinking", text) }
-            w.field_str(if redacted { "data" } else { "signature" }, signature)
-            w.end_object()
-        },
-        .Call(call) => {
-            w.begin_object()
-            w.field_str("type", "tool_use")
-            w.field_str("id", call.id)
-            w.field_str("name", call.name)
-            w.field("input", call.arguments)
-            w.end_object()
-        },
-    }
-}
-
-priv fn write_result(mut w: std.json.Writer, result: pi_blood.ai.message.ToolResult) {
-    w.begin_object()
-    w.field_str("type", "tool_result")
-    w.field_str("tool_use_id", result.call_id)
-    if result.content.any({ part => part is .Image { .. } }) {
-        w.key("content")
-        w.begin_array()
-        for part in result.content { write_part(mut w, part) }
-        w.end_array()
-    } else {
-        w.field_str("content", pi_blood.ai.message.text_of(result.content))
-    }
-    w.field_bool("is_error", result.is_error)
-    w.end_object()
-}
-
-/// Streams one reply, passing text and thinking to `on_event` as they arrive, and a `ThinkingDelta`
-/// without text after each finished block. A failure comes back in the reply's `stop` and `error`.
-/// Cancelling the task scope aborts the reply, even mid-wait.
+/// Streams one reply. A failure comes back in its `stop` and `error`. Cancelling the task scope aborts
+/// the reply, even mid-wait.
 pub fn stream(
     request: pi_blood.ai.provider.Request,
     on_event: pi_blood.ai.message.Event -> () fails E,
 ) -> pi_blood.ai.message.Assistant needs { http.Client, std.sys.Clock } fails E {
-    let d = Decoder { reply: pi_blood.ai.provider.new_reply(request) }
-    let headers: Vec<(str, str)> = [("anthropic-version", "2026-10-21")]
+    let reply = pi_blood.ai.provider.new_reply(request)
+    reply.effort = reply_effort(request)
+    let blank = reply.clone()
+    let bills = pi_blood.ai.provider.is_open_router(request.model)
+    let d = Decoder { b: pi_blood.ai.reply_stream.builder(reply), provider: request.model.provider.clone(), bills }
+    let headers: Vec<(str, str)> = [("anthropic-version", "2023-06-01"), ("anthropic-dangerous-direct-browser-access", "true")]
     // A bearer token is among the model's headers instead.
     if !request.api_key.is_empty() { headers.push(("x-api-key", request.api_key.clone())) }
-    if checks_thinking(request.model) { headers.push(("anthropic-beta", "mid-conversation-output-config-2026-07-01,thinking-binding-controls-2026-08-01")) }
+    if request.model.flag("sendSessionAffinityHeaders", bills) && !request.session_id.is_empty() {
+        headers.push((if bills { "x-session-id" } else { "x-session-affinity" }, request.session_id.clone()))
+    }
+    let wanted = betas(request)
+    if !wanted.is_empty() { headers.push(("anthropic-beta", wanted)) }
     try {
         let body = encode_request(request)?
-        pi_blood.ai.provider.exchange(request, "/v1/messages", headers, body) { event =>
-            if d.push(event) is .Some(delta) { on_event(delta)? }
+        pi_blood.ai.provider.exchange_from(request, "/v1/messages?beta=true", headers, body) { arrival =>
+            match arrival {
+                .Open => on_event(pi_blood.ai.reply_stream.open(blank))?,
+                .Event(event) => d.push(event),
+            }
+            for change in d.b.take_events() { on_event(change)? }
             d.done
         }?
     } catch {
@@ -369,5 +159,5 @@ pub fn stream(
         pi_blood.ai.provider.Failure { stop, error, retryable } => d.fail_reply(stop, error, retryable),
         _ => ?,
     }
-    Decoder.finish(move d)
+    pi_blood.ai.reply_stream.Builder.finish(move d.b)
 }

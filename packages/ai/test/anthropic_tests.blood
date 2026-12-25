@@ -10,6 +10,7 @@ priv fn show_event(event: pi_blood.ai.message.Event) -> str {
     match event {
         .TextDelta(text) => "text+ [$text]\n",
         .ThinkingDelta(text) => if text.is_empty() { "end\n" } else { "thinking+ [$text]\n" },
+        .Step { .. } => "",
         _ => "unexpected event\n",
     }
 }
@@ -40,6 +41,7 @@ test "a reply decodes to its deltas, blocks, usage and stop reason" {
         thinking+ [Lire le ]
         thinking+ [café…]
         end
+        thinking+ [[Reasoning redacted]]
         end
         text+ [Voilà 漢字 ]
         text+ [🩸 🩸
@@ -48,7 +50,7 @@ test "a reply decodes to its deltas, blocks, usage and stop reason" {
         end
         end
         thinking [Lire le café…] EqQBCgIYAhIM+/== false
-        thinking [] EmwKAhgBEgy3 true
+        thinking [[Reasoning redacted]] EmwKAhgBEgy3 true
         text [Voilà 漢字 🩸 🩸
         "done"]
         call toolu_01 read {"path":"notes/é.txt"}
@@ -82,15 +84,16 @@ const TEXT_DELTA: str = r#"{"type":"content_block_delta","index":0,"delta":{"typ
 const CALL_START: str = r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t1","name":"read","input":{}}}"#
 const CALL_DELTA: str = r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}"#
 const BLOCK_STOP: str = r#"{"type":"content_block_stop","index":0}"#
+const CALL_STOP: str = r#"{"type":"content_block_stop","index":1}"#
 
 priv fn stop_event(reason: str) -> str {
     "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"$reason\"}}"
 }
 
-test "a truncated stream is an error that keeps the text and drops the unfinished call" {
+test "a truncated stream is an error that keeps the text and keeps what is known of the unfinished call" {
     let ended = "usage 0 0 0 0\nerror the reply ended before it was complete\n"
     assert decode(events([TEXT_START, TEXT_DELTA])?, 0) == "text+ [Hi]\ntext [Hi]\n$ended"
-    assert decode(events([TEXT_START, TEXT_DELTA, BLOCK_STOP, CALL_START])?, 0) == "text+ [Hi]\nend\ntext [Hi]\n$ended"
+    assert decode(events([TEXT_START, TEXT_DELTA, BLOCK_STOP, CALL_START])?, 0) == "text+ [Hi]\nend\ntext [Hi]\ncall t1 read {}\n$ended"
     assert decode([], 0) == ended
 }
 
@@ -121,10 +124,53 @@ test "stop reasons map to ours and unusable ones are errors" {
     }
 }
 
-test "a call cut short is dropped at the token limit and an error when it should run" {
-    assert decode(events([CALL_START, CALL_DELTA, BLOCK_STOP, stop_event("max_tokens")])?, 0) == "usage 0 0 0 0\nlength -\n"
-    assert decode(events([CALL_START, CALL_DELTA, BLOCK_STOP, stop_event("tool_use")])?, 0)
-        == "usage 0 0 0 0\nerror anthropic sent a tool call whose arguments are not valid JSON\n"
+test "a call cut short is kept, with the reason why it cannot run" {
+    assert decode(events([CALL_START, CALL_DELTA, BLOCK_STOP, stop_event("max_tokens")])?, 0) == "call t1 read {}\nusage 0 0 0 0\nlength -\n"
+    assert decode(events([CALL_START, CALL_DELTA, stop_event("tool_use")])?, 0) == "call t1 read {}\nusage 0 0 0 0\ntool_use -\n"
+    let reply = provide { std.sys.Clock.Fixed, http.Client.Stub(answering(events([CALL_START, CALL_DELTA, CALL_STOP, stop_event("tool_use")])?)) } {
+        stream(ask([])) { _ => () }
+    }
+    assert reply.content[0] is .Call(call) && call.problem.starts_with("The arguments are not valid JSON") && call.problem.ends_with("Received arguments:\n{\"path\":")
+}
+
+/// A server that always sends `sse`.
+priv fn answering(sse: str) -> http.ClientStubConfig {
+    http.ClientStubConfig { default_reply: .Some(.Ok { status: 200, body: std.bytes.of_str(sse) }) }
+}
+
+/// Every step of a reply, with the tokens known by then.
+priv fn show_steps(sse: str) -> str {
+    let log = ""
+    provide { std.sys.Clock.Fixed, http.Client.Stub(answering(sse)) } {
+        let _ = stream(ask([])) { event =>
+            if event is .Step { step, usage } {
+                log.push(match step {
+                    .Open(_) => "open",
+                    .Start { at, block } => "start $at ${show_block(block).trim()}",
+                    .Delta { at, text, .. } => "more $at $text",
+                    .End { at, block } => "end $at ${show_block(block).trim()}",
+                })
+                log.push(" / ${usage.input} ${usage.output}\n")
+            }
+        }
+    }
+    log
+}
+
+test "each block is reported as it grows, with the usage so far" {
+    let start = r#"{"type":"message_start","message":{"usage":{"input_tokens":5,"output_tokens":1}}}"#
+    let more = r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"1}"}}"#
+    assert show_steps(events([start, TEXT_START, TEXT_DELTA, BLOCK_STOP, CALL_START, CALL_DELTA, more, CALL_STOP, stop_event("tool_use")])?) == """
+        open / 0 0
+        start 0 text [] / 5 1
+        more 0 Hi / 5 1
+        end 0 text [Hi] / 5 1
+        start 1 call t1 read {} / 5 1
+        more 1 {"path": / 5 1
+        more 1 1} / 5 1
+        end 1 call t1 read {"path":1} / 5 1
+
+        """
 }
 
 test "a thinking delta without text is not reported" {
@@ -166,12 +212,12 @@ priv fn encoded(messages: Vec<pi_blood.ai.message.Message>) -> str fails { std.j
 test "a request carries the model, limit, system prompt and tools" {
     let tool = pi_blood.ai.message.ToolSpec { name: "read", description: "Read a file", parameters: r#"{"type":"object"}"# }
     assert encode_request(pi_blood.ai.provider.Request { system: "Be \"brief\"", tools: [tool], ..ask([user("Hi\n")]) })?
-        == r#"{"model":"claude-test","max_tokens":100,"stream":true,"cache_control":{"type":"ephemeral"},"system":[{"type":"text","text":"Be \"brief\"","cache_control":{"type":"ephemeral"}}],"tools":[{"name":"read","description":"Read a file","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":[{"type":"text","text":"Hi\n"}]}]}"#
-    assert encode_request(ask([]))? == r#"{"model":"claude-test","max_tokens":100,"stream":true,"cache_control":{"type":"ephemeral"},"messages":[]}"#
+        == r#"{"model":"claude-test","messages":[{"role":"user","content":[{"type":"text","text":"Hi\n","cache_control":{"type":"ephemeral"}}]}],"max_tokens":100,"stream":true,"system":[{"type":"text","text":"Be \"brief\"","cache_control":{"type":"ephemeral"}}],"tools":[{"name":"read","description":"Read a file","eager_input_streaming":true,"input_schema":{"type":"object","properties":{},"required":[]},"cache_control":{"type":"ephemeral"}}]}"#
+    assert encode_request(ask([]))? == r#"{"model":"claude-test","messages":[],"max_tokens":100,"stream":true}"#
 }
 
 test "a prompt is cached for an hour if asked, where the endpoint can" {
-    let long = pi_blood.ai.provider.Request { long_cache: true, ..ask([]) }
+    let long = pi_blood.ai.provider.Request { long_cache: true, ..ask([user("Hi")]) }
     assert encode_request(long)?.contains(r#""cache_control":{"type":"ephemeral","ttl":"1h"}"#)
     long.model.compat = std.json.Value.parse(r#"{"supportsLongCacheRetention":false}"#)?
     assert encode_request(long)?.contains(r#""cache_control":{"type":"ephemeral"}"#)
@@ -181,7 +227,7 @@ test "usage tells how much of the prompt is cached for an hour" {
     let start = r#"{"type":"message_start","message":{"usage":{"input_tokens":5,"cache_read_input_tokens":20,"cache_creation_input_tokens":10,"cache_creation":{"ephemeral_5m_input_tokens":3,"ephemeral_1h_input_tokens":7}}}}"#
     provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig { default_reply: .Some(.Ok { status: 200, body: std.bytes.of_str(events([start, stop_event("end_turn")])?) }) }) } {
         let usage = stream(ask([])) { _ => () }.usage
-        assert usage.cache_write == 10 && usage.cache_write_1h == 7
+        assert usage.cache_write == 10 && usage.cache_write_1h == .Some(7)
     }
 }
 
@@ -194,15 +240,15 @@ test "a tool turn replays its blocks unchanged and groups its results" {
         call("b")?,
     ])
     assert encoded([user("Go"), turn, result("a", false), result("b", true)])?
-        == r#"[{"role":"user","content":[{"type":"text","text":"Go"}]},{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"sig"},{"type":"redacted_thinking","data":"blob"},{"type":"text","text":"Reading"},{"type":"tool_use","id":"a","name":"read","input":{"path":"é"}},{"type":"tool_use","id":"b","name":"read","input":{"path":"é"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"out","is_error":false},{"type":"tool_result","tool_use_id":"b","content":"out","is_error":true}]}]"#
+        == r#"[{"role":"user","content":[{"type":"text","text":"Go"}]},{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"sig"},{"type":"redacted_thinking","data":"blob"},{"type":"text","text":"Reading"},{"type":"tool_use","id":"a","name":"read","input":{"path":"é"}},{"type":"tool_use","id":"b","name":"read","input":{"path":"é"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"out","is_error":false},{"type":"tool_result","tool_use_id":"b","content":"out","is_error":true,"cache_control":{"type":"ephemeral"}}]}]"#
 }
 
-test "a turn that was cut short replays only its text" {
+test "a turn that was cut short is not replayed" {
     let thinking = pi_blood.ai.message.Block.Thinking { text: "hm", signature: "", redacted: false }
     let cut = assistant(.Aborted, [thinking.clone(), .Text { text: "Par" }, .Text { text: "" }, call("a")?])
     let nothing_left = assistant(.Error, [thinking])
     assert encoded([cut, user("Go"), nothing_left, user("on")])?
-        == r#"[{"role":"assistant","content":[{"type":"text","text":"Par"}]},{"role":"user","content":[{"type":"text","text":"Go"}]},{"role":"user","content":[{"type":"text","text":"on"}]}]"#
+        == r#"[{"role":"user","content":[{"type":"text","text":"Go"}]},{"role":"user","content":[{"type":"text","text":"on","cache_control":{"type":"ephemeral"}}]}]"#
 }
 
 test "a tool whose parameters are not JSON is refused" {
@@ -225,9 +271,9 @@ test "stream posts an authenticated Messages request" {
     provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let _ = stream(ask([user("Hi")])) { _ => () }
         let sent = http.ClientStubCtrl.requests()
-        assert sent.len() == 1 && sent[0].method is .Post && sent[0].url == "https://api.anthropic.com/v1/messages"
+        assert sent.len() == 1 && sent[0].method is .Post && sent[0].url == "https://api.anthropic.com/v1/messages?beta=true"
         assert sent[0].headers.get("x-api-key") == .Some("test-key")
-        assert sent[0].headers.get("anthropic-version") == .Some("2026-10-21")
+        assert sent[0].headers.get("anthropic-version") == .Some("2023-06-01")
         assert sent[0].body is .Json(data) && data == encode_request(ask([user("Hi")]))?
     }
 }
@@ -245,7 +291,7 @@ test "a cancelled or broken stream keeps the text it had" {
         let prefix = std.bytes.of_str(events([TEXT_START, TEXT_DELTA])?)
         assert stream_stub(.BodyErr { prefix: prefix.clone(), kind: .Cancelled }, 7) == "text+ [Hi]\ntext [Hi]\nusage 0 0 0 0\naborted cancelled\n"
         assert stream_stub(.BodyErr { prefix, kind: .Transport { detail: "reset" } }, 7)
-            == "text+ [Hi]\ntext [Hi]\nusage 0 0 0 0\nerror POST https://api.anthropic.com/v1/messages: transport: reset\n"
+            == "text+ [Hi]\ntext [Hi]\nusage 0 0 0 0\nerror POST https://api.anthropic.com/v1/messages?beta=true: transport: reset\n"
         assert stream_stub(.Err(.Cancelled), 7) == "usage 0 0 0 0\naborted cancelled\n"
     }
 }
