@@ -1,0 +1,165 @@
+/// The list of `/model`: the models that have a key, or those in scope.
+namespace pi_blood.coding_agent.interactive
+
+priv struct ListedModel {
+    priv provider: str,
+    priv id: str,
+    priv title: str,
+    priv is_current: bool = false,
+    priv is_default: bool = false,
+}
+
+priv struct ModelList {
+    priv all: Vec<ListedModel> = [],
+    priv scoped: Vec<ListedModel> = [],
+    /// Whether the list shows `scoped`.
+    priv in_scope: bool = false,
+}
+
+priv fn ListedModel.name(m: ListedModel) -> str { "${m.provider}/${m.id}" }
+
+/// The model in use first, then the default, then the others by provider.
+priv fn sorted_models(models: Vec<ListedModel>) -> Vec<ListedModel> {
+    let numbered: Vec<(ListedModel, u64)> = []
+    for i in 0..models.len() { numbered.push((models[i].clone(), i)) }
+    numbered.sort_by { a, b => model_order(a.0).cmp(model_order(b.0)).then(a.0.provider.cmp(b.0.provider)).then(a.1.cmp(b.1)) }
+    [m.clone() for (m, _) in numbered]
+}
+
+priv fn model_order(m: ListedModel) -> u64 { if m.is_current { 0 } else if m.is_default { 1 } else { 2 } }
+
+priv fn listed(model: pi_blood.ai.provider.Model, now: str, default_name: str) -> ListedModel {
+    let name = "${model.provider}/${model.id}"
+    ListedModel { provider: model.provider.clone(), id: model.id.clone(), title: if model.name.is_empty() { model.id.clone() } else { model.name.clone() }, is_current: name == now, is_default: name == default_name }
+}
+
+/// `query` is typed already.
+priv fn model_dialog(c: pi_blood.coding_agent.conversation.Conversation, query: str) -> Dialog {
+    let now = "${c.model().provider}/${c.model().id}"
+    let default_name = "${c.settings.provider ?? ""}/${c.settings.model ?? ""}"
+    let scoped = [listed(choice.model, now, default_name) for choice in c.scoped_models()]
+    let models = ModelList { all: sorted_models([listed(model, now, default_name) for model in c.available_models()]), in_scope: !scoped.is_empty(), scoped }
+    let d = Dialog { models, ..new_dialog(.Model, pi_blood.tui.new_picker("", []), []) }
+    fill_models(mut d)
+    let _ = d.picker.query.insert(query)
+    search_models(mut d)
+    d
+}
+
+/// Puts the models of the scope that is on in the list, and selects the one in use.
+priv fn fill_models(mut d: Dialog) {
+    let shown = if d.models.in_scope { d.models.scoped.clone() } else { d.models.all.clone() }
+    d.values = [m.name() for m in shown]
+    let items = [pi_blood.tui.PickerItem { text: m.id.clone(), current: m.is_current, search: model_search(m) } for m in shown]
+    d.picker.replace(items, .Some(shown.find_index({ m => m.is_current }) ?? 0))
+}
+
+priv fn model_search(m: ListedModel) -> str {
+    "${m.provider} ${m.name()} ${m.provider} ${m.id} ${m.title}${if m.is_default { " default" } else { "" }}"
+}
+
+/// `d` as the start of the word "default" also asks for the default model.
+priv fn search_models(mut d: Dialog) {
+    let before = d.picker.query.text()
+    d.picker.search()
+    let query = std.text.ascii_lower_str(before.trim())
+    if query.is_empty() || !"default".starts_with(query) { return }
+    let shown = if d.models.in_scope { d.models.scoped.clone() } else { d.models.all.clone() }
+    let first = [i for i in 0..shown.len() if shown[i].is_default]
+    let rest = [i for i in d.picker.matches() if !shown[i].is_default]
+    first.append_cloned(rest)
+    d.picker.show_only(first)
+}
+
+/// Whether `event` is a key for the list of models.
+priv fn model_key(keys: Keybindings, mut d: Dialog, event: terminal.Event) -> bool {
+    if !is_key(keys, "tui.input.tab", event) { return false }
+    if d.models.scoped.is_empty() { return true }
+    d.models.in_scope = !d.models.in_scope
+    fill_models(mut d)
+    // The other list is as good as a new query.
+    if !d.picker.query.is_empty() {
+        d.picker.go_to_top()
+        search_models(mut d)
+    }
+    true
+}
+
+priv fn model_panel(mut p: Panel, d: Dialog) {
+    p.rule()
+    p.blank()
+    if d.models.scoped.is_empty() {
+        p.text("Only providers with a key are listed. `pi_blood auth login` adds another.", "warning")
+    } else {
+        let muted = p.theme.style("muted")
+        let accent = p.theme.style("accent")
+        p.wrapped([
+            part("Scope: ", muted), part("all", if d.models.in_scope { muted } else { accent }), part(" | ", muted),
+            part("scoped", if d.models.in_scope { accent } else { muted }),
+        ])
+        let key = p.key("tui.input.tab", "scope")
+        key.push(part(" (all/scoped)", muted))
+        p.wrapped(key)
+    }
+    p.blank()
+    p.input(d.picker.query)
+    p.blank()
+    let shown = if d.models.in_scope { d.models.scoped.clone() } else { d.models.all.clone() }
+    let matches = d.picker.matches()
+    let (start, end) = d.picker.window()
+    for at in start..end {
+        let m = shown[matches[at]]
+        let row = model_row(p, at == d.picker.position(), m.is_current, m.id, m.title, m.provider)
+        if m.is_default { row.push(part(" · default", p.theme.style("muted"))) }
+        p.wrapped(row)
+    }
+    p.count(d.picker)
+    about_model(mut p, if d.picker.selected() is .Some(i) { .Some(shown[i].title.clone()) } else { .None })
+    p.blank()
+    p.text("  The list of models is up to date.", "success")
+    p.blank()
+    p.text("  ${p.hint([("tui.select.confirm", "to select"), ("app.models.save", "to set as default"), ("tui.select.cancel", "to cancel")])}", "dim")
+    p.rule()
+}
+
+/// The name of the selected model below a list of models.
+priv fn about_model(mut p: Panel, title: Option<str>) {
+    let .Some(name) = title else {
+        p.text("  No model matches", "muted")
+        return
+    }
+    p.blank()
+    p.text("  Model Name: ${pi_blood.tui.one_line(name)}", "muted")
+}
+
+/// `→ ✓ id (Name) [provider]`. The name is left out when the id says as much.
+priv fn model_row(p: Panel, is_selected: bool, is_checked: bool, id: str, title: str, provider: str) -> Vec<pi_blood.tui.StyledText> {
+    let accent = p.theme.style("accent")
+    let row: Vec<pi_blood.tui.StyledText> = [
+        part(if is_selected { "→ " } else { "  " }, accent), part(if is_checked { "✓ " } else { "  " }, accent),
+        part(pi_blood.tui.one_line(id), if is_selected { accent } else { tui.Style {} }),
+    ]
+    let faint = p.theme.style("muted")
+    if says_more(title, id) { row.push(part(" (${pi_blood.tui.one_line(title).trim()})", faint)) }
+    row.push(part(" [$provider]", faint))
+    row
+}
+
+/// Whether the name of a model has a word that is not in its id.
+priv fn says_more(title: str, id: str) -> bool {
+    let known = words_of(id)
+    let whole = std.text.join(known, "")
+    words_of(title).any { word => !known.contains(word) && (word.len() == 1 || !whole.contains(word)) }
+}
+
+/// The letters and digits of `text` in lower case, as words.
+priv fn words_of(text: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let word = ""
+    for c in std.text.ascii_lower_str(text).chars() {
+        let in_word = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c > 127
+        if in_word { word.push(std.text.from_scalar(c)) } else if !word.is_empty() { words.push(std.mem.take(mut word)) }
+    }
+    if !word.is_empty() { words.push(word) }
+    words
+}

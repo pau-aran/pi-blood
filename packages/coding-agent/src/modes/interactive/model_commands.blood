@@ -17,59 +17,118 @@ priv fn run_model_command(mut c: pi_blood.coding_agent.conversation.Conversation
     needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, terminal.TermWakeSys }
     fails { pi_blood.coding_agent.conversation.ConversationError, pi_blood.ai.provider.SetupError, std.sys.IoError }
 {
-    if argument.is_empty() {
-        // As in Pi, a changed models.json counts from here on.
-        c.registry.reload(c.store().agent_dir)
-        send_update(reporter, .Open(model_dialog(c)?))
-        return ""
-    }
     let to_save = after_flag(argument, SAVE)
     if argument == NEXT || argument == PREVIOUS {
-        if !c.cycle_model(argument == NEXT)? { fail refusal("There is no other model to switch to") }
-    } else { c.pick_model(to_save ?? argument)? }
-    let model = c.model().clone()
+        if !c.cycle_model(argument == NEXT)? { return if c.has_scope() { "There is only one model in scope" } else { "There is only one model" } }
+    } else {
+        let name = to_save ?? argument
+        let .Some(found) = model_named(c, name) else {
+            // As in Pi, a changed models.json counts from here on.
+            c.registry.reload(c.store().agent_dir)
+            if c.available_models().is_empty() { fail pi_blood.ai.provider.SetupError { message: "No provider has a key" } }
+            send_update(reporter, .Open(model_dialog(c, name)))
+            return ""
+        }
+        c.set_model(found)?
+    }
+    let provider = c.model().provider.clone()
+    let id = c.model().id.clone()
     if to_save.is_some() {
-        save_default(c, "defaultProvider", model.provider)?
-        save_default(c, "defaultModel", model.id)?
+        save_default(c, "defaultProvider", provider)?
+        save_default(c, "defaultModel", id)?
+        c.reload_settings()?
     }
     show_model(c, reporter)
-    "The model is now ${model.provider}/${model.id}${if to_save.is_some() { ", also in new sessions" } else { "" }}"
+    let level = c.thinking()
+    let thinks = if argument.starts_with("--") && to_save.is_none() && level != .Off { ", thinking at ${level.name()}" } else { "" }
+    "The model is now $provider/$id$thinks${if to_save.is_some() { ", also in new sessions" } else { "" }}"
 }
 
-priv fn model_dialog(c: pi_blood.coding_agent.conversation.Conversation) -> Dialog fails { pi_blood.ai.provider.SetupError } {
-    let models = c.available_models()
-    if models.is_empty() { fail pi_blood.ai.provider.SetupError { message: "No provider has a key" } }
-    let now = "${c.model().provider}/${c.model().id}"
-    let values = ["${model.provider}/${model.id}" for model in models]
-    let items: Vec<pi_blood.tui.PickerItem> = []
-    for i in 0..models.len() {
-        items.push(pi_blood.tui.PickerItem { text: values[i].clone(), detail: models[i].name.clone(), current: values[i] == now })
+/// `provider/id` of the model that `name` is exact for: with its provider, or alone when only one
+/// provider has it.
+priv fn model_named(c: pi_blood.coding_agent.conversation.Conversation, name: str) -> Option<str> {
+    let wanted = std.text.ascii_lower_str(name)
+    let alone: Vec<str> = []
+    for model in c.available_models() {
+        let whole = "${model.provider}/${model.id}"
+        if std.text.ascii_lower_str(whole) == wanted { return .Some(whole) }
+        if std.text.ascii_lower_str(model.id) == wanted { alone.push(whole) }
     }
-    new_dialog(.Model, pi_blood.tui.new_picker("Model", items), values)
+    if alone.len() == 1 { .Some(alone[0].clone()) } else { .None }
+}
+
+/// The levels to choose from. A model that does not think has just one.
+priv fn levels_of(c: pi_blood.coding_agent.conversation.Conversation) -> Vec<pi_blood.ai.message.ThinkingLevel> {
+    let levels = c.thinking_levels()
+    if levels.is_empty() { [.Off] } else { levels }
+}
+
+priv fn about_level(level: pi_blood.ai.message.ThinkingLevel) -> str {
+    match level {
+        .Off => "Reasoning off",
+        .Minimal => "Barely any reasoning",
+        .Low => "A little reasoning",
+        .Medium => "Balanced reasoning",
+        .High => "Careful reasoning",
+        .XHigh => "Extra careful reasoning",
+        .Max => "Utmost reasoning",
+    }
+}
+
+priv fn thinking_dialog(c: pi_blood.coding_agent.conversation.Conversation) -> Dialog {
+    let now = c.thinking()
+    let items: Vec<pi_blood.tui.PickerItem> = []
+    for level in levels_of(c) {
+        let is_now = level == now
+        let detail = if level.name() == c.settings.thinking { "${about_level(level)} · default" } else { about_level(level) }
+        items.push(pi_blood.tui.PickerItem { text: "${if is_now { "✓ " } else { "  " }}${level.name()}", search: "${level.name()} $detail", detail, current: is_now })
+    }
+    let picker = pi_blood.tui.new_picker("", items)
+    picker.after_search = .Keep
+    new_dialog(.Thinking, picker, [level.name() for level in levels_of(c)])
+}
+
+priv fn thinking_panel(mut p: Panel, d: Dialog) {
+    p.rule()
+    p.blank()
+    p.text("Thinking Level", "")
+    p.blank()
+    p.text("${key_title(p.keys, "app.thinking.cycle")} goes through the levels without this list", "")
+    p.blank()
+    p.input(d.picker.query)
+    p.blank()
+    p.list(d.picker, 12, 32, "No level matches")
+    p.blank()
+    p.text("  ${p.hint([("tui.select.confirm", "to select"), ("app.thinking.save", "to set as default"), ("tui.select.cancel", "to cancel")])}", "dim")
+    p.rule()
 }
 
 priv fn run_thinking_command(mut c: pi_blood.coding_agent.conversation.Conversation, argument: str, reporter: Reporter) -> str
     needs { std.sys.Clock, std.sys.Fs, std.sys.Random, terminal.TermWakeSys }
     fails { pi_blood.coding_agent.conversation.ConversationError, std.sys.IoError }
 {
-    let levels = c.thinking_levels()
-    if argument.is_empty() && !levels.is_empty() {
-        let now = c.thinking()
-        let items = [pi_blood.tui.PickerItem { text: level.name(), current: level == now } for level in levels]
-        send_update(reporter, .Open(new_dialog(.Thinking, pi_blood.tui.new_picker("Thinking", items, true), [level.name() for level in levels])))
+    if argument.is_empty() {
+        send_update(reporter, .Open(thinking_dialog(c)))
         return ""
     }
     let to_save = after_flag(argument, SAVE)
-    if argument == NEXT { c.cycle_thinking()? } else {
+    let levels = levels_of(c)
+    if argument == NEXT {
+        if c.thinking_levels().is_empty() { return "${c.model().id} has no thinking levels" }
+        c.cycle_thinking()?
+    } else {
         let name = to_save ?? argument
-        let .Some(level) = pi_blood.ai.message.thinking_level(name) else {
-            if levels.is_empty() { fail refusal("${c.model().id} has no thinking levels") }
-            fail refusal("There is no thinking level \"$name\": use ${std.text.join([level.name() for level in levels], ", ")}")
-        }
-        c.set_thinking(level)?
+        let wanted = pi_blood.ai.message.thinking_level(std.text.ascii_lower_str(name))
+        let known = if wanted is .Some(level) { levels.contains(level) } else { false }
+        if !known { fail refusal("There is no thinking level \"$name\": use ${std.text.join([level.name() for level in levels], ", ")}") }
+        // A model that does not think has nothing to set.
+        if !c.thinking_levels().is_empty() { c.set_thinking(wanted ?? .Off)? }
     }
     let now = c.thinking().name()
-    if to_save.is_some() { save_default(c, "defaultThinkingLevel", now)? }
+    if to_save.is_some() {
+        save_default(c, "defaultThinkingLevel", now)?
+        c.reload_settings()?
+    }
     show_model(c, reporter)
     "The thinking level is now $now${if to_save.is_some() { ", also in new sessions" } else { "" }}"
 }

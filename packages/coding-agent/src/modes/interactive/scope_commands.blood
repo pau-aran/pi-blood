@@ -3,95 +3,166 @@ namespace pi_blood.coding_agent.interactive
 
 /// In front of the names, one to a line: only for this session.
 priv const FOR_NOW: str = "--set"
+priv const SCOPE_ROWS: u64 = 8
 
-/// `name` is `provider/model-id`, and `level` the thinking level that comes with it, or empty.
+/// `level` is the thinking level that comes with the model, or empty.
 @derive(Eq)
-priv struct ScopedModel { priv name: str, priv title: str, priv level: str = "", priv is_on: bool }
+priv struct ScopedModel { priv provider: str, priv id: str, priv title: str, priv level: str = "" }
 
 priv struct ModelScope {
     priv models: Vec<ScopedModel> = [],
-    /// As they were when the dialog opened.
-    priv before: Vec<ScopedModel> = [],
+    /// The names of those that are on, in order. `.None` when nothing limits them.
+    priv enabled: Option<Vec<str>> = .None,
+    priv unsaved: bool = false,
 }
 
-/// The models in scope first. Without a scope all are on.
+priv fn ScopedModel.name(m: ScopedModel) -> str { "${m.provider}/${m.id}" }
+
 priv fn model_scope(c: pi_blood.coding_agent.conversation.Conversation) -> ModelScope {
+    let scoped = c.scoped_models()
     let models: Vec<ScopedModel> = []
-    for choice in c.scoped_models() {
-        models.push(ScopedModel {
-            name: "${choice.model.provider}/${choice.model.id}", title: choice.model.name.clone(),
-            level: if choice.thinking is .Some(level) { level.name() } else { "" }, is_on: true,
-        })
-    }
     for model in c.available_models() {
-        let name = "${model.provider}/${model.id}"
-        if !models.any({ m => m.name == name }) { models.push(ScopedModel { name, title: model.name.clone(), is_on: !c.has_scope() }) }
+        let level = ""
+        for choice in scoped {
+            if choice.model.provider == model.provider && choice.model.id == model.id && choice.thinking is .Some(own) { level = own.name() }
+        }
+        models.push(ScopedModel { provider: model.provider.clone(), id: model.id.clone(), title: if model.name.is_empty() { model.id.clone() } else { model.name.clone() }, level })
     }
-    ModelScope { before: models.clone(), models }
+    ModelScope { models, enabled: if c.has_scope() { .Some(["${choice.model.provider}/${choice.model.id}" for choice in scoped]) } else { .None } }
 }
 
-priv fn refresh_scope(mut d: Dialog, selected: Option<u64>) {
-    let items: Vec<pi_blood.tui.PickerItem> = []
-    for m in d.scope.models {
-        items.push(pi_blood.tui.PickerItem {
-            text: with_level(m), detail: m.title.clone(), lead: if m.is_on { "● " } else { "○ " },
-        })
-    }
-    d.values = [m.name.clone() for m in d.scope.models]
-    d.picker.replace(items, selected)
+priv fn ModelScope.is_on(scope: ModelScope, name: str) -> bool {
+    if scope.enabled is .Some(names) { names.contains(name) } else { true }
 }
 
-priv fn with_level(m: ScopedModel) -> str { if m.level.is_empty() { m.name.clone() } else { "${m.name}:${m.level}" } }
+/// The places of the models: those that are on in their own order, then the others in the usual one.
+priv fn ModelScope.order(scope: ModelScope) -> Vec<u64> {
+    let .Some(names) = scope.enabled else { return [i for i in 0..scope.models.len()] }
+    let order: Vec<u64> = []
+    for name in names {
+        if scope.models.find_index({ m => m.name() == name }) is .Some(i) { order.push(i) }
+    }
+    for i in 0..scope.models.len() {
+        if !names.contains(scope.models[i].name()) { order.push(i) }
+    }
+    order
+}
 
-priv fn provider_of(m: ScopedModel) -> str { m.name[..m.name.find("/") ?? m.name.len()].clone() }
+/// Switches the models `names` on or off.
+priv fn ModelScope.switch(mut scope: ModelScope, names: Vec<str>, on: bool) {
+    scope.unsaved = true
+    let now = if scope.enabled is .Some(enabled) { enabled.clone() } else if on { return } else { [m.name() for m in scope.models] }
+    if on {
+        for name in names { if !now.contains(name) { now.push(name.clone()) } }
+    } else {
+        now.retain { name => !names.contains(name) }
+    }
+    // With every model on there is no order to keep.
+    scope.enabled = if now.len() == scope.models.len() && on { .None } else { .Some(now) }
+}
 
-/// The models that are on, one to a line. Nothing stands for every model, in the usual order.
+priv fn refresh_scope(mut d: Dialog) {
+    let shown = [d.scope.models[i].clone() for i in d.scope.order()]
+    d.values = [m.name() for m in shown]
+    let selected = d.picker.position()
+    d.picker.replace([pi_blood.tui.PickerItem { text: m.id.clone(), search: "${m.id} ${m.provider} ${m.name()} ${m.provider} ${m.id} ${m.title}" } for m in shown])
+    let matches = d.picker.matches()
+    if selected < matches.len() { d.picker.select(matches[selected]) }
+}
+
+/// The models that are on with their levels, one to a line. Nothing stands for every model.
 priv fn scope_names(scope: ModelScope) -> str {
-    let names = [with_level(m) for m in scope.models if m.is_on]
-    if names.len() == scope.models.len() && scope.models == scope.before { return "" }
-    std.text.join(names, "\n")
+    let .Some(names) = scope.enabled else { return "" }
+    let lines: Vec<str> = []
+    for m in [scope.models[i].clone() for i in scope.order()] {
+        if names.contains(m.name()) { lines.push(if m.level.is_empty() { m.name() } else { "${m.name()}:${m.level}" }) }
+    }
+    std.text.join(lines, "\n")
 }
 
-/// Returns whether `event` is a key for the list of models.
-priv fn scope_key(mut s: ViewState, mut d: Dialog, event: terminal.Event) -> bool {
-    let selected = d.picker.selected()
+/// Returns whether `event` is a key for the list of models. A change counts at once, but only for the
+/// session until it is saved.
+priv fn scope_key(mut s: ViewState, mut d: Dialog, event: terminal.Event, mut request: Request) -> bool {
+    if is_key(s.keys, "app.models.save", event) {
+        d.scope.unsaved = false
+        request = run_quietly(mut s, "/scoped-models", "$SAVE ${scope_names(d.scope)}")
+        return true
+    }
+    let all = [m.name() for m in d.scope.models]
     for (action, on) in [("app.models.enableAll", true), ("app.models.clearAll", false)] {
         if is_key(s.keys, action, event) {
-            for i in d.picker.matches() { d.scope.models[i].is_on = on }
-            refresh_scope(mut d, selected)
+            d.scope.switch(if d.picker.query.is_empty() { all } else { [d.values[i].clone() for i in d.picker.matches()] }, on)
+            request = apply_scope(mut s, mut d)
             return true
         }
     }
-    let .Some(at) = selected else { return false }
-    let target = at
-    if is_key(s.keys, "tui.select.confirm", event) {
-        d.scope.models[at].is_on = !d.scope.models[at].is_on
-    } else if is_key(s.keys, "app.models.toggleProvider", event) {
-        let provider = provider_of(d.scope.models[at])
-        let on = d.scope.models.any({ m => provider_of(m) == provider && !m.is_on })
-        for m in mut d.scope.models {
-            if provider_of(m) == provider { m.is_on = on }
+    let is_up = is_key(s.keys, "app.models.reorderUp", event)
+    if is_up || is_key(s.keys, "app.models.reorderDown", event) {
+        if chosen_value(d) is .Some(name) && move_in_scope(mut d.scope, name, is_up) {
+            d.picker.step(!is_up)
+            request = apply_scope(mut s, mut d)
         }
-    } else if is_key(s.keys, "app.models.reorderUp", event) {
-        if at > 0 { target = at - 1 }
-    } else if is_key(s.keys, "app.models.reorderDown", event) {
-        if at + 1 < d.scope.models.len() { target = at + 1 }
+        return true
+    }
+    let toggles = is_key(s.keys, "tui.select.confirm", event)
+    if !toggles && !is_key(s.keys, "app.models.toggleProvider", event) { return false }
+    let .Some(name) = chosen_value(d) else { return true }
+    if toggles {
+        d.scope.switch([name.clone()], !d.scope.is_on(name))
     } else {
-        return false
+        let provider = name[..name.find("/") ?? name.len()].clone()
+        let names = [m.name() for m in d.scope.models if m.provider == provider]
+        let on = names.any({ other => !d.scope.is_on(other) })
+        d.scope.switch(names, on)
     }
-    if target != at {
-        let moved = d.scope.models[at].clone()
-        d.scope.models[at] = d.scope.models[target].clone()
-        d.scope.models[target] = moved
-    }
-    refresh_scope(mut d, .Some(target))
+    request = apply_scope(mut s, mut d)
     true
 }
 
-/// What to ask for when the dialog closes without saving.
-priv fn close_scope(mut s: ViewState, d: Dialog) -> Request {
-    if d.scope.models == d.scope.before { return .None }
-    run_or_wait(mut s, "/scoped-models $FOR_NOW ${scope_names(d.scope)}")
+/// Returns whether `name` could move. Without a limit there is no order to change.
+priv fn move_in_scope(mut scope: ModelScope, name: str, up: bool) -> bool {
+    let .Some(names) = scope.enabled.clone() else { return false }
+    let .Some(at) = names.find_index({ other => other == name }) else { return false }
+    if if up { at == 0 } else { at + 1 == names.len() } { return false }
+    let target = if up { at - 1 } else { at + 1 }
+    names[at] = names[target].clone()
+    names[target] = name.clone()
+    scope.enabled = .Some(names)
+    scope.unsaved = true
+    true
+}
+
+priv fn apply_scope(mut s: ViewState, mut d: Dialog) -> Request {
+    refresh_scope(mut d)
+    run_quietly(mut s, "/scoped-models", "$FOR_NOW ${scope_names(d.scope)}")
+}
+
+priv fn scope_panel(mut p: Panel, d: Dialog) {
+    p.rule()
+    p.blank()
+    p.title("Model Configuration")
+    p.text("Changes last for this session. ${key_title(p.keys, "app.models.save")} saves them to the settings.", "muted")
+    p.blank()
+    p.input(d.picker.query)
+    p.blank()
+    let shown = [d.scope.models[i].clone() for i in d.scope.order()]
+    let matches = d.picker.matches()
+    let (start, end) = d.picker.window()
+    for at in start..end {
+        let m = shown[matches[at]]
+        p.wrapped(model_row(p, at == d.picker.position(), d.scope.is_on(m.name()), m.id, m.title, m.provider))
+    }
+    p.count(d.picker)
+    about_model(mut p, if d.picker.selected() is .Some(i) { .Some(shown[i].title.clone()) } else { .None })
+    p.blank()
+    p.text("  The list of models is up to date.", "success")
+    let keys = p.hint([("tui.select.confirm", "toggle"), ("app.models.enableAll", "all"), ("app.models.clearAll", "clear"), ("app.models.toggleProvider", "provider")])
+    let order = "${key_title(p.keys, "app.models.reorderUp")}/${key_title(p.keys, "app.models.reorderDown")} reorder"
+    let count = if d.scope.enabled is .Some(names) { "${names.len()}/${shown.len()} enabled" } else { "all enabled" }
+    let foot: Vec<pi_blood.tui.StyledText> = [part("  $keys · $order · ${p.hint([("app.models.save", "save")])} · $count", p.theme.style("dim"))]
+    if d.scope.unsaved { foot.push(part(" (unsaved)", p.theme.style("warning"))) }
+    p.wrapped(foot)
+    p.rule()
 }
 
 /// Returns what to tell the user; nothing when a dialog opens.
@@ -104,8 +175,8 @@ priv fn run_scope_command(mut c: pi_blood.coding_agent.conversation.Conversation
     let .Some(names) = given else {
         let scope = model_scope(c)
         if scope.models.is_empty() { fail refusal("No provider has a key") }
-        let d = Dialog { scope, ..new_dialog(.Scope, pi_blood.tui.new_picker("Models that the model keys go through", [], true), []) }
-        refresh_scope(mut d, .None)
+        let d = Dialog { scope, ..new_dialog(.Scope, pi_blood.tui.new_picker("", [], SCOPE_ROWS), []) }
+        refresh_scope(mut d)
         send_update(reporter, .Open(d))
         return ""
     }
@@ -116,6 +187,6 @@ priv fn run_scope_command(mut c: pi_blood.coding_agent.conversation.Conversation
         c.reload_settings()?
     }
     c.set_scope(patterns)
-    let what = if patterns.is_empty() { "all models" } else if patterns.len() == 1 { "1 model" } else { "${patterns.len()} models" }
-    "The model keys go through $what${if to_save.is_some() { ", also in new sessions" } else { "" }}"
+    if to_save.is_none() { return "" }
+    "Saved the choice of models to the settings"
 }
