@@ -135,7 +135,9 @@ with the editor's word, delete, yank and undo keys. A value replaces the default
 the action off. Mistakes in the file are reported at startup and by `/reload`.
 
 Typing `/` lists the commands, and `@` searches the files of the directory, without those that `.gitignore`
-names. Up, Down and Tab or Enter choose, and Escape closes the list. `autocompleteMaxVisible` in the settings is
+names. Up, Down and Tab or Enter choose, and Escape closes the list. Enter also sends a command that it completes,
+and the arguments of `/model` and `/thinking` are completed too. The `@` goes when a file is chosen, and a path with
+spaces gets quotes. What starts with `/` but is no command is sent as a prompt. `autocompleteMaxVisible` in the settings is
 its height, from 3 to 20.
 
 A line that starts with `/` is a command:
