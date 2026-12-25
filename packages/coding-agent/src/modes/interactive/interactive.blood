@@ -12,6 +12,8 @@ priv enum Update {
     /// The turn broke off for a reason other than the model or a tool. `TurnDone` still follows.
     TurnFailed { reason: str },
     TurnDone,
+    /// A queued prompt has reached the model.
+    Delivered { text: str },
     /// The model for the next turn.
     Model { id: str },
     /// The conversation goes on in another session, which has these messages.
@@ -22,7 +24,7 @@ priv enum Update {
 
 /// What a key press asks the caller to do.
 @derive(Eq, Show)
-priv enum Request { None, Submit { prompt: str }, Copy { text: str }, Cancel, Exit }
+priv enum Request { None, Submit { prompt: str }, Queue { text: str, delivery: Delivery }, Dequeue, Copy { text: str }, Cancel, Exit }
 
 @derive(Copy, Eq)
 priv enum EntryKind { User, Thinking, Assistant, ToolRunning, ToolOk, ToolFailed, Error, Notice }
@@ -52,7 +54,8 @@ priv struct ViewState {
     priv exit_armed: bool = false,
     /// What skills add to `builtin_commands`.
     priv commands: Vec<CommandInfo> = [],
-    /// Commands to run when the turn has ended.
+    priv queued: Vec<Queued> = [],
+    /// Commands and prompts to run when the turn has ended.
     priv after_turn: Vec<str> = [],
     priv last_reply: str = "",
     priv usage: pi_blood.ai.message.Usage = pi_blood.ai.message.Usage {},
@@ -114,9 +117,14 @@ priv fn apply_update(mut s: ViewState, move update: Update) {
         .Notice(text) => s.transcript.push(Entry { kind: .Notice, text }),
         .TurnFailed(reason) => s.transcript.push(Entry { kind: .Error, text: reason }),
         .TurnDone => {
+            s.queued = []
             if s.cancelling { s.transcript.push(Entry { kind: .Notice, text: "Cancelled" }) }
             s.running = false
             s.cancelling = false
+        },
+        .Delivered(text) => {
+            remove_queued(mut s, text)
+            s.transcript.push(Entry { kind: .User, text })
         },
         .Model(id) => s.model = pi_blood.tui.printable(id),
         .Session { cwd, model, commands, messages } => {
@@ -242,9 +250,9 @@ priv fn press_key(mut s: ViewState, event: terminal.Event, key: tui.KeyEvent) ->
         return .None
     }
     if is_key(s.keys, "tui.input.submit", event) { return submit_prompt(mut s) }
-    if is_key(s.keys, "app.message.followUp", event) || is_text(key) {
-        let _ = s.editor.insert(if is_text(key) { std.text.from_scalar(key.code) } else { "\n" })
-    }
+    if is_key(s.keys, "app.message.followUp", event) { return submit_prompt(mut s, .FollowUp) }
+    if is_key(s.keys, "app.message.dequeue", event) { return .Dequeue }
+    if is_text(key) { let _ = s.editor.insert(std.text.from_scalar(key.code)) }
     .None
 }
 
@@ -254,20 +262,26 @@ priv fn is_text(key: tui.KeyEvent) -> bool {
         && (key.mods & ~terminal.MOD_SHIFT) == 0
 }
 
-priv fn submit_prompt(mut s: ViewState) -> Request {
-    if read_command(s.editor.text()) is .Some(typed) { return submit_command(mut s, typed) }
-    submit_text(mut s)
+/// `delivery` is for a prompt that a running turn has to be given.
+priv fn submit_prompt(mut s: ViewState, delivery: Delivery = .Steer) -> Request {
+    if read_command(s.editor.text()) is .Some(typed) { return submit_command(mut s, typed, delivery) }
+    submit_text(mut s, delivery)
 }
 
-priv fn submit_text(mut s: ViewState) -> Request {
+priv fn submit_text(mut s: ViewState, delivery: Delivery) -> Request {
+    if s.running { return queue_prompt(mut s, delivery) }
     let prompt = s.editor.text().trim()
-    if s.running || prompt.is_empty() { return .None }
+    if prompt.is_empty() { return .None }
     s.editor.clear()
     s.memory.remember(prompt)
+    start_prompt(mut s, prompt)
+}
+
+priv fn start_prompt(mut s: ViewState, prompt: str) -> Request {
     s.transcript.push(Entry { kind: .User, text: prompt.clone() })
     s.running = true
     s.top = .None
-    .Submit(prompt)
+    .Submit(prompt.clone())
 }
 
 priv fn cancel_turn(mut s: ViewState) -> Request {
@@ -324,8 +338,9 @@ priv fn draw_view(mut s: ViewState, mut v: tui.View<Update>) {
 
 priv fn draw_screen(mut s: ViewState, mut v: tui.View<Update>) {
     let editor_rows = std.num.clamp(s.editor.line_count(), 1, MAX_EDITOR_ROWS)
-    s.page = v.height().to_u64().saturating_sub(editor_rows + 3)
     let width = std.num.max(v.width().to_u64(), 3) - 2
+    let waiting = queue_rows(s, width)
+    s.page = v.height().to_u64().saturating_sub(editor_rows + 3 + waiting.len())
     s.editor.sync_scroll(width.to_u16(), editor_rows.to_u16())
     let total = wrap_transcript(mut s, width)
     s.last_top = total.saturating_sub(s.page)
@@ -335,6 +350,7 @@ priv fn draw_screen(mut s: ViewState, mut v: tui.View<Update>) {
         v.col(tui.Box { width: .Fill, height: .fixed(s.page.to_u16()) }) { mut v =>
             draw_transcript(s, top, mut v)
         }
+        draw_rows(waiting, mut v)
         tui.text_input_themed(
             mut v, "editor", mut s.editor, "Ask for a change, or ask a question",
             tui.TextInputOptions { border: .Rounded, border_color: editor_border(s), height: .fixed(editor_rows.to_u16() + 2) },

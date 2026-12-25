@@ -49,7 +49,9 @@ In a terminal, `pi_blood` opens the interactive view and asks the prompt, if the
 
 | Key | Action |
 |---|---|
-| Enter | Send the prompt; while a turn runs, it stays in the editor |
+| Enter | Send the prompt. While a turn runs, the model gets it before its next reply |
+| Alt-Enter | The same, but while a turn runs the prompt waits until the model has finished |
+| Alt-Up | Put prompts that are still waiting back in the editor; cancelling does that too |
 | Shift-Enter, Ctrl-J | New line |
 | Up, Down | Move, and past the first or last line go through the prompts sent before |
 | Escape | Cancel the turn and kill the running command |
