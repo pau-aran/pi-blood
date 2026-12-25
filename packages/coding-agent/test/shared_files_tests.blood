@@ -1,0 +1,69 @@
+/// Files that Pi and this program both read and write.
+namespace pi_blood.coding_agent.settings
+
+/// `settings_writes.json` holds settings files before and after the real Pi changed three keys in them.
+test "settings are rewritten as Pi rewrites them, old names included" {
+    let cases = provide { std.sys.SystemFs } { std.json.Value.parse(std.sys.Fs.read_text("packages/coding-agent/test/testdata/settings_writes.json")?)? }
+    assert cases.len() > 10
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a")?
+        for i in 0..cases.len() {
+            let before = cases.at(i)?.get("before")?.as_str() ?? ""
+            std.sys.write_text("/a/settings.json", "\u{feff}$before")?
+            write_setting("/a/settings.json", "theme", .Str("dark"))?
+            write_setting("/a/settings.json", "compaction.enabled", .Bool(false))?
+            write_setting("/a/settings.json", "terminal.showImages", .Bool(false))?
+            assert std.sys.Fs.read_text("/a/settings.json")? == (cases.at(i)?.get("after")?.as_str() ?? "")
+        }
+    }
+}
+
+test "old settings are read under their new names" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/settings.json", r#"{"queueMode":"all","skills":{"customDirectories":["~/s"]},"retry":{"maxDelayMs":7}}"#)?
+        let s = load_settings("/h", "/", "/p", .None)
+        assert s.steering_mode == "all"
+        assert std.text.join(s.skills, ",") == "/h/s"
+        assert s.retry.provider_max_retry_delay_ms == 7
+    }
+}
+
+test "a write keeps a linked settings file linked, and its permissions" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("settings")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let real = temp.join("real.json")?
+        let link = temp.join("settings.json")?
+        replace_file(real, "{}", 0o600)?
+        std.sys.Fs.symlink(real, link)?
+        write_setting(link, "theme", .Str("dark"))?
+        assert read_object(real)?.get("theme")?.as_str() == .Some("dark")
+        assert std.sys.Fs.stat(real)?.mode & 0o777 == 0o600
+    }
+}
+
+test "models.json may have comments and trailing commas, and other files may not" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/m.json", "\u{feff}{ // note\n \"u\": \"http://a//b,]\\\",}\", \"l\": [1, 2,\n ], // \"x\n}")?
+        let v = read_object("/m.json", true)?
+        assert v.get("u")?.as_str() == .Some("http://a//b,]\",}")
+        assert v.get("l")?.len() == 2
+        assert (try read_object("/m.json")).is_err()
+        std.sys.write_text("/m.json", "")?
+        assert read_object("/m.json")?.len() == 0
+    }
+}
+
+test "the trust store is kept as Pi keeps it: sorted, and null decides nothing" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w/sub")?
+        std.sys.write_text("/trust.json", r#"{"/z":false,"/w/sub":null,"/w":true}"#)?
+        let warnings: Vec<str> = []
+        assert pi_blood.coding_agent.trust.saved_decision("/", "/w/sub", mut warnings) == .Some(true)
+        pi_blood.coding_agent.trust.save_decision("/", "/w/sub", false)?
+        assert std.sys.Fs.read_text("/trust.json")? == "{\n  \"/w\": true,\n  \"/w/sub\": false,\n  \"/z\": false\n}\n"
+        std.sys.write_text("/trust.json", r#"{"/w":"yes"}"#)?
+        assert pi_blood.coding_agent.trust.saved_decision("/", "/w", mut warnings) == .Some(false)
+        assert warnings.len() == 1
+    }
+}

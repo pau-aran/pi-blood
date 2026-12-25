@@ -46,44 +46,26 @@ pub struct Retry {
 pub struct Compaction { pub enabled: bool, pub reserve: u64, pub keep_recent: u64 }
 pub struct InvalidSetting { pub message: str }
 
-pub fn read_object(path: str) -> std.json.Value needs { std.sys.Fs } fails { InvalidSetting } {
-    try {
-        if !std.sys.Fs.exists(path)? { return std.json.object().finish() }
-        let v = std.json.Value.parse(std.sys.Fs.read_text(path)?)?
-        if v.is_object() { return v }
-    } catch {
-        std.sys.IoError { kind, .. } => fail InvalidSetting { message: "$path: ${kind.message()}" },
-        std.Malformed { .. } => fail InvalidSetting { message: "$path: not UTF-8" },
-        std.json.Bad { .. } => fail InvalidSetting { message: "$path: invalid JSON" },
-    }
-    fail InvalidSetting { message: "$path: expected a JSON object" }
-}
-
-/// Rereads the file immediately before it replaces one key. A dot in `key` leads into an object.
-/// Never overwrites malformed files.
+/// Rereads the file immediately before it changes one key. A dot in `key` leads into an object. `.Null`
+/// takes the key away. Never overwrites malformed files.
 pub fn write_setting(path: str, key: str, value: std.json.Value) needs { std.sys.Fs } fails { InvalidSetting, std.sys.IoError } {
-    let text = "${std.json.encode_pretty(with_setting(read_object(path)?, key, value))}\n"
+    let text = std.json.encode_pretty(with_setting(modern(read_object(path)?), key, value))
     std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
-    std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of())?
+    replace_file(path, text)?
 }
 
 priv fn with_setting(old: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
     let end = key.find(".") ?? key.len()
     let first = key[..end].clone()
-    let out = std.json.object()
-    if old is .Object { keys, values } {
-        for i in 0..keys.len() {
-            if keys[i] != first { out.push(keys[i].clone(), values[i].clone()) }
-        }
-    }
-    out.push(first, if end == key.len() { value.clone() } else { with_setting(field(old, first), key[end + 1..], value) })
-    out.finish()
+    if end == key.len() { return if value is .Null { without(old, first) } else { with(old, first, value) } }
+    with(old, first, with_setting(field(old, first), key[end + 1..], value))
 }
 
 priv fn read_settings(dir: str, mut warnings: Vec<str>) -> std.json.Value needs { std.sys.Fs } {
-    read_object(std.path.join(dir, "settings.json")) catch {
+    let raw = read_object(std.path.join(dir, "settings.json")) catch {
         InvalidSetting { message } => { warnings.push(message); std.json.object().finish() },
     }
+    modern(raw)
 }
 
 priv fn field(v: std.json.Value, key: str) -> std.json.Value {
