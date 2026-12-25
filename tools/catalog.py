@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Writes packages/ai/src/catalog_data.blood from the model catalog of an installed Pi.
 
-usage: tools/catalog.py <pi-ai package directory> <output file>
+usage: tools/catalog.py <pi-ai package directory> <output file> <output file for image and decision models>
 
 Only the facts are taken: which models a provider has, their limits, prices, levels and flags."""
 import json, re, sys, os
@@ -73,4 +73,40 @@ def main(package, target):
             f.write(f'    ("{provider}", r#"' + "\n".join(lines) + '"#),\n')
         f.write("]\n")
 
+# TypeSafe has no chat models.
+SKIP_SPECIAL = SKIP - {"typesafe"}
+
+def special(package, target):
+    """Image and decision models stay as JSON, as scripts get them."""
+    data = os.path.join(package, "dist/providers/data")
+    places = []
+    for provider in sorted(name[:-5] for name in os.listdir(data) if name.endswith(".json") and name[0] != "."):
+        if provider in SKIP_SPECIAL: continue
+        for group in (g for g in json.load(open(os.path.join(data, provider + ".json"))).values() if isinstance(g, dict)):
+            for m in group.values():
+                if m["type"] == "chat": continue
+                place = (provider, m["type"], m["api"], m["baseUrl"])
+                if not places or places[-1][0] != place: places.append((place, []))
+                places[-1][1].append(json.dumps({k: v for k, v in m.items() if k not in ("headers", "type", "provider", "api", "baseUrl")}, separators=(",", ":"), ensure_ascii=False))
+    with open(target, "w") as f:
+        f.write("/// Written by tools/catalog.py from the catalog of Pi 1.11.0: change that, not this.\nnamespace pi_blood.ai.special\n\n")
+        f.write("/// The provider, type, API and address of some models, and their other fields: a line of JSON for each.\n")
+        f.write(f"priv const MODELS: [(str, str, str, str, str); {len(places)}] = [\n")
+        for (place, lines) in places:
+            assert not any('"#' in line for line in lines)
+            f.write("    (" + ", ".join(json.dumps(part) for part in place) + ', r#"' + "\n".join(lines) + '"#),\n')
+        f.write("""]
+
+/// The image and decision models of the catalog, as `models.json` would write them.
+pub fn known_models() -> Vec<std.json.Value> {
+    let models: Vec<std.json.Value> = []
+    for (provider, kind, api, url, lines) in MODELS {
+        let place = object([("type", .Str(kind.clone())), ("provider", .Str(provider.clone())), ("api", .Str(api.clone())), ("baseUrl", .Str(url.clone()))])
+        for line in lines.split("\\n") { models.push(pi_blood.ai.provider.merged(place, std.json.Value.parse(line) ?? .Null)) }
+    }
+    models
+}
+""")
+
 main(sys.argv[1], sys.argv[2])
+special(sys.argv[1], sys.argv[3])

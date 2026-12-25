@@ -20,19 +20,21 @@ pub const STORE_ENTRY: str = "codemode-store"
 pub struct Setting { pub catalog: Catalog, pub kept: std.json.Value, pub temp_dir: str }
 
 /// A call that a script made, for the user to see.
-priv struct Row { id: str, name: str, args: str, status: str, started: u64, ms: Option<u64> = .None, error: str = "", cost: f64 = 0.0, key: str = "" }
+priv struct Row { id: str, name: str, args: str, status: str, started: u64, ms: Option<u64> = .None, error: str = "", cost: Option<f64> = .None, key: str = "" }
 
 /// What a worker does. `at` is the place of its row.
 priv enum Job {
     Tool { question: u64, at: u64, call: pi_blood.ai.message.ToolCall, wants_image: bool },
     /// Something that needs tools which may not be there yet.
     Find { question: Question, names: Vec<str> },
+    Model { question: u64, at: u64, task: ModelTask },
 }
 
 priv enum Note {
     Event { event: pi_blood.ai.message.Event },
     Done { question: u64, at: u64, result: pi_blood.ai.message.ToolResult, wants_image: bool },
     Found { question: Question, catalog: Catalog },
+    Answered { question: u64, at: u64, answer: ModelAnswer },
 }
 
 /// What a script asks for, a line of its output.
@@ -50,6 +52,11 @@ priv struct Script {
     waiting: Vec<Waiting> = [],
     keys: Vec<str> = [],
     running: u64 = 0,
+    /// Calls to models: those that run, all so far, the images they made and what they took.
+    models_running: u64 = 0,
+    models_asked: u64 = 0,
+    images_made: u64 = 0,
+    spent: Option<pi_blood.ai.message.Usage> = .None,
     kept: Vec<(str, std.json.Value)>,
     set: Vec<(str, std.json.Value)> = [],
     deleted: Vec<str> = [],
@@ -61,12 +68,13 @@ priv struct Script {
 pub fn run(
     call: pi_blood.ai.message.ToolCall,
     setting: Setting,
+    registry: pi_blood.coding_agent.registry.Registry,
     cancel: std.tasks.CancelSource,
     find: Vec<str> -> Catalog,
     order: pi_blood.ai.message.ToolCall -> pi_blood.agent.Order,
     execute: (pi_blood.ai.message.ToolCall, std.tasks.CancelSource, pi_blood.ai.message.Event -> ()) -> Option<pi_blood.ai.message.ToolResult>,
     emit: pi_blood.ai.message.Event -> (),
-) -> pi_blood.ai.message.ToolResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+) -> pi_blood.ai.message.ToolResult needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
     let started = std.sys.Clock.now()
     let source = parse_source(pi_blood.mcp.text_field(call.arguments, "code")) catch { BadSource { reason } => return call.text_result(reason, true, wall_ms()) }
     let kept: Vec<(str, std.json.Value)> = []
@@ -76,18 +84,20 @@ pub fn run(
     let until = if source.timeout_ms is .Some(ms) { started + ms * 1_000_000 } else { 0 }
     let names = [name.clone() for name in used_tools("${source.body}\n${source.items}") if !s.catalog.awaited(name).is_empty()]
     if !names.is_empty() { s.catalog = find(names) }
-    let ended = try start(mut s, source, cancel, until, find, order, execute, emit)
+    let ended = try start(mut s, source, registry, cancel, until, find, order, execute, emit)
     for i in 0..s.rows.len() { if s.rows[i].status == "running" { s.rows[i].status = "cancelled" } }
     let failure = if ended is .Err(stop) { "${stop_text(stop, source)}\n\n${calls_text(s.rows)}" } else { "" }
     if failure.is_empty() && (!s.set.is_empty() || !s.deleted.is_empty()) {
         let data = pi_blood.mcp.object([("set", pi_blood.mcp.object(s.set)), ("delete", pi_blood.mcp.list([.Str(key.clone()) for key in s.deleted]))])
         emit(.Entry(pi_blood.mcp.object([("type", .Str("custom")), ("customType", .Str(STORE_ENTRY)), ("data", data)])))
     }
-    let (content, file) = s.shown.content(failure, "", source.max_output_tokens, setting.temp_dir)
+    let is_unseen = s.images_made > 0 && !s.shown.has_image()
+    let unseen = if is_unseen { "models.generate_images made ${s.images_made} image(s), and the script showed none. Show an image block of the result's `output` with image(block)" } else { "" }
+    let (content, file) = s.shown.content(failure, unseen, source.max_output_tokens, setting.temp_dir)
     let tenths = (std.sys.Clock.now() - started + 50_000_000) / 100_000_000
     let parts: Vec<pi_blood.ai.message.Part> = [.Text("Script ${if failure.is_empty() { "completed" } else { "failed" }}\nWall time ${tenths / 10}.${tenths % 10} seconds\nOutput:\n")]
     parts.append_move(content)
-    pi_blood.ai.message.ToolResult { content: parts, details: .Some(details(s.rows, file)), ..call.text_result("", !failure.is_empty(), wall_ms()) }
+    pi_blood.ai.message.ToolResult { content: parts, details: .Some(details(s.rows, file)), usage: s.spent.clone(), ..call.text_result("", !failure.is_empty(), wall_ms()) }
 }
 
 priv fn wall_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
@@ -111,7 +121,7 @@ priv fn details(rows: Vec<Row>, file: Option<str>) -> std.json.Value {
         let fields: Vec<(str, std.json.Value)> = [("id", .Str(row.id.clone())), ("name", .Str(row.name.clone())), ("args", .Str(row.args.clone())), ("status", .Str(row.status.clone()))]
         if row.ms is .Some(ms) { fields.push(("durationMs", std.json.Value.from_u64(ms))) }
         if !row.error.is_empty() { fields.push(("error", .Str(row.error.clone()))) }
-        if row.cost > 0.0 { fields.push(("cost", std.json.Value.from_f64(row.cost))) }
+        if row.cost is .Some(cost) { fields.push(("cost", pi_blood.coding_agent.message_json.dollars_value(cost))) }
         calls.push(pi_blood.mcp.object(fields))
     }
     let fields: Vec<(str, std.json.Value)> = [("calls", pi_blood.mcp.list(calls))]
@@ -128,13 +138,14 @@ priv fn publish(s: Script, emit: pi_blood.ai.message.Event -> ()) {
 priv fn start(
     mut s: Script,
     source: Source,
+    registry: pi_blood.coding_agent.registry.Registry,
     cancel: std.tasks.CancelSource,
     until: u64,
     find: Vec<str> -> Catalog,
     order: pi_blood.ai.message.ToolCall -> pi_blood.agent.Order,
     execute: (pi_blood.ai.message.ToolCall, std.tasks.CancelSource, pi_blood.ai.message.Event -> ()) -> Option<pi_blood.ai.message.ToolResult>,
     emit: pi_blood.ai.message.Event -> (),
-) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Stop } {
+) needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } fails { Stop } {
     let dir = std.r#test.TempDir.with_prefix("pi-codemode") catch { std.sys.IoError { kind, path } => fail .Failed("Cannot make $path: ${kind.message()}") }
     defer std.r#test.TempDir.close_quiet(move dir)
     let program = std.path.join(dir.path(), "script")
@@ -151,7 +162,7 @@ priv fn start(
     let notes = std.sync.Channel.unbounded<Note>()
     // The calls end with the script, but not the other calls of the reply.
     let inner = std.tasks.CancelSource.new()
-    let ended = try with_workers(WORKERS, mut s, mut child, jobs, notes, inner, cancel, until, find, order, execute, emit)
+    let ended = try with_workers(WORKERS, mut s, mut child, jobs, notes, registry, inner, cancel, until, find, order, execute, emit)
     inner.close()
     std.sync.Channel.release(move jobs)
     std.sync.Channel.release(move notes)
@@ -166,6 +177,7 @@ priv fn with_workers(
     mut child: std.sys.IoChild,
     jobs: std.sync.Channel<Job>,
     notes: std.sync.Channel<Note>,
+    registry: pi_blood.coding_agent.registry.Registry,
     inner: std.tasks.CancelSource,
     cancel: std.tasks.CancelSource,
     until: u64,
@@ -173,16 +185,16 @@ priv fn with_workers(
     order: pi_blood.ai.message.ToolCall -> pi_blood.agent.Order,
     execute: (pi_blood.ai.message.ToolCall, std.tasks.CancelSource, pi_blood.ai.message.Event -> ()) -> Option<pi_blood.ai.message.ToolResult>,
     emit: pi_blood.ai.message.Event -> (),
-) needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Stop } {
+) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } fails { Stop } {
     if count == 0 {
-        let ended = try follow_script(mut s, mut child, jobs, notes, cancel, until, order, emit)
+        let ended = try follow_script(mut s, mut child, jobs, notes, registry, cancel, until, order, emit)
         inner.cancel()
         jobs.close()
         return ended?
     }
     scope {
-        let worker = fork { work(jobs, notes, inner, find, execute) }
-        let ended = try with_workers(count - 1, mut s, mut child, jobs, notes, inner, cancel, until, find, order, execute, emit)
+        let worker = fork { work(jobs, notes, registry, inner, find, execute) }
+        let ended = try with_workers(count - 1, mut s, mut child, jobs, notes, registry, inner, cancel, until, find, order, execute, emit)
         std.tasks.Task.join_ok(move worker)
         ended?
     }
@@ -191,10 +203,11 @@ priv fn with_workers(
 priv fn work(
     jobs: std.sync.Channel<Job>,
     notes: std.sync.Channel<Note>,
+    registry: pi_blood.coding_agent.registry.Registry,
     inner: std.tasks.CancelSource,
     find: Vec<str> -> Catalog,
     execute: (pi_blood.ai.message.ToolCall, std.tasks.CancelSource, pi_blood.ai.message.Event -> ()) -> Option<pi_blood.ai.message.ToolResult>,
-) {
+) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
     loop {
         let job = jobs.recv() ?? return
         match job {
@@ -206,6 +219,10 @@ priv fn work(
                 let catalog = find(names)
                 let _ = notes.try_send(.Found { question, catalog })
             },
+            .Model { question, at, task } => {
+                let answer = call_model(registry, task, inner)
+                let _ = notes.try_send(.Answered { question, at, answer })
+            },
         }
     }
 }
@@ -215,6 +232,7 @@ priv fn follow_script(
     mut child: std.sys.IoChild,
     jobs: std.sync.Channel<Job>,
     notes: std.sync.Channel<Note>,
+    registry: pi_blood.coding_agent.registry.Registry,
     cancel: std.tasks.CancelSource,
     until: u64,
     order: pi_blood.ai.message.ToolCall -> pi_blood.agent.Order,
@@ -241,7 +259,7 @@ priv fn follow_script(
                 if question.error is .Some(reason) { fail .Failed(reason.clone()) }
                 return
             }
-            s.ask(question, order, emit)
+            s.ask(question, registry, order, emit)
             if s.shown.is_too_much() { fail .Failed("The script shows too much: more than $MAX_CHARS characters or $MAX_ITEMS items") }
         }
         if !is_open { fail .Failed(crash_text(mut child, std.text.from_utf8_lossy(errors))) }
@@ -267,7 +285,9 @@ priv fn Script.answer(mut s: Script, id: u64, value: std.json.Value) { s.answers
 priv fn Script.refuse(mut s: Script, id: u64, reason: str) { s.answers.push(pi_blood.mcp.object([("id", std.json.Value.from_u64(id)), ("error", .Str(reason.clone()))]).encode()) }
 
 /// Does what the script wants, or puts it in the queue.
-priv fn Script.ask(mut s: Script, q: Question, order: pi_blood.ai.message.ToolCall -> pi_blood.agent.Order, emit: pi_blood.ai.message.Event -> ()) needs { std.sys.Clock } {
+priv fn Script.ask(mut s: Script, q: Question, registry: pi_blood.coding_agent.registry.Registry, order: pi_blood.ai.message.ToolCall -> pi_blood.agent.Order, emit: pi_blood.ai.message.Event -> ())
+    needs { std.sys.Clock }
+{
     match q.kind {
         "text" => s.shown.add_text(value_text(q.value)),
         "log" => s.shown.add_line(value_text(q.value)),
@@ -276,7 +296,7 @@ priv fn Script.ask(mut s: Script, q: Question, order: pi_blood.ai.message.ToolCa
         "forget" => s.forget(q.name),
         "load" => { s.answer(q.id, s.value_of(q.name)); return },
         "call" | "read_image" => { s.call_tool(q, order, emit); return },
-        "models" => { s.refuse(q.id, "models is not there yet"); return },
+        "models" => { if (try s.ask_models(q, registry, emit)) is .Err(e) { s.refuse(q.id, e.reason) }; return },
         _ => {
             let names = lookup_names(q)
             if names.any({ name => !s.catalog.awaited(name).is_empty() }) { s.waiting.push(Waiting { job: .Find { question: q.clone(), names }, key: "" }) } else { s.look_up(q) }
@@ -334,11 +354,43 @@ priv fn Script.call_tool(mut s: Script, q: Question, order: pi_blood.ai.message.
     }
 }
 
+priv fn Script.ask_models(mut s: Script, q: Question, registry: pi_blood.coding_agent.registry.Registry, emit: pi_blood.ai.message.Event -> ()) needs { std.sys.Clock } fails { BadSource } {
+    if !(q.name is "classify" | "generate_images") {
+        s.answer(q.id, models_listed(registry, q.name, q.value)?)
+        return
+    }
+    let task = model_task(registry, q.name, q.value)?
+    let at = s.rows.len()
+    s.models_asked += 1
+    s.rows.push(Row { id: "${s.call.id}/${task.function()}/${s.models_asked}", name: task.function(), args: task.model_key(), status: "running", started: std.sys.Clock.now() })
+    publish(s, emit)
+    s.waiting.push(Waiting { job: .Model { question: q.id, at, task }, key: "" })
+}
+
+priv fn Script.settle_model(mut s: Script, question: u64, at: u64, answer: ModelAnswer, emit: pi_blood.ai.message.Event -> ()) needs { std.sys.Clock } {
+    s.rows[at].ms = .Some((std.sys.Clock.now() - s.rows[at].started) / 1_000_000)
+    s.rows[at].status = match answer.stop { .Stop => "ok", .Aborted => "cancelled", _ => "error" }
+    s.rows[at].error = cut(answer.error, ERROR_CHARS)
+    s.images_made += answer.images
+    if answer.usage is .Some(usage) {
+        s.rows[at].cost = .Some(usage.cost.total)
+        let all = s.spent.clone() ?? pi_blood.ai.message.Usage {}
+        all.add(usage)
+        s.spent = .Some(all)
+    }
+    publish(s, emit)
+    s.answer(question, answer.value)
+}
+
 /// Hands on what does not have to wait for a call with the same key.
 priv fn Script.start_waiting(mut s: Script, jobs: std.sync.Channel<Job>) {
     let left: Vec<Waiting> = []
     let waiting = std.mem.take(mut s.waiting)
     for item in move waiting {
+        if item.job is .Model { .. } {
+            if s.models_running == MODEL_CALLS { left.push(item); continue }
+            s.models_running += 1
+        }
         if !item.key.is_empty() && (s.keys.contains(item.key) || left.any({ other => other.key == item.key })) {
             left.push(item)
             continue
@@ -359,6 +411,11 @@ priv fn Script.take_note(mut s: Script, note: Note, order: pi_blood.ai.message.T
             let key = s.rows[at].key.clone()
             s.keys.retain { other => other != key }
             s.settle(question, at, result, wants_image, emit)
+        },
+        .Answered { question, at, answer } => {
+            s.running -= 1
+            s.models_running -= 1
+            s.settle_model(question, at, answer, emit)
         },
         .Found { question, catalog } => {
             s.running -= 1

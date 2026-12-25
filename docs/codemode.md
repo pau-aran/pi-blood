@@ -54,6 +54,7 @@ Calls that `pi_blood` would not run side by side, such as two edits of one file,
 | `tools.read_image(path: "a.png")?` | Reads an image, as `data`, `mimeType` and `note` |
 | `store("key", value)?`, `load("key")`, `forget("key")` | Keep values for later scripts of the session. `load` gives an `Option<std.json.Value>` |
 | `json(text)?` | Reads JSON |
+| `pick(value, "items.0.name")` | What is at a place in a `std.json.Value`, or `Null` |
 | `call("name", arguments)?` | Calls a tool whose name is only known now. Takes and gives a `std.json.Value` |
 | `api(names: ["github"])`, `api(query: "close an issue", space: "github")` | The signatures of tools as text, by the name of a tool or namespace, or by what they do |
 | `all_tools()`, `search_tools("words", "github", 5)` | Lists of `name` and `description` |
@@ -62,6 +63,45 @@ Calls that `pi_blood` would not run side by side, such as two edits of one file,
 A script cannot reach files, commands, the network, the clock or the environment by itself. The compiler refuses one
 that tries, and it runs without an environment and with at most 256 MB of memory. Tools have the same rights as when the model calls them
 directly.
+
+## Models
+
+Scripts can ask models that do not chat: decision models, which answer questions about a state with probabilities, and
+image models. They need the key of their provider, as chat models do.
+
+| Function | What it does |
+|---|---|
+| `models.of_type("classifier")?`, `models.of_type("image", "openrouter")?` | The models of a type, `chat`, `image` or `classifier`, and maybe of one provider |
+| `models.available("classifier")?` | Only those whose provider has a key |
+| `models.find("classifier", "typesafe", "jev-latest")?` | One model, or `Null` |
+| `models.classify("typesafe", "jev-latest", context)?` | Answers the questions in `context` |
+| `models.generate_images("openrouter", id, context, "16:9", "2K")?` | Makes images. The aspect ratio and the size can be left out |
+
+```blood
+let context = json(r#"
+{
+  "state": {"message": "My order never came"},
+  "questions": {
+    "topic": {"type": "choice", "instructions": "What is it about?", "criteria": {"order": "An order", "other": "Anything else"}},
+    "anger": {"type": "score", "instructions": "How angry is it?", "criteria": ["Calm", "Annoyed", "Furious"]},
+    "reply": {"type": "bool", "instructions": "Does it need a reply?", "criteria": {"true": "Someone has to answer", "false": "Nobody has to"}}
+  }
+}
+"#)?
+let result = models.classify("typesafe", "jev-latest", context)?
+text(pick(result, "answers.topic.choice"))
+text(pick(result, "answers.reply.probability"))
+```
+
+`state` is any object, and `images` beside it can be a list of what `tools.read_image` gives. A choice is answered with
+`choice`, `probabilities` and `confidence`, a score with `score`, which can lie between two levels, and `confidence`, and
+a question for yes or no with `probability`. For images, `context` is `{"input": [{"type": "text", "text": "A cat"}]}`,
+and an image in the list is something to start from. The result has the images in `output`; show one with
+`image(pick(result, "output.0"))?`.
+
+A mistake in a call fails. A provider that fails does not: `stopReason` is then `error`, and `errorMessage` says why.
+Up to 4 such calls run at the same time. What they cost is part of the cost of the session. Models of your own go into
+`models.json` with `"type": "classifier"` or `"type": "image"`, as in Pi.
 
 ## Options and limits
 
