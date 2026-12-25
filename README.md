@@ -316,6 +316,7 @@ model provider instead.
 | `--fork <path or id>` | Copy a session into a new one in the current directory; `--session-id` can choose its id |
 | `--session-dir <dir>` | Keep and look for sessions here. Overrides `PI_CODING_AGENT_SESSION_DIR`, then `sessionDir`; relative paths start in the working directory |
 | `-n`, `--name <name>` | Name the session |
+| `--agent-dir <dir>` | Keep settings, keys and resources here instead of in `~/.pi/agent`, also for `auth` and `mcp`. Overrides `PI_CODING_AGENT_DIR` |
 | `--no-session` | Do not save the session |
 | `--export <file> [output]` | Write a session file as one HTML page and exit; the default is `pi-session-<file>.html` |
 | `-t`, `--tools <list>` | Only these tools, separated by commas; `*` matches any characters. `+name` and `-name` change the default set instead |
@@ -324,6 +325,9 @@ model provider instead.
 | `-nt`, `--no-tools` | No tools, except those `--tools` names |
 | `--thinking <level>` | Think at `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`, or the closest the model has; `--model name:high` does it too |
 | `--use-theme <name>` | Theme of the interactive view for this run, or `light/dark` with the names of two |
+| `--theme <path>` | Also load this theme file or directory. Repeatable |
+| `--no-themes` | Load only the built-in themes and those of `--theme` |
+| `--verbose` | Start with the header open, whatever `quietStartup` says |
 | `--skill <path>` | Also load this skill file or directory. Repeatable |
 | `-ns`, `--no-skills` | Load only the skills of `--skill` |
 | `--prompt-template <path>` | Also load this template file or directory. Repeatable |
@@ -333,7 +337,11 @@ model provider instead.
 | `--append-system-prompt <text or file>` | Add to the system prompt. Repeatable |
 | `--no-mcp` | Do not connect to MCP servers |
 | `-a`, `--approve` | Trust the settings, skills, prompts and MCP servers of the project for this run |
-| `--no-approve` | Skip them for this run |
+| `-na`, `--no-approve` | Skip them for this run. The last of the two counts |
+| `--offline` | Set `PI_OFFLINE=1` for the programs that pi_blood starts. pi_blood itself never looks for updates |
+| `-h`, `--help` and `-v`, `--version` | Show the help or the version and exit |
+
+A command line that makes no sense ends with status 1. An unknown `--thinking` level only brings a warning.
 
 Sessions are saved in Pi's own format and place, `~/.pi/agent/sessions/`, so Pi can continue them
 and the reverse. `PI_CODING_AGENT_DIR` replaces `~/.pi/agent`. Files in Pi's older formats, versions 1
