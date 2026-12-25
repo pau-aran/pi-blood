@@ -1,0 +1,141 @@
+/// A conversation as an API accepts it back.
+namespace pi_blood.ai.provider
+
+/// The messages of `request` as its API accepts them back, whatever a resumed session holds: thinking
+/// and signatures only from the same model, images only for one that sees them, arguments that are
+/// objects, no blank text, and every call followed at once by its result. A reply that failed or was
+/// aborted is left out, since it may end anywhere. The same messages always give the same result,
+/// because prompt caches and thinking are only good for as long as what comes before them stays the same.
+pub fn replayable(request: Request) -> Vec<pi_blood.ai.message.Message> {
+    let messages = request.messages.view_of()
+    let out: Vec<pi_blood.ai.message.Message> = []
+    let taken = std.Set.new<str>()
+    for i in 0..messages.len() {
+        match messages[i] {
+            .User { content, timestamp } => {
+                let kept = replay_parts(content, request.model.images)
+                if !kept.is_empty() { out.push(.User { content: kept, timestamp }) }
+            },
+            .Assistant(reply) => if !(reply.stop is .Error | .Aborted) { push_turn(mut out, mut taken, request.model, reply, messages[i + 1..]) },
+            // Goes in behind its call.
+            .ToolResult(_) => {},
+        }
+    }
+    out
+}
+
+/// Anthropic rejects blank text. A run of images that the model cannot see becomes one note.
+priv fn replay_parts(content: Vec<pi_blood.ai.message.Part>, images: bool) -> Vec<pi_blood.ai.message.Part> {
+    let shown: Vec<pi_blood.ai.message.Part> = []
+    let was_image = false
+    for part in content {
+        let is_image = part is .Image { .. }
+        match part {
+            .Text(text) => if !text.trim().is_empty() { shown.push(part.clone()) },
+            .Image { .. } if images => shown.push(part.clone()),
+            .Image { .. } => if !was_image { shown.push(.Text("(an image was here, which this model cannot see)")) },
+        }
+        was_image = is_image
+    }
+    shown
+}
+
+/// `later` is where the results are. A turn with nothing left is skipped: Anthropic rejects empty
+/// messages. `taken` holds the call ids in `out`.
+priv fn push_turn(
+    mut out: Vec<pi_blood.ai.message.Message>,
+    mut taken: std.Set<str>,
+    model: Model,
+    reply: pi_blood.ai.message.Assistant,
+    later: [pi_blood.ai.message.Message],
+) {
+    let same = reply.api == model.api && reply.provider == model.provider && reply.model == model.id
+    let content = replay_blocks(reply, model, same)
+    if content.is_empty() { return }
+    let blocks: Vec<pi_blood.ai.message.Block> = []
+    let results: Vec<pi_blood.ai.message.Message> = []
+    for block in content {
+        if block is .Call(call) {
+            let id = if model.api == "openai-completions" { chat_id(model, call.id, same) } else { replay_id(mut taken, call.id) }
+            let result = result_of(call, later)
+            result.content = replay_parts(result.content, model.images)
+            result.call_id = id.clone()
+            results.push(.ToolResult(result))
+            blocks.push(.Call(pi_blood.ai.message.ToolCall { id, ..call.clone() }))
+        } else {
+            blocks.push(block.clone())
+        }
+    }
+    out.push(.Assistant(pi_blood.ai.message.Assistant { content: blocks, ..reply.clone() }))
+    out.append_move(move results)
+}
+
+priv fn replay_blocks(reply: pi_blood.ai.message.Assistant, model: Model, same: bool) -> Vec<pi_blood.ai.message.Block> {
+    // These two have a use for thinking that is not signed.
+    let unsigned = model.api is "mistral-conversations" | "anthropic-messages"
+    let blocks: Vec<pi_blood.ai.message.Block> = []
+    for block in reply.content {
+        match block {
+            .Text { text, .. } => if !text.trim().is_empty() { blocks.push(if same { block.clone() } else { .Text { text: text.clone() } }) },
+            .Thinking { text, signature, .. } => if same && (!signature.is_empty() || (unsigned && !text.trim().is_empty())) { blocks.push(block.clone()) },
+            .Call(call) => blocks.push(.Call(replay_call(call, same))),
+        }
+    }
+    // OpenAI rejects reasoning that nothing follows.
+    if model.api != "anthropic-messages" {
+        while !blocks.is_empty() && blocks[blocks.len() - 1] is .Thinking { .. } { blocks.truncate(blocks.len() - 1) }
+    }
+    blocks
+}
+
+priv fn replay_call(call: pi_blood.ai.message.ToolCall, same: bool) -> pi_blood.ai.message.ToolCall {
+    let arguments = if call.arguments.is_object() { call.arguments.clone() } else { std.json.object().finish() }
+    pi_blood.ai.message.ToolCall { arguments, signature: if same { call.signature.clone() } else { "" }, ..call.clone() }
+}
+
+/// An id that Chat Completions takes. Those of the Responses API are two in one, joined by a `|`, and
+/// too long: what is cut off then shows in a hash, since two calls can share the first half.
+priv fn chat_id(model: Model, id: str, same: bool) -> str {
+    if same { return id.clone() }
+    let at = id.find("|") catch { NotFound => return if model.provider == "openai" { id[..std.num.min(id.len(), 40)].clone() } else { id.clone() } }
+    let call = plain_id(id[..at])
+    let item = plain_id(id[at + 1..])
+    let both = if item.is_empty() { call.clone() } else { "${call}_$item" }
+    if both.len() <= 40 { return both }
+    let hash: u64 = 5381
+    for i in 0..id.len() { hash = (hash * 33 + id.byte(i).to_u64()) % 2_176_782_336 }
+    "${call[..std.num.min(call.len(), 28)]}_$hash"
+}
+
+/// `id` with only `[a-zA-Z0-9_-]`.
+priv fn plain_id(id: str) -> str {
+    let bytes = std.bytes.Bytes.new()
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        bytes.push_byte(if std.text.is_ascii_alnum(b) || b == '-' { b } else { '_' })
+    }
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// Another provider's call id can break the rules here: Anthropic takes only `[a-zA-Z0-9_-]`,
+/// OpenAI at most 64 characters. An id that is `taken` once it fits gets a number.
+priv fn replay_id(mut taken: std.Set<str>, id: str) -> str {
+    let fitting = plain_id(id[..std.num.min(id.len(), 64)])
+    let out = fitting.clone()
+    let uses: u64 = 1
+    while !taken.insert(out.clone()) {
+        uses += 1
+        let suffix = "_$uses"
+        out = "${fitting[..std.num.min(fitting.len(), 64 - suffix.len())]}$suffix"
+    }
+    out
+}
+
+/// The result of `call` from before the next reply. A session that ended during the call has none.
+priv fn result_of(call: pi_blood.ai.message.ToolCall, later: [pi_blood.ai.message.Message]) -> pi_blood.ai.message.ToolResult {
+    for m in later {
+        if m is .Assistant(_) { break }
+        if m is .ToolResult(result) && result.call_id == call.id { return result.clone() }
+    }
+    call.text_result("No result was recorded for this call", true, 0)
+}

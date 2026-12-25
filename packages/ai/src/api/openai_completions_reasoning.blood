@@ -1,0 +1,105 @@
+/// What Chat Completions providers want back with a reply's thinking. A session keeps it in the
+/// thinking's signature in one of three forms, the same as Pi's: the name of the field that had the
+/// text; a JSON list, OpenRouter's `reasoning_details`; or a JSON object with Copilot's
+/// `reasoning_opaque` and that name.
+/// https://openrouter.ai/docs/use-cases/reasoning-tokens
+namespace pi_blood.ai.openai_completions
+
+priv enum Replay { Nothing, Field { name: str }, Details { list: std.json.Value }, Opaque { name: str, state: str } }
+
+/// A signature must never be able to set any other property of a message.
+priv fn is_reasoning_field(name: str) -> bool { name is "reasoning_content" | "reasoning" | "reasoning_text" }
+
+priv fn replay_of(signature: str) -> Replay {
+    if is_reasoning_field(signature) { return .Field { name: signature.clone() } }
+    if !signature.starts_with("[") && !signature.starts_with("{") { return .Nothing }
+    let saved = std.json.Value.parse(signature) ?? .Null
+    if saved is .List { items } {
+        if items.len() == 0 { return .Nothing }
+        for i in 0..items.len() { if !is_detail(items[i]) { return .Nothing } }
+        return .Details { list: saved.clone() }
+    }
+    let state = text_field(saved, "reasoning_opaque")
+    if state.is_empty() { return .Nothing }
+    let name = text_field(saved, "field")
+    if name.is_empty() || is_reasoning_field(name) { .Opaque { name, state } } else { .Nothing }
+}
+
+/// What to replay for the thinking of one reply.
+priv fn reasoning_replay(blocks: Vec<pi_blood.ai.message.Block>) -> Replay {
+    let first = Option<Replay>.None
+    let opaque = Option<Replay>.None
+    for block in blocks {
+        let .Thinking { text, signature, .. } = block else { continue }
+        let replay = replay_of(signature)
+        match replay {
+            .Details { .. } => return replay,
+            .Opaque { .. } => opaque = .Some(replay.clone()),
+            _ => {},
+        }
+        if first.is_none() && !text.trim().is_empty() { first = .Some(replay) }
+    }
+    // Before the list moved to the thinking, its entries were with the calls.
+    let old: Vec<std.json.Value> = []
+    for block in blocks {
+        if block is .Call(call) && call.signature.starts_with("{") {
+            let entry = std.json.Value.parse(call.signature) ?? .Null
+            if is_detail(entry) && text_field(entry, "type") == "reasoning.encrypted" && !text_field(entry, "id").is_empty() { old.push(entry) }
+        }
+    }
+    if !old.is_empty() { return .Details { list: .List { items: old.items } } }
+    if opaque is .Some(state) { return state.clone() }
+    if first is .Some(.Field { name }) { .Field { name: name.clone() } } else { .Nothing }
+}
+
+priv fn text_field(v: std.json.Value, name: str) -> str {
+    let .Some(found) = v.get_view(name) else { return "" }
+    found.as_str() ?? ""
+}
+
+priv fn is_detail(v: std.json.Value) -> bool {
+    let body = match text_field(v, "type") { "reasoning.summary" => "summary", "reasoning.encrypted" => "data", "reasoning.text" => "text", _ => return false }
+    v.get_view(body) is .Some(found) && found.as_str().is_some()
+}
+
+/// A streamed entry as it can be kept, if it can. One may have only a signature.
+priv fn replayable_detail(v: std.json.Value) -> Option<std.json.Value> {
+    if is_detail(v) { return .Some(v.clone()) }
+    if text_field(v, "type") != "reasoning.text" || text_field(v, "signature").is_empty() { return .None }
+    .Some(with_field(v, "text", .Str("")))
+}
+
+priv fn with_field(v: std.json.Value, name: str, value: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    let had = false
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == name { had = true }
+            o.push(keys[i], if keys[i] == name { value } else { values[i] })
+        }
+    }
+    if !had { o.push(name, value) }
+    o.finish()
+}
+
+/// Entries stream in pieces: text and summaries continue the entry before them unless they have
+/// another `index`.
+priv fn append_detail(mut details: Vec<std.json.Value>, more: std.json.Value) {
+    let kind = text_field(more, "type")
+    let body = match kind { "reasoning.text" => "text", "reasoning.summary" => "summary", _ => "" }
+    if details.is_empty() || body.is_empty() || text_field(details[details.len() - 1], "type") != kind {
+        details.push(more.clone())
+        return
+    }
+    let last = details[details.len() - 1].clone()
+    if last.get_view("index") is .Some(a) && more.get_view("index") is .Some(b) && a.encode() != b.encode() {
+        details.push(more.clone())
+        return
+    }
+    let joined = with_field(last, body, .Str("${text_field(last, body)}${text_field(more, body)}"))
+    for name in ["signature", "id", "format", "index"] {
+        let missing = if joined.get_view(name) is .Some(found) { found.is_null() || found.as_str() == .Some("") } else { true }
+        if missing && more.get_view(name) is .Some(value) { joined = with_field(joined, name, value.to_owned()) }
+    }
+    details[details.len() - 1] = joined
+}

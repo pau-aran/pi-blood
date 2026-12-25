@@ -56,6 +56,7 @@ priv fn describe_reply(reply: pi_blood.ai.message.Assistant) -> str {
 priv fn describe_event(event: pi_blood.ai.message.Event) -> str {
     match event {
         .TextDelta(text) => "text $text",
+        .Step { .. } => "step",
         .ThinkingDelta(text) => "thinking $text",
         .AssistantEnd(message) => describe_reply(message),
         .ToolStart(call) => "start ${call.id}",
@@ -191,6 +192,26 @@ test "calls that cannot succeed go back to the model as errors" {
     }
 }
 
+test "a refused call ends before the next one starts, and the others run" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let events: Vec<str> = []
+        let _ = hold(new_meeting(), [("c1", "x"), ("c2", "opens")], cancel, { call => if call.id == "c1" { .Refused("no x") } else { .Parallel } }) { event => events.push(event.clone()) }
+        assert events == [
+            "reply of 2, tool use", "start c1", "c1 x error: no x", "start c2", "update c2 opens ok: half", "c2 opens ok: ok", "answer c1", "answer c2", "reply of 0, stop",
+        ]
+    }
+}
+
+test "a call whose arguments could not be read is told so" {
+    provide { std.tasks.PoolTasks } {
+        let unreadable = pi_blood.ai.message.written_call(pi_blood.ai.message.ToolCall { id: "c1", name: "echo", arguments: .Null }, "[")
+        let played = play([reply([.Call(unreadable)], .ToolUse), reply([], .Stop)])
+        assert played.messages[2].starts_with("c1 echo error: The arguments are not valid JSON")
+    }
+}
+
 test "calls in a reply cut off by the output limit are not run" {
     provide { std.tasks.PoolTasks } {
         let played = play([
@@ -207,12 +228,12 @@ test "calls in a reply cut off by the output limit are not run" {
     }
 }
 
-test "a model error ends the run and drops its unfinished calls" {
+test "a model error ends the run and leaves its calls alone" {
     provide { std.tasks.PoolTasks } {
         let played = play([reply([.Text { text: "let me" }, call("c1", "echo", "{}")?], .Error)])
         assert played.stop == .Error
-        assert played.events == ["text let me", "reply of 1, error"]
-        assert played.messages == ["user hi", "reply of 1, error"]
+        assert played.events == ["text let me", "reply of 2, error"]
+        assert played.messages == ["user hi", "reply of 2, error"]
     }
 }
 

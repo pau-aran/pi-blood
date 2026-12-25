@@ -9,7 +9,7 @@ priv fn stream_stub(move reply: http.StubReply, chunk_size: u64) -> str {
         let message = stream(pi_blood.ai.provider.Request { model, api_key: "test-key", messages: [] }) { event => log.push(show_event(event)) }
         for block in message.content { log.push(show_block(block)) }
         let u = message.usage
-        log.push("usage ${u.input} ${u.output} ${u.cache_read} ${u.cache_write} ${u.cache_write_1h}\n")
+        log.push("usage ${u.input} ${u.output} ${u.cache_read} ${u.cache_write} ${if u.cache_write_1h is .Some(tokens) { "$tokens" } else { "-" }}\n")
         let stop = match message.stop { .Stop => "stop", .Length => "length", .ToolUse => "tool_use", .Error => "error", .Aborted => "aborted" }
         log.push("$stop ${message.error ?? "-"}${if message.retryable { " again" } else { "" }}\n")
         assert http.ClientStubCtrl.open_body_count() == 0
@@ -23,6 +23,7 @@ priv fn show_event(event: pi_blood.ai.message.Event) -> str {
     match event {
         .TextDelta(text) => "text+ [$text]\n",
         .ThinkingDelta(text) => if text.is_empty() { "end\n" } else { "thinking+ [$text]\n" },
+        .Step { .. } => "",
         _ => "unexpected event\n",
     }
 }
@@ -66,15 +67,15 @@ test "a reply split at any byte decodes the same" {
 
 test "exceptions, errors and damage in the stream end the reply" {
     let hello = std.enc.hex_decode_vec(HELLO)?
-    assert stream_stub(.Ok { status: 200, body: hello.clone() }, 0) == "text+ [Hi]\nend\ntext [Hi]\nusage 3 1 0 0 0\nstop -\n"
+    assert stream_stub(.Ok { status: 200, body: hello.clone() }, 0) == "text+ [Hi]\nend\ntext [Hi]\nusage 3 1 0 0 -\nstop -\n"
     assert stream_stub(.Ok { status: 200, body: std.enc.hex_decode_vec(THROTTLED)? }, 0)
-        == "usage 0 0 0 0 0\nerror amazon-bedrock error: Too many tokens (throttlingException) again\n"
+        == "usage 0 0 0 0 -\nerror amazon-bedrock error: Too many tokens (throttlingException) again\n"
     assert stream_stub(.Ok { status: 200, body: std.enc.hex_decode_vec(BROKEN)? }, 0)
-        == "usage 0 0 0 0 0\nerror amazon-bedrock error: Went wrong (InternalError)\n"
+        == "usage 0 0 0 0 -\nerror amazon-bedrock error: Went wrong (InternalError)\n"
     for at in [0u64, 9, 20, 150] {
         let bad = hello.clone()
         bad[at] = bad[at] ^ 1
-        assert stream_stub(.Ok { status: 200, body: bad }, 0) == "usage 0 0 0 0 0\nerror amazon-bedrock sent a malformed event stream\n"
+        assert stream_stub(.Ok { status: 200, body: bad }, 0) == "usage 0 0 0 0 -\nerror amazon-bedrock sent a malformed event stream\n"
     }
     assert stream_stub(.Ok { status: 200, body: hello[..170].to_vec() }, 0).ends_with("error the reply ended before it was complete again\n")
     assert stream_stub(.Ok { status: 403, body: std.bytes.of_str(r#"{"message":"No access"}"#) }, 0).contains("error amazon-bedrock error: No access")

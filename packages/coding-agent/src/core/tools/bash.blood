@@ -2,6 +2,7 @@ namespace pi_blood.coding_agent.bash_tool
 
 const MAX_LINES: u64 = 2000
 const MAX_BYTES: u64 = 50 * 1024
+const STRUCTURED_MAX_BYTES: u64 = 1024 * 1024
 const POLL_NS: u64 = 50_000_000
 const DRAIN_NS: u64 = 500_000_000
 
@@ -45,7 +46,8 @@ pub fn spec() -> pi_blood.ai.message.ToolSpec {
     pi_blood.ai.message.ToolSpec {
         name: "bash",
         description: "Run a command with bash in the current directory and return its stdout and stderr combined. A non-zero exit status is reported after the output. Only the last 2000 lines or 50KB are returned, whichever is smaller; the full output is then saved to a file named in the result. There is no time limit unless you set one.",
-        parameters: r#"{"type":"object","properties":{"command":{"type":"string","description":"The bash command to run"},"timeout":{"type":"number","description":"Seconds after which the command and its child processes are killed"}},"required":["command"]}"#,
+        parameters: r#"{"type":"object","required":["command"],"properties":{"command":{"type":"string","description":"The bash command to run"},"timeout":{"type":"number","description":"Seconds after which the command and its child processes are killed"}}}"#,
+        strict: true,
     }
 }
 
@@ -53,7 +55,8 @@ pub fn spec() -> pi_blood.ai.message.ToolSpec {
 /// Cancelling `cancel` from any thread kills every process in that session. Processes the command
 /// leaves in the background survive only when it exits by itself. It gets the variables of `Env`.
 /// Inside a `fork`, provide `std.sys.Env.Fixed`: the system `Env` is out of reach there.
-/// `on_update` gets the end of the output, up to the usual limits, each time there is more.
+/// `on_update` gets the end of the output, up to the usual limits, each time there is more, and nothing
+/// at the start.
 pub fn run(
     call: pi_blood.ai.message.ToolCall,
     cwd: str,
@@ -62,7 +65,39 @@ pub fn run(
     on_update: pi_blood.ai.message.ToolResult -> (),
 ) -> pi_blood.ai.message.ToolResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let live = LiveEnd { text: "" }
-    run_outcome(call, cwd, cancel, shell) { chunk => on_update(live.grow(call, chunk)) }.result
+    on_update(pi_blood.ai.message.ToolResult { content: [], ..call.text_result("", false, now_ms()) })
+    let started = std.sys.Clock.now()
+    let outcome = run_outcome(call, cwd, cancel, shell) { chunk => on_update(live.grow(call, chunk)) }
+    let result = outcome.result.clone()
+    if outcome.exit_code is .Some(code) {
+        // Tenths of a second.
+        let took = (std.sys.Clock.now() - started + 50_000_000) / 100_000_000
+        result.structured = .Some(structured(outcome, code, took))
+    }
+    result
+}
+
+/// The result for a program, which gets far more of the output than the model.
+priv fn structured(outcome: Outcome, code: u8, tenths: u64) -> std.json.Value needs { std.sys.Fs } {
+    let output = outcome.output.clone()
+    let truncated = outcome.truncated
+    if outcome.full_output_path is .Some(path) && (try std.sys.Fs.read(path)) is .Ok(all) {
+        output = std.text.from_utf8_lossy(all)
+        truncated = output.len() > STRUCTURED_MAX_BYTES
+        if truncated {
+            let head = output.floor_char_boundary(STRUCTURED_MAX_BYTES / 2)
+            let tail = output.floor_char_boundary(output.len() - STRUCTURED_MAX_BYTES / 2)
+            output = "${output[..head]}\n\n[... ${tail - head} bytes omitted ...]\n\n${output[tail..]}"
+        }
+    }
+    let o = std.json.object()
+    o.push("output", .Str(output))
+    o.push("truncated", .Bool(truncated))
+    if truncated && outcome.full_output_path is .Some(path) { o.push("full_output_path", .Str(path.clone())) }
+    if truncated && outcome.full_output_error is .Some(reason) { o.push("full_output_error", .Str(reason.clone())) }
+    o.push("exit_code", std.json.Value.from_u64(code.to_u64()))
+    o.push("wall_time_seconds", if tenths % 10 == 0 { std.json.Value.from_u64(tenths / 10) } else { std.json.Value.from_f64(tenths.to_f64() / 10.0) })
+    o.finish()
 }
 
 /// The end of what a running command has written, up to the usual limits.
@@ -72,7 +107,7 @@ pub struct LiveEnd { pub text: str }
 pub fn LiveEnd.grow(mut live: LiveEnd, call: pi_blood.ai.message.ToolCall, chunk: str) -> pi_blood.ai.message.ToolResult needs { std.sys.Clock } {
     live.text.push(chunk)
     live.text = tail(live.text).to_owned()
-    call.text_result(live.text, false, now_ms())
+    pi_blood.ai.message.ToolResult { details: .Some(std.json.object().finish()), ..call.text_result(live.text, false, now_ms()) }
 }
 
 /// `run`, for callers that need more than the model does. `on_output` gets all output, piece by piece.
