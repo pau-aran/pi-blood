@@ -196,9 +196,9 @@ and other inks from Blood's `ui.tokens`.
 from `themes/` in the agent directory, `.pi/themes/` in a trusted project and the `themes` setting. One
 that cannot be used is reported at startup and by `/reload`. Saving the file of the theme in use changes the view at once.
 
-With `-p`, the reply streams to stdout; tool calls and errors go to stderr. Ctrl-C aborts the turn
-and kills the running command. In both modes SIGTERM, SIGHUP and closing the terminal do that too,
-and `pi_blood` then exits with status 1. The exit status is 0 only when the reply is complete. Piped stdin
+With `-p`, the last reply goes to stdout once every prompt has been answered. If it failed, the reason goes to stderr
+instead and the exit status is 1; it is 0 only when that reply is complete. Of tools, retries and compaction nothing is said. Ctrl-C, SIGTERM and SIGHUP
+abort the turn, kill the running command and exit with 130, 143 or 129; a second one does not wait for the turn to end. Piped stdin
 goes in front of the prompt.
 
 When the model asks for several tools at once, they run at the same time. Only `edit` and `write` calls for the same
@@ -211,7 +211,7 @@ in front of the first one, and `--` ends the options:
 ./pi_blood -p @notes.txt "Summarize this" "Now list the open questions"
 ```
 
-With `--mode json`, the session header and then every event come out as JSON lines on stdout, for the same prompts.
+With `--mode json`, the session header and then every event come out as JSON lines on stdout, for the same prompts. The exit status is 0 even if a reply failed: the events say so.
 
 With `--mode rpc`, another program drives it: commands go in as JSON lines on stdin, and responses
 and events come out as JSON lines on stdout, in the format of
@@ -237,8 +237,8 @@ and answers any other with an error:
 An `abort` lets queued messages go on; send `clear_queue` first to keep them back. Messages can have
 `images`. During a run, a new model, thinking level or session name and the two `set_auto` commands take effect
 when it ends, and so do queries for entries when the session is not saved. Closing stdin, or SIGTERM, cancels
-what is running, kills its processes and exits; more signals
-do not cut that short.
+what is running, kills its processes and exits; a second signal
+only kills the processes and exits.
 
 A prompt that starts with `/name` is replaced by the prompt template `name.md` from `.pi/prompts` in a trusted
 project or `prompts` in the agent directory, with its arguments filled in. The `prompts` setting lists more files
@@ -260,8 +260,7 @@ lookup do not require trust. Trust does not sandbox tools.
 A request that fails for a reason that may pass, such as an overloaded provider, is sent again up to three
 times, after two, four and eight seconds. The `retry` settings change that.
 
-When the context is nearly full, a summary replaces its older messages. Both modes say when that
-happens, print mode on stderr.
+When the context is nearly full, a summary replaces its older messages.
 
 ## MCP servers
 
@@ -314,6 +313,7 @@ model provider instead.
 | `--fork <path or id>` | Copy a session into a new one in the current directory; `--session-id` can choose its id |
 | `--session-dir <dir>` | Keep and look for sessions here. Overrides `PI_CODING_AGENT_SESSION_DIR`, then `sessionDir`; relative paths start in the working directory |
 | `-n`, `--name <name>` | Name the session |
+| `--agent-dir <dir>` | Keep settings, keys and resources here instead of in `~/.pi/agent`, also for `auth` and `mcp`. Overrides `PI_CODING_AGENT_DIR` |
 | `--no-session` | Do not save the session |
 | `--export <file> [output]` | Write a session file as one HTML page and exit; the default is `pi-session-<file>.html` |
 | `-t`, `--tools <list>` | Only these tools, separated by commas; `*` matches any characters. `+name` and `-name` change the default set instead |
@@ -322,6 +322,9 @@ model provider instead.
 | `-nt`, `--no-tools` | No tools, except those `--tools` names |
 | `--thinking <level>` | Think at `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`, or the closest the model has; `--model name:high` does it too |
 | `--use-theme <name>` | Theme of the interactive view for this run, or `light/dark` with the names of two |
+| `--theme <path>` | Also load this theme file or directory. Repeatable |
+| `--no-themes` | Load only the built-in themes and those of `--theme` |
+| `--verbose` | Start with the header open, whatever `quietStartup` says |
 | `--skill <path>` | Also load this skill file or directory. Repeatable |
 | `-ns`, `--no-skills` | Load only the skills of `--skill` |
 | `--prompt-template <path>` | Also load this template file or directory. Repeatable |
@@ -331,7 +334,11 @@ model provider instead.
 | `--append-system-prompt <text or file>` | Add to the system prompt. Repeatable |
 | `--no-mcp` | Do not connect to MCP servers |
 | `-a`, `--approve` | Trust the settings, skills, prompts and MCP servers of the project for this run |
-| `--no-approve` | Skip them for this run |
+| `-na`, `--no-approve` | Skip them for this run. The last of the two counts |
+| `--offline` | Set `PI_OFFLINE=1` for the programs that pi_blood starts. pi_blood itself never looks for updates |
+| `-h`, `--help` and `-v`, `--version` | Show the help or the version and exit |
+
+A command line that makes no sense ends with status 1. An unknown `--thinking` level only brings a warning.
 
 Sessions are saved in Pi's own format and place, `~/.pi/agent/sessions/`, so Pi can continue them
 and the reverse. `PI_CODING_AGENT_DIR` replaces `~/.pi/agent`. Files in Pi's older formats, versions 1
