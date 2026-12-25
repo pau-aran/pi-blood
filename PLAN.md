@@ -80,7 +80,10 @@ milestone is done when every documented item in its pages has a test or is liste
   RSA, and Blood has no RSA signing. An API key and a `gcloud` sign-in work.
 - Bedrock with AWS profiles that sign in with SSO, a role or a process, and with the metadata server of EC2. Each
   is a sign-in flow of its own, and `aws configure export-credentials` turns the first three into keys.
-- Strict tool schemas at any provider. No built-in tool needs them, and `ToolSpec` cannot ask for them.
+- What only tells a provider about Pi's own libraries: the headers `x-stainless-*`, `x-goog-api-client`, `sec-fetch-mode` and
+  `accept-language`. The `user-agent`, and the names that OpenRouter, NVIDIA and OpenCode are given, are ours.
+- Changing the tools or the system prompt in the middle of a conversation, with `defer_loading` and the placeholder tool
+  that Pi sends to Anthropic for it. Nothing here changes them midway without starting the cache anew.
 
 ### Left out of milestone 9
 
@@ -102,8 +105,10 @@ milestone is done when every documented item in its pages has a test or is liste
   `tui.input.copy` and `tui.altScreen.search*`: the view has no selection or search of its own. Ctrl-V pastes no
   images or files on macOS, which has no command for them, and takes only the formats that models do.
 - **Themes.** `system` uses the terminal's 16 colors by their numbers, as Pi does for a terminal that
-  answers no queries, instead of building colors from the palette. `mdCodeBlockBorder`, `syntax*`, `toolDiff*`, `scrollbar*`, `searchMatch*` and `export.*` are checked
-  but have nothing to color yet: code is not highlighted, and exported pages keep their own style.
+  answers no queries, instead of building colors from the palette. `scrollbar*`, `searchMatch*` and `export.*` are checked
+  but have nothing to color yet: exported pages keep their own style.
+- **Markdown.** Formulas and mermaid diagrams stay as they were written, and links are not terminal hyperlinks (OSC 8).
+  Languages without rules of their own have the one color of a code block.
 - **Sessions.** `/resume` lists the sessions of every directory together, those of this one without a path, instead of
   switching between the two with a key. Deleting one removes the file; there is no `trash`.
 - **Settings.** `/settings` has only settings that something here reads. Missing are `showHardwareCursor`, `outputPad`, `terminal.clearOnShrink`,
@@ -123,7 +128,8 @@ milestone is done when every documented item in its pages has a test or is liste
 - **Images.** `@image` arguments work with `-p` and `--mode json`; interactive mode refuses them.
 - **Print mode.** A reply that was cut off or that did not fit the context is an error with status 1. Pi prints nothing
   then and exits with 0.
-- **Retries.** `retry.provider.maxRetries` and `maxRetryDelayMs`: requests are repeated by the conversation only.
+- **Retries.** A reply cut at the output limit is not compacted and asked again, unless the context left no room for any reply.
+  `retry-after` as a date is not read, only as a number.
 
 ### Left out of milestone 13
 

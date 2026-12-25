@@ -1,0 +1,80 @@
+namespace pi_blood.coding_agent.interactive
+
+test "a prompt is shown as the model got it" {
+    let screen = open_screen(60, 16)
+    let _ = send_keys(mut screen, "/fix it\r")
+    screen.state.transcript = []
+    expect_prompt(mut screen.state, "/fix a.txt")
+    expect_prompt(mut screen.state, "and then")
+    apply_update(mut screen.state, .Prompt("Repair a.txt"))
+    assert [entry.text.clone() for entry in screen.state.transcript] == ["Repair a.txt", "and then"]
+    apply_update(mut screen.state, .Prompt("and then"))
+    // One that nothing announced.
+    apply_update(mut screen.state, .Prompt("more"))
+    assert [entry.text.clone() for entry in screen.state.transcript] == ["Repair a.txt", "and then", "more"]
+}
+
+test "a skill has a panel of its own, which full output opens" {
+    let screen = open_screen(60, 30)
+    screen.state.themes.setting = "dark"
+    apply_theme(mut screen.state)
+    let _ = send_keys(mut screen, "x\r")
+    apply_update(mut screen.state, .Prompt("<skill name=\"commit\" location=\"/s/SKILL.md\">\nUse **git**.\n</skill>\n\nall files"))
+    redraw(mut screen)
+    assert screen.app.text().contains("\n [skill] commit (ctrl+o to expand)\n\n\n\n all files\n")
+    let label = screen.state.transcript[0].rows[1][0].clone()
+    assert label.style.bold && label.style.foreground == screen.state.theme.color("customMessageLabel")
+    let _ = send_keys(mut screen, "\u{f}")
+    assert screen.app.text().contains("\n [skill]\n commit\n\n Use git.\n\n\n\n all files\n")
+}
+
+test "a resumed session tells skills from prompts" {
+    let screen = open_screen(60, 16)
+    let text = "<skill name=\"commit\" location=\"/s/SKILL.md\">\nUse git.\n</skill>"
+    show_history(mut screen.state, [pi_blood.ai.message.user_message(text, 0)])
+    redraw(mut screen)
+    assert screen.app.contains(" [skill] commit (ctrl+o to expand)\n") && !screen.app.contains("Use git")
+}
+
+test "blocks of thinking are apart, and a hidden one has only its label" {
+    let screen = open_screen(60, 16)
+    for text in ["One", "", "Two", ""] { receive(mut screen, .ThinkingDelta(text.clone())) }
+    receive(mut screen, .TextDelta("Done"))
+    assert screen.app.text().contains(" One\n\n Two\n\n Done\n")
+    let _ = send_keys(mut screen, "\u{14}")
+    assert screen.app.text().contains(" Thinking...\n\n Done\n") && screen.state.transcript[0].rows[0][0].style.italic
+}
+
+priv fn step(step: pi_blood.ai.message.Step) -> pi_blood.ai.message.Event { .Step { step: step.clone(), usage: pi_blood.ai.message.Usage {} } }
+
+priv fn written_call(arguments: str) -> pi_blood.ai.message.ToolCall fails { std.json.Bad } {
+    pi_blood.ai.message.ToolCall { id: "c1", name: "write", arguments: std.json.Value.parse(arguments)? }
+}
+
+test "a call has its panel while the model writes it" {
+    let screen = open_screen(60, 16)
+    receive(mut screen, step(.Start { at: 0, block: .Call(written_call("{}")?) }))
+    receive(mut screen, step(.Delta { at: 0, kind: .Call, text: "{\"path\": \"a.txt\", \"con" }))
+    assert screen.app.contains(" write a.txt\n")
+    receive(mut screen, step(.Delta { at: 0, kind: .Call, text: "tent\": \"one\\ntw" }))
+    assert screen.app.contains(" write a.txt\n\n one\n tw\n")
+    let whole = written_call(r#"{"path":"a.txt","content":"one\ntwo"}"#)?
+    receive(mut screen, step(.End { at: 0, block: .Call(whole.clone()) }))
+    receive(mut screen, assistant_end(.ToolUse, .None))
+    assert screen.app.contains(" write a.txt\n\n one\n two\n") && !moves(screen.state)
+    receive(mut screen, .ToolStart(whole))
+    assert screen.state.transcript.len() == 1 && moves(screen.state)
+}
+
+test "a call that broke off says why, in place of a line of its own" {
+    let screen = open_screen(60, 16)
+    screen.state.running = true
+    receive(mut screen, step(.Start { at: 0, block: .Call(written_call("{}")?) }))
+    receive(mut screen, step(.Delta { at: 0, kind: .Call, text: "{\"path\": \"a.txt\"" }))
+    screen.state.cancelling = true
+    begin(mut screen.state, .Working)
+    receive(mut screen, assistant_end(.Aborted, .Some("cancelled")))
+    end_turn(mut screen)
+    assert screen.state.transcript.len() == 1 && screen.state.transcript[0].kind == .ToolFailed
+    assert screen.app.contains(" write a.txt\n") && screen.app.contains(" Operation aborted\n")
+}

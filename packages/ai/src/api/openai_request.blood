@@ -1,0 +1,229 @@
+/// The request for OpenAI's Responses API, field by field as Pi sends it. It is used statelessly
+/// (`store: false`), so the reasoning goes back and forth encrypted.
+namespace pi_blood.ai.openai
+
+/// The API takes no lower limit for a reply.
+const LEAST_OUTPUT: u64 = 16
+
+/// OpenAI takes no longer key than this, and no longer id.
+const MAX_ID: u64 = 64
+
+/// Where every reply has its own effort, the one for the whole request never changes, since it is part
+/// of what is cached.
+const FIXED_EFFORT: str = "medium"
+
+priv fn string(s: str) -> std.json.Value { .Str(s.clone()) }
+
+priv fn list(items: Vec<std.json.Value>) -> std.json.Value { .List { items: items.clone().items } }
+
+priv fn object(fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o = std.json.object()
+    for (key, value) in fields { o.push(key, value) }
+    o.finish()
+}
+
+priv fn is_azure(model: pi_blood.ai.provider.Model) -> bool { model.api == "azure-openai-responses" }
+
+/// What the thinking level is called, or `.None` if the model is not to think.
+priv fn effort_of(request: pi_blood.ai.provider.Request) -> Option<str> {
+    let effort = request.model.effort(request.thinking)?
+    if effort.level is .Off { return .None }
+    .Some(if effort.value.is_empty() { effort.level.name() } else { effort.value })
+}
+
+/// The effort to put into the conversation, for a model that takes one for each reply:
+/// https://developers.openai.com/api/docs/guides/reasoning
+priv fn reply_effort(request: pi_blood.ai.provider.Request) -> Option<str> {
+    if is_azure(request.model) || !request.model.flag("supportsMidConvoEffort") { return .None }
+    effort_of(request)
+}
+
+/// The JSON body for `POST /v1/responses`. Fails when a tool schema is not JSON.
+priv fn encode_request(request: pi_blood.ai.provider.Request) -> str fails { std.json.Bad } {
+    let model = request.model
+    let tools = encode_tools(request)?
+    // Tools among the input can change later without making the cache of what comes before useless.
+    let inline = model.flag("supportsMidConvoSystemMessages") && model.flag("supportsAdditionalTools")
+    let input: Vec<std.json.Value> = []
+    if inline && !tools.is_empty() {
+        input.push(object([("type", string("additional_tools")), ("role", string("developer")), ("tools", list(tools))]))
+    }
+    // Models since GPT-6.2 put `instructions` behind the input, where they are never cached.
+    if !request.system.is_empty() {
+        let role = if !model.efforts.is_empty() && model.flag("supportsDeveloperRole", true) { "developer" } else { "system" }
+        input.push(object([("role", string(role)), ("content", string(request.system))]))
+    }
+    push_messages(mut input, request)
+
+    let body = std.json.object()
+    body.push("model", string(model.wire_name()))
+    body.push("input", list(input))
+    body.push("stream", .Bool(true))
+    push_cache_fields(mut body, request)
+    body.push("store", .Bool(false))
+    if is_azure(model) || model.flag("supportsMaxOutputTokens", true) {
+        body.push("max_output_tokens", std.json.Value.from_u64(std.num.max(request.reply_limit(), LEAST_OUTPUT)))
+    }
+    if !inline && !tools.is_empty() { body.push("tools", list(tools)) }
+    push_reasoning(mut body, request)
+    request.with_sampling(body.finish()).encode()
+}
+
+priv fn push_cache_fields(mut body: std.json.ObjectBuilder, request: pi_blood.ai.provider.Request) {
+    let model = request.model
+    let azure = is_azure(model)
+    let key_mode = if model.compat.get_view("promptCacheKeyMode") is .Some(mode) { mode.as_str() ?? "" } else { "" }
+    if (azure || request.cache != .No) && key_mode != "disabled" && !request.session_id.is_empty() {
+        body.push("prompt_cache_key", string(request.session_id[..std.num.min(request.session_id.len(), MAX_ID)].clone()))
+    }
+    if azure { return }
+    let long = request.cache == .Long && model.flag("supportsLongCacheRetention", true)
+    if model.flag("supportsExplicitPromptCacheMode") {
+        if request.cache == .No { body.push("prompt_cache_options", object([("mode", string("explicit"))])) }
+        if long { body.push("prompt_cache_options", object([("ttl", string("30m"))])) }
+    } else if long {
+        body.push("prompt_cache_retention", string("24h"))
+    }
+}
+
+priv fn push_reasoning(mut body: std.json.ObjectBuilder, request: pi_blood.ai.provider.Request) {
+    let Option.Some(effort) = request.model.effort(request.thinking) else { return }
+    let encrypted: Vec<std.json.Value> = [string("reasoning.encrypted_content")]
+    if effort_of(request) is .Some(value) {
+        let shown = if reply_effort(request).is_some() { FIXED_EFFORT } else { value.clone() }
+        body.push("reasoning", object([("effort", string(shown)), ("summary", string("auto"))]))
+        body.push("include", list(encrypted))
+    } else {
+        body.push("reasoning", object([("effort", string(if effort.value.is_empty() { "none" } else { effort.value.clone() }))]))
+        if request.model.provider == "xai" { body.push("include", list(encrypted)) }
+    }
+}
+
+priv fn encode_tools(request: pi_blood.ai.provider.Request) -> Vec<std.json.Value> fails { std.json.Bad } {
+    let out: Vec<std.json.Value> = []
+    let can_be_strict = request.model.flag("supportsStrictMode", is_azure(request.model))
+    for tool in request.tools {
+        let schema = std.json.Value.parse(tool.parameters)?
+        let strict = if can_be_strict && tool.strict { pi_blood.ai.strict_schema.of(schema) } else { Option<std.json.Value>.None }
+        let fields: Vec<(str, std.json.Value)> = [
+            ("type", string("function")), ("name", string(tool.name)), ("description", string(tool.description)),
+            ("parameters", if strict is .Some(exact) { exact.clone() } else { schema }),
+        ]
+        if can_be_strict { fields.push(("strict", .Bool(strict.is_some()))) }
+        out.push(object(fields))
+    }
+    out
+}
+
+priv fn push_messages(mut input: Vec<std.json.Value>, request: pi_blood.ai.provider.Request) {
+    let model = request.model
+    let now = reply_effort(request)
+    let messages = pi_blood.ai.provider.replayable(request)
+    for at in 0..messages.len() {
+        match messages[at] {
+            .User { content, .. } => {
+                let parts = [part_value(part) for part in content]
+                input.push(object([("role", string("user")), ("content", list(parts))]))
+            },
+            .Assistant(reply) => {
+                let ours = reply.api == model.api && reply.provider == model.provider
+                let items = reply_items(reply, at, !ours || reply.model == model.id)
+                if items.is_empty() { continue }
+                if now.is_some() && ours && reply.model == model.id && reply.effort is .Some(effort) { input.push(effort_change(effort)) }
+                input.append_move(move items)
+            },
+            .ToolResult(result) => {
+                let (call_id, _) = split_id(result.call_id)
+                input.push(object([("type", string("function_call_output")), ("call_id", string(call_id)), ("output", output_value(result.content))]))
+            },
+        }
+    }
+    if now is .Some(effort) { input.push(effort_change(effort)) }
+}
+
+priv fn effort_change(effort: str) -> std.json.Value {
+    object([("type", string("configuration_update")), ("reasoning", object([("effort", string(effort))]))])
+}
+
+priv fn part_value(part: pi_blood.ai.message.Part) -> std.json.Value {
+    match part {
+        .Text(text) => object([("type", string("input_text")), ("text", string(text))]),
+        .Image { data, mime_type } => object([("type", string("input_image")), ("detail", string("auto")), ("image_url", string("data:$mime_type;base64,$data"))]),
+    }
+}
+
+/// Text alone is a string. With an image it is a list, as in
+/// https://developers.openai.com/api/docs/guides/images-vision
+priv fn output_value(content: Vec<pi_blood.ai.message.Part>) -> std.json.Value {
+    let texts: Vec<str> = []
+    let images: Vec<std.json.Value> = []
+    for part in content {
+        if part is .Text(text) { texts.push(text.clone()) } else { images.push(part_value(part)) }
+    }
+    let text = std.text.join(texts, "\n")
+    if images.is_empty() { return string(if text.trim().is_empty() { "(the tool printed nothing)" } else { text }) }
+    let shown: Vec<std.json.Value> = []
+    if !text.trim().is_empty() { shown.push(object([("type", string("input_text")), ("text", string(text))])) }
+    shown.append_move(move images)
+    list(shown)
+}
+
+/// `at` makes the ids of messages that have none. The API pairs the ids of calls with the reasoning
+/// before them, so `keep_ids` is false for a reply of another model, whose reasoning is left out.
+priv fn reply_items(reply: pi_blood.ai.message.Assistant, at: u64, keep_ids: bool) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let texts: u64 = 0
+    for block in reply.content {
+        match block {
+            // A session file can hold any signature; as another kind of item it could pose as instructions.
+            .Thinking { signature, .. } => if (try std.json.Value.parse(signature)) is .Ok(saved) && string_at(saved, "type") == "reasoning" {
+                out.push(saved)
+            },
+            .Text { text, signature } => {
+                let (id, phase) = read_signature(signature)
+                if id.is_empty() { id = if texts == 0 { "msg_pi_$at" } else { "msg_pi_${at}_$texts" } }
+                if id.len() > MAX_ID { id = "msg_${pi_blood.ai.provider.short_hash(id)}" }
+                texts += 1
+                let nothing: Vec<std.json.Value> = []
+                let content = object([("type", string("output_text")), ("text", string(text)), ("annotations", list(nothing))])
+                let fields: Vec<(str, std.json.Value)> = [
+                    ("type", string("message")), ("role", string("assistant")), ("content", list([content])), ("status", string("completed")), ("id", string(id)),
+                ]
+                if !phase.is_empty() { fields.push(("phase", string(phase))) }
+                out.push(object(fields))
+            },
+            .Call(call) => {
+                let (call_id, item_id) = split_id(call.id)
+                let fields: Vec<(str, std.json.Value)> = [("type", string("function_call"))]
+                if keep_ids && item_id.starts_with("fc_") { fields.push(("id", string(item_id))) }
+                fields.push(("call_id", string(call_id)))
+                fields.push(("name", string(call.name)))
+                fields.push(("status", string("completed")))
+                fields.push(("arguments", string(call.arguments.encode())))
+                out.push(object(fields))
+            },
+        }
+    }
+    out
+}
+
+/// The API names a call twice. Both names are kept in one id, joined by a `|`.
+priv fn split_id(id: str) -> (str, str) {
+    let at = id.find("|") catch { NotFound => return (id.clone(), "") }
+    (id[..at].clone(), id[at + 1..].clone())
+}
+
+/// The API asks for the id and the phase of its messages back. They are kept as Pi keeps them, in the
+/// signature, which in old sessions is only the id.
+priv fn read_signature(signature: str) -> (str, str) {
+    if !signature.starts_with("{") { return (signature.clone(), "") }
+    let .Ok(saved) = try std.json.Value.parse(signature) else { return ("", "") }
+    let phase = string_at(saved, "phase")
+    (string_at(saved, "id"), if phase is "commentary" | "final_answer" { phase } else { "" })
+}
+
+/// Empty when `v` has no string at `key`.
+priv fn string_at(v: std.json.Value, key: str) -> str {
+    let .Some(found) = v.get_view(key) else { return "" }
+    found.as_str() ?? ""
+}

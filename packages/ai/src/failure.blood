@@ -1,0 +1,84 @@
+/// What the text of an error says about it. Providers and the gateways in front of them share no list
+/// of codes, so this goes by what they talk about and what they say happened to it.
+namespace pi_blood.ai.failure
+
+/// Whether asking again soon may help. A limit on an account may come with the status of a passing
+/// one, but lasts.
+pub fn may_pass(error: str) -> bool {
+    let said = plain(error)
+    !is_spent(said) && (has_passing_status(said) || is_busy(said) || lost_connection(said) || asks_to_retry(said))
+}
+
+priv fn is_spent(said: str) -> bool {
+    // The number is Z.ai's code for the used-up limit of a plan.
+    has_any(said, ["insufficient quota", "quota exceeded", "usage limit", "usagelimit", "billing", "out of budget", "available balance", "credit balance"]) || said.contains(", 1308)")
+}
+
+/// 520, 524 and 525 are Cloudflare's, for an origin that is restarting. A name may stand in place of
+/// the number.
+priv fn has_passing_status(said: str) -> bool {
+    has_any(said, ["server error", "internal error", "api error", "resource exhausted", "resourceexhausted", "(unavailable)", "deadline exceeded"])
+        || ["429", "500", "502", "503", "504", "520", "524", "525"].any { status => has_word(said, status) }
+}
+
+priv fn is_busy(said: str) -> bool {
+    has_any(said, ["overload", "rate limit", "ratelimit", "too many requests", "throttling", "high demand", "at capacity", "server busy", "currently busy"])
+        || has_any(said, ["service unavailable", "service is unavailable", "service temporarily unavailable"])
+        || (has_any(said, ["service", "provider"]) && said.contains("is temporarily unavailable"))
+}
+
+/// Between here and the provider, or behind it.
+priv fn lost_connection(said: str) -> bool {
+    has_any(said, ["timed out", "time out", "timeout", "terminated", "hang up", "fetch failed", "upstream connect"])
+        || ["econnreset", "econnrefused", "econnaborted", "etimedout", "epipe", "enotfound"].any({ code => has_word(said, code) })
+        || (has_any(said, ["connection", "socket", "network"]) && has_any(said, ["error", "refused", "lost", "closed", "reset"]))
+        || (said.contains("stream") && has_any(said, ["interrupted", "disconnected", "cut short", "ended ", "failed"]))
+        || (said.contains("provider") && has_any(said, ["returned error", "returned an error", "returned an empty response"]))
+        || said.contains("malformed response")
+}
+
+priv fn asks_to_retry(said: str) -> bool { has_any(said, ["retry your request", "try your request again", "schema enforcement failed"]) }
+
+/// Whether `reply` failed because the conversation is too long for a model with a window of
+/// `context_window` tokens. Not every provider refuses it: some count more input than fits, or cut the
+/// input to fit and have no room left to answer.
+pub fn is_too_long(reply: pi_blood.ai.message.Assistant, context_window: u64) -> bool {
+    let input = reply.usage.input + reply.usage.cache_read
+    match reply.stop {
+        .Error => says_too_long(plain(reply.error.clone() ?? "")),
+        .Stop => context_window > 0 && input > context_window,
+        .Length => context_window > 0 && reply.usage.output == 0 && input * 100 >= context_window * 99,
+        _ => false,
+    }
+}
+
+/// A limit for each minute is about tokens too, and so is one for the reply.
+priv fn says_too_long(said: str) -> bool {
+    if is_busy(said) || has_any(said, ["max tokens", "output tokens"]) { return false }
+    has_any(said, ["http 413", "request too large", "context length exceeded", "context window exceeded", "too many tokens", "token limit exceeded", "reduce the length"])
+        || (has_any(said, ["prompt", "input", "context", "token", "decoded body"])
+            && has_any(said, ["too long", "too large", "exceed", "longer than", "greater than the context", "configured context size", "input length should be"]))
+        || ["maximum context length is ", "maximum prompt length is "].any { words => precedes_number(said, words) }
+}
+
+priv fn precedes_number(text: str, words: str) -> bool {
+    let end = (text.find(words) ?? return false) + words.len()
+    end < text.len() && std.text.is_ascii_digit(text.byte(end))
+}
+
+/// In lower case, with the names of codes as separate words.
+priv fn plain(text: str) -> str { std.text.ascii_lower_str(text).replace("_", " ").replace("-", " ") }
+
+priv fn has_any(text: str, parts: [str]) -> bool { parts.any { part => text.contains(part) } }
+
+/// Whether `word` stands alone in `text`, and not in a longer number or name.
+priv fn has_word(text: str, word: str) -> bool {
+    let from: u64 = 0
+    while from < text.len() {
+        let at = from + (text[from..].find(word) ?? return false)
+        let end = at + word.len()
+        if (at == 0 || !std.text.is_ascii_alnum(text.byte(at - 1))) && (end == text.len() || !std.text.is_ascii_alnum(text.byte(end))) { return true }
+        from = end
+    }
+    false
+}
