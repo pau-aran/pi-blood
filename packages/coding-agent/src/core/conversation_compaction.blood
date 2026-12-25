@@ -29,9 +29,10 @@ fn Conversation.make_room(mut c: Conversation, ended: bool, mut recovered: bool,
     let .Some(reply) = c.last_reply() else { return false }
     if ended && reply.stop is .Aborted || c.session.is_reply_compacted() { return false }
     let is_ours = reply.provider == c.model.provider && reply.model == c.model.id
-    let is_full = pi_blood.coding_agent.compaction.overfilled(reply, c.model.context_window) && !c.session.is_edited()
+    // What a reply counts says nothing of a context that was edited since.
+    let is_full = overflowed(c, reply) && (reply.stop is .Error || !c.session.is_edited())
     let is_cut = reply.stop is .Length && reply.usage.output < c.model.max_output
-    if is_ours && (overflowed(reply) || is_full || is_cut) {
+    if is_ours && (is_full || is_cut) {
         if reply.stop is .Stop { let _ = c.auto_compact(.Overflow, false, cancel, report); return false }
         if recovered {
             let what = if is_cut && !is_full { "The reply was cut off again" } else { "The context is still too long" }
@@ -70,9 +71,9 @@ fn Conversation.last_reply(c: Conversation) -> Option<pi_blood.ai.message.Assist
     .None
 }
 
-/// Whether the request for `reply` was refused as too long.
-fn overflowed(reply: pi_blood.ai.message.Assistant) -> bool {
-    reply.stop is .Error && pi_blood.coding_agent.compaction.is_overflow(reply.error.clone() ?? "")
+/// Whether `reply` failed because the context was too long.
+fn overflowed(c: Conversation, reply: pi_blood.ai.message.Assistant) -> bool {
+    pi_blood.ai.failure.is_too_long(reply, c.model.context_window)
 }
 
 /// Takes the last reply, and what its tools said, out of the context. The session file keeps them.
@@ -186,7 +187,7 @@ fn summarise(c: Conversation, request: pi_blood.ai.message.Message, extra: str, 
     let question = pi_blood.ai.message.user_message("${pi_blood.ai.message.text_of(content)}$extra", timestamp)
     let retries: u64 = 0
     let reply = loop {
-        let reply = ask(c, pi_blood.coding_agent.compaction.SYSTEM_PROMPT, [question.clone()], [], cancel) { _ => () }
+        let reply = ask(c, pi_blood.coding_agent.compaction.SYSTEM_PROMPT, [question.clone()], [], c.session.id, .No, cancel) { _ => () }
         let again = pi_blood.ai.retry.wait_to_retry(c.retry_settings(), reply, retries, cancel) { wait => report(.SummaryRetry(.Wait(wait.clone()))) }
         if !again { break reply }
         retries += 1
@@ -197,6 +198,8 @@ fn summarise(c: Conversation, request: pi_blood.ai.message.Message, extra: str, 
     for block in reply.content {
         if block is .Text { text: part, .. } { summary.push(part) }
     }
+    // A refusal must not take the place of the conversation.
+    if reply.declined { fail ConversationError { message: "The model refused to write the summary" } }
     if !(reply.stop is .Stop) || summary.trim().is_empty() {
         fail ConversationError { message: reply.error.clone() ?? "The model did not finish the summary" }
     }

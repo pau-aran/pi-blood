@@ -1,0 +1,54 @@
+namespace pi_blood.ai.provider
+
+/// The named headers of the request that `model` gets.
+priv fn sent_headers(model: Model, session_id: str, names: Vec<str>) -> str {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let _ = stream(Request { model: model.clone(), api_key: "k", messages: [user("Hi")], session_id: session_id.clone() }) { _ => () }
+        let sent = http.ClientStubCtrl.requests()
+        std.text.join([sent[0].headers.get(name) ?? "-" for name in names], " ")
+    }
+}
+
+test "the program says who it is, unless the model's headers say otherwise" {
+    let model = select_model("gpt-6-luna")?
+    assert sent_headers(model, "", ["user-agent", "accept"]) == "${pi_blood.ai.identity.user_agent()} application/json"
+    model.headers = [("User-Agent", "other")]
+    assert sent_headers(model, "", ["user-agent"]) == "other"
+}
+
+test "OpenRouter, NVIDIA and OpenCode get the program's name in their own headers" {
+    let names: Vec<str> = ["x-openrouter-title", "x-billing-invoke-origin", "x-opencode-client", "x-opencode-session"]
+    let model = select_model("gpt-6-luna")?
+    for (provider, url, want) in [
+        ("p", "https://openrouter.ai/api/v1", "pi_blood - - -"),
+        ("nvidia", "https://own.example", "- Pi_blood - -"),
+        ("p", "https://integrate.api.nvidia.com/v1", "- Pi_blood - -"),
+        ("opencode-go", "https://own.example", "- - pi_blood s1"),
+        ("p", "https://opencode.ai", "- - pi_blood s1"),
+        ("p", "https://opencode.ai.example/v1", "- - - -"),
+    ] { assert sent_headers(Model { provider: provider.clone(), base_url: url.clone(), ..model.clone() }, "s1", names) == want }
+}
+
+test "OpenAI is told the session in the way the model's settings say" {
+    let model = select_model("gpt-6-luna")?
+    let names: Vec<str> = ["session-id", "x-client-request-id", "x-session-id"]
+    assert sent_headers(model, "", names) == "- - -"
+    for (compat, want) in [("{}", "s1 s1 -"), (r#"{"sessionAffinityFormat":"openai-nosession"}"#, "- s1 -"), (r#"{"sessionAffinityFormat":"openrouter"}"#, "- - s1")] {
+        assert sent_headers(Model { compat: std.json.Value.parse(compat)?, ..model.clone() }, "s1", names) == want
+    }
+}
+
+test "the service tier that OpenAI used changes the price" {
+    let base = select_model("gpt-6-luna")?
+    let model = Model { compat: .Null, efforts: [], ..base }
+    let cases: Vec<(str, str, f64)> = [("m", "default", 1.0), ("m", "flex", 0.5), ("m", "priority", 2.0), ("gpt-5.5", "priority", 2.5)]
+    for (id, tier, factor) in cases {
+        let sse = "event: response.completed\ndata: {\"response\":{\"service_tier\":\"$tier\",\"usage\":{\"input_tokens\":1000000,\"output_tokens\":0}}}\n\n"
+        provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig { default_reply: .Some(.Ok { status: 200, body: std.bytes.of_str(sse) }) }) } {
+            let asked = Model { id: id.clone(), ..model.clone() }
+            let reply = stream(Request { model: asked.clone(), api_key: "k", messages: [user("Hi")] }) { _ => () }
+            assert reply.usage.cost.input == asked.cost(reply.usage).input * factor
+            assert reply.usage.cost.total == reply.usage.cost.input && reply.usage.cost.input > 0.0
+        }
+    }
+}
