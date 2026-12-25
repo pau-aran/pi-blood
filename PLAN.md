@@ -68,6 +68,12 @@ milestone is done when every documented item in its pages has a test or is liste
   images are not resized; `promptCache`, as caches are not kept warm; and `cost.imageOutput`.
 - Virtual models, `refreshModels` and custom streaming, which extensions register.
 
+### Left out of milestone 9
+
+- **`powershell`.** It is for Windows.
+- **Images.** `inputLimits.images.resize` of `models.json`: every model gets Pi's default limits. The rotation that a
+  photo's EXIF data asks for is not applied, and only the first picture of an animation survives making it smaller.
+
 ### Left out of milestone 11
 
 - **Commands.** `/share` and `/bug` upload to Pi's own services or a GitHub account. `/login` and `/logout`:
