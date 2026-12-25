@@ -1,0 +1,86 @@
+/// `/mcp` in a prompt. As in Pi the client gets the answer in a notice, and its user picks a server or
+/// signs in by answering questions. It works while the agent runs.
+namespace pi_blood.coding_agent.rpc_server
+
+/// How long it waits for servers that are still connecting.
+priv const MCP_WAIT_MS: u64 = 60_000
+
+priv fn run_mcp_command(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, place: std.sync.Mutex<Place>, argument: str, move job: Job)
+    needs { pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio }
+{
+    let (cwd, trusted) = place.with { p => (p.cwd.clone(), p.trusted) }
+    pi_blood.coding_agent.mcp.Mcp.enter(cwd, trusted)
+    try {
+        if one_meaning(state, argument, job.cancel)? is .Some(command) { tell(state, answer_mcp(state, command, job.cancel)?, "info") }
+    } catch {
+        pi_blood.coding_agent.mcp.Refused { message, is_usage } => tell(state, message, if is_usage { "warning" } else if job.cancel.is_cancelled() { "info" } else { "error" }),
+    }
+    state.with { mut s => write([s.command_ended(job.request)]) }
+    close_job(move job)
+}
+
+/// `argument` with the server that the user picks if it fits several, or `.None` if they do not.
+priv fn one_meaning(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, argument: str, cancel: std.tasks.CancelSource) -> Option<str>
+    needs { pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { pi_blood.coding_agent.mcp.Refused }
+{
+    let meant = pi_blood.coding_agent.mcp.meanings(argument, pi_blood.coding_agent.mcp.Mcp.reports(MCP_WAIT_MS, cancel))?
+    if meant.len() == 1 { return .Some(meant[0].clone()) }
+    let action = argument.trim()
+    let question = new_id()
+    let names = [command[action.len() + 1..].clone() for command in meant]
+    state.with { mut s => write([s.ask_which(question, "MCP server", names)]) }
+    defer state.with { mut s => s.drop_question(question) }
+    while !cancel.is_cancelled() {
+        if state.with({ mut s => s.take_answer(question) }) is .Some(answer) {
+            let name = answer ?? ""
+            return if names.contains(name) { .Some("$action $name") } else { .None }
+        }
+        std.time.sleep(std.time.millis(20))
+    }
+    .None
+}
+
+/// During a sign-in the user can send the address that the browser ends at. Not wanting to ends it.
+priv fn answer_mcp(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, command: str, cancel: std.tasks.CancelSource) -> str
+    needs { pi_blood.coding_agent.mcp.Mcp, std.sys.Process, std.sys.Random, std.sys.Stdio }
+    fails { pi_blood.coding_agent.mcp.Refused }
+{
+    let question = new_id()
+    defer state.with { mut s => s.drop_question(question) }
+    pi_blood.coding_agent.mcp.run_command(
+        command,
+        { url => show_page(state, question, command[6..].clone(), url) },
+        { => pasted_address(state, question, cancel) },
+        MCP_WAIT_MS,
+        cancel,
+    )?
+}
+
+/// The page `url` for the sign-in to `server`.
+priv fn show_page(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, question: str, server: str, url: str) needs { std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    tell(state, pi_blood.coding_agent.mcp.invite(url, false), "info")
+    let title = "Waiting for the sign-in to $server. If the browser runs on another machine, paste the address that it ends at"
+    state.with { mut s => write([s.ask_text(question, title, "http://127.0.0.1:…/callback?code=…")]) }
+}
+
+/// Empty until there is one.
+priv fn pasted_address(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, question: str, cancel: std.tasks.CancelSource) -> str {
+    let answer = state.with { mut s => s.take_answer(question) }
+    if answer is .Some(.None) { cancel.cancel() }
+    (answer ?? .None) ?? ""
+}
+
+priv fn tell(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, message: str, kind: str) needs { std.sys.Random, std.sys.Stdio } {
+    let id = new_id()
+    state.with { _ => write([pi_blood.coding_agent.rpc.notice(id, message, kind)]) }
+}
+
+/// A random UUID.
+priv fn new_id() -> str needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(16) ?? [0u8; 16].to_vec()
+    bytes[6] = (bytes[6] & 0x0f) | 0x40
+    bytes[8] = (bytes[8] & 0x3f) | 0x80
+    let hex = std.enc.hex_str(bytes)
+    "${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}"
+}
