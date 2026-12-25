@@ -56,6 +56,8 @@ pub struct Conversation {
     priv options: StartOptions,
     /// The session whose tools the provider takes only without strict schemas.
     priv loose_session: str = "",
+    /// Images that go with the next message of `run`.
+    priv attached: Vec<pi_blood.ai.message.Part> = [],
     /// What the provider's cache should hold on to.
     priv warmer: pi_blood.coding_agent.cache_warming.Warmer = pi_blood.coding_agent.cache_warming.Warmer {},
     /// Whether to ask OpenRouter for its list of models, when there is time.
@@ -152,6 +154,8 @@ pub enum Progress {
     Problem { message: str },
     /// An extension has added a message, in JSON as `other_messages` has it.
     Custom { message: std.json.Value },
+    /// An extension has named the session.
+    Renamed { name: Option<str> },
     /// An extension has added this to the session.
     EntryAppended { entry: std.json.Value },
     /// An extension has dealt with this message of the user, so that the model does not get it.
@@ -178,7 +182,7 @@ pub fn Progress.compaction_notice(progress: Progress) -> Option<str> {
         .SummaryRetry(.Wait(wait)) => .Some("${wait.error}\nAsking for the summary again (${wait.attempt} of ${wait.max_attempts})"),
         .Problem(message) => .Some(message.clone()),
         .ExtensionFailed(error) => .Some(error.text()),
-        .Agent(_) | .User(_) | .System(_) | .Omitted(_) | .RetryEnd { .. } | .SummaryRetry(_) | .CacheWarmed(_) | .Custom(_) | .EntryAppended(_) | .GoesOn | .Moved | .Taken(_) => .None,
+        .Agent(_) | .User(_) | .System(_) | .Omitted(_) | .RetryEnd { .. } | .SummaryRetry(_) | .CacheWarmed(_) | .Custom(_) | .Renamed(_) | .EntryAppended(_) | .GoesOn | .Moved | .Taken(_) => .None,
     }
 }
 
@@ -361,8 +365,14 @@ pub fn Conversation.run(
     needs { http.Client, pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
     fails { ConversationError }
 {
-    c.run_inputs(cancel, { => [Input { text: text.clone() } for text in incoming()] }, { => false }, { _, _ => [] }, report)?
+    let images = std.mem.take(mut c.attached)
+    let outcome = try c.run_inputs(cancel, { => [Input { text: text.clone(), images: std.mem.take(mut images) } for text in incoming()] }, { => false }, { _, _ => [] }, report)
+    c.attached = images
+    outcome?
 }
+
+/// Has `images` go along with the next message that `run` gets.
+pub fn Conversation.attach(mut c: Conversation, images: Vec<pi_blood.ai.message.Part>) { c.attached.append_cloned(images) }
 
 /// Runs until the model stops calling tools, and returns why it stopped. `cancel` ends it early,
 /// mid-reply, mid-tool or mid-summary. A failed request is reported by the `error` of the last
@@ -433,7 +443,7 @@ priv fn Conversation.run_turns(
         check = true
         // The prompt still joins the conversation; what is to steer the run stays with the caller.
         if asked && cancel.is_cancelled() {
-            c.end_agent(mut run, false, cancel)
+            c.end_agent(mut run)
             return .Aborted
         }
         let is_first = !asked
@@ -466,7 +476,7 @@ priv fn Conversation.run_turns(
         if stop is .Error && c.next_wait(attempt) is .Some(wait) {
             attempt = wait.attempt
             failed = c.last_reply()
-            c.end_agent(mut run, true, cancel)
+            c.end_agent(mut run)
             report(.RetryWait(wait.clone()))
             c.omit_attempt(report)?
             check = false
@@ -484,12 +494,12 @@ priv fn Conversation.run_turns(
         if cancel.is_cancelled() && c.ends_with_tool_result() { add_cut_reply(mut c, report)? }
         if stop is .ToolUse && c.ends_with_tool_result() { continue }
         if stop is .Aborted || cancel.is_cancelled() || !(stop is .Error) && waiting() {
-            c.end_agent(mut run, false, cancel)
+            c.end_agent(mut run)
             return stop
         }
         if !(stop is .Error | .Length) { recovered = false }
         let ends = !goes_on && !c.has_drafts(stop, cancel)
-        if ends { c.end_agent(mut run, stop is .Error && !recovered && c.is_too_long(), cancel) }
+        if ends { c.end_agent(mut run) }
         failed = c.last_reply()
         retries = c.make_room(true, mut recovered, cancel, report)?
         if !retries { failed = .None }
@@ -523,11 +533,11 @@ fn Conversation.user_message(c: Conversation, input: Input, expands: bool) -> pi
     fails { ConversationError }
 {
     let text = if expands { c.expanded(input)? } else { input.text.clone() }
+    let (images, notes) = pi_blood.coding_agent.images.fit_prompt(input.images, c.image_rules())
+    if !notes.is_empty() { text = "$text\n\n${std.text.join(notes, "\n")}" }
     // Providers refuse a text part that is blank.
-    let content: Vec<pi_blood.ai.message.Part> = if text.trim().is_empty() && !input.images.is_empty() { [] } else { [.Text(text)] }
-    for image in input.images { content.push(image.clone()) }
-    pi_blood.coding_agent.images.fit_parts(mut content, c.image_rules())
-    content.append_move(pi_blood.coding_agent.pasted_images.attached(input.text, c.image_rules()))
+    let content: Vec<pi_blood.ai.message.Part> = if text.trim().is_empty() && !images.is_empty() { [] } else { [.Text(text)] }
+    content.append_move(images)
     .User { content, timestamp: now_ms() }
 }
 
@@ -576,11 +586,16 @@ priv fn Conversation.run_round(
     let toolbox = c.toolbox()
     let reader = c.real_model()
     // What extensions want the model to see in place of the conversation.
-    let shown = c.shown_messages(cancel)
+    let shown = c.seen(cancel)
     // Messages that extensions have changed at the last moment, with their places.
     let altered: Vec<(u64, pi_blood.ai.message.Message)> = []
     let system = c.forced_text(offer) ?? c.system_text(offer)
     let available = c.offered_tools(offer)
+    if shown is .Some(.Ok(seen)) {
+        // What was forced on this run stays.
+        if c.forced_system.is_none() { system = seen.system.clone() }
+        available.retain { tool => seen.tools.contains(tool.name) }
+    }
     let scripts = c.scripts(offer)
     let session_id = c.session.id.clone()
     let cache: pi_blood.ai.provider.CacheUse = if c.registry.env_of(if to is .Ok(target) { target.model.provider.clone() } else { c.model.provider.clone() }).get("PI_CACHE_RETENTION") == .Some("long") { .Long } else { .Short }
@@ -602,7 +617,12 @@ priv fn Conversation.run_round(
                 if asked { end_of_round() } else {
                     asked = true
                     let tools = if loose { pi_blood.ai.loose_tools.of(available) } else { available.clone() }
-                    let reply = asked_openly(c, to, system, shown.clone() ?? history.clone(), tools, session_id, cache, cancel, { question => pi_blood.coding_agent.cache_warming.note_request(warmer, question) }, emit)
+                    let known = match shown {
+                        .Some(.Ok(seen)) => seen.messages.clone(),
+                        .Some(.Err(reason)) => return unasked(c.model, reason),
+                        .None => history.clone(),
+                    }
+                    let reply = asked_openly(c, to, system, known, tools, session_id, cache, cancel, { question => pi_blood.coding_agent.cache_warming.note_request(warmer, question) }, emit)
                     loose = loose || reply.loose_tools
                     reply
                 }

@@ -101,8 +101,9 @@ Blood's TLS is unaudited, so use a separate key with a low spending limit.
 
 The model can use `read`, `bash`, `edit` and `write` in the current directory, without asking first.
 The output of a command shows while it runs; what is too long for the model is kept in a temporary file.
-`read` also shows PNG, JPEG, GIF and WebP images to models that see them. Images over 2000 by 2000 pixels or 4.5 MiB
-are made smaller first, or to what `inputLimits.images.resize` in `models.json` says for the model, unless `images.autoResize` is false; `images.blockImages` keeps all images from the models.
+`read` also shows PNG, JPEG, GIF, WebP and BMP images to models that see them. Images over 2000 by 2000 pixels or 4.5 MiB
+are made smaller first, or to what `inputLimits.images.resize` in `models.json` says for the model, and photos are turned the
+right way up for that, unless `images.autoResize` is false; `images.blockImages` keeps all images from the models.
 A path that names nothing is also tried with the look-alike spaces, apostrophes and accents that file names may have;
 only `write` takes it literally.
 `grep`, `find` and `ls` are off until a tool option or `defaultTools` in `settings.json` turns them on; they skip what `.gitignore` names.
@@ -126,7 +127,7 @@ In a terminal, `pi_blood` opens the interactive view and asks the prompt, if the
 | Ctrl-O | Show tool output in full, or cut to its last lines |
 | Ctrl-T | Show or hide thinking, also in later sessions (`hideThinkingBlock` in the settings) |
 | Ctrl-G | Edit the prompt in the `externalEditor` of the settings, `$VISUAL`, `$EDITOR` or `nano` |
-| Ctrl-V | Paste an image or text. An image shows as the path of a file, and is sent with the prompt while that is in it; needs `wl-paste`, `xclip`, `xsel` or `pbpaste` |
+| Ctrl-V | Paste copied files (macOS), an image or text. An image becomes the path of a new file, which the model can `read`; Linux needs `wl-paste`, `xclip` or `xsel` |
 | Ctrl-Z | Suspend; `fg` in the shell goes on. The turn stops meanwhile, but not the commands it runs |
 | Page Up, Page Down, mouse wheel | Scroll; Ctrl-Home and Ctrl-End go to the ends, Ctrl-Up and Ctrl-Down to a prompt or an answer. Alt makes the wheel five times as fast |
 
@@ -146,7 +147,7 @@ read from the cache (`R`) and written to it (`W`), the share of the last request
 how full the context is: a warning color above 70%, an error color above 90%, and `?` after a compaction until the next
 reply. On the right are the model and its thinking level, and its provider if there are models of several.
 
-Images in prompts and tool results are shown in Kitty, Ghostty, iTerm2 and WezTerm, and elsewhere as a line of text.
+Images in tool results are shown in Kitty, Ghostty, iTerm2 and WezTerm, and elsewhere as a line of text.
 `terminal.images` (`"kitty"`, `"iterm2"`, `false`) or `PI_IMAGE_PROTOCOL` decides where that is not found out, and
 `terminal.showImages` and `terminal.imageWidthCells` say whether and how wide.
 
@@ -252,8 +253,7 @@ without the space around it, goes right in front of the first prompt; without an
 When the model asks for several tools at once, they run at the same time. Only `edit` and `write` calls for the same
 file, and calls to the same MCP server, wait for each other. The model gets the results in the order it asked.
 
-Several prompts run one after the other. `@path` puts a text file, or with `-p` and `--mode json` an image,
-in front of the first one, and `--` ends the options:
+Several prompts run one after the other. `@path` puts a text file or an image in front of the first one, and `--` ends the options:
 
 ```sh
 ./pi_blood -p @notes.txt "Summarize this" "Now list the open questions"

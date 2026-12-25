@@ -1,23 +1,30 @@
-/// Takes what is on the user's clipboard: an image as the path of a file, which goes along with
-/// the prompt, and otherwise text.
+/// Takes what is on the user's clipboard: copied files as their paths, an image as the path of a new
+/// file with it, which the model can `read`, and otherwise text.
 namespace pi_blood.coding_agent.interactive
 
-const PASTE_WAIT_NS: u64 = 2_000_000_000
-const MOST_PASTED_BYTES: u64 = 64 * 1024 * 1024
+const LIST_WAIT_NS: u64 = 1_000_000_000
+const PASTE_WAIT_NS: u64 = 3_000_000_000
+const MOST_PASTED_BYTES: u64 = 50 * 1024 * 1024
 
 /// What models take, best first, and the extension of its files.
 priv const IMAGE_TYPES: [(str, str); 4] = [("image/png", "png"), ("image/jpeg", "jpg"), ("image/webp", "webp"), ("image/gif", "gif")]
 
-priv enum Clip { Nothing, Text { text: str }, Image { bytes: std.bytes.Bytes, extension: str } }
+priv enum Clip { Nothing, Files { paths: Vec<str> }, Text { text: str }, Image { bytes: std.bytes.Bytes, extension: str } }
 
-/// The commands of a clipboard tool, each a program and its arguments. `types` lists what there is,
-/// empty for a tool that only knows text; `data` with a type behind it prints that.
-priv struct ClipboardTool { priv types: Vec<str> = [], priv data: Vec<str> = [], priv text: Vec<str> }
+/// The commands of a clipboard tool, each a program and its arguments, or empty for what it cannot do.
+/// `types` lists the types that there are, and `data` with one of them behind it prints that. `files`
+/// prints the paths of copied files, one on a line, and `png` an image as base64.
+priv struct ClipboardTool { priv types: Vec<str> = [], priv data: Vec<str> = [], priv files: Vec<str> = [], priv png: Vec<str> = [], priv text: Vec<str> }
 
-priv fn paste_tools() -> Vec<ClipboardTool> needs { std.sys.Env } {
+priv fn paste_tools(is_mac: bool) -> Vec<ClipboardTool> needs { std.sys.Env } {
+    if is_mac {
+        return [ClipboardTool {
+            files: ["osascript", "-e", "$PASTEBOARD$COPIED_FILES"], png: ["osascript", "-e", "$PASTEBOARD$COPIED_IMAGE"], text: ["pbpaste"],
+        }]
+    }
     let tools: Vec<ClipboardTool> = []
-    if std.sys.Env.var_non_empty("WAYLAND_DISPLAY").is_some() {
-        tools.push(ClipboardTool { types: ["wl-paste", "--list-types"], data: ["wl-paste", "--type"], text: ["wl-paste", "--no-newline"] })
+    if std.sys.Env.var_non_empty("WAYLAND_DISPLAY").is_some() || std.sys.Env.var("XDG_SESSION_TYPE") == .Some("wayland") {
+        tools.push(ClipboardTool { types: ["wl-paste", "--list-types"], data: ["wl-paste", "--no-newline", "--type"], text: ["wl-paste", "--no-newline", "--type", "text"] })
     }
     if std.sys.Env.var_non_empty("DISPLAY").is_some() {
         tools.push(ClipboardTool {
@@ -26,34 +33,89 @@ priv fn paste_tools() -> Vec<ClipboardTool> needs { std.sys.Env } {
         })
         tools.push(ClipboardTool { text: ["xsel", "--clipboard", "--output"] })
     }
-    tools.push(ClipboardTool { text: ["pbpaste"] })
     tools
 }
 
-/// What the first tool that finds something has.
+/// AppleScript that reads the pasteboard of macOS, which has a command only for text.
+priv const PASTEBOARD: str = "use framework \"AppKit\"\nuse scripting additions\nset kit to current application\nset board to kit's NSPasteboard's generalPasteboard()\n"
+priv const COPIED_FILES: str = "set onlyFiles to kit's NSDictionary's dictionaryWithObject:true forKey:(kit's NSPasteboardURLReadingFileURLsOnlyKey)
+set paths to {}
+repeat with found in (board's readObjectsForClasses:{kit's NSURL} options:onlyFiles)
+    set end of paths to (found's |path|()) as text
+end repeat
+set text item delimiters to linefeed
+return paths as text"
+/// Screenshots are PNG already; other programs may copy only TIFF.
+priv const COPIED_IMAGE: str = "set png to board's dataForType:(kit's NSPasteboardTypePNG)
+if png is missing value then
+    set tiff to board's dataForType:(kit's NSPasteboardTypeTIFF)
+    if tiff is missing value then return \"\"
+    set png to (kit's NSBitmapImageRep's imageRepWithData:tiff)'s representationUsingType:(kit's NSBitmapImageFileTypePNG) |properties|:(kit's NSDictionary's dictionary())
+end if
+return (png's base64EncodedStringWithOptions:0) as text"
+
+/// Looks for files, then for an image and then for text. Only a tool that fails leaves it to the next
+/// one: when the clipboard of Wayland is empty, that of X11 may hold something old.
 priv fn read_clipboard(tools: Vec<ClipboardTool>) -> Clip needs { std.sys.Process } {
     for tool in tools {
-        let types = if tool.types.is_empty() { "" } else { std.text.from_utf8_lossy(output_of(tool.types)) }
-        for (mime, extension) in IMAGE_TYPES {
-            if !types.lines().contains(mime) { continue }
-            let command = tool.data.clone()
-            command.push(mime.clone())
-            let bytes = output_of(command)
-            if !bytes.is_empty() { return .Image { bytes, extension: extension.clone() } }
-        }
-        let text = std.text.from_utf8_lossy(output_of(tool.text))
-        if !text.is_empty() { return .Text(text) }
+        let paths = [line.clone() for line in std.text.from_utf8_lossy(output_of(tool.files)).lines() if !line.is_empty()]
+        if !paths.is_empty() { return .Files(paths) }
+    }
+    for tool in tools {
+        let .Some(clip) = image_from(tool) else { continue }
+        if clip is .Image { .. } { return clip }
+        break
+    }
+    for tool in tools {
+        let .Some(bytes) = answer_of(tool.text, PASTE_WAIT_NS) else { continue }
+        return if bytes.is_empty() { .Nothing } else { .Text(std.text.from_utf8_lossy(bytes)) }
     }
     .Nothing
 }
 
+/// The image that `tool` finds, or `Nothing`. `.None` if it does not work or knows only text.
+priv fn image_from(tool: ClipboardTool) -> Option<Clip> needs { std.sys.Process } {
+    if !tool.png.is_empty() {
+        let encoded = std.text.from_utf8_lossy(answer_of(tool.png, PASTE_WAIT_NS)?).trim()
+        return .Some(image_clip((try std.enc.base64_decode_vec(std.bytes.of_str(encoded), .Standard)).ok() ?? [], "png"))
+    }
+    let types = [line.trim() for line in std.text.from_utf8_lossy(answer_of(tool.types, LIST_WAIT_NS)?).lines()]
+    for (mime, extension) in IMAGE_TYPES {
+        for offered in types {
+            if std.text.ascii_lower_str(offered.split(";")[0].trim()) == mime { return .Some(image_clip(answer_of(with_type(tool, offered), PASTE_WAIT_NS)?, extension)) }
+        }
+    }
+    let .Some(other) = types.find({ offered => offered.starts_with("image/") }) else { return .Some(.Nothing) }
+    let bytes = answer_of(with_type(tool, other), PASTE_WAIT_NS)?
+    .Some(image_clip((try pi_blood.coding_agent.images.as_png(bytes)).ok() ?? [], "png"))
+}
+
+priv fn image_clip(bytes: [u8], extension: str) -> Clip {
+    if bytes.is_empty() { return .Nothing }
+    let kept = std.bytes.Bytes.new()
+    kept.push_bytes(bytes)
+    .Image { bytes: kept, extension: extension.clone() }
+}
+
+priv fn with_type(tool: ClipboardTool, mime: str) -> Vec<str> {
+    let command = tool.data.clone()
+    command.push(mime.clone())
+    command
+}
+
 /// What `command` prints; nothing if it fails, hangs or prints too much.
 priv fn output_of(command: Vec<str>, wait_ns: u64 = PASTE_WAIT_NS) -> std.bytes.Bytes needs { std.sys.Process } {
+    answer_of(command, wait_ns) ?? std.bytes.Bytes.new()
+}
+
+/// What `command` prints, or `.None` if it is empty, fails, hangs or prints too much.
+priv fn answer_of(command: Vec<str>, wait_ns: u64) -> Option<std.bytes.Bytes> needs { std.sys.Process } {
+    if command.is_empty() { return .None }
     let program = std.sys.command(command[0])
     for i in 1..command.len() { std.sys.arg(mut program, command[i]) }
     let out = std.bytes.Bytes.new()
     let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
-    let child = std.sys.spawn_io(program, options) catch { std.sys.IoError { .. } => return out }
+    let child = std.sys.spawn_io(program, options) catch { std.sys.IoError { .. } => return .None }
     let exit: Option<std.sys.Exit> = try {
         while child.read_stdout_within(mut out, wait_ns)? > 0 && out.len() <= MOST_PASTED_BYTES {}
         if out.len() > MOST_PASTED_BYTES { .None } else { child.wait_within(wait_ns)? }
@@ -61,32 +123,51 @@ priv fn output_of(command: Vec<str>, wait_ns: u64 = PASTE_WAIT_NS) -> std.bytes.
         std.sys.IoError { .. } => .None,
     }
     std.sys.IoChild.abort(move child)
-    if exit is .Some(.Code(0)) { out } else { std.bytes.Bytes.new() }
+    if exit is .Some(.Code(0)) { .Some(out) } else { .None }
 }
 
-/// Puts `clip` in the editor.
-priv fn paste_clip(mut s: ViewState, clip: Clip) needs { std.sys.Env, std.sys.Fs } {
+/// Puts `clip` in the editor, as it is: unlike what the terminal pastes, long text is not folded.
+priv fn paste_clip(mut s: ViewState, clip: Clip) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } {
     match clip {
-        .Nothing => say(mut s, "The clipboard has nothing to paste, or there is no wl-paste, xclip, xsel or pbpaste to read it"),
-        .Text(text) => s.editor.paste(text),
+        .Nothing => return,
+        .Files(paths) => {
+            if paths.any({ path => std.bytes.of_str(path).any({ c => c < 32 || c == 127 }) }) {
+                show_error(mut s, "Cannot paste a path with control characters")
+                return
+            }
+            let is_shell = s.editor.text().trim_start().starts_with("!")
+            insert_words(mut s, if is_shell { std.text.join([quoted(path) for path in paths], " ") } else { std.text.join(paths, "\n") })
+        },
+        .Text(text) => s.editor.insert(text),
         .Image { bytes, extension } => {
-            let path = pi_blood.coding_agent.pasted_images.keep(bytes, extension) catch {
+            let path = keep_image(bytes, extension) catch {
                 std.sys.IoError { kind, path } => {
                     show_error(mut s, "Cannot save the pasted image: $path: ${kind.message()}")
                     return
                 },
+                std.os.Errno { .. } => {
+                    show_error(mut s, "Cannot save the pasted image: no random name")
+                    return
+                },
             }
-            insert_word(mut s, path)
+            s.editor.insert(path)
         },
     }
     let _ = refresh_completion(mut s)
 }
 
-/// Inserts `word` with a space to what is around it.
-priv fn insert_word(mut s: ViewState, word: str) {
+/// Returns the path of a new file with `bytes`. It stays: a later prompt may want it again.
+priv fn keep_image(bytes: [u8], extension: str) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let path = std.path.join(std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp", "pi-clipboard-${pi_blood.coding_agent.session.uuid()?}.$extension")
+    std.sys.Fs.write_atomic(path, bytes)?
+    path
+}
+
+/// Inserts `words` with a space to what is around them.
+priv fn insert_words(mut s: ViewState, words: str) {
     let text = s.editor.text()
     let caret = s.editor.caret()
     let before = if caret > 0 && !is_space(text.byte(caret - 1)) { " " } else { "" }
     let after = if caret < text.len() && !is_space(text.byte(caret)) { " " } else { "" }
-    s.editor.insert("$before$word$after")
+    s.editor.insert("$before$words$after")
 }

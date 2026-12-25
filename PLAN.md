@@ -102,8 +102,8 @@ milestone is done when every documented item in its pages has a test or is liste
 ### Left out of milestone 9
 
 - **`powershell`.** It is for Windows.
-- **Images.** The rotation that a
-  photo's EXIF data asks for is not applied, and only the first picture of an animation survives making it smaller.
+- **Images.** As in Pi, only the first picture of an animation survives making it smaller. Unlike Pi, an image is decoded also
+  when `images.autoResize` is off, so that a damaged one is left out and does not make the provider refuse the conversation.
 
 - **Parallel calls.** Pi's `toolExecution` option and a tool's `executionMode: "sequential"` have their counterpart in
   `agent.Order`, but no built-in tool needs it, and Pi has no setting for it. Results with `terminate`, which end the run
@@ -114,8 +114,8 @@ milestone is done when every documented item in its pages has a test or is liste
 - **Commands.** `/share` and `/bug` upload to Pi's own services or a GitHub account. `/changelog` and `/llama`: Pi's release notes, and a provider that is
   out of scope. `/debug` writes a file for Pi's developers.
 - **Keys.** The Windows and WSL defaults: Windows is out of scope, and WSL is not told apart. Words of Chinese and
-  Japanese are not told apart by a dictionary: the keys for words take a run of such characters as one. Ctrl-V pastes no
-  images or files on macOS, which has no command for them, and takes only the formats that models do.
+  Japanese are not told apart by a dictionary: the keys for words take a run of such characters as one. On macOS Ctrl-V
+  asks `osascript` for files and images, which was not tried on a Mac. Of the formats that models do not take, only bitmaps are converted.
 - **Themes.** `system` takes the terminal's 16 colors by their numbers, and mixes panels, borders and faint text from
   the colors that the terminal tells; the shares are our own, not Pi's. `export.*` is checked
   but has nothing to color yet: exported pages keep their own style. Those pages show a tool's result after its call and not in it, and have
@@ -136,7 +136,6 @@ milestone is done when every documented item in its pages has a test or is liste
   provider calls by its own name.
 - **Arguments in RPC.** An unknown thinking level, queue mode or `streamingBehavior`, an empty message and a line that is
   `null` get an error. Pi takes the first four as they are, and ends on the last.
-- **Images.** `@image` arguments work with `-p` and `--mode json`; interactive mode refuses them.
 
 ### Left out of milestone 13
 

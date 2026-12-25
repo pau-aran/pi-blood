@@ -8,48 +8,131 @@ const MAX_PIXELS: u64 = 64_000_000
 @derive(Copy)
 pub struct Rules { pub resize: bool = true, pub visible: bool = true, pub limits: pi_blood.ai.provider.ImageLimits = pi_blood.ai.provider.ImageLimits {} }
 
-/// `original` is set when `width` and `height` are not those of the file.
+/// `original` is set when `width` and `height` are not those of the file, turned as its EXIF data asks.
 pub struct Prepared {
     pub part: pi_blood.ai.message.Part,
     pub width: u32,
     pub height: u32,
     pub original: Option<(u32, u32)>,
+    /// The file is a bitmap, which no provider takes, so the picture is a PNG file now.
+    pub converted: bool = false,
 }
 
 /// Why an image cannot be sent, as the end of a sentence about it.
 pub struct BadImage { pub reason: str }
 
-/// Whether `bytes` start like a PNG, JPEG, GIF or WebP file, the formats that providers take.
-pub fn is_image(bytes: [u8]) -> bool {
-    starts_with(bytes, b"\x89PNG\r\n\x1a\n") || starts_with(bytes, b"\xff\xd8\xff") || starts_with(bytes, b"GIF87a") || starts_with(bytes, b"GIF89a")
-        || bytes.len() >= 12 && starts_with(bytes, b"RIFF") && starts_with(bytes[8..], b"WEBP")
+/// How much of a file `mime_of` looks at.
+pub const SNIFFED_BYTES: u64 = 4100
+
+/// Whether `bytes` start like a file that `prepare` takes.
+pub fn is_image(bytes: [u8]) -> bool { mime_of(bytes).is_some() }
+
+/// The type of a PNG, JPEG, GIF, WebP or BMP file. As in Pi, an animated PNG is none of them.
+pub fn mime_of(bytes: [u8]) -> Option<str> {
+    if starts_with(bytes, b"\x89PNG\r\n\x1a\n") { return if is_animated_png(bytes) { .None } else { .Some("image/png") } }
+    if starts_with(bytes, b"\xff\xd8\xff") { return if bytes.len() > 3 && bytes[3] == 0xf7 { .None } else { .Some("image/jpeg") } }
+    if starts_with(bytes, b"GIF87a") || starts_with(bytes, b"GIF89a") { return .Some("image/gif") }
+    if bytes.len() >= 12 && starts_with(bytes, b"RIFF") && starts_with(bytes[8..], b"WEBP") { return .Some("image/webp") }
+    // The offset of the pixels and the size of the header keep out text that happens to start with BM.
+    if starts_with(bytes, b"BM") && bytes.len() >= 26 {
+        let header = number(bytes, 14, 4, true)
+        if (header == 12 || header >= 40 && header <= 124) && number(bytes, 10, 4, true) >= 14 + header { return .Some("image/bmp") }
+    }
+    .None
 }
 
 priv fn starts_with(bytes: [u8], prefix: [u8]) -> bool {
     bytes.len() >= prefix.len() && std.bytes.eq(bytes[..prefix.len()], prefix)
 }
 
+/// Whether the chunk that announces an animation comes before the first pixels.
+priv fn is_animated_png(bytes: [u8]) -> bool {
+    let at: u64 = 8
+    while at + 8 <= bytes.len() {
+        let kind = bytes[at + 4..at + 8]
+        if starts_with(kind, b"acTL") { return true }
+        if starts_with(kind, b"IDAT") { return false }
+        at += 12 + number(bytes, at, 4, false)
+    }
+    false
+}
+
+/// The unsigned number in the `size` bytes at `at`, or 0 past the end of `bytes`.
+fn number(bytes: [u8], at: u64, size: u64, is_little: bool) -> u64 {
+    if at + size > bytes.len() { return 0 }
+    let value: u64 = 0
+    for i in 0..size { value = value << 8 | bytes[if is_little { at + size - 1 - i } else { at + i }].to_u64() }
+    value
+}
+
 /// Encodes `bytes`, an image by `is_image`. One over the limits is made smaller, unless `resize` is off.
 /// It is decoded either way, because a provider refuses the whole conversation over one broken image.
 pub fn prepare(bytes: [u8], resize: bool, most: pi_blood.ai.provider.ImageLimits = pi_blood.ai.provider.ImageLimits {}) -> Prepared fails { BadImage } {
+    try { fit(bytes, resize, most)? } catch {
+        BadImage { reason } => fail BadImage { reason },
+        image.Error.Malformed => fail BadImage { reason: describe(.Malformed) },
+        image.Error.Unsupported => fail BadImage { reason: describe(.Unsupported) },
+        image.Error.PixelLimit { w, h } => fail BadImage { reason: describe(.PixelLimit { w, h }) },
+    }
+}
+
+/// The picture in `bytes` as a PNG file, upright.
+pub fn as_png(bytes: [u8]) -> Vec<u8> fails { BadImage } {
+    let source = image.decode(bytes, image.Caps { max_pixels: MAX_PIXELS }) catch { e => fail BadImage { reason: describe(e) } }
+    image.png_encode(upright(move source, bytes)) catch { e => fail BadImage { reason: describe(e) } }
+}
+
+priv fn fit(bytes: [u8], resize: bool, most: pi_blood.ai.provider.ImageLimits) -> Prepared fails { BadImage, image.Error } {
     let caps = image.Caps { max_pixels: MAX_PIXELS }
-    let header = image.inspect(bytes, caps) catch { e => fail BadImage { reason: describe(e) } }
-    let fits = header.w <= most.width && header.h <= most.height && image.base64_len(bytes.len()) <= most.base64
-    if fits || !resize {
-        let _ = image.decode(bytes, caps) catch { e => fail BadImage { reason: describe(e) } }
-        return Prepared { part: encoded(bytes, header.format.mime()), width: header.w, height: header.h, original: .None }
+    let mime = image.inspect(bytes, caps)?.format.mime()
+    let source = image.decode(bytes, caps)?
+    let converted = mime == "image/bmp"
+    let png: Vec<u8> = if converted { image.png_encode(source)? } else { [] }
+    let size = image.base64_len(if converted { png.len() } else { bytes.len() })
+    // One that fits keeps its file, and with that the note on how to turn it.
+    if !resize || source.w <= most.width && source.h <= most.height && size < most.base64 {
+        let (width, height) = (source.w, source.h)
+        let part = if converted { encoded(png, "image/png") } else { encoded(bytes, mime) }
+        return Prepared { part, width, height, original: .None, converted }
     }
-    let limits = image.Limits { max_width: most.width, max_height: most.height, max_base64_bytes: most.base64, max_pixels: MAX_PIXELS }
-    match image.normalize(bytes, limits) {
-        .Content { bytes: smaller, mime } => {
-            let shown = image.inspect(smaller, caps) catch { e => fail BadImage { reason: describe(e) } }
-            Prepared { part: encoded(smaller, mime), width: shown.w, height: shown.h, original: .Some((header.w, header.h)) }
-        },
-        .Unchanged => Prepared { part: encoded(bytes, header.format.mime()), width: header.w, height: header.h, original: .None },
-        .SizeError { .. } => fail BadImage { reason: "it cannot be made small enough" },
-        .DecodeError => fail BadImage { reason: describe(.Malformed) },
-        .Unsupported => fail BadImage { reason: describe(.Unsupported) },
+    source = upright(move source, bytes)
+    let (width, height) = within_sides(source.w, source.h, most)
+    loop {
+        let small = image.resize_with_cap(source, width, height, MAX_PIXELS)?
+        if smallest(small, most.base64)? is .Some(part) { return Prepared { part, width, height, original: .Some((source.w, source.h)), converted } }
+        if width == 1 && height == 1 { fail BadImage { reason: "it cannot be made small enough" } }
+        width = std.num.max(width * 3 / 4, 1)
+        height = std.num.max(height * 3 / 4, 1)
     }
+}
+
+priv fn within_sides(width: u32, height: u32, most: pi_blood.ai.provider.ImageLimits) -> (u32, u32) {
+    let w = std.num.min(width, most.width)
+    let h = if width > most.width { scaled(height, most.width, width) } else { height }
+    if h > most.height { (scaled(w, most.height, h), most.height) } else { (w, h) }
+}
+
+priv fn scaled(side: u32, to: u32, from: u32) -> u32 {
+    std.num.max((side.to_f64() * to.to_f64() / from.to_f64()).round().to_u32(), 1)
+}
+
+/// The smaller one of a PNG and a JPEG file, or a JPEG file of less quality; `.None` if all are too large.
+priv fn smallest(picture: image.Image, limit: u64) -> Option<pi_blood.ai.message.Part> fails { image.Error } {
+    let png = image.png_encode(picture)?
+    let solid = image.Image { w: picture.w, h: picture.h, pixels: picture.pixels.clone() }
+    let at: u64 = 3
+    while at < solid.pixels.len() {
+        solid.pixels[at] = 255
+        at += 4
+    }
+    let jpeg = image.jpeg_encode(solid, 80)?
+    let (best, mime) = if jpeg.len() < png.len() { (jpeg, "image/jpeg") } else { (png, "image/png") }
+    if image.base64_len(best.len()) < limit { return .Some(encoded(best, mime)) }
+    for quality in [70u32, 55, 40] {
+        let rough = image.jpeg_encode(solid, quality)?
+        if image.base64_len(rough.len()) < limit { return .Some(encoded(rough, "image/jpeg")) }
+    }
+    .None
 }
 
 priv fn encoded(bytes: [u8], mime: str) -> pi_blood.ai.message.Part {
@@ -64,18 +147,63 @@ priv fn describe(e: image.Error) -> str {
     }
 }
 
+/// How often a coordinate in the picture as sent goes into that of the original.
+pub fn Prepared.scale(p: Prepared) -> f64 {
+    let .Some((width, _)) = p.original else { return 1.0 }
+    (width.to_f64() / p.width.to_f64() * 100.0).round() / 100.0
+}
+
+/// What the model is told about a picture that is not the file it is said to be.
+pub fn Prepared.notes(p: Prepared) -> Vec<str> {
+    let notes: Vec<str> = []
+    if p.converted { notes.push(CONVERTED.clone()) }
+    if p.original is .Some((width, height)) {
+        notes.push("[The image is $width×$height pixels, shown at ${p.width}×${p.height}. Multiply coordinates by ${p.scale()} for the original.]")
+    }
+    notes
+}
+
+pub const CONVERTED: str = "[The image was converted from image/bmp to image/png.]"
+
+/// Makes the `images` of a prompt small enough. Returns those that can be sent, and what to add to its text.
+pub fn fit_prompt(images: [pi_blood.ai.message.Part], rules: Rules) -> (Vec<pi_blood.ai.message.Part>, Vec<str>) {
+    let parts: Vec<pi_blood.ai.message.Part> = []
+    let notes: Vec<str> = []
+    for part in images {
+        let .Image { data, .. } = part else { continue }
+        match try prepare_base64(data, rules) {
+            .Ok(ready) => {
+                notes.append_move(ready.notes())
+                parts.push(ready.part.clone())
+            },
+            .Err(BadImage { reason }) => notes.push("[image left out: $reason]"),
+        }
+    }
+    (parts, notes)
+}
+
+priv fn prepare_base64(data: str, rules: Rules) -> Prepared fails { BadImage } {
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard) catch { std.Malformed { .. } => fail BadImage { reason: describe(.Malformed) } }
+    if !is_image(bytes) { fail BadImage { reason: describe(.Unsupported) } }
+    prepare(bytes, rules.resize, rules.limits)?
+}
+
 /// Makes the images of a tool's result small enough. One that cannot be read becomes a note.
 pub fn fit_parts(mut content: Vec<pi_blood.ai.message.Part>, rules: Rules) {
-    for part in mut content {
-        let .Image { data, .. } = part else { continue }
-        let fitted: pi_blood.ai.message.Part = try {
-            let bytes = std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard)?
-            if !is_image(bytes) { fail BadImage { reason: describe(.Unsupported) } }
-            prepare(bytes, rules.resize, rules.limits)?.part
-        } catch {
-            BadImage { reason } => .Text { text: "[image left out: $reason]" },
-            std.Malformed { .. } => .Text { text: "[image left out: ${describe(.Malformed)}]" },
+    let fitted: Vec<pi_blood.ai.message.Part> = []
+    for part in content {
+        let .Image { data, .. } = part else {
+            fitted.push(part.clone())
+            continue
         }
-        part = fitted
+        match try prepare_base64(data, rules) {
+            .Ok(ready) => {
+                let notes = ready.notes()
+                fitted.push(ready.part.clone())
+                if !notes.is_empty() { fitted.push(.Text { text: std.text.join(notes, "\n") }) }
+            },
+            .Err(BadImage { reason }) => fitted.push(.Text { text: "[image left out: $reason]" }),
+        }
     }
+    content = fitted
 }

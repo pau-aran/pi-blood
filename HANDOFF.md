@@ -79,7 +79,7 @@ From comparing `pi --help` and Pi's `slash-commands.md` with ours, and the lists
 - **OAuth clients:** most sign-ins need a client that the owner registers; `oauth` in `README.md` says how to name it.
 - **Settings read by nothing:** the list in `PLAN.md` has them.
 - **Interactive:** `!` commands beside a running turn, `/resume` switching between this directory and
-  all, `trash` on delete, `@image` arguments in interactive mode.
+  all, `trash` on delete.
 - Everything under "Left out of milestone N" in `PLAN.md`. Each entry there has its reason.
 
 ## Not verified
