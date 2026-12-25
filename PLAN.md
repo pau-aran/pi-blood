@@ -63,7 +63,8 @@ milestone is done when every documented item in its pages has a test or is liste
 
 ### Left out of milestone 8
 
-- `auth.json`: OAuth credentials are passed over until the decision on subscription sign-in.
+- `auth.json`: OAuth credentials are passed over until the decision on subscription sign-in. With them go
+  `auth print-bearer-token`, `--no-browser`, `ANTHROPIC_OAUTH_TOKEN`, Anthropic's workload identity federation and Radius.
 - `models.json`: image and decision models and their overrides, which only `codemode` can call; `oauth`; `inputLimits`, as
   images are not resized; `promptCache`, as caches are not kept warm; and `cost.imageOutput`.
 - Models: `rank` and `label`, which only extensions set, and catalog updates from pi.dev (`pi update --models`): the

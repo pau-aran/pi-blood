@@ -289,6 +289,11 @@ A key is written as itself, as `$NAME` or `${NAME}` for a variable, or as `!comm
 within ten seconds; `$$` and `$!` stand for `$` and `!`. The command runs once. An `env` object next to `key` holds
 variables that count for this provider only. Sign-ins that Pi saved there are left alone but not used.
 
+`pi_blood auth login <provider>` asks for a key and saves it there, readable only by you, and `pi_blood auth logout <provider>`
+removes it. `pi_blood auth check --provider <provider>` prints `ready`, `not_ready` or `invalid` and exits with 0, 1 or 2;
+with `--json` it prints JSON. `pi_blood auth print-api-key --provider <provider>` prints the key. Both take `--model` too.
+Instead of a key, Anthropic also takes a bearer token in `ANTHROPIC_AUTH_TOKEN`.
+
 `models.json` in the same directory adds servers that speak a known API, and changes built-in providers:
 
 ```json
