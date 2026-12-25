@@ -1,0 +1,273 @@
+/// The program around a script. It has three packages, and only `runner` may use anything of the machine: the
+/// compiler refuses a script that would.
+namespace pi_blood.coding_agent.codemode
+
+priv const WORKSPACE: str = r#"Workspace { members: ["codemode", "script", "runner"] }
+"#
+
+priv const CODEMODE_PACKAGE: str = r#"Package { name: "codemode", caps: [] }
+"#
+
+priv const SCRIPT_PACKAGE: str = r#"Package { name: "script", caps: [.Scheduler], deps: [Dep { name: "codemode", caps: [] }] }
+"#
+
+priv const RUNNER_PACKAGE: str = r#"Package {
+    name: "runner"
+    entry: "runner.main"
+    caps: [.Stdio, .Scheduler, .Clock]
+    deps: [Dep { name: "codemode", caps: [] }, Dep { name: "script", caps: [.Scheduler] }]
+}
+"#
+
+priv const CODEMODE_CODE: str = r#"/// The only way out of a script.
+namespace codemode
+
+/// Why something that a script asked for was not done.
+pub struct Failed { pub message: str }
+
+/// `value` and the answer are JSON.
+pub shareable service Host { fn ask(kind: str, name: str, value: str) -> str fails { Failed }; }
+"#
+
+priv const PRELUDE_CODE: str = r#"/// What a script can use by its bare name.
+namespace script
+
+/// Adds a text to the output. Anything but a `str` is written as JSON.
+pub fn text<T: std.Json>(value: T) needs { codemode.Host } { let _ = try tell("text", "", std.json.encode(value)) }
+
+/// Adds a line to the console output, behind the rest.
+pub fn log<T: std.Json>(value: T) needs { codemode.Host } { let _ = try tell("log", "", std.json.encode(value)) }
+
+/// Shows an image: an `Image`, a `data:` URL, or an image of an MCP result.
+pub fn image<T: std.Json>(value: T) needs { codemode.Host } fails { codemode.Failed } { tell("image", "", std.json.encode(value))? }
+
+/// Keeps a value for later scripts of this session.
+pub fn store<T: std.Json>(key: str, value: T) needs { codemode.Host } fails { codemode.Failed } { tell("store", key, std.json.encode(value))? }
+
+pub fn forget(key: str) needs { codemode.Host } { let _ = try tell("forget", key, "null") }
+
+/// What `store` kept under `key`.
+pub fn load(key: str) -> Option<std.json.Value> needs { codemode.Host } { some(asked("load", key, "null")) }
+
+pub fn json(text: str) -> std.json.Value fails { codemode.Failed } {
+    std.json.Value.parse(text) catch { std.json.Bad { .. } => fail codemode.Failed { message: "json: this is not JSON" } }
+}
+
+@derive(std.Json)
+pub struct Lookup {
+    pub names: Vec<str> = [],
+    pub query: str = "",
+    pub space: str = "",
+    pub limit: u64 = 0,
+}
+
+/// How to call tools.
+pub fn api(args: Lookup) -> str needs { codemode.Host } { asked("api", "", std.json.encode(args)).as_str() ?? "" }
+
+@derive(std.Json)
+pub struct ToolInfo { pub name: str, pub description: str }
+
+pub fn all_tools() -> Vec<ToolInfo> needs { codemode.Host } { tools_in(asked("all_tools", "", "null")) }
+
+pub fn search_tools(query: str, space: str = "", limit: u64 = 0) -> Vec<ToolInfo> needs { codemode.Host } {
+    tools_in(asked("search_tools", "", std.json.encode(Lookup { query: query.clone(), space: space.clone(), limit })))
+}
+
+pub fn describe_tool(name: str) -> Option<str> needs { codemode.Host } { asked("describe_tool", name, "null").as_str() }
+
+pub fn describe_namespace(name: str) -> Option<std.json.Value> needs { codemode.Host } { some(asked("describe_namespace", name, "null")) }
+
+/// Calls a tool whose name or arguments are only known now. The answer is what `tools.<name>` gives, as JSON.
+pub fn call(name: str, arguments: std.json.Value) -> std.json.Value needs { codemode.Host } fails { codemode.Failed } { json(codemode.Host.ask("call", name, arguments.encode())?)? }
+
+/// `data` is base64. `note` is what a tool says about it.
+@derive(std.Json)
+pub struct Image {
+    pub data: str,
+    pub mimeType: str,
+    @std.Json(omit_empty: true)
+    pub note: str = "",
+}
+
+priv fn tell(kind: str, name: str, value: str) needs { codemode.Host } fails { codemode.Failed } { let _ = codemode.Host.ask(kind, name, value)? }
+
+priv fn some(value: std.json.Value) -> Option<std.json.Value> { if value.is_null() { .None } else { .Some(value.clone()) } }
+
+/// For what only fails when the script is to end.
+priv fn asked(kind: str, name: str, value: str) -> std.json.Value needs { codemode.Host } {
+    let answer = codemode.Host.ask(kind, name, value) ?? return .Null
+    std.json.Value.parse(answer) ?? .Null
+}
+
+priv fn tools_in(answer: std.json.Value) -> Vec<ToolInfo> { std.json.decode<Vec<ToolInfo>>(answer.encode()) ?? [] }
+
+namespace models
+
+/// The models of a type (`chat`, `image` or `classifier`), of one provider if that is not empty.
+pub fn of_type(kind: str, provider: str = "") -> std.json.Value needs { codemode.Host } fails { codemode.Failed } { ask("of_type", kind, provider, "")? }
+
+/// The same, but only those that there is a key for.
+pub fn available(kind: str, provider: str = "") -> std.json.Value needs { codemode.Host } fails { codemode.Failed } { ask("available", kind, provider, "")? }
+
+/// One model, or `Null`.
+pub fn find(kind: str, provider: str, id: str) -> std.json.Value needs { codemode.Host } fails { codemode.Failed } { ask("find", kind, provider, id)? }
+
+/// Answers questions about a state. The result has `answers`, `stopReason` and `errorMessage`.
+pub fn classify(provider: str, id: str, context: std.json.Value) -> std.json.Value needs { codemode.Host } fails { codemode.Failed } { run("classify", provider, id, context, "", "")? }
+
+/// Makes images of `context.input`. The result has them in `output`.
+pub fn generate_images(provider: str, id: str, context: std.json.Value, aspect_ratio: str = "", size: str = "") -> std.json.Value
+    needs { codemode.Host } fails { codemode.Failed } { run("generate_images", provider, id, context, aspect_ratio, size)? }
+
+@derive(std.Json)
+priv struct Question { kind: str, provider: str, id: str }
+
+@derive(std.Json)
+priv struct Task { provider: str, id: str, context: std.json.Value, aspectRatio: str, size: str }
+
+priv fn ask(name: str, kind: str, provider: str, id: str) -> std.json.Value needs { codemode.Host } fails { codemode.Failed } {
+    script.json(codemode.Host.ask("models", name, std.json.encode(Question { kind: kind.clone(), provider: provider.clone(), id: id.clone() }))?)?
+}
+
+priv fn run(name: str, provider: str, id: str, context: std.json.Value, aspect_ratio: str, size: str) -> std.json.Value needs { codemode.Host } fails { codemode.Failed } {
+    let task = Task { provider: provider.clone(), id: id.clone(), context: context.clone(), aspectRatio: aspect_ratio.clone(), size: size.clone() }
+    script.json(codemode.Host.ask("models", name, std.json.encode(task))?)?
+}
+"#
+
+/// An image is a value of its own, since `read` gives text.
+priv const READ_IMAGE_CODE: str = r#"@derive(std.Json)
+pub struct ReadImageArgs { pub path: str }
+pub fn read_image(args: ReadImageArgs) -> script.Image needs { codemode.Host } fails { codemode.Failed } {
+    let answer = codemode.Host.ask("read_image", "read", std.json.encode(args))?
+    std.json.decode<script.Image>(answer) catch { std.json.Bad { .. } => fail codemode.Failed { message: "${args.path} is not an image" } }
+}
+"#
+
+priv const RUNNER_CODE: str = r#"/// Runs the script and passes on what it asks for, a line of JSON for each question and each answer.
+namespace runner
+
+fn main() {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let answers = std.sync.Mutex.new(Answers { found: Map.new() })
+        scope {
+            let reader = fork { read_answers(answers) }
+            let error = connected(answers)
+            // pi_blood closes stdin once it has this.
+            write(std.json.encode(End { id: 0, kind: "end", error }))
+            std.tasks.Task.join_ok(move reader)
+        }
+        let _ = std.sync.Mutex.into_inner(move answers)
+    }
+}
+
+/// These two are apart so that the script is called with nothing around it but the way out.
+priv fn connected(answers: std.sync.Mutex<Answers>) -> Option<str> needs { std.sys.Stdio, std.tasks.Tasks } { provide { Lines(answers) } { isolated() } }
+
+priv fn isolated() -> Option<str> needs { codemode.Host, std.tasks.Tasks } {
+    try { script.run()?; .None } catch {
+        codemode.Failed { message } => .Some(message),
+        std.Malformed { .. } => .Some("Malformed: a text or a number was not of the form that was expected"),
+        std.NotFound { .. } => .Some("NotFound: a value that was asked for is not there"),
+        std.Overflow { .. } => .Some("Overflow: a number did not fit"),
+        std.json.Bad { .. } => .Some("Bad: a text was not the JSON that was expected"),
+    }
+}
+
+@derive(std.Json)
+priv struct Question { id: u64, kind: str, name: str, value: std.json.Value }
+
+@derive(std.Json)
+priv struct End { id: u64, kind: str, error: Option<str> }
+
+@derive(std.Json)
+priv struct Answer { id: u64, value: Option<std.json.Value> = .None, error: Option<str> = .None }
+
+priv struct Answers { last: u64 = 0, found: Map<u64, Answer>, is_closed: bool = false }
+
+priv layer Lines(answers: std.sync.Mutex<Answers>): codemode.Host needs { std.sys.Stdio, std.tasks.Tasks } {
+    fn ask(kind: str, name: str, value: str) -> str fails { codemode.Failed } {
+        let id = answers.with { mut a =>
+            a.last += 1
+            a.last
+        }
+        write(std.json.encode(Question { id, kind: kind.clone(), name: name.clone(), value: std.json.Value.parse(value) ?? .Null }))
+        loop {
+            let (answer, is_closed) = answers.with { mut a => (a.found.remove(id), a.is_closed) }
+            if answer is .Some(found) {
+                if found.error is .Some(message) { fail codemode.Failed { message: message.clone() } }
+                return std.json.encode(found.value.clone() ?? .Null)
+            }
+            if is_closed { fail codemode.Failed { message: "The script is to end" } }
+            std.tasks.sleep(std.time.millis(1)) ?? fail codemode.Failed { message: "Cancelled" }
+        }
+    }
+}
+
+priv fn write(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }
+
+priv fn read_answers(answers: std.sync.Mutex<Answers>) needs { std.sys.Stdio } {
+    let input = std.io.StdinLineReader.new(std.io.Options { max_line_bytes: 1 << 30 })
+    while (input.next_line() ?? .None) is .Some(line) {
+        if (try std.json.decode<Answer>(line)) is .Ok(answer) {
+            answers.with { mut a => let _ = a.found.insert(answer.id, answer.clone()) }
+        }
+    }
+    answers.with { mut a => a.is_closed = true }
+}
+"#
+
+/// What stands in front of a script, on its first line, so that the compiler counts the lines as the model does.
+priv const OPENING: str = "namespace script; pub fn run() needs { codemode.Host, std.tasks.Tasks } fails { codemode.Failed, std.Malformed, std.NotFound, std.Overflow, std.json.Bad } { "
+
+/// The code of `source`, and of the tools that it names.
+priv fn script_files(source: Source, catalog: Catalog) -> Vec<(str, str)> {
+    let functions = "namespace tools\n\n"
+    let known: Vec<str> = []
+    for written in used_tools("${source.body}\n${source.items}") {
+        let .Some(tool) = catalog.named(written) else { continue }
+        if !known.contains(tool.name) {
+            functions.push(types_code(tool))
+            known.push(tool.name.clone())
+        }
+        functions.push(function_code(tool, written))
+    }
+    if catalog.tools.any({ tool => tool.name == "read" }) { functions.push(READ_IMAGE_CODE) }
+    [
+        ("workspace.blood", WORKSPACE), ("codemode/package.blood", CODEMODE_PACKAGE), ("codemode/src/codemode.blood", CODEMODE_CODE),
+        ("script/package.blood", SCRIPT_PACKAGE), ("script/src/prelude.blood", PRELUDE_CODE), ("script/src/tools.blood", functions),
+        ("script/src/script.blood", "$OPENING${source.body}\n}\n${source.items}\n"),
+        ("runner/package.blood", RUNNER_PACKAGE), ("runner/src/runner.blood", RUNNER_CODE),
+    ]
+}
+
+priv const NAMESPACE_CHARS: u64 = "namespace script; ".len()
+
+/// `line` with the columns of the script's first line counted from where the script begins.
+priv fn at_own_column(line: str) -> str {
+    let mark = "script/src/script.blood:1:"
+    let out = ""
+    let rest = line.clone()
+    loop {
+        let at = rest.find(mark) ?? break
+        let from = at + mark.len()
+        let end = from
+        while end < rest.len() && std.text.is_ascii_digit(rest.byte(end)) { end += 1 }
+        let column = std.num.parse_u64(rest[from..end]) ?? 0
+        out.push("${rest[..from]}${if column > OPENING.len() { column - OPENING.len() } else { column }}")
+        rest = rest[end..].clone()
+    }
+    "$out$rest"
+}
+
+/// What the compiler says about a script, with the places as the model knows them.
+fn compiler_words(text: str, name: str = "script") -> str {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        // Notes on lint and the summary are of no use here.
+        if line.contains(": advice lint[") || line.starts_with("ok: ") { continue }
+        // It quotes the first line without the `namespace`.
+        out.push(at_own_column(line.replace(OPENING[NAMESPACE_CHARS..], "")).replace("script/src/script.blood", name).replace(" (script.run)", ""))
+    }
+    std.text.join(out, "\n").trim()
+}

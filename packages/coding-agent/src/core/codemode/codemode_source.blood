@@ -1,0 +1,84 @@
+/// What the model passes to `codemode`: a script, and on the first line options if it wants some.
+namespace pi_blood.coding_agent.codemode
+
+priv const OPTIONS: str = "// @options:"
+priv const KNOWN_OPTIONS: str = "max_output_tokens and timeout_ms"
+priv const MAX_TIMEOUT_MS: u64 = 2_147_483_647
+
+/// Why a script was not run. The model reads it.
+pub struct BadSource { pub reason: str }
+
+/// `body` goes into a function, and `items` are the functions and types behind it. The lines of `body` are those
+/// of the input, with an empty one in place of the options.
+pub struct Source {
+    pub body: str,
+    pub items: str,
+    pub max_output_tokens: Option<u64> = .None,
+    pub timeout_ms: Option<u64> = .None,
+}
+
+pub fn parse_source(input: str) -> Source fails { BadSource } {
+    if input.trim().is_empty() {
+        fail BadSource { reason: "The script is empty. Pass Blood statements, with a first line like `// @options: {\"max_output_tokens\": 1000}` if you want options." }
+    }
+    let lines = input.replace("\r\n", "\n").split("\n")
+    for i in 1..lines.len() {
+        if lines[i].trim_start().starts_with(OPTIONS) { fail BadSource { reason: "Options belong on the first line of the script, not on line ${i + 1}" } }
+    }
+    let source = Source { body: "", items: "" }
+    let first = lines[0].trim()
+    if first.starts_with(OPTIONS) {
+        read_options(mut source, first[OPTIONS.len()..].trim())?
+        if lines[1..].to_vec().all({ line => line.trim().is_empty() }) { fail BadSource { reason: "There is no script after the options" } }
+        lines[0] = ""
+    }
+    let end: u64 = 0
+    while end < lines.len() && !starts_item(lines[end]) { end += 1 }
+    // Comments and attributes directly above the first item are part of it.
+    while end > 0 && end < lines.len() && (lines[end - 1].starts_with("//") || lines[end - 1].starts_with("@")) { end -= 1 }
+    source.body = std.text.join(lines[..end].to_vec(), "\n")
+    source.items = std.text.join(lines[end..].to_vec(), "\n")
+    source
+}
+
+priv fn read_options(mut source: Source, text: str) fails { BadSource } {
+    let value = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail BadSource { reason: "@options has to be a JSON object with $KNOWN_OPTIONS" },
+    }
+    let .Object { keys, values } = value else { fail BadSource { reason: "@options has to be a JSON object with $KNOWN_OPTIONS" } }
+    for i in 0..keys.len() {
+        let number = values[i].as_u64()
+        match keys[i] {
+            "max_output_tokens" => {
+                if number.is_none() { fail BadSource { reason: "max_output_tokens has to be a whole number, 0 or more" } }
+                source.max_output_tokens = number
+            },
+            "timeout_ms" => {
+                if number.is_none() || number == .Some(0) || (number ?? 0) > MAX_TIMEOUT_MS { fail BadSource { reason: "timeout_ms has to be a whole number from 1 to $MAX_TIMEOUT_MS" } }
+                source.timeout_ms = number
+            },
+            other => fail BadSource { reason: "@options has no `$other`, only $KNOWN_OPTIONS" },
+        }
+    }
+}
+
+/// Whether a function or a type starts in this line. Statements do not start with these words.
+priv fn starts_item(line: str) -> bool {
+    for word in ["fn ", "pub fn ", "priv fn ", "struct ", "enum ", "const ", "pub struct ", "pub enum ", "pub const ", "@derive("] {
+        if line.starts_with(word) { return true }
+    }
+    false
+}
+
+/// The names behind `tools.` in `text`, as written, each once.
+pub fn used_tools(text: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for piece in text.split("tools.")[1..] {
+        let name = if piece.starts_with("r#") { piece[2..].clone() } else { piece.clone() }
+        let end: u64 = 0
+        while end < name.len() && (std.text.is_ascii_alnum(name.byte(end)) || name.byte(end) == '_') { end += 1 }
+        name = name[..end].clone()
+        if !name.is_empty() && !names.contains(name) { names.push(name) }
+    }
+    names
+}

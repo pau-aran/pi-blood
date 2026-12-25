@@ -1,0 +1,127 @@
+/// Builds scripts with the user's `blood`.
+namespace pi_blood.coding_agent.codemode
+
+/// Each script is built in one of these directories, which keep what the compiler needs to be fast.
+priv const SLOTS: u64 = 4
+/// A directory that has grown beyond this starts anew.
+priv const MAX_SLOT_BYTES: u64 = 300_000_000
+priv const SLOT_WAIT_NS: u64 = 60_000_000_000
+priv const BUILD_LIMIT_NS: u64 = 120_000_000_000
+priv const POLL_NS: u64 = 20_000_000
+/// How much of what the compiler says goes to the model.
+priv const DIAGNOSTIC_CHARS: u64 = 6000
+
+/// Why a script did not run, or did not run to its end.
+pub enum Stop { Failed { reason: str }, TimedOut { ms: u64 }, Aborted }
+
+/// The compiler, or `.None` if it is not installed.
+pub fn find_blood() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let dirs = (std.sys.Env.var("PATH") ?? "").split(":")
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) { dirs.push(std.path.join(home, ".blood/bin")) }
+    for dir in dirs {
+        let path = std.path.join(dir, "blood")
+        if !dir.is_empty() && (std.sys.Fs.exists(path) ?? false) { return .Some(path) }
+    }
+    .None
+}
+
+/// Turns `files` into the program `target`. `until` is when to give up, or 0.
+priv fn build(files: Vec<(str, str)>, target: str, cancel: std.tasks.CancelSource, until: u64) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Stop } {
+    let .Some(blood) = find_blood() else {
+        fail .Failed("Scripts are compiled, and the `blood` toolchain is not on this machine. Without it only the other tools work")
+    }
+    let home = std.sys.Env.var_non_empty("HOME") ?? "/tmp"
+    let root = std.path.join(home, ".cache/pi_blood/codemode")
+    std.sys.Fs.make_dir_all(root) catch { std.sys.IoError { kind, path } => fail .Failed("Cannot make $path: ${kind.message()}") }
+    let give_up = std.sys.Clock.now() + SLOT_WAIT_NS
+    loop {
+        for slot in 0..SLOTS {
+            let dir = std.path.join(root, "$slot")
+            let outcome = try std.sys.Fs.with_lock("$dir.lock", .ExclusiveNonBlocking) { build_in(blood, dir, files, target, cancel, until) }
+            match outcome {
+                .Ok(.None) => return,
+                .Ok(.Some(stop)) => fail stop,
+                // Another script is being built there.
+                .Err(_) => (),
+            }
+        }
+        if cancel.is_cancelled() { fail .Aborted }
+        if std.sys.Clock.now() > give_up { fail .Failed("Other scripts were being built for ${SLOT_WAIT_NS / 1_000_000_000} seconds. Try again later") }
+        std.sys.Clock.sleep(std.time.nanos(POLL_NS))
+    }
+}
+
+/// The bytes of the files under `dir`.
+priv fn size_of(dir: str) -> u64 needs { std.sys.Fs } {
+    let total: u64 = 0
+    for entry in std.sys.Fs.list(dir) ?? [] {
+        let path = std.path.join(dir, entry.name)
+        let .Ok(info) = try std.sys.Fs.stat(path) else { continue }
+        total += if info.kind == .Dir { size_of(path) } else { info.len }
+    }
+    total
+}
+
+priv fn build_in(blood: str, dir: str, files: Vec<(str, str)>, target: str, cancel: std.tasks.CancelSource, until: u64) -> Option<Stop> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    try {
+        // Every script leaves something behind for the next one.
+        let store = std.path.join(dir, ".blood")
+        if size_of(store) > MAX_SLOT_BYTES { let _ = try std.sys.Fs.remove_tree(store) }
+        for (name, text) in files {
+            let path = std.path.join(dir, name)
+            // A file with a new date would be compiled again.
+            let old: Option<str> = try std.sys.Fs.read_text(path)
+            if old is .Some(kept) && kept == text { continue }
+            std.sys.Fs.make_dir_all(std.path.parent(path) ?? dir)?
+            std.sys.write_text(path, text)?
+        }
+        let words = ""
+        // The system may stop a compiler for want of memory, and that passes.
+        for _ in 0..2 {
+            words = compile(blood, dir, target, cancel, until)?
+            if words.is_empty() { return .None }
+            if words.contains("rejected ") { return .Some(.Failed("The script does not compile:\n${cut(words, DIAGNOSTIC_CHARS)}")) }
+        }
+        .Some(.Failed("The compiler itself failed, which says nothing of the script:\n${cut(words, DIAGNOSTIC_CHARS)}"))
+    } catch {
+        Stop.Failed(reason) => .Some(.Failed(reason)),
+        Stop.TimedOut(ms) => .Some(.TimedOut(ms)),
+        Stop.Aborted => .Some(.Aborted),
+        std.sys.IoError { kind, path } => .Some(.Failed("Cannot build the script: $path: ${kind.message()}")),
+    }
+}
+
+/// What the compiler says against the sources in `dir`, or "" once `target` is there.
+priv fn compile(blood: str, dir: str, target: str, cancel: std.tasks.CancelSource, until: u64) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Process } fails { Stop, std.sys.IoError } {
+    let cmd = std.sys.command(blood)
+    for arg in ["build", "runner.main", "--dev", "-o", target.clone()] { std.sys.arg(mut cmd, arg) }
+    std.sys.in_dir(mut cmd, dir)
+    cmd.env = .Some(pi_blood.coding_agent.child_env.entries(std.sys.Env.snapshot()))
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { own_group: true, detached: true, reset_sigpipe: true, stdin: .Null, stdout: .Capture, stderr: .MergeStdout })?
+    let said = std.bytes.Bytes.new()
+    let watched = try watch(mut child, mut said, cancel, until)
+    if watched is .Err(stop) {
+        std.sys.IoChild.abort(move child)
+        fail stop
+    }
+    let exit = std.sys.IoChild.wait(move child)?
+    if exit is .Code(0) { return "" }
+    let words = compiler_words(std.text.from_utf8_lossy(said))
+    if words.is_empty() { "It ended without a word" } else { words }
+}
+
+/// Collects what `child` says until it closes its output.
+priv fn watch(mut child: std.sys.IoChild, mut said: std.bytes.Bytes, cancel: std.tasks.CancelSource, until: u64) needs { std.sys.Clock } fails { Stop } {
+    let limit = std.sys.Clock.now() + BUILD_LIMIT_NS
+    loop {
+        if cancel.is_cancelled() { fail .Aborted }
+        let now = std.sys.Clock.now()
+        if until > 0 && now > until { fail .TimedOut(0) }
+        if now > limit { fail .Failed("The compiler took longer than ${BUILD_LIMIT_NS / 1_000_000_000} seconds") }
+        let count = try { child.read_stdout_within(mut said, POLL_NS)? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue,
+            std.sys.IoError { .. } => return,
+        }
+        if count == 0 { return }
+    }
+}

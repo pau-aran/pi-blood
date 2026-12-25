@@ -1,0 +1,108 @@
+/// What the model is told of `codemode` and of the tools that scripts can call.
+namespace pi_blood.coding_agent.codemode
+
+pub const NAME: str = "codemode"
+
+/// How the settings want the other tools shown while `codemode` is on. `Only`: scripts are the one way to call them.
+@derive(Copy, Eq)
+pub enum Mode { On, Only }
+
+pub fn spec() -> pi_blood.ai.message.ToolSpec {
+    pi_blood.ai.message.ToolSpec {
+        name: NAME,
+        description: r#"Run a script in Blood that calls the other tools. `code` is the body of a function: statements, no code fence, and only its output comes back to you. So chain and batch calls in it, and filter, join and count before you show anything.
+
+Tools are functions with named arguments, called like `tools.read(path: "a.txt")?`: those that you are offered, and those that the `codemode` section names. They give text, or a struct where their description says so. `?` ends the script if a call fails; `try` keeps the failure as a `Result`.
+
+- `text(value)` adds to the output: a string as it is, and anything else as JSON. `return` ends the script early.
+- `api(names: ["a_namespace", "a_tool"])` and `api(query: "what to do", space: "a_namespace")` give the signatures of tools as text. Look there before you call a tool that you have no signature of: `text(api(names: ["github"]))`.
+- In parallel: `let (a, b) = all { tools.bash(command: "x")?, tools.bash(command: "y")? }`, or `std.tasks.par_map(items) { item => try tools.read(path: item.clone()) }`, which gives a `Result` for each item.
+- `call("name", json("{}")?)?` calls a tool by a computed name, and gives a `std.json.Value`.
+- `store("key", value)?` and `load("key")`, an `Option<std.json.Value>`, keep values for later scripts. `image(value)?` shows an image, and `tools.read_image(path: "a.png")?` gets one. `log(value)` adds a line after the output.
+- Functions, structs and enums go after the statements, at the start of a line.
+- The first line may be `// @options: {"max_output_tokens": 10000, "timeout_ms": 60000}`.
+
+Example:
+let list = tools.bash(command: "git ls-files '*.md'")?
+let files = list.output.lines()
+let texts = std.tasks.par_map(files) { path => try tools.read(path: path.clone()) }
+for i in 0..files.len() {
+    if texts[i] is .Ok(found) && found.contains("TODO") { text(files[i]) }
+}
+
+Optional arguments are `Option`s: `tools.read(path: "a.txt", limit: .Some(20))`. An `f64` is written with its point, `2.0`, and a number that stands alone needs its type: `text(1i64)`. A script has no files, network, commands or clock of its own: reach them through tools. Strings are joined with "${a}${b}", and a string that is passed on and used again needs `.clone()`. All of it is described in https://github.com/pau-aran/pi-blood/blob/main/docs/codemode.md."#,
+        parameters: r#"{"type":"object","properties":{"code":{"type":"string","description":"The statements of the script, in Blood"}},"required":["code"]}"#,
+    }
+}
+
+/// All lines about spaces together take at most so many characters, and their descriptions are cut to fit.
+priv const SPACES_CHARS: u64 = 4096
+
+/// The body of the `codemode` section, or "" if there is nothing to say. It names the tools of `c` that are not
+/// deferred, with their signatures as far as `budget` tokens go, and always for those in `hidden`, which the
+/// model sees nowhere else.
+pub fn Catalog.section(c: Catalog, budget: u64, hidden: Vec<str>) -> str {
+    let named = Catalog {
+        tools: [tool.clone() for tool in c.tools if tool.exposure == .Codemode || hidden.contains(tool.name)],
+        spaces: c.spaces.clone(),
+    }
+    let spaces = [space.clone() for space in c.spaces if c.is_connecting(space) || c.tools.any({ tool => tool.is_in(space) && (tool.exposure != .Direct || hidden.contains(tool.name)) })]
+    spaces.sort_by { a, b => a.name.cmp(b.name) }
+    if named.tools.is_empty() && spaces.is_empty() { return "" }
+    let groups: Vec<Vec<Callable>> = [[tool.clone() for tool in named.tools if tool.space.is_none()]]
+    for space in spaces { groups.push(named.tools_of(space)) }
+    let shown = within_budget(groups, budget, hidden)
+    let lines = declarations(groups[0], shown)
+    let others = [identifier(tool.name) for tool in groups[0] if !shown.contains(tool.name)]
+    if !others.is_empty() { lines.push("Tools that scripts can call: ${std.text.join(others, ", ")}") }
+    if !spaces.is_empty() { lines.push("Namespaces of tools that scripts can call. These are not tools themselves; `api(names: [\"<namespace>\"])` shows what is in one:") }
+    let heads = [if c.is_connecting(space) { "${space.name} ($CONNECTING)" } else { space.name.clone() } for space in spaces]
+    let taken: u64 = 0
+    for head in heads { taken += head.len() + 3 }
+    let room = SPACES_CHARS.saturating_sub(taken) / std.num.max(spaces.len(), 1)
+    for i in 0..spaces.len() {
+        let about = if room > 3 { cut(one_line(spaces[i].description), room - 2) } else { "" }
+        lines.push("- ${heads[i]}${if about.is_empty() { "" } else { ": $about" }}")
+        lines.append_move(declarations(groups[i + 1], shown))
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn declarations(tools: Vec<Callable>, shown: Vec<str>) -> Vec<str> { ["\n${declaration(tool)}\n" for tool in tools if shown.contains(tool.name)] }
+
+priv fn declaration(tool: Callable) -> str { "### `${identifier(tool.name)}`\n${sample(tool)}" }
+
+/// The names of the tools to show in full. In each round, every group gets the shortest one that it has left, until
+/// that does not fit.
+priv fn within_budget(groups: Vec<Vec<Callable>>, budget: u64, always: Vec<str>) -> Vec<str> {
+    let shown = always.clone()
+    if budget == 0 { return shown }
+    let queues: Vec<Vec<(u64, str)>> = []
+    for group in groups {
+        let queue: Vec<(u64, str)> = [((declaration(tool).len() + 3) / 4, tool.name.clone()) for tool in group if !always.contains(tool.name)]
+        queue.sort_by { a, b => b.0.cmp(a.0) }
+        queues.push(queue)
+    }
+    let left = budget
+    let grew = true
+    while grew {
+        grew = false
+        for i in 0..queues.len() {
+            let (cost, name) = queues[i].pop() ?? continue
+            if cost > left { queues[i] = []; continue }
+            left -= cost
+            shown.push(name)
+            grew = true
+        }
+    }
+    shown
+}
+
+/// How the offered tool `tool` is described: with what a script gets of it, if that is not its text.
+pub fn offered_description(tool: Callable) -> str {
+    let .Some(result) = result_line(tool) else { return tool.description.clone() }
+    "${tool.description.trim()}\n\nIn codemode, `tools.${identifier(tool.name)}(…)?` gives $result."
+}
+
+/// What the model hears when it calls a tool directly that only scripts can.
+pub fn direct_call_error(name: str) -> str { "$name cannot be called directly. Call it in a codemode script, as `tools.${identifier(name)}(…)?`" }

@@ -1,0 +1,442 @@
+/// Runs one script: builds it, answers what it asks for, and collects what it shows.
+namespace pi_blood.coding_agent.codemode
+
+/// The most tool calls of a script at the same time. More of them wait.
+priv const WORKERS: u64 = 16
+/// The most memory of a script.
+priv const MEMORY_KB: u64 = 262_144
+priv const STDERR_CHARS: u64 = 4000
+priv const PREVIEW_CHARS: u64 = 200
+priv const ERROR_CHARS: u64 = 500
+priv const MAX_VALUE_CHARS: u64 = 262_144
+priv const MAX_STORE_CHARS: u64 = 1_048_576
+/// How long to wait for the script when calls are running, and when none are.
+priv const BUSY_NS: u64 = 3_000_000
+priv const IDLE_NS: u64 = 50_000_000
+
+pub const STORE_ENTRY: str = "codemode-store"
+
+/// What a script starts from. `kept` is what earlier scripts have stored, an object.
+pub struct Setting { pub catalog: Catalog, pub kept: std.json.Value, pub temp_dir: str }
+
+/// A call that a script made, for the user to see.
+priv struct Row { id: str, name: str, args: str, status: str, started: u64, ms: Option<u64> = .None, error: str = "", cost: f64 = 0.0, key: str = "" }
+
+/// What a worker does. `at` is the place of its row.
+priv enum Job {
+    Tool { question: u64, at: u64, call: pi_blood.ai.message.ToolCall, wants_image: bool },
+    /// Something that needs tools which may not be there yet.
+    Find { question: Question, names: Vec<str> },
+}
+
+priv enum Note {
+    Event { event: pi_blood.ai.message.Event },
+    Done { question: u64, at: u64, result: pi_blood.ai.message.ToolResult, wants_image: bool },
+    Found { question: Question, catalog: Catalog },
+}
+
+/// What a script asks for, a line of its output.
+@derive(std.Json)
+priv struct Question { id: u64, kind: str, name: str = "", value: std.json.Value = .Null, error: Option<str> = .None }
+
+priv struct Waiting { job: Job, key: str }
+
+/// A script on its way. `keys` are what the running calls have locked.
+priv struct Script {
+    call: pi_blood.ai.message.ToolCall,
+    catalog: Catalog,
+    rows: Vec<Row> = [],
+    shown: Shown = Shown {},
+    waiting: Vec<Waiting> = [],
+    keys: Vec<str> = [],
+    running: u64 = 0,
+    kept: Vec<(str, std.json.Value)>,
+    set: Vec<(str, std.json.Value)> = [],
+    deleted: Vec<str> = [],
+    answers: Vec<str> = [],
+}
+
+/// Runs the script of `call`. `find` gives the tools once the spaces of the names it gets are connected; `order` and
+/// `execute` are those of the agent. `emit` hears of the calls that the script makes.
+pub fn run(
+    call: pi_blood.ai.message.ToolCall,
+    setting: Setting,
+    cancel: std.tasks.CancelSource,
+    find: Vec<str> -> Catalog,
+    order: pi_blood.ai.message.ToolCall -> pi_blood.agent.Order,
+    execute: (pi_blood.ai.message.ToolCall, pi_blood.ai.message.Event -> ()) -> Option<pi_blood.ai.message.ToolResult>,
+    emit: pi_blood.ai.message.Event -> (),
+) -> pi_blood.ai.message.ToolResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    let started = std.sys.Clock.now()
+    let source = parse_source(pi_blood.mcp.text_field(call.arguments, "code")) catch { BadSource { reason } => return call.text_result(reason, true, wall_ms()) }
+    let kept: Vec<(str, std.json.Value)> = []
+    if setting.kept is .Object { keys, values } { for i in 0..keys.len() { kept.push((keys[i].clone(), values[i].clone())) } }
+    let s = Script { call: call.clone(), catalog: setting.catalog.clone(), kept }
+    publish(s, emit)
+    let until = if source.timeout_ms is .Some(ms) { started + ms * 1_000_000 } else { 0 }
+    let names = [name.clone() for name in used_tools("${source.body}\n${source.items}") if !s.catalog.awaited(name).is_empty()]
+    if !names.is_empty() { s.catalog = find(names) }
+    let ended = try start(mut s, source, cancel, until, find, order, execute, emit)
+    for i in 0..s.rows.len() { if s.rows[i].status == "running" { s.rows[i].status = "cancelled" } }
+    let failure = if ended is .Err(stop) { "${stop_text(stop, source)}\n\n${calls_text(s.rows)}" } else { "" }
+    if failure.is_empty() && (!s.set.is_empty() || !s.deleted.is_empty()) {
+        let data = pi_blood.mcp.object([("set", pi_blood.mcp.object(s.set)), ("delete", pi_blood.mcp.list([.Str(key.clone()) for key in s.deleted]))])
+        emit(.Entry(pi_blood.mcp.object([("type", .Str("custom")), ("customType", .Str(STORE_ENTRY)), ("data", data)])))
+    }
+    let (content, file) = s.shown.content(failure, "", source.max_output_tokens, setting.temp_dir)
+    let tenths = (std.sys.Clock.now() - started + 50_000_000) / 100_000_000
+    let parts: Vec<pi_blood.ai.message.Part> = [.Text("Script ${if failure.is_empty() { "completed" } else { "failed" }}\nWall time ${tenths / 10}.${tenths % 10} seconds\nOutput:\n")]
+    parts.append_move(content)
+    pi_blood.ai.message.ToolResult { content: parts, details: .Some(details(s.rows, file)), ..call.text_result("", !failure.is_empty(), wall_ms()) }
+}
+
+priv fn wall_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+priv fn stop_text(stop: Stop, source: Source) -> str {
+    match stop {
+        .Failed(reason) => reason.clone(),
+        .TimedOut(_) => "Script timed out: Execution timed out after ${source.timeout_ms ?? 0} ms",
+        .Aborted => "Script aborted: Execution aborted",
+    }
+}
+
+priv fn calls_text(rows: Vec<Row>) -> str {
+    if rows.is_empty() { return "No tool calls were made." }
+    "Tool calls made before the failure (they are not undone): ${std.text.join(["${row.name} (${row.status})" for row in rows], ", ")}"
+}
+
+priv fn details(rows: Vec<Row>, file: Option<str>) -> std.json.Value {
+    let calls: Vec<std.json.Value> = []
+    for row in rows {
+        let fields: Vec<(str, std.json.Value)> = [("id", .Str(row.id.clone())), ("name", .Str(row.name.clone())), ("args", .Str(row.args.clone())), ("status", .Str(row.status.clone()))]
+        if row.ms is .Some(ms) { fields.push(("durationMs", std.json.Value.from_u64(ms))) }
+        if !row.error.is_empty() { fields.push(("error", .Str(row.error.clone()))) }
+        if row.cost > 0.0 { fields.push(("cost", std.json.Value.from_f64(row.cost))) }
+        calls.push(pi_blood.mcp.object(fields))
+    }
+    let fields: Vec<(str, std.json.Value)> = [("calls", pi_blood.mcp.list(calls))]
+    if file is .Some(path) { fields.push(("fullOutputPath", .Str(path.clone()))) }
+    pi_blood.mcp.object(fields)
+}
+
+/// Tells the user which calls there are.
+priv fn publish(s: Script, emit: pi_blood.ai.message.Event -> ()) {
+    emit(.ToolUpdate { call: s.call.clone(), partial: pi_blood.ai.message.ToolResult { content: [], details: .Some(details(s.rows, .None)), ..s.call.text_result("", false, 0) } })
+}
+
+/// Builds the script and runs it to its end.
+priv fn start(
+    mut s: Script,
+    source: Source,
+    cancel: std.tasks.CancelSource,
+    until: u64,
+    find: Vec<str> -> Catalog,
+    order: pi_blood.ai.message.ToolCall -> pi_blood.agent.Order,
+    execute: (pi_blood.ai.message.ToolCall, pi_blood.ai.message.Event -> ()) -> Option<pi_blood.ai.message.ToolResult>,
+    emit: pi_blood.ai.message.Event -> (),
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Stop } {
+    let dir = std.r#test.TempDir.with_prefix("pi-codemode") catch { std.sys.IoError { kind, path } => fail .Failed("Cannot make $path: ${kind.message()}") }
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let program = std.path.join(dir.path(), "script")
+    build(script_files(source, s.catalog), program, cancel, until)?
+    // It gets no environment, and the shell is only there to limit its memory.
+    let cmd = std.sys.command("/bin/sh")
+    for arg in ["-c", "ulimit -v $MEMORY_KB; exec \"$$0\"", program] { std.sys.arg(mut cmd, arg) }
+    std.sys.in_dir(mut cmd, dir.path())
+    cmd.env = .Some([])
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { own_group: true, detached: true, reset_sigpipe: true, stdin: .Pipe, stdout: .Capture, stderr: .Capture }) catch {
+        std.sys.IoError { kind, .. } => fail .Failed("Cannot start the script: ${kind.message()}"),
+    }
+    let jobs = std.sync.Channel.unbounded<Job>()
+    let notes = std.sync.Channel.unbounded<Note>()
+    // The calls end with the script, but not the other calls of the reply.
+    let inner = std.tasks.CancelSource.new()
+    let ended = try with_workers(WORKERS, mut s, mut child, jobs, notes, inner, cancel, until, find, order, execute, emit)
+    inner.close()
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move notes)
+    std.sys.IoChild.abort(move child)
+    ended?
+}
+
+/// Starts workers by calling itself, since a loop cannot, and then follows the script.
+priv fn with_workers(
+    count: u64,
+    mut s: Script,
+    mut child: std.sys.IoChild,
+    jobs: std.sync.Channel<Job>,
+    notes: std.sync.Channel<Note>,
+    inner: std.tasks.CancelSource,
+    cancel: std.tasks.CancelSource,
+    until: u64,
+    find: Vec<str> -> Catalog,
+    order: pi_blood.ai.message.ToolCall -> pi_blood.agent.Order,
+    execute: (pi_blood.ai.message.ToolCall, pi_blood.ai.message.Event -> ()) -> Option<pi_blood.ai.message.ToolResult>,
+    emit: pi_blood.ai.message.Event -> (),
+) needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Stop } {
+    if count == 0 {
+        let ended = try follow_script(mut s, mut child, jobs, notes, cancel, until, order, emit)
+        inner.cancel()
+        jobs.close()
+        return ended?
+    }
+    scope {
+        let worker = fork { work(jobs, notes, find, execute) }
+        let ended = try with_workers(count - 1, mut s, mut child, jobs, notes, inner, cancel, until, find, order, execute, emit)
+        std.tasks.Task.join_ok(move worker)
+        ended?
+    }
+}
+
+priv fn work(
+    jobs: std.sync.Channel<Job>,
+    notes: std.sync.Channel<Note>,
+    find: Vec<str> -> Catalog,
+    execute: (pi_blood.ai.message.ToolCall, pi_blood.ai.message.Event -> ()) -> Option<pi_blood.ai.message.ToolResult>,
+) {
+    loop {
+        let job = jobs.recv() ?? return
+        match job {
+            .Tool { question, at, call, wants_image } => {
+                let result = execute(call, { event => let _ = notes.try_send(.Event(event.clone())) }) ?? call.text_result("Unknown tool: ${call.name}", true, 0)
+                let _ = notes.try_send(.Done { question, at, result, wants_image })
+            },
+            .Find { question, names } => {
+                let catalog = find(names)
+                let _ = notes.try_send(.Found { question, catalog })
+            },
+        }
+    }
+}
+
+priv fn follow_script(
+    mut s: Script,
+    mut child: std.sys.IoChild,
+    jobs: std.sync.Channel<Job>,
+    notes: std.sync.Channel<Note>,
+    cancel: std.tasks.CancelSource,
+    until: u64,
+    order: pi_blood.ai.message.ToolCall -> pi_blood.agent.Order,
+    emit: pi_blood.ai.message.Event -> (),
+) needs { std.sys.Clock } fails { Stop } {
+    let input = std.bytes.Bytes.new()
+    let errors = std.bytes.Bytes.new()
+    loop {
+        if cancel.is_cancelled() { fail .Aborted }
+        if until > 0 && std.sys.Clock.now() > until { fail .TimedOut(0) }
+        while notes.try_recv() is .Ok(note) { s.take_note(note, order, emit) }
+        s.start_waiting(jobs)
+        for answer in std.mem.take(mut s.answers) { child.write_all("$answer\n") ?? break }
+        let is_open = read_more(mut child, mut input, if s.running > 0 { BUSY_NS } else { IDLE_NS })
+        while (child.read_stderr_within(mut errors, 0) ?? 0) > 0 {}
+        if errors.len() > 65536 { errors.consume(errors.len() - 65536) }
+        loop {
+            let end = input.view_of().find_byte(0, input.len(), '\n')
+            if end == input.len() { break }
+            let line = std.text.from_utf8_lossy(input.view_range(0, end))
+            input.consume(end + 1)
+            let question = std.json.decode<Question>(line) ?? continue
+            if question.kind == "end" {
+                if question.error is .Some(reason) { fail .Failed(reason.clone()) }
+                return
+            }
+            s.ask(question, order, emit)
+            if s.shown.is_too_much() { fail .Failed("The script shows too much: more than $MAX_CHARS characters or $MAX_ITEMS items") }
+        }
+        if !is_open { fail .Failed(crash_text(mut child, std.text.from_utf8_lossy(errors))) }
+    }
+}
+
+/// Whether there may be more after this.
+priv fn read_more(mut child: std.sys.IoChild, mut input: std.bytes.Bytes, wait_ns: u64) -> bool {
+    try { child.read_stdout_within(mut input, wait_ns)? > 0 } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => true,
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn crash_text(mut child: std.sys.IoChild, errors: str) -> str {
+    let _ = child.wait_within(1_000_000_000) ?? .None
+    let words = compiler_words(errors)
+    if words.is_empty() { "The script stopped before its end" } else { "The script crashed:\n${cut(words, STDERR_CHARS)}" }
+}
+
+priv fn Script.answer(mut s: Script, id: u64, value: std.json.Value) { s.answers.push(pi_blood.mcp.object([("id", std.json.Value.from_u64(id)), ("value", value.clone())]).encode()) }
+
+priv fn Script.refuse(mut s: Script, id: u64, reason: str) { s.answers.push(pi_blood.mcp.object([("id", std.json.Value.from_u64(id)), ("error", .Str(reason.clone()))]).encode()) }
+
+/// Does what the script wants, or puts it in the queue.
+priv fn Script.ask(mut s: Script, q: Question, order: pi_blood.ai.message.ToolCall -> pi_blood.agent.Order, emit: pi_blood.ai.message.Event -> ()) needs { std.sys.Clock } {
+    match q.kind {
+        "text" => s.shown.add_text(value_text(q.value)),
+        "log" => s.shown.add_line(value_text(q.value)),
+        "image" => match try s.shown.add_image(q.value) { .Ok(_) => (), .Err(e) => { s.refuse(q.id, e.reason); return } },
+        "store" => match try s.store(q.name, q.value) { .Ok(_) => (), .Err(e) => { s.refuse(q.id, e.reason); return } },
+        "forget" => s.forget(q.name),
+        "load" => { s.answer(q.id, s.value_of(q.name)); return },
+        "call" | "read_image" => { s.call_tool(q, order, emit); return },
+        "models" => { s.refuse(q.id, "models is not there yet"); return },
+        _ => {
+            let names = lookup_names(q)
+            if names.any({ name => !s.catalog.awaited(name).is_empty() }) { s.waiting.push(Waiting { job: .Find { question: q.clone(), names }, key: "" }) } else { s.look_up(q) }
+            return
+        },
+    }
+    s.answer(q.id, .Null)
+}
+
+/// The names in a lookup, which may be of a space that is still connecting.
+priv fn lookup_names(q: Question) -> Vec<str> {
+    if q.kind is "describe_tool" | "describe_namespace" { return [q.name.clone()] }
+    let asked = std.json.decode<Lookup>(q.value.encode()) ?? return []
+    let names = asked.names.clone()
+    if !asked.space.is_empty() { names.push(asked.space.clone()) }
+    names
+}
+
+priv fn Script.look_up(mut s: Script, q: Question) {
+    let asked = std.json.decode<Lookup>(q.value.encode()) ?? Lookup {}
+    let found: std.json.Value = match q.kind {
+        "api" => .Str(s.catalog.api(asked)),
+        "all_tools" => listing(s.catalog.tools),
+        "search_tools" => {
+            let within: Option<Vec<Space>> = if asked.space.is_empty() { .None } else { .Some(s.catalog.spaces_named(asked.space)) }
+            listing(s.catalog.search(asked.query, if asked.limit == 0 { SEARCH_MATCHES } else { asked.limit }, within))
+        },
+        "describe_tool" => match s.catalog.named(q.name) { .Some(tool) => .Str(sample(tool)), .None => .Null },
+        "describe_namespace" => s.catalog.describe_space(q.name),
+        _ => .Null,
+    }
+    s.answer(q.id, found)
+}
+
+priv fn Script.call_tool(mut s: Script, q: Question, order: pi_blood.ai.message.ToolCall -> pi_blood.agent.Order, emit: pi_blood.ai.message.Event -> ()) needs { std.sys.Clock } {
+    let .Some(tool) = s.catalog.named(q.name) else {
+        if s.catalog.awaited(q.name).is_empty() { s.refuse(q.id, "There is no tool \"${q.name}\". Look for one with api(query: …)") } else {
+            s.waiting.push(Waiting { job: .Find { question: q.clone(), names: [q.name.clone()] }, key: "" })
+        }
+        return
+    }
+    let at = s.rows.len()
+    let call = pi_blood.ai.message.ToolCall { id: "${s.call.id}/${at + 1}", name: tool.name.clone(), arguments: q.value.clone(), parent: .Some(s.call.id.clone()), ..s.call.clone() }
+    s.rows.push(Row { id: call.id.clone(), name: tool.name.clone(), args: cut(q.value.encode(), PREVIEW_CHARS), status: "running", started: std.sys.Clock.now() })
+    emit(.ToolStart(call.clone()))
+    publish(s, emit)
+    let wants_image = q.kind == "read_image"
+    match order(call) {
+        .Refused(reason) => s.settle(q.id, at, call.text_result(reason, true, 0), wants_image, emit),
+        .Queued { key } => {
+            s.rows[at].key = key.clone()
+            s.waiting.push(Waiting { job: .Tool { question: q.id, at, call, wants_image }, key: key.clone() })
+        },
+        .Parallel | .Sequential => s.waiting.push(Waiting { job: .Tool { question: q.id, at, call, wants_image }, key: "" }),
+    }
+}
+
+/// Hands on what does not have to wait for a call with the same key.
+priv fn Script.start_waiting(mut s: Script, jobs: std.sync.Channel<Job>) {
+    let left: Vec<Waiting> = []
+    let waiting = std.mem.take(mut s.waiting)
+    for item in move waiting {
+        if !item.key.is_empty() && (s.keys.contains(item.key) || left.any({ other => other.key == item.key })) {
+            left.push(item)
+            continue
+        }
+        let Waiting { job, key } = item
+        if !key.is_empty() { s.keys.push(key) }
+        s.running += 1
+        let _ = jobs.try_send(job)
+    }
+    s.waiting = left
+}
+
+priv fn Script.take_note(mut s: Script, note: Note, order: pi_blood.ai.message.ToolCall -> pi_blood.agent.Order, emit: pi_blood.ai.message.Event -> ()) needs { std.sys.Clock } {
+    match note {
+        .Event(event) => emit(event),
+        .Done { question, at, result, wants_image } => {
+            s.running -= 1
+            let key = s.rows[at].key.clone()
+            s.keys.retain { other => other != key }
+            s.settle(question, at, result, wants_image, emit)
+        },
+        .Found { question, catalog } => {
+            s.running -= 1
+            s.catalog = catalog.clone()
+            if question.kind is "call" | "read_image" { s.call_tool(question, order, emit) } else { s.look_up(question) }
+        },
+    }
+}
+
+/// Ends the call in row `at` and gives the script what it is to get.
+priv fn Script.settle(mut s: Script, question: u64, at: u64, result: pi_blood.ai.message.ToolResult, wants_image: bool, emit: pi_blood.ai.message.Event -> ()) needs { std.sys.Clock } {
+    let ms = (std.sys.Clock.now() - s.rows[at].started) / 1_000_000
+    s.rows[at].ms = .Some(ms)
+    s.rows[at].status = if result.is_error { "error" } else { "ok" }
+    if result.is_error { s.rows[at].error = cut(pi_blood.ai.message.text_of(result.content), ERROR_CHARS) }
+    emit(.ToolEnd(pi_blood.ai.message.ToolResult { duration_ms: .Some(ms), ..result.clone() }))
+    publish(s, emit)
+    match try script_value(result, wants_image) {
+        .Ok(value) => s.answer(question, value),
+        .Err(e) => s.refuse(question, e.reason),
+    }
+}
+
+/// What the script gets of a result. One with data gives that even if it reports an error.
+priv fn script_value(result: pi_blood.ai.message.ToolResult, wants_image: bool) -> std.json.Value fails { BadSource } {
+    let text = std.text.join([part_text(part) for part in result.content if part is .Text(_)], "\n")
+    if !wants_image && result.structured is .Some(value) { return value.clone() }
+    if result.is_error { fail BadSource { reason: if text.is_empty() { "The tool ${result.tool_name} failed" } else { text } } }
+    for part in result.content {
+        if part is .Image { data, mime_type } {
+            if !wants_image { fail BadSource { reason: "This is an image. Get it with tools.read_image" } }
+            let fields: Vec<(str, std.json.Value)> = [("data", .Str(data.clone())), ("mimeType", .Str(mime_type.clone()))]
+            if !text.is_empty() { fields.push(("note", .Str(text.clone()))) }
+            return pi_blood.mcp.object(fields)
+        }
+    }
+    if wants_image { fail BadSource { reason: "This is not an image. Get it with tools.read" } }
+    .Str(text)
+}
+
+priv fn part_text(part: pi_blood.ai.message.Part) -> str { if part is .Text(text) { text.clone() } else { "" } }
+
+priv fn Script.value_of(s: Script, key: str) -> std.json.Value {
+    for (name, value) in s.kept { if name == key { return value.clone() } }
+    .Null
+}
+
+priv fn without(entries: Vec<(str, std.json.Value)>, key: str) -> Vec<(str, std.json.Value)> { [(name.clone(), value.clone()) for (name, value) in entries if name != key] }
+
+priv fn Script.store(mut s: Script, key: str, value: std.json.Value) fails { BadSource } {
+    if key.len() > MAX_VALUE_CHARS || value.encode().len() > MAX_VALUE_CHARS { fail BadSource { reason: "store takes at most $MAX_VALUE_CHARS characters of JSON for a value" } }
+    let rest = without(s.kept, key)
+    let total = key.len() + value.encode().len()
+    for (name, old) in rest { total += name.len() + old.encode().len() }
+    if total > MAX_STORE_CHARS { fail BadSource { reason: "store keeps at most $MAX_STORE_CHARS characters of JSON in total. Forget what you no longer need" } }
+    rest.push((key.clone(), value.clone()))
+    s.kept = rest
+    s.set = without(s.set, key)
+    s.set.push((key.clone(), value.clone()))
+    s.deleted.retain { name => name != key }
+}
+
+priv fn Script.forget(mut s: Script, key: str) {
+    s.kept = without(s.kept, key)
+    s.set = without(s.set, key)
+    if !s.deleted.contains(key) { s.deleted.push(key.clone()) }
+}
+
+/// What `entries` of a session, oldest first, have stored: the data of those of the kind `STORE_ENTRY`.
+pub fn stored(entries: [std.json.Value]) -> std.json.Value {
+    let kept: Vec<(str, std.json.Value)> = []
+    for data in entries {
+        if data.get_view("delete") is .Some(.List(items)) { for i in 0..items.len() { kept = without(kept, items[i].as_str() ?? "") } }
+        if data.get_view("set") is .Some(.Object { keys, values }) {
+            for i in 0..keys.len() {
+                kept = without(kept, keys[i])
+                kept.push((keys[i].clone(), values[i].clone()))
+            }
+        }
+    }
+    pi_blood.mcp.object(kept)
+}
