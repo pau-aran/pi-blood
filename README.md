@@ -438,7 +438,7 @@ variables that count for this provider only. Sign-ins that Pi saved there are le
 
 `pi_blood auth login <provider>` asks for a key and saves it there, readable only by you, and `pi_blood auth logout <provider>`
 removes it. `pi_blood auth check --provider <provider>` prints `ready`, `not_ready` or `invalid` and exits with 0, 1 or 2;
-with `--json` it prints JSON. `pi_blood auth print-api-key --provider <provider>` prints the key. Both take `--model` too.
+with `--json` it prints Pi's JSON, and with `--credentials` the key. `pi_blood auth print-api-key --provider <provider>` prints the key. Both take `--model` too.
 `ANTHROPIC_AUTH_TOKEN` is sent as a bearer token.
 
 `models.json` in the same directory adds servers that speak a known API, and changes built-in providers:

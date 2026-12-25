@@ -84,6 +84,9 @@ milestone is done when every documented item in its pages has a test or is liste
   `accept-language`. The `user-agent`, and the names that OpenRouter, NVIDIA and OpenCode are given, are ours.
 - Changing the tools or the system prompt in the middle of a conversation, with `defer_loading` and the placeholder tool
   that Pi sends to Anthropic for it. Nothing here changes them midway without starting the cache anew.
+- Message threads on api.anthropic.com, where a request names the last reply and carries only what is new. Every request
+  here has the whole conversation, which the model reads the same way. `supportsMessageThreads` does nothing.
+- The diagnostics that Pi saves with a reply when it dropped strict schemas or Anthropic dropped thinking.
 
 ### Left out of milestone 9
 

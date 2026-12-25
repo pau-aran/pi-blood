@@ -1,0 +1,53 @@
+namespace pi_blood.ai.loose_tools
+
+priv fn request_to(id: str) -> pi_blood.ai.provider.Request fails { pi_blood.ai.provider.SetupError } {
+    let tool = pi_blood.ai.message.ToolSpec { name: "t", description: "d", parameters: r#"{"type":"object","properties":{}}"#, strict: true }
+    pi_blood.ai.provider.Request {
+        model: pi_blood.ai.provider.select_model(id)?, api_key: "k", tools: [tool],
+        messages: [.User { content: [.Text("Hi")], timestamp: 0 }],
+    }
+}
+
+priv fn refused(error: str) -> pi_blood.ai.message.Assistant {
+    pi_blood.ai.message.Assistant { error: .Some(error.clone()), ..pi_blood.ai.provider.unfinished_reply("", "", "", 0) }
+}
+
+priv fn is_refused_for(request: pi_blood.ai.provider.Request, why: str) -> bool {
+    is_needed(request, refused("anthropic error: $why (HTTP 400, invalid_request_error)"))
+}
+
+test "only a refusal of strict schemas asks for loose tools" {
+    let request = request_to("anthropic/claude-opus-5")?
+    assert is_refused_for(request, "The compiled grammar is too large, simplify") && is_refused_for(request, "Too many strict tools (21)")
+    assert is_refused_for(request, "Schemas contains too many parameters with union types (17)")
+    assert is_refused_for(request, "property 'x-a' is not supported, because it is not a JSON Schema keyword. Remove it.")
+    assert !is_refused_for(request, "max_tokens: too large")
+    assert !is_needed(request, refused("The compiled grammar is too large (HTTP 500, api_error)"))
+    assert !is_needed(pi_blood.ai.provider.Request { tools: of(request.tools), ..request.clone() }, refused("The compiled grammar is too large (HTTP 400)"))
+}
+
+/// What is sent to `id`, where strict schemas are refused with `body`, and whether to stay without them.
+priv fn asked(id: str, body: str) -> (Vec<str>, bool) fails { pi_blood.ai.provider.SetupError } {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig { default_reply: .Some(.Ok { status: 400, body: std.bytes.of_str(body) }) }) } {
+        let reply = pi_blood.ai.provider.stream(request_to(id)?) { _ => () }
+        let sent = [if one.body is .Json(data) { std.text.from_utf8_lossy(data) } else { "" } for one in http.ClientStubCtrl.requests()]
+        (sent, reply.loose_tools)
+    }
+}
+
+test "a refused request goes out once more with loose tools" {
+    let (sent, loose) = asked("anthropic/claude-opus-5", r#"{"type":"error","error":{"type":"invalid_request_error","message":"Too many strict tools (21)"}}"#)?
+    assert loose && sent.len() == 2 && sent[0].contains(r#""strict":true"#) && !sent[1].contains("strict")
+    let (converse, stays) = asked("amazon-bedrock/global.anthropic.claude-opus-5", r#"{"message":"The compiled grammar is too large"}"#)?
+    assert stays && converse.len() == 2 && converse[0].contains(r#""strict":true"#) && !converse[1].contains("strict")
+    let (once, kept) = asked("anthropic/claude-opus-5", r#"{"type":"error","error":{"type":"invalid_request_error","message":"Bad"}}"#)?
+    assert !kept && once.len() == 1
+}
+
+test "a reply that broke its schema is asked for again with loose tools" {
+    let sse = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"schema_enforcement_failed\"}}\n\nevent: message_stop\ndata: {}\n\n"
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig { default_reply: .Some(.Ok { status: 200, body: std.bytes.of_str(sse) }) }) } {
+        let reply = pi_blood.ai.provider.stream(request_to("anthropic/claude-opus-5")?) { _ => () }
+        assert reply.loose_tools && reply.retryable && http.ClientStubCtrl.requests().len() == 1
+    }
+}
