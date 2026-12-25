@@ -21,7 +21,15 @@ export ANTHROPIC_API_KEY=...
 git diff | ./pi_blood -p "Review this change"
 ```
 
-OpenAI models read `OPENAI_API_KEY` instead. A key can also be in `auth.json` in the agent directory
+Each provider has its own key. Models are named `<provider>/<id>`; the ids that start as shown need no provider.
+
+| Provider | Key | Ids |
+|---|---|---|
+| `anthropic` | `ANTHROPIC_API_KEY` | `claude-*` |
+| `openai` | `OPENAI_API_KEY` | `gpt-*` |
+| `google` | `GEMINI_API_KEY` | `gemini-*` |
+
+A key can also be in `auth.json` in the agent directory
 (`~/.pi/agent`), which goes before the environment:
 
 ```json
@@ -103,7 +111,7 @@ happens, print mode on stderr.
 |---|---|
 | `-p`, `--print` | Run the prompt and exit; implied when stdin or stdout is redirected |
 | `--mode <mode>` | `text`, the default; `json`: write events as JSON lines; `rpc`: serve JSON commands on stdin, without a prompt |
-| `--model <id>` | `claude-*`, `gpt-*`, `anthropic/<id>` or `openai/<id>`; defaults to the resumed model, then settings, then `claude-opus-5-6` |
+| `--model <id>` | `<provider>/<id>`, or an id that starts as in the table above; defaults to the resumed model, then settings, then `claude-opus-5-6` |
 | `-c`, `--continue` | Continue the newest session of the current directory |
 | `--session <path or id>` | Continue a session in the directory it belongs to. The start of an id is enough |
 | `--session-id <id>` | Continue the session of the current directory with this id, or start it |
