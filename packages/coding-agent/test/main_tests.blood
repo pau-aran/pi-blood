@@ -2,11 +2,13 @@ namespace pi_blood.coding_agent
 
 priv fn args(words: Vec<str>) -> Args fails { cli.Usage } { parse_args(words)? }
 
-/// What `full_prompt` makes of `words` when `input` is piped in.
-priv fn prompt_of(words: Vec<str>, input: str) -> str fails { cli.Usage, Refused, std.sys.IoError, std.Malformed } {
-    provide { std.sys.Stdio.Capture } {
+/// What `print_prompts` makes of `words` when `input` is piped in.
+priv fn prompt_of(words: Vec<str>, input: str) -> str
+    fails { cli.Usage, Refused, pi_blood.coding_agent.input_args.BadInput, std.sys.IoError, std.Malformed }
+{
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.feed_text(input)
-        full_prompt(args(words)?)?
+        print_prompts("/", args(words)?)?[0].clone()
     }
 }
 
@@ -19,14 +21,14 @@ test "piped stdin goes in front of the prompt" {
 }
 
 test "only a terminal without -p is interactive, and it is not read for a prompt" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.feed_text("typed")
         assert !is_interactive(args(["hi"])?)
         std.sys.Stdio.Capture.set_tty(true)
-        assert is_interactive(args([])?) && is_interactive(args(["hi"])?)
-        assert !is_interactive(args(["-p", "hi"])?)
-        assert full_prompt(args(["-p", "hi"])?)? == "hi"
-        assert (full_prompt(args(["-p"])?) ?? "refused") == "refused"
+        assert is_interactive(args([])?) && is_interactive(args(["hi"])?) && is_interactive(args(["--mode", "text"])?)
+        assert !is_interactive(args(["-p", "hi"])?) && !is_interactive(args(["--mode", "text", "-p", "hi"])?)
+        assert print_prompts("/", args(["-p", "hi"])?)? == ["hi"]
+        assert (print_prompts("/", args(["-p"])?) ?? []).is_empty()
     }
 }
 
@@ -95,6 +97,7 @@ test "--no-session writes nothing, and neither does a refused run" {
         assert run_in(home.path(), ["--no-session", "hi"], [pi_blood.coding_agent.conversation.says("Hello")])?.starts_with("0 Hello\n")
         assert run_in(home.path(), ["--model", "nope", "hi"], [])?.starts_with("1 pi_blood: unknown model")
         assert run_in(home.path(), ["--session", home.join("none")?, "hi"], [])?.starts_with("1 pi_blood: ")
+        assert run_in(home.path(), ["@${home.join("none")?}", "hi"], [])?.starts_with("1 pi_blood: File not found")
         assert !std.sys.Fs.exists(home.join(".pi")?)?
         assert (try args(["-c", "--no-session"])).is_err()
     }
@@ -115,13 +118,15 @@ test "--session works in the session's directory, which must exist" {
     }
 }
 
-test "--mode rpc serves until stdin ends, and other modes are refused" {
+test "--mode rpc serves until stdin ends, and rejects prompts, @file, -p, and unknown modes" {
     provide { std.sys.Host, std.tasks.PoolTasks, pi_blood.coding_agent.interactive.Terminal } {
         let home = std.r#test.TempDir.with_prefix("home")?
         defer std.r#test.TempDir.close_quiet(move home)
         assert run_in(home.path(), ["--mode", "rpc", "--no-session"], [])? == "0 "
-        assert run_in(home.path(), ["--mode", "json"], [])?.starts_with("1 pi_blood: Unknown mode \"json\"")
-        assert (try args(["--mode", "rpc", "hi"])).is_err()
+        assert run_in(home.path(), ["--mode", "nope"], [])?.starts_with("1 pi_blood: Unknown mode \"nope\"")
+        assert run_in(home.path(), ["--mode", "rpc", "hi"], [])?.starts_with("1 pi_blood: Prompt arguments are not supported in RPC mode")
+        assert run_in(home.path(), ["--mode", "rpc", "@a.txt"], [])?.starts_with("1 pi_blood: @file arguments are not supported in RPC mode")
+        assert run_in(home.path(), ["--mode", "rpc", "-p"], [])?.starts_with("1 pi_blood: --print cannot be used with --mode rpc")
     }
 }
 
@@ -226,7 +231,114 @@ test "tool selection flags choose which tools reach the model" {
         let bad = run_in(home.path(), ["--no-session", "--tools", "read,+write", "hi"], [])?
         assert bad.starts_with("1 pi_blood: --tools: tool names cannot be mixed")
 
+        assert args(["-xt=bash,ls"])?.exclude_tools == .Some("bash,ls")
         let literal_prompt = args(["--no-session", "--", "-nt"])?
-        assert !literal_prompt.no_tools && literal_prompt.prompt == .Some("-nt")
+        assert !literal_prompt.no_tools && literal_prompt.messages == ["-nt"]
     }
 }
+test "prompt templates expand /name, obey project trust, and support --prompt-template and -np" {
+    provide { std.sys.Host, std.tasks.PoolTasks, pi_blood.coding_agent.interactive.Terminal } {
+        let home = std.r#test.TempDir.with_prefix("home")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let work = home.join("work")?
+        std.sys.Fs.make_dir_all(home.join(".pi/agent/prompts")?)?
+        std.sys.Fs.make_dir_all(std.path.join(work, ".pi/prompts"))?
+        std.sys.write_text(home.join(".pi/agent/prompts/rev.md")?, "---\ndescription: User rev\n---\nUser $${1:-default}\n")?
+        std.sys.write_text(std.path.join(work, ".pi/prompts/rev.md"), "---\ndescription: Project rev\n---\nProject $1\n")?
+        std.sys.write_text(std.path.join(work, "extra.md"), "Extra $@\n")?
+        let path = pi_blood.coding_agent.session.create(home.path(), work)?.path
+
+        let untrusted = run_in(home.path(), ["--session", path.clone(), "/rev"], [pi_blood.coding_agent.conversation.says("Ok")])?
+        assert untrusted.contains("project prompt templates not loaded") && untrusted.contains("User default")
+
+        let trusted = run_in(home.path(), ["-a", "--session", path.clone(), "/rev security"], [pi_blood.coding_agent.conversation.says("Ok")])?
+        assert trusted.contains("Project security") && !trusted.contains("not trusted")
+
+        let explicit = run_in(home.path(), ["-np", "--prompt-template", "extra.md", "--session", path.clone(), "/extra one two"], [pi_blood.coding_agent.conversation.says("Ok")])?
+        assert explicit.contains("Extra one two")
+
+        let disabled = run_in(home.path(), ["--no-prompt-templates", "--session", path, "/rev"], [pi_blood.coding_agent.conversation.says("Ok")])?
+        assert disabled.contains(r#""text":"/rev""#)
+    }
+}
+
+test "system prompt files obey project trust, and CLI flags override system prompt, context files, and skills" {
+    provide { std.sys.Host, std.tasks.PoolTasks, pi_blood.coding_agent.interactive.Terminal } {
+        let home = std.r#test.TempDir.with_prefix("home")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let work = home.join("work")?
+        std.sys.Fs.make_dir_all(home.join(".pi/agent/skills/base")?)?
+        std.sys.Fs.make_dir_all(std.path.join(work, ".pi"))?
+        std.sys.write_text(home.join(".pi/agent/AGENTS.md")?, "Global rule.")?
+        std.sys.write_text(home.join(".pi/agent/SYSTEM.md")?, "User system.")?
+        std.sys.write_text(home.join(".pi/agent/APPEND_SYSTEM.md")?, "User append.")?
+        std.sys.write_text(std.path.join(work, ".pi/SYSTEM.md"), "Project system.")?
+        std.sys.write_text(std.path.join(work, ".pi/APPEND_SYSTEM.md"), "Project append.")?
+        std.sys.write_text(home.join(".pi/agent/skills/base/SKILL.md")?, "---\nname: base\ndescription: Base skill\n---\nBase.")?
+        std.sys.write_text(std.path.join(work, "extra-skill.md"), "---\ndescription: Extra skill\n---\nExtra.")?
+        let path = pi_blood.coding_agent.session.create(home.path(), work)?.path
+
+        let untrusted = run_in(home.path(), ["--session", path.clone(), "hi"], [pi_blood.coding_agent.conversation.says("Ok")])?
+        assert untrusted.contains("project SYSTEM.md not loaded") && untrusted.contains("project APPEND_SYSTEM.md not loaded")
+        assert untrusted.contains("User system.") && untrusted.contains("User append.") && !untrusted.contains("Project system.")
+
+        let trusted = run_in(home.path(), ["-a", "--session", path.clone(), "hi"], [pi_blood.coding_agent.conversation.says("Ok")])?
+        assert trusted.contains("Project system.") && trusted.contains("Project append.") && !trusted.contains("User system.")
+
+        let overridden = run_in(
+            home.path(),
+            ["-nc", "-ns", "--skill", "extra-skill.md", "--system-prompt", "CLI role.", "--append-system-prompt", "Add one.", "--append-system-prompt", "Add two.", "--session", path, "hi"],
+            [pi_blood.coding_agent.conversation.says("Ok")],
+        )?
+        assert overridden.contains("CLI role.") && overridden.contains("Add one.") && overridden.contains("Add two.")
+        assert overridden.contains("- extra-skill: Extra skill")
+        assert !overridden.contains("Global rule.") && !overridden.contains("Base skill") && !overridden.contains("Project system.")
+    }
+}
+
+test "@file, multiple messages, --, and --mode text run sequentially in print mode" {
+    provide { std.sys.Host, std.tasks.PoolTasks, pi_blood.coding_agent.interactive.Terminal } {
+        let home = std.r#test.TempDir.with_prefix("home")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let work = home.join("work")?
+        std.sys.Fs.make_dir_all(work)?
+        std.sys.write_text(std.path.join(work, "note.txt"), "hello world")?
+        let path = pi_blood.coding_agent.session.create(home.path(), work)?.path
+
+        let script: Vec<http.StubReply> = [
+            pi_blood.coding_agent.conversation.says("First reply"),
+            pi_blood.coding_agent.conversation.says("Second reply"),
+        ]
+        let ran = run_in(home.path(), ["--mode", "text", "-p", "--session", path.clone(), "--", "@note.txt", "-dash prompt", "second prompt"], script)?
+        assert ran.starts_with("0 First reply\nSecond reply\n")
+        assert ran.contains("<file name=\\\"$work/note.txt\\\">\\nhello world\\n</file>\\n-dash prompt")
+
+        let missing = run_in(home.path(), ["--session", path, "@missing.txt"], [])?
+        assert missing.starts_with("1 pi_blood: File not found: $work/missing.txt")
+    }
+}
+
+test "--mode json streams JSONL on stdout and sends warnings to stderr" {
+    provide { std.sys.Host, std.tasks.PoolTasks, pi_blood.coding_agent.interactive.Terminal } {
+        let home = std.r#test.TempDir.with_prefix("home")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let work = home.join("work")?
+        std.sys.Fs.make_dir_all(std.path.join(work, ".pi"))?
+        std.sys.write_text(std.path.join(work, ".pi/SYSTEM.md"), "Untrusted.")?
+        let path = pi_blood.coding_agent.session.create(home.path(), work)?.path
+        provide {
+            std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.path()), ("ANTHROPIC_API_KEY", "test-key")])?),
+            std.sys.Stdio.Capture,
+            http.Client.Stub(http.ClientStubConfig.empty()),
+            pi_blood.coding_agent.conversation.ScriptedModel([pi_blood.coding_agent.conversation.says("Hi")]),
+        } {
+            assert run(args(["--mode", "json", "--session", path, "hello"])?) == 0
+            let stdout = std.sys.Stdio.Capture.stdout_text()?
+            let stderr = std.sys.Stdio.Capture.stderr_text()?
+            assert stderr.contains("project SYSTEM.md not loaded")
+            let records = ["$line\n" for line in stdout.lines()]
+            assert pi_blood.coding_agent.rpc.shape(records) == "session agent_start turn_start message_start:user message_end:user message_start:assistant message_update:text_start message_update:text_delta message_update:text_end message_end:assistant turn_end agent_end agent_settled"
+        }
+    }
+}
+
