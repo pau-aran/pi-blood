@@ -1,0 +1,76 @@
+namespace pi_blood.coding_agent.interactive
+
+/// The rows between the two rules, and the rules.
+priv fn editor_part(screen: Screen) -> Vec<str> {
+    let rows = [screen.app.row(i).trim_end() for i in 0..screen.app.rt.rows.to_u64()]
+    let rules = [i for i in 0..rows.len() if rows[i].starts_with("─")]
+    rows.slice(rules[0], rules[rules.len() - 1] + 1)
+}
+
+test "the editor wraps between words and grows to three tenths of the screen" {
+    let screen = open_screen(20, 40)
+    let _ = send_keys(mut screen, "one two three four five six")
+    let rule = "─".repeat(20)
+    assert editor_part(screen) == [rule.clone(), "one two three four", "five six", rule.clone()]
+    let _ = send_keys(mut screen, "\u{3}${std.text.join(["row $i" for i in 1..=20], "\n").replace("\n", "\u{1b}[106;5u")}")
+    let rows = editor_part(screen)
+    assert rows.len() == 14 && rows[0] == "───── ↑ 8 more ─────" && rows[1] == "row 9" && rows[12] == "row 20" && rows[13] == rule
+    let _ = send_keys(mut screen, "\u{1b}[5;5~\u{1b}[5;5~")
+    let rows = editor_part(screen)
+    assert rows[0] == rule && rows[1] == "row 1" && rows[13] == "───── ↓ 8 more ─────"
+}
+
+test "on a small screen the editor still has five rows, and rules without room are cut" {
+    let screen = open_screen(12, 12)
+    let _ = send_keys(mut screen, "a\u{1b}[106;5ub\u{1b}[106;5uc\u{1b}[106;5ud\u{1b}[106;5ue\u{1b}[106;5uf")
+    let rows = editor_part(screen)
+    assert rows == ["─ ↑ 1 more ─", "b", "c", "d", "e", "f", "─".repeat(12)]
+    assert hidden_rule("↑", 3, 11) == "─── ↑ 3 ..." && hidden_rule("↑", 3, 15) == "── ↑ 3 more ───" && hidden_rule("↑", 3, 2) == ".."
+}
+
+priv fn is_block(app: tui.TestApp<Update>, row: u64, col: u64) -> bool {
+    (terminal.unpack_attr(terminal.cell(app.rt.grid, col, row).a).bits & terminal.ATTR_REVERSE.bits) != 0
+}
+
+test "the cursor is a block, or that of the terminal" {
+    let screen = open_screen(40, 14)
+    let _ = send_keys(mut screen, "ab\u{1b}[D")
+    let top = screen.state.editor_place.top
+    assert !is_block(screen.app, top, 0) && is_block(screen.app, top, 1) && !is_block(screen.app, top, 2)
+    screen.state.editor_look = EditorLook { padding: 2, real_cursor: true }
+    redraw(mut screen)
+    assert screen.app.row(top) .trim_end() == "  ab" && !is_block(screen.app, top, 3)
+    place_cursor(mut screen.app.rt.grid, mut screen.app.rt.enc, mut screen.state)
+    assert screen.app.rt.grid.cursor_visible && screen.app.rt.grid.cursor_col == 3 && screen.app.rt.grid.cursor_row == top
+}
+
+test "a click puts the cursor in the text" {
+    let screen = open_screen(40, 14)
+    let _ = send_keys(mut screen, "one\u{1b}[106;5utwo")
+    let top = screen.state.editor_place.top
+    let _ = send_keys(mut screen, "\u{1b}[<0;2;${top + 1}M\u{1b}[<0;2;${top + 1}m-")
+    assert screen.state.editor.text() == "o-ne\ntwo"
+    let _ = send_keys(mut screen, "\u{1b}[<0;30;${top + 2}M+")
+    assert screen.state.editor.text() == "o-ne\ntwo+"
+}
+
+test "a line feed is a new line, and so is Enter after a backslash" {
+    let screen = open_screen(40, 14)
+    assert send_keys(mut screen, "one\\\rtwo\\x") == []
+    assert screen.state.editor.text() == "one\ntwo\\x"
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(std.bytes.of_str("a\nb\n\u{1b}[200~c\nd\u{1b}[201~\n"))
+    assert !spell_line_feeds(mut bytes, 2, false)
+    assert std.text.from_utf8_lossy(bytes.view_of()) == "a\nb\u{1b}[106;5u\u{1b}[200~c\nd\u{1b}[201~\u{1b}[106;5u"
+    let part = std.bytes.Bytes.new()
+    part.push_bytes(std.bytes.of_str("\u{1b}[200~c\n"))
+    assert spell_line_feeds(mut part, 0, false) && spell_line_feeds(mut part, 8, true) && std.text.from_utf8_lossy(part.view_of()).ends_with("c\n")
+}
+
+test "with Enter for a new line, a backslash makes it send" {
+    let screen = open_screen(40, 14)
+    let warnings: Vec<str> = []
+    provide { std.sys.MemFs } { screen.state.keys = bindings_from(r#"{"tui.input.newLine": "enter", "tui.input.submit": "shift+enter"}"#, mut warnings)? }
+    assert send_keys(mut screen, "a\rb") == [] && screen.state.editor.text() == "a\nb"
+    assert send_keys(mut screen, "\\\r") == [Request.Submit("a\nb")]
+}

@@ -105,14 +105,15 @@ milestone is done when every documented item in its pages has a test or is liste
   out of scope. `/debug` writes a file for Pi's developers. `!` commands typed during a turn wait for its end,
   where Pi runs them beside it.
 - **Keys.** The Windows and WSL defaults: Windows is out of scope, and WSL is not told apart. The actions
-  `tui.input.copy` and `tui.altScreen.search*`: the view has no selection or search of its own. Ctrl-V pastes no
+  `tui.input.copy` and `tui.altScreen.search*`: the view has no selection or search of its own. Words of Chinese and
+  Japanese are not told apart by a dictionary: the keys for words take a run of such characters as one. Ctrl-V pastes no
   images or files on macOS, which has no command for them, and takes only the formats that models do.
 - **Themes.** `system` uses the terminal's 16 colors by their numbers, as Pi does for a terminal that
   answers no queries, instead of building colors from the palette. `scrollbar*`, `searchMatch*` and `export.*` are checked
   but have nothing to color yet: exported pages keep their own style.
 - **Markdown.** Formulas and mermaid diagrams stay as they were written.
   Languages without rules of their own have the one color of a code block.
-- **Settings.** `/settings` has only settings that something here reads. Missing are `showHardwareCursor`, `outputPad`, `terminal.clearOnShrink`,
+- **Settings.** `/settings` has only settings that something here reads. Missing are `outputPad`, `terminal.clearOnShrink`,
   `transport`, `sessionShareDestination`, `cacheWarming`, `markdown.mermaid`, `collapseChangelog`, `warnings`, `notices` and
   the `fullscreen*` ones but for what is printed at the end and the mouse wheel, whose `auto` is 3 lines without getting faster. A change during a turn counts from its end on.
 - **Images.** None in regular mode, where the view does not know its place on the screen. None inside tmux, screen or Zellij, unless forced: they do not pass them on. iTerm2 cannot show part of an

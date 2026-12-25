@@ -1,13 +1,12 @@
-/// Editing commands for a `tui.TextInputState` that it has no keys of its own for, or whose keys a
-/// caller wants to choose.
+/// The editing commands, and what they do in a `tui.TextInputState`, for the text fields of dialogs.
+/// `editor.blood` has the text of several lines.
 namespace pi_blood.tui
 
-priv const PAGE_LINES: u64 = 8
 priv const KILL_LIMIT: u64 = 32
 
 @derive(Copy, Eq)
 pub enum Edit {
-    /// These move by a line, and past the first or last line through the history.
+    /// These move by a row, and past the first or last one through the history.
     Up,
     Down,
     HistoryPrevious,
@@ -18,7 +17,7 @@ pub enum Edit {
     WordRight,
     LineStart,
     LineEnd,
-    /// The next character typed is where to go.
+    /// The next character typed is where to go. Only an `Editor` has these, a history and pages.
     JumpForward,
     JumpBackward,
     PageUp,
@@ -42,51 +41,12 @@ pub struct EditMemory {
     /// Oldest first.
     priv killed: Vec<str> = [],
     priv yank: Option<Yanked> = .None,
-    priv jump: Option<Edit> = .None,
-    /// Oldest first.
-    priv history: Vec<str> = [],
-    priv browsing: Option<u64> = .None,
-    /// What was in the editor before browsing.
-    priv draft: str = "",
 }
 
 @derive(Copy)
 priv struct Yanked { start: u64, end: u64, from: u64 }
 
 pub fn new_edit_memory() -> EditMemory { EditMemory {} }
-
-/// Adds a submitted text to the history. The same text twice in a row counts once.
-pub fn EditMemory.remember(mut m: EditMemory, text: str) {
-    m.browsing = .None
-    if text.trim().is_empty() || (!m.history.is_empty() && m.history[m.history.len() - 1] == text) { return }
-    m.history.push(text.clone())
-}
-
-/// Whether the next character is where a jump goes.
-pub fn EditMemory.is_jumping(m: EditMemory) -> bool { m.jump.is_some() }
-
-/// Ends a jump at `character`, or gives it up when that is `.None`.
-pub fn EditMemory.finish_jump(mut m: EditMemory, mut input: tui.TextInputState, character: Option<u32>) {
-    let jump = std.mem.replace(mut m.jump, .None)
-    let .Some(code) = character else { return }
-    let text = input.text()
-    let caret = input.caret()
-    let wanted = std.text.from_scalar(code)
-    if jump == .Some(.JumpForward) {
-        if caret >= text.len() { return }
-        let from = std.text.next_grapheme(text, caret)
-        if (try text.find_from(wanted, from)) is .Ok(at) { move_caret(mut input, at) }
-    } else {
-        let found: Option<u64> = .None
-        let at: u64 = 0
-        while (try text.find_from(wanted, at)) is .Ok(next) {
-            if next >= caret { break }
-            found = .Some(next)
-            at = next + wanted.len()
-        }
-        if found is .Some(target) { move_caret(mut input, target) }
-    }
-}
 
 /// The input has no way to set its caret, only keys that move it.
 pub fn move_caret(mut input: tui.TextInputState, target: u64) {
@@ -109,19 +69,15 @@ priv fn press(mut input: tui.TextInputState, code: u32, mods: u8 = 0) {
 pub fn edit(mut input: tui.TextInputState, mut m: EditMemory, command: Edit) {
     let yank = std.mem.replace(mut m.yank, .None)
     match command {
-        .Up => if on_first_line(input) { older(mut input, mut m) } else { press(mut input, terminal.KEY_UP) },
-        .Down => if on_last_line(input) { newer(mut input, mut m) } else { press(mut input, terminal.KEY_DOWN) },
-        .HistoryPrevious => older(mut input, mut m),
-        .HistoryNext => newer(mut input, mut m),
+        .Up => press(mut input, terminal.KEY_UP),
+        .Down => press(mut input, terminal.KEY_DOWN),
+        .HistoryPrevious | .HistoryNext | .JumpForward | .JumpBackward | .PageUp | .PageDown => {},
         .Left => press(mut input, terminal.KEY_LEFT),
         .Right => press(mut input, terminal.KEY_RIGHT),
         .WordLeft => press(mut input, terminal.KEY_LEFT, terminal.MOD_ALT),
         .WordRight => press(mut input, terminal.KEY_RIGHT, terminal.MOD_ALT),
         .LineStart => press(mut input, terminal.KEY_HOME),
         .LineEnd => press(mut input, terminal.KEY_END),
-        .JumpForward | .JumpBackward => m.jump = .Some(command),
-        .PageUp => for _ in 0..PAGE_LINES { press(mut input, terminal.KEY_UP) },
-        .PageDown => for _ in 0..PAGE_LINES { press(mut input, terminal.KEY_DOWN) },
         .DeleteCharBackward => press(mut input, terminal.KEY_BACKSPACE),
         .DeleteCharForward => press(mut input, terminal.KEY_DELETE),
         .DeleteWordBackward => kill(mut input, mut m, 'w'),
@@ -164,38 +120,4 @@ priv fn EditMemory.keep(mut m: EditMemory, move text: str) {
 priv fn put_back(mut input: tui.TextInputState, mut m: EditMemory, start: u64, end: u64, from: u64) {
     let _ = input.replace_range(start, end, m.killed[from])
     m.yank = .Some(Yanked { start, end: input.caret(), from })
-}
-
-priv fn on_first_line(input: tui.TextInputState) -> bool {
-    !input.text()[..input.caret()].contains("\n")
-}
-
-priv fn on_last_line(input: tui.TextInputState) -> bool {
-    !input.text()[input.caret()..].contains("\n")
-}
-
-/// The place in the history, unless the text was changed since it came from there.
-priv fn place(input: tui.TextInputState, m: EditMemory) -> Option<u64> {
-    let at = m.browsing?
-    if m.history[at] == input.text() { .Some(at) } else { .None }
-}
-
-priv fn older(mut input: tui.TextInputState, mut m: EditMemory) {
-    let at = place(input, m)
-    if at.is_none() { m.draft = input.text() }
-    let from = at ?? m.history.len()
-    if from == 0 { return }
-    m.browsing = .Some(from - 1)
-    input.set_text(m.history[from - 1].clone())
-}
-
-priv fn newer(mut input: tui.TextInputState, mut m: EditMemory) {
-    let .Some(at) = place(input, m) else { return }
-    if at + 1 < m.history.len() {
-        m.browsing = .Some(at + 1)
-        input.set_text(m.history[at + 1].clone())
-    } else {
-        m.browsing = .None
-        input.set_text(m.draft.clone())
-    }
 }
