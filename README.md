@@ -132,7 +132,7 @@ and events come out as JSON lines on stdout, in the format of
 It serves these commands of [Pi's list](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/rpc-commands.md),
 and answers any other with an error:
 
-- `prompt`, `steer`, `follow_up`, `abort`, `clear_queue`
+- `prompt`, `steer`, `follow_up`, `abort`, `clear_queue`, `set_steering_mode`, `set_follow_up_mode`
 - `compact`, `set_auto_compaction`, `set_auto_retry`, `abort_retry`
 - `set_model`, `cycle_model`, `get_available_models`
 - `set_thinking_level`, `cycle_thinking_level`, `get_available_thinking_levels`
@@ -141,8 +141,9 @@ and answers any other with an error:
 - `get_fork_messages`, `get_entries`, `get_tree`, `export_html`
 - `bash`, `abort_bash`
 
-A prompt with images is refused. During a run, a new model, thinking level or session name and the two `set_auto` commands take effect when it ends, and so
-do queries for entries when the session is not saved. Closing stdin, or SIGTERM, cancels
+An `abort` lets queued messages go on; send `clear_queue` first to keep them back. A prompt with images is
+refused. During a run, a new model, thinking level or session name and the two `set_auto` commands take effect
+when it ends, and so do queries for entries when the session is not saved. Closing stdin, or SIGTERM, cancels
 what is running, kills its processes and exits. A second signal exits at once.
 
 A prompt that starts with `/name` is replaced by the prompt template `name.md` from `.pi/prompts` in a trusted
