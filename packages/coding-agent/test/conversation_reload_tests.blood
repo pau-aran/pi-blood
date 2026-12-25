@@ -1,0 +1,42 @@
+namespace pi_blood.coding_agent.conversation
+
+priv fn tool_names(c: Conversation) -> Vec<str> { [tool.name.clone() for tool in c.tools] }
+
+test "reloading reads the settings and resources again and keeps the session" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([says("A"), says("B")]) } {
+        let dir = std.r#test.TempDir.with_prefix("reload")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let agent = dir.path()
+        std.sys.Fs.make_dir_all(dir.join("prompts")?)?
+        std.sys.write_text(dir.join("settings.json")?, r#"{"defaultTools":["read","bash"]}"#)?
+        std.sys.write_text(dir.join("AGENTS.md")?, "Old rules.")?
+        let c = start_with(agent, agent, .None, StartOptions {}, .New(dir.join("sessions")?))?
+        c.session_dir = .Some(agent.clone())
+        c.approval = .Some(false)
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let _ = c.run_turn("one", cancel) { _ => () }?
+        c.set_thinking(.Low)?
+        let session = c.history().path.clone()
+        let entries = c.history().entries.len()
+
+        std.sys.write_text(dir.join("settings.json")?, r#"{"defaultTools":["bash","grep"],"defaultThinkingLevel":"high","hideThinkingBlock":true}"#)?
+        std.sys.write_text(dir.join("AGENTS.md")?, "New rules.")?
+        std.sys.write_text(dir.join("prompts/greet.md")?, "Say hello.")?
+        c.reload()?
+        // The tools that the settings no longer name stay.
+        let tools = tool_names(c)
+        assert tools.len() == 3 && tools.contains("read") && tools.contains("bash") && tools.contains("grep")
+        assert c.system.contains("New rules.") && !c.system.contains("Old rules.") && c.templates.len() == 1
+        assert c.thinking() == .Low && c.session_dir == .Some(agent.clone()) && c.approval == .Some(false)
+        assert c.history().path == session && c.history().entries.len() == entries
+        let _ = c.run_turn("/greet", cancel) { _ => () }?
+        assert sent(1)?.contains("one") && sent(1)?.contains("Say hello.")
+        // Only the reload keeps tools, not what comes after it.
+        assert c.options.kept_tools.is_empty() && c.options.thinking.is_none()
+
+        std.sys.write_text(dir.join("settings.json")?, "{")?
+        c.reload()?
+        assert c.warnings.any { warning => warning.contains("settings.json") }
+    }
+}
