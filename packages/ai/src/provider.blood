@@ -3,10 +3,24 @@ namespace pi_blood.ai.provider
 
 /// The most tokens to think with at each level, for models that take a number instead of an effort.
 @derive(Copy)
-pub struct Budgets { pub minimal: u64 = 1024, pub low: u64 = 2048, pub medium: u64 = 8192, pub high: u64 = 16_384 }
+pub struct Budgets { pub minimal: Option<u64> = .None, pub low: Option<u64> = .None, pub medium: Option<u64> = .None, pub high: Option<u64> = .None }
 
-/// `thinking` is brought to a level the model has. `long_cache` keeps the prompt cached for longer
-/// where the provider has a choice, at a higher price. `session_id`, the same for a whole
+/// The tokens that the user allows for thinking at `level`, if they said so. There is no more than `high`.
+pub fn Budgets.at(b: Budgets, level: pi_blood.ai.message.ThinkingLevel) -> Option<u64> {
+    match level {
+        .Off => .Some(0),
+        .Minimal => b.minimal,
+        .Low => b.low,
+        .Medium => b.medium,
+        .High | .XHigh | .Max => b.high,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum CacheUse { No, Short, Long }
+
+/// `thinking` is brought to a level the model has. `cache` is
+/// how long to keep the prompt cached, where the provider has a choice; longer has a higher price. `session_id`, the same for a whole
 /// conversation, helps some providers find the cache. `timeout_ms` is how long the provider may stay
 /// silent, and 0 is forever.
 pub struct Request {
@@ -17,35 +31,16 @@ pub struct Request {
     pub tools: Vec<pi_blood.ai.message.ToolSpec> = [],
     pub thinking: pi_blood.ai.message.ThinkingLevel = .Medium,
     pub budgets: Budgets = Budgets {},
-    pub long_cache: bool = false,
+    pub cache: CacheUse = .Short,
     pub session_id: str = "",
     pub timeout_ms: u64 = 300_000,
 }
 
 /// The tokens to think with. The reply comes out of the same limit, so some are kept for it.
 pub fn Request.budget(r: Request, level: pi_blood.ai.message.ThinkingLevel) -> u64 {
-    let tokens = match level {
-        .Off => 0,
-        .Minimal => r.budgets.minimal,
-        .Low => r.budgets.low,
-        .Medium => r.budgets.medium,
-        .High | .XHigh | .Max => r.budgets.high,
-    }
+    let usual: u64 = match level { .Off => 0, .Minimal => 1024, .Low => 2048, .Medium => 8192, .High | .XHigh | .Max => 16_384 }
+    let tokens = r.budgets.at(level) ?? usual
     std.num.min(tokens, r.model.max_output.saturating_sub(1024))
-}
-
-/// The effort of the first reply in `messages`, or without one the effort asked for now. For the
-/// whole conversation this is what it started with. A request that keeps saying so, and has each
-/// change where it happened, begins like the one before, which keeps the prompt cached.
-/// A model without the flag `supportsMidConvoEffort` takes one effort for everything, as does one
-/// that is not to think.
-pub fn Request.effort_from(r: Request, messages: [pi_blood.ai.message.Message]) -> Option<Effort> {
-    let now = r.model.effort(r.thinking)?
-    if now.level is .Off || !r.model.flag("supportsMidConvoEffort") { return .Some(now) }
-    for m in messages {
-        if m is .Assistant(reply) && reply.thinking is .Some(level) && level != .Off { return r.model.effort(level) }
-    }
-    .Some(now)
 }
 
 /// `body` with the model's own fields for it, those for the thinking level over the others.
@@ -104,6 +99,7 @@ priv fn set_price(mut usage: pi_blood.ai.message.Usage, model: Model) {
     if usage.total_tokens() == 0 { return }
     let billed = usage.cost
     usage.cost = model.cost(usage)
+    if usage.price_factor != 1.0 { usage.cost = usage.cost.times(usage.price_factor) }
     if billed.from_provider == .Some(true) { usage.cost = pi_blood.ai.message.Cost { total: billed.total, from_provider: .Some(true), ..usage.cost } }
 }
 
@@ -213,8 +209,8 @@ priv fn exchange_opened(
 ) needs { http.Client } fails { Failure, E } {
     let name = request.model.provider.clone()
     let query = if request.model.query.is_empty() { "" } else { "?${request.model.query}" }
-    let all = headers.clone()
-    for header in request.model.headers { all.push(header.clone()) }
+    let all = pi_blood.ai.identity.headers(request.model)
+    for more in [headers.clone(), pi_blood.ai.identity.session_headers(request.model, request.session_id), request.model.headers.clone()] { all.append_cloned(more) }
     let post = prepared(request, http.ClientRequest.post("${request.model.base_url}$path$query").with_json_body(body), all)?
     let opened = http.Client.open(post) catch {
         e => {

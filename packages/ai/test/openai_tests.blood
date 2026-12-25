@@ -23,14 +23,13 @@ test "encodes the prompt, history and tools of a Responses request" {
     ]
     let tools: Vec<pi_blood.ai.message.ToolSpec> = [pi_blood.ai.message.ToolSpec { name: "read", description: "Read", parameters: r#"{"type":"object"}"# }]
     let want: Vec<str> = [
-        r#"{"model":"m","input":[{"role":"developer","content":"sys"},"#,
-        r#"{"role":"user","content":"say \"hi\""},"#,
+        r#"{"model":"m","input":[{"role":"system","content":"sys"},"#,
+        r#"{"role":"user","content":[{"type":"input_text","text":"say \"hi\""}]},"#,
         r#"{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"abc"},"#,
-        r#"{"type":"message","role":"assistant","content":"Reading."},"#,
-        r#"{"type":"function_call","call_id":"call_1","name":"read","arguments":"{\"path\":\"a\"}"},"#,
-        r#"{"type":"function_call_output","call_id":"call_1","output":""}],"#,
-        r#""tools":[{"type":"function","name":"read","description":"Read","parameters":{"type":"object"},"strict":false}],"#,
-        r#""max_output_tokens":100,"stream":true,"store":false,"include":["reasoning.encrypted_content"]}"#,
+        r#"{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Reading.","annotations":[]}],"status":"completed","id":"msg_pi_1"},"#,
+        r#"{"type":"function_call","call_id":"call_1","name":"read","status":"completed","arguments":"{\"path\":\"a\"}"},"#,
+        r#"{"type":"function_call_output","call_id":"call_1","output":"(the tool printed nothing)"}],"#,
+        r#""stream":true,"store":false,"max_output_tokens":100,"tools":[{"type":"function","name":"read","description":"Read","parameters":{"type":"object"}}]}"#,
     ]
     assert encode_request(pi_blood.ai.provider.Request { system: "sys", tools: tools, ..ask(history) })? == std.text.join(want, "")
 }
@@ -84,9 +83,6 @@ test "streams reasoning, text and a tool call, then the whole message" {
     let sse = provide { std.sys.Host } { std.sys.Fs.read(TOOL_CALL_PATH)? }
     assert stream_stub(.Ok { status: 200, body: sse }, 0) == """
         thinking+ [Look first.]
-        thinking+ [
-
-        ]
         thinking+ [Then read.]
         end
         text+ [Read]
@@ -98,7 +94,7 @@ test "streams reasoning, text and a tool call, then the whole message" {
 
         Then read.] {"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"Look first."},{"type":"summary_text","text":"Then read."}],"encrypted_content":"gAAA"}
         text [Reading é.]
-        call call_1 read {"path":"a"}
+        call call_1|fc_1 read {"path":"a"}
         usage 30 20 60 10
         tool_use -
 
@@ -113,10 +109,10 @@ test "a reply split at any byte decodes the same" {
     }
 }
 
-test "an incomplete response keeps its text and drops the cut-off call" {
+test "an incomplete response keeps its text and what can be read of the cut-off call" {
     let sse = provide { std.sys.Host } { std.sys.Fs.read("packages/ai/test/testdata/openai/incomplete.sse")? }
     assert stream_stub(.Ok { status: 200, body: sse }, 0)
-        == "text+ [Once]\nopenai-responses openai m\ntext [Once]\nusage 5 16 0 0\nlength -\n"
+        == "text+ [Once]\nend\nend\nopenai-responses openai m\ntext [Once]\ncall call_1|fc_1 read {}\nusage 5 16 0 0\nlength -\n"
 }
 
 test "reasoning without a summary is reported as a finished block" {
@@ -131,25 +127,31 @@ test "failures end the reply with their reason" {
         ("error", r#"{"type":"error","code":"rate_limit_exceeded","message":"Slow down","param":null}"#, "rate_limit_exceeded: Slow down"),
         ("error", r#"{"type":"error","code":null,"message":"Broken","param":null}"#, "Broken"),
         ("response.failed", r#"{"response":{"status":"failed","usage":null,"error":{"code":"server_error","message":"Oops"}}}"#, "server_error: Oops"),
-        ("response.incomplete", r#"{"response":{"incomplete_details":{"reason":"content_filter"}}}"#, "response incomplete: content_filter"),
+        ("response.incomplete", r#"{"response":{"status":"incomplete","incomplete_details":{"reason":"content_filter"}}}"#, "response incomplete: content_filter"),
         ("response.output_text.delta", "{", "openai sent a malformed response.output_text.delta event"),
+        ("response.failed", r#"{"response":{"status":"failed","error":null,"incomplete_details":{"reason":"tired"}}}"#, "response incomplete: tired"),
     ]
     for (name, data, want) in cases {
         assert stream_event(name, data) == "${NOTHING}error $want\n"
     }
 }
 
+/// The start of an output item.
+priv fn added(index: u64, kind: str) -> str {
+    "event: response.output_item.added\ndata: {\"output_index\":$index,\"item\":{\"type\":\"$kind\",\"id\":\"i$index\"}}\n\n"
+}
+
 test "a truncated stream is an error that keeps the partial reply" {
-    let sse = "event: response.reasoning_text.delta\ndata: {\"delta\":\"hm\"}\n\nevent: response.refusal.delta\ndata: {\"delta\":\"No\"}\n\n"
-    let partial = "thinking+ [hm]\ntext+ [No]\nopenai-responses openai m\nthinking [hm] \ntext [No]\nusage 0 0 0 0\n"
+    let sse = "${added(0, "reasoning")}event: response.reasoning_text.delta\ndata: {\"delta\":\"hm\"}\n\n${added(1, "message")}event: response.refusal.delta\ndata: {\"output_index\":1,\"delta\":\"No\"}\n\n"
+    let partial = "thinking+ [hm]\nend\ntext+ [No]\nopenai-responses openai m\nthinking [hm] \ntext [No]\nusage 0 0 0 0\n"
     assert stream_stub(.Ok { status: 200, body: std.bytes.of_str(sse) }, 0) == "${partial}error the reply ended before it was complete\n"
     assert stream_stub(.BodyErr { prefix: std.bytes.of_str(sse), kind: .Cancelled }, 0) == "${partial}aborted cancelled\n"
 }
 
 /// The stream of one finished message item.
 priv fn message_item(fields: str, text: str) -> str {
-    let item = "{\"type\":\"message\",\"id\":\"msg_1\"$fields}"
-    "event: response.output_text.delta\ndata: {\"delta\":\"$text\"}\n\nevent: response.output_item.done\ndata: {\"item\":$item}\n\n"
+    let item = "{\"type\":\"message\",\"id\":\"msg_1\"$fields,\"content\":[{\"type\":\"output_text\",\"text\":\"$text\"}]}"
+    "event: response.output_item.done\ndata: {\"item\":$item}\n\n"
 }
 
 test "a message's phase is kept as Pi keeps it, and goes back to the API" {
@@ -158,19 +160,19 @@ test "a message's phase is kept as Pi keeps it, and goes back to the API" {
         let reply = stream(ask([])) { _ => () }
         assert reply.content.len() == 3
         assert reply.content[0] is .Text { signature, .. } && signature == r#"{"v":1,"id":"msg_1","phase":"commentary"}"#
-        assert reply.content[1] is .Text { signature: "", .. } && reply.content[2] is .Text { signature: "", .. }
+        assert reply.content[1] is .Text { signature, .. } && signature == r#"{"v":1,"id":"msg_1"}"#
         reply.stop = .Stop
         reply.content.push(.Text { text: "Other", signature: r#"{"v":1,"id":"msg_2","phase":"loud"}"# })
         let body = encode_request(ask([.Assistant(reply)]))?
-        assert body.contains(r#"{"type":"message","role":"assistant","content":"Looking","phase":"commentary"},{"type":"message","role":"assistant","content":"Hm"},"#)
-        assert body.contains(r#"{"type":"message","role":"assistant","content":"Done"},{"type":"message","role":"assistant","content":"Other"}]"#)
+        assert body.contains(r#"{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Looking","annotations":[]}],"status":"completed","id":"msg_1","phase":"commentary"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Hm","annotations":[]}],"status":"completed","id":"msg_1"},"#)
+        assert body.contains(r#"{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done","annotations":[]}],"status":"completed","id":"msg_1"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Other","annotations":[]}],"status":"completed","id":"msg_2"}]"#)
     }
 }
 
-test "a completed refusal is an error that keeps its text" {
-    let sse = "event: response.refusal.delta\ndata: {\"delta\":\"No\"}\n\nevent: response.completed\ndata: {\"response\":{}}\n\n"
+test "a refusal is an answer like any other" {
+    let sse = "${added(0, "message")}event: response.refusal.delta\ndata: {\"delta\":\"No\"}\n\nevent: response.completed\ndata: {\"response\":{}}\n\n"
     assert stream_stub(.Ok { status: 200, body: std.bytes.of_str(sse) }, 0)
-        == "text+ [No]\nopenai-responses openai m\ntext [No]\nusage 0 0 0 0\nerror openai stopped the reply: refusal\n"
+        == "text+ [No]\nopenai-responses openai m\ntext [No]\nusage 0 0 0 0\nstop -\n"
 }
 
 test "a refused request reports OpenAI's error" {

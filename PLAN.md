@@ -81,7 +81,10 @@ milestone is done when every documented item in its pages has a test or is liste
   RSA, and Blood has no RSA signing. An API key and a `gcloud` sign-in work.
 - Bedrock with AWS profiles that sign in with SSO, a role or a process, and with the metadata server of EC2. Each
   is a sign-in flow of its own, and `aws configure export-credentials` turns the first three into keys.
-- Strict tool schemas at any provider. No built-in tool needs them, and `ToolSpec` cannot ask for them.
+- What only tells a provider about Pi's own libraries: the headers `x-stainless-*`, `x-goog-api-client`, `sec-fetch-mode` and
+  `accept-language`. The `user-agent`, and the names that OpenRouter, NVIDIA and OpenCode are given, are ours.
+- Changing the tools or the system prompt in the middle of a conversation, with `defer_loading` and the placeholder tool
+  that Pi sends to Anthropic for it. Nothing here changes them midway without starting the cache anew.
 
 ### Left out of milestone 9
 
