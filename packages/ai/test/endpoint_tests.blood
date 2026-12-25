@@ -1,0 +1,56 @@
+namespace pi_blood.ai.provider
+
+/// The URL, key header and model name of the request that `name` gets with these variables, and the reply's model.
+priv fn azure_request(name: str, pairs: Vec<(str, str)>) -> str fails { SetupError, std.Malformed, std.json.Bad } {
+    provide { std.sys.Clock.Fixed, std.sys.Env.Fixed(std.sys.EnvMap.from(pairs)?), http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let model = configured(select_model(name)?)?
+        let reply = stream(Request { model, api_key: api_key("azure")?, messages: [user("Hi")] }) { _ => () }
+        let sent = http.ClientStubCtrl.requests()
+        let body = std.json.Value.parse(if sent[0].body is .Json(data) { data.clone() } else { "" })?
+        let key = sent[0].headers.get("api-key") ?? sent[0].headers.get("authorization") ?? "-"
+        "${sent[0].url} $key ${(body.get_view("model") ?? std.json.Value.Null).encode()} ${reply.model}"
+    }
+}
+
+test "Azure is asked at the user's resource, for the deployment, with its API version" {
+    let key = ("AZURE_OPENAI_API_KEY", "k")
+    assert azure_request("azure/gpt-6-luna", [key.clone(), ("AZURE_OPENAI_RESOURCE_NAME", "res")])?
+        == "https://res.openai.azure.com/openai/v1/responses?api-version=v1 k \"gpt-6-luna\" gpt-6-luna"
+    let map = ("AZURE_OPENAI_DEPLOYMENT_NAME_MAP", "gpt-6-luna = moon ,deepseek-v4-pro=deep")
+    let url = ("AZURE_OPENAI_BASE_URL", "https://res.services.ai.azure.com/")
+    assert azure_request("azure/gpt-6-luna", [key.clone(), map.clone(), url.clone(), ("AZURE_OPENAI_API_VERSION", "preview")])?
+        == "https://res.services.ai.azure.com/openai/v1/responses?api-version=preview k \"moon\" gpt-6-luna"
+    assert azure_request("azure/deepseek-v4-pro", [key, map, url])?
+        == "https://res.services.ai.azure.com/openai/v1/chat/completions Bearer k \"deep\" deepseek-v4-pro"
+}
+
+test "only the address of a whole Azure resource is completed" {
+    for (url, want) in [
+        ("https://r.openai.azure.com", "https://r.openai.azure.com/openai/v1"),
+        ("https://r.cognitiveservices.azure.com/", "https://r.cognitiveservices.azure.com/openai/v1"),
+        ("https://r.ai.azure.com/openai/", "https://r.ai.azure.com/openai/v1"),
+        ("https://r.openai.azure.com/openai/v1/", "https://r.openai.azure.com/openai/v1"),
+        ("https://proxy.example/azure", "https://proxy.example/azure"),
+    ] { assert azure_url(url) == want }
+}
+
+test "Azure without an address says what to set, and one in the model is enough" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("X", "")])?) } {
+        let model = select_model("azure/gpt-6-luna")?
+        let .Err(problem) = try configured(model) else { fail NotFound {} }
+        assert problem.message == "azure models need AZURE_OPENAI_BASE_URL or AZURE_OPENAI_RESOURCE_NAME"
+        model.base_url = "https://own.example/v1"
+        assert configured(model)?.base_url == "https://own.example/v1"
+        assert configured(select_model("gpt-6-luna")?)?.base_url == "https://api.openai.com/v1"
+    }
+}
+
+test "an Azure reply decodes as OpenAI's" {
+    let sse = "event: response.output_text.delta\ndata: {\"delta\":\"Hi\"}\n\nevent: response.output_item.done\ndata: {\"item\":{\"type\":\"message\"}}\n\nevent: response.completed\ndata: {\"response\":{\"usage\":{\"input_tokens\":1000000,\"output_tokens\":0}}}\n\n"
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig { default_reply: .Some(.Ok { status: 200, body: std.bytes.of_str(sse) }) }) } {
+        let model = Model { base_url: "https://own.example/v1", ..select_model("azure/gpt-6-luna")? }
+        let reply = stream(Request { model, api_key: "k", messages: [user("Hi")] }) { _ => () }
+        assert reply.stop is .Stop && reply.api == "azure-openai-responses" && reply.provider == "azure" && reply.usage.cost.input == 0.2
+        assert reply.content[0] is .Text { text: "Hi", .. }
+    }
+}

@@ -29,6 +29,11 @@ Each provider has its own key. Models are named `<provider>/<id>`; the ids that 
 | `openai` | `OPENAI_API_KEY` | `gpt-*` |
 | `google` | `GEMINI_API_KEY` | `gemini-*` |
 | `mistral` | `MISTRAL_API_KEY` | `mistral-*` |
+| `azure` | `AZURE_OPENAI_API_KEY` | |
+
+Azure also needs `AZURE_OPENAI_BASE_URL`, such as `https://<resource>.openai.azure.com`, or
+`AZURE_OPENAI_RESOURCE_NAME`. `AZURE_OPENAI_DEPLOYMENT_NAME_MAP=<id>=<deployment>,...` is for deployments that
+are not named after their model, and `AZURE_OPENAI_API_VERSION` replaces the API version `v1`.
 
 Keys can also be in a file, and other models added: see [Models and keys](#models-and-keys).
 
