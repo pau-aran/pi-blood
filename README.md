@@ -193,7 +193,8 @@ and answers any other with an error:
 An `abort` lets queued messages go on; send `clear_queue` first to keep them back. Messages can have
 `images`. During a run, a new model, thinking level or session name and the two `set_auto` commands take effect
 when it ends, and so do queries for entries when the session is not saved. Closing stdin, or SIGTERM, cancels
-what is running, kills its processes and exits. A second signal exits at once.
+what is running, kills its processes and exits; more signals
+do not cut that short.
 
 A prompt that starts with `/name` is replaced by the prompt template `name.md` from `.pi/prompts` in a trusted
 project or `prompts` in the agent directory, with its arguments filled in. The `prompts` setting lists more files
