@@ -3,32 +3,65 @@ namespace pi_blood.coding_agent.conversation
 
 const DEFAULT_MODEL: str = "claude-opus-5-6"
 
+/// The model and level that `session` goes on with, or starts with.
+priv fn first_choice(
+    registry: pi_blood.coding_agent.registry.Registry,
+    settings: pi_blood.coding_agent.settings.Settings,
+    scope: Vec<pi_blood.coding_agent.registry.Choice>,
+    session: pi_blood.coding_agent.session.Session,
+    options: StartOptions,
+    mut warnings: Vec<str>,
+) -> (pi_blood.ai.provider.Model, pi_blood.ai.message.ThinkingLevel)
+    fails { pi_blood.ai.provider.SetupError }
+{
+    let is_old = session.has_context()
+    let recorded: Option<str> = if is_old { session.model() } else { .None }
+    let choice = first_model(registry, settings, scope, recorded, options, mut warnings)?
+    let usual = if is_old { settings.default_thinking() } else { settings.thinking_for(choice.model.key()) }
+    let last: Option<pi_blood.ai.message.ThinkingLevel> = if is_old { session.thinking() } else { .None }
+    let level = options.thinking ?? choice.thinking ?? last ?? usual
+    (choice.model, level_of(choice.model, level))
+}
+
+/// `level`, or the closest that `model` has.
+priv fn level_of(model: pi_blood.ai.provider.Model, level: pi_blood.ai.message.ThinkingLevel) -> pi_blood.ai.message.ThinkingLevel {
+    if model.effort(level) is .Some(effort) { effort.level } else { .Off }
+}
+
 /// In order: the model asked for, the one the session has, the default of the settings, the first in
-/// scope, and the first with a key. A default that is out of scope does not count.
+/// scope, and the first with a key. A default that is out of scope does not count, nor does the
+/// scope for a session that has a model. A model without a key is passed over.
 priv fn first_model(
     registry: pi_blood.coding_agent.registry.Registry,
     settings: pi_blood.coding_agent.settings.Settings,
     scope: Vec<pi_blood.coding_agent.registry.Choice>,
-    asked: Option<str>,
     recorded: Option<str>,
     options: StartOptions,
+    mut warnings: Vec<str>,
 ) -> pi_blood.coding_agent.registry.Choice
     fails { pi_blood.ai.provider.SetupError }
 {
-    if asked is .Some(name) { return registry.choose(name, options.provider)? }
+    if options.model is .Some(name) { return registry.choose(name, options.provider)? }
     // A key from the command line is for the models that the command line names.
-    if recorded is .Some(name) && (options.api_key.is_none() || in_scope(scope, name).is_some()) { return plain(registry.model(name)?) }
-    let preferred = default_model(settings)
-    if preferred is .Some(name) {
-        let model = registry.model(name)?
-        if scope.is_empty() { return plain(model) }
-        if in_scope(scope, "${model.provider}/${model.id}") is .Some(choice) { return choice }
+    if recorded is .Some(name) && (options.api_key.is_none() || in_scope(scope, name).is_some()) {
+        if with_key(registry, name) is .Some(model) { return plain(model) }
+        warnings.push("The session's model $name cannot be used now")
     }
-    if !scope.is_empty() { return scope[0].clone() }
+    let preferred = default_model(settings).and_then({ move name => with_key(registry, name) })
+    if preferred is .Some(model) {
+        if scope.is_empty() || recorded.is_some() { return plain(model) }
+        if in_scope(scope, model.key()) is .Some(choice) { return choice }
+    }
+    if !scope.is_empty() && recorded.is_none() { return scope[0].clone() }
     let usual = registry.model(DEFAULT_MODEL)?
     if registry.has_key(usual.provider) { return plain(usual) }
     let available = registry.available()
     plain(if available.is_empty() { usual } else { available[0].clone() })
+}
+
+priv fn with_key(registry: pi_blood.coding_agent.registry.Registry, name: str) -> Option<pi_blood.ai.provider.Model> {
+    let model = (try registry.model(name)).ok()?
+    if registry.has_key(model.provider) { .Some(model) } else { .None }
 }
 
 priv fn plain(model: pi_blood.ai.provider.Model) -> pi_blood.coding_agent.registry.Choice {
@@ -56,7 +89,7 @@ pub fn Conversation.set_model(mut c: Conversation, name: str)
     needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
     fails { pi_blood.ai.provider.SetupError, ConversationError }
 {
-    c.use_model(c.registry.model(name)?)?
+    c.use_model(c.registry.model(name)?, .None)?
 }
 
 /// Switches to what `pattern` means as `--model` reads it, with the level in it.
@@ -65,11 +98,11 @@ pub fn Conversation.pick_model(mut c: Conversation, pattern: str)
     fails { pi_blood.ai.provider.SetupError, ConversationError }
 {
     let choice = c.registry.choose(pattern)?
-    c.use_model(choice.model)?
-    if choice.thinking is .Some(level) && !c.model.efforts.is_empty() { c.set_thinking(level)? }
+    c.use_model(choice.model, choice.thinking)?
 }
 
-priv fn Conversation.use_model(mut c: Conversation, model: pi_blood.ai.provider.Model)
+/// Without a `level` the settings decide it, and if they do not either it stays as it is.
+priv fn Conversation.use_model(mut c: Conversation, model: pi_blood.ai.provider.Model, level: Option<pi_blood.ai.message.ThinkingLevel>)
     needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
     fails { pi_blood.ai.provider.SetupError, ConversationError }
 {
@@ -78,6 +111,7 @@ priv fn Conversation.use_model(mut c: Conversation, model: pi_blood.ai.provider.
     save(mut c.session, .Model { provider: model.provider.clone(), id: model.id.clone() })?
     c.budget = budget
     c.model = model.clone()
+    c.change_thinking(level ?? c.settings.asked_thinking(model.key()) ?? c.thinking)?
 }
 
 /// Reads the settings files again. Tools, skills and the model stay as they are.
@@ -107,8 +141,7 @@ pub fn Conversation.cycle_model(mut c: Conversation, forward: bool) -> bool
     if n == 0 || (n == 1 && found.is_some()) { return false }
     let next = if found is .Some(at) { (if forward { at + 1 } else { at + n - 1 }) % n } else if forward { 0 } else { n - 1 }
     let choice = choices[next].clone()
-    c.use_model(choice.model)?
-    if choice.thinking is .Some(level) && !c.model.efforts.is_empty() { c.set_thinking(level)? }
+    c.use_model(choice.model, choice.thinking)?
     true
 }
 
@@ -125,9 +158,9 @@ pub fn Conversation.set_scope(mut c: Conversation, patterns: Vec<str>) {
     for warning in unmatched { c.warnings.push(warning.clone()) }
 }
 
-/// The level in use: the one asked for, or the closest that the model has.
+/// The level in use.
 pub fn Conversation.thinking(c: Conversation) -> pi_blood.ai.message.ThinkingLevel {
-    if c.model.effort(c.thinking) is .Some(effort) { effort.level } else { .Off }
+    c.thinking
 }
 
 /// The levels to choose from; none for a model that does not think.
@@ -141,10 +174,26 @@ pub fn Conversation.set_thinking(mut c: Conversation, level: pi_blood.ai.message
     fails { ConversationError }
 {
     if c.model.efforts.is_empty() { fail ConversationError { message: "${c.model.id} has no thinking levels" } }
-    let chosen = if c.model.effort(level) is .Some(effort) { effort.level } else { level }
+    c.change_thinking(level)?
+}
+
+priv fn Conversation.change_thinking(mut c: Conversation, level: pi_blood.ai.message.ThinkingLevel)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { ConversationError }
+{
+    let chosen = level_of(c.model, level)
     if chosen == c.thinking { return }
     save(mut c.session, .Thinking(chosen))?
     c.thinking = chosen
+}
+
+/// Records the level in use if the branch has another, as after going to another branch.
+fn Conversation.record_thinking(mut c: Conversation)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { ConversationError }
+{
+    let .Some(recorded) = c.session.thinking() else { return }
+    if level_of(c.model, recorded) != c.thinking { save(mut c.session, .Thinking(c.thinking))? }
 }
 
 /// The next level, and after the last one the first.

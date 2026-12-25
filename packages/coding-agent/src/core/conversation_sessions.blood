@@ -46,7 +46,7 @@ priv fn Conversation.summarise_branch(c: Conversation, leaf: Option<str>, instru
     let request = pi_blood.coding_agent.compaction.branch_request(messages, budget)
     let summary = summarise(c, request, if instructions.is_empty() { "" } else { "\n\nThe user adds: $instructions" }, cancel) { _ => () }?
     .Some(.BranchSummary {
-        from: c.session.leaf.clone() ?? "",
+        from: c.session.leaf.clone() ?? "root",
         summary: "${summary.text}${files.text()}",
         details: files.details(),
         usage: pi_blood.coding_agent.message_json.usage_value(summary.usage),
@@ -66,10 +66,10 @@ priv fn no_entry(id: str) -> ConversationError {
     ConversationError { message: "Entry not found: $id" }
 }
 
-/// Starts over with the same model. `parent` is the session file that the new one records as its origin.
+/// Starts over, with the model and level that a first session would get. `parent` is the session file that the new one records as its origin.
 pub fn Conversation.new_session(mut c: Conversation, parent: Option<str> = .None)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
-    fails { ConversationError }
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { pi_blood.ai.provider.SetupError, ConversationError }
 {
     let session = fresh(try pi_blood.coding_agent.session.in_memory(c.cwd))?
     session.parent = parent.clone()
@@ -78,8 +78,8 @@ pub fn Conversation.new_session(mut c: Conversation, parent: Option<str> = .None
 
 /// Goes on in a new session that ends just before the user message `entry_id`, and returns its text.
 pub fn Conversation.fork(mut c: Conversation, entry_id: str) -> str
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
-    fails { ConversationError }
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { pi_blood.ai.provider.SetupError, ConversationError }
 {
     let refused = ConversationError { message: "Not a user message: $entry_id" }
     let .Some(at) = c.session.index_of(entry_id) else { fail refused }
@@ -92,9 +92,10 @@ pub fn Conversation.fork(mut c: Conversation, entry_id: str) -> str
 
 /// Goes on in a new session that holds a copy of the current branch.
 pub fn Conversation.clone_session(mut c: Conversation)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
-    fails { ConversationError }
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { pi_blood.ai.provider.SetupError, ConversationError }
 {
+    if c.session.is_unwritten() { fail ConversationError { message: "There is nothing to copy before the first message" } }
     let copy = fresh(try c.session.copy_branch(c.session.leaf, c.cwd))?
     c.adopt(move copy)?
 }
@@ -102,10 +103,10 @@ pub fn Conversation.clone_session(mut c: Conversation)
 /// Goes on in a copy of the session file `path`, with all its branches, in the current directory.
 /// The copy is a file as well.
 pub fn Conversation.fork_file(mut c: Conversation, path: str)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
-    fails { ConversationError }
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { pi_blood.ai.provider.SetupError, ConversationError }
 {
-    let source = open_file(path, false)?
+    let source = read_file(path)?
     let copy = fresh(try source.fork(c.cwd))?
     c.go_on(.Copy { session: copy, dir: c.store().dir(c.cwd) })?
 }
@@ -116,12 +117,11 @@ pub fn Conversation.switch_session(mut c: Conversation, path: str, cwd: Option<s
     needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
     fails { pi_blood.ai.provider.SetupError, ConversationError }
 {
-    let session = open_file(path, true)?
+    let session = open_file(path, c.cwd)?
     let target = cwd.clone() ?? session.cwd.clone()
     if !(std.sys.Fs.exists(target) ?? false) {
         fail ConversationError { message: "The session's directory $target no longer exists" }
     }
-    let model = session.model() ?? "${c.model.provider}/${c.model.id}"
     let session_dir = c.session_dir.clone()
     let approval = c.approval
     let registry = c.registry.clone()
@@ -129,12 +129,29 @@ pub fn Conversation.switch_session(mut c: Conversation, path: str, cwd: Option<s
     let (auto_compact, auto_retry) = (c.auto_compact, c.auto_retry)
     c = provide { std.sys.Env.Fixed(c.env.clone()) } {
         let settings = pi_blood.coding_agent.settings.load_settings(home(), agent_dir(), target, approval)
-        start(.Some(model), target, .Resume(session), move settings, move registry, options)?
+        start(options.model, target, .Resume(session), move settings, move registry, options)?
     }
     c.session_dir = session_dir
     c.approval = approval
     c.auto_compact = auto_compact
     c.auto_retry = auto_retry
+}
+
+/// Goes on in a copy of the session file `path`, kept with the other sessions of this directory.
+pub fn Conversation.import_session(mut c: Conversation, path: str)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { pi_blood.ai.provider.SetupError, ConversationError }
+{
+    let copy = try {
+        pi_blood.coding_agent.session.import(path, c.store().dir(c.cwd))?
+    } catch {
+        std.sys.IoError { kind, path: at } => fail ConversationError { message: "$at: ${kind.message()}" },
+        pi_blood.coding_agent.session.BadSession { path: at, reason } => fail ConversationError { message: "$at: $reason" },
+    }
+    let imported = false
+    defer if !imported && copy != path { let _ = try std.sys.Fs.remove(copy) }
+    c.switch_session(copy)?
+    imported = true
 }
 
 /// Reads settings, models, keys, context files, skills, prompt templates and system prompt files again.
@@ -151,9 +168,13 @@ pub fn Conversation.reload(mut c: Conversation)
         let settings = pi_blood.coding_agent.settings.load_settings(home(), agent_dir(), c.cwd, c.approval)
         let registry = c.registry.clone()
         registry.reload(agent_dir())
+        let asked = c.options.model.clone()
+        let given = c.options.thinking
         let next = start(.Some("${c.model.provider}/${c.model.id}"), c.cwd, .Resume(c.session.clone()), move settings, move registry, options)?
         next.session_dir = c.session_dir.clone()
         next.approval = c.approval
+        next.options.model = asked
+        next.options.thinking = given
         next
     }
 }
@@ -167,8 +188,8 @@ pub fn Conversation.store(c: Conversation) -> pi_blood.coding_agent.session.Stor
 
 /// Goes on in `session`, which is still only in memory. It gets a file if the conversation has one.
 priv fn Conversation.adopt(mut c: Conversation, move session: pi_blood.coding_agent.session.Session)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
-    fails { ConversationError }
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { pi_blood.ai.provider.SetupError, ConversationError }
 {
     let storage: Storage = if c.session.path.is_empty() {
         .Resume(session)
@@ -179,10 +200,18 @@ priv fn Conversation.adopt(mut c: Conversation, move session: pi_blood.coding_ag
 }
 
 priv fn Conversation.go_on(mut c: Conversation, move storage: Storage)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
-    fails { ConversationError }
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { pi_blood.ai.provider.SetupError, ConversationError }
 {
-    let (next, messages, summary) = open_storage(move storage, c.cwd, c.settings, c.model, c.thinking)?
+    c.reload_settings()?
+    let next = open_storage(move storage, c.cwd)?
+    let (model, thinking) = first_choice(c.registry, c.settings, c.scope, next, c.options, mut c.warnings)?
+    let budget = budget_for(c.settings, model)?
+    c.registry.unlock(model.provider)?
+    let (messages, summary) = begin(mut next, model, thinking)?
+    c.budget = budget
+    c.model = model
+    c.thinking = thinking
     c.session = next
     c.messages = messages
     c.summary = summary
@@ -205,11 +234,20 @@ priv fn fresh(move made: Result<pi_blood.coding_agent.session.Session, std.os.Er
     }
 }
 
-/// `upgrade` rewrites the file if it has an older version.
-priv fn open_file(path: str, upgrade: bool) -> pi_blood.coding_agent.session.Session needs { std.sys.Fs } fails { ConversationError } {
-    try {
-        if upgrade { pi_blood.coding_agent.session.open(path)? } else { pi_blood.coding_agent.session.read(path)? }
-    } catch {
+/// Starts a session at `path` if there is none. That one is for `cwd`.
+priv fn open_file(path: str, cwd: str) -> pi_blood.coding_agent.session.Session
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { ConversationError }
+{
+    try { pi_blood.coding_agent.session.open_or_start(path, cwd)? } catch {
+        std.sys.IoError { kind, path: at } => fail ConversationError { message: "$at: ${kind.message()}" },
+        std.os.Errno { .. } => fail ConversationError { message: "Cannot make an id for the session" },
+        pi_blood.coding_agent.session.BadSession { path: at, reason } => fail ConversationError { message: "$at: $reason" },
+    }
+}
+
+priv fn read_file(path: str) -> pi_blood.coding_agent.session.Session needs { std.sys.Fs } fails { ConversationError } {
+    try { pi_blood.coding_agent.session.read(path)? } catch {
         std.sys.IoError { kind, path: at } => fail ConversationError { message: "$at: ${kind.message()}" },
         pi_blood.coding_agent.session.BadSession { path: at, reason } => fail ConversationError { message: "$at: $reason" },
     }
