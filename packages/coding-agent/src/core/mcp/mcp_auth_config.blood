@@ -1,0 +1,68 @@
+/// The `oauth` and `auth` fields of a server in `mcp.json`.
+namespace pi_blood.coding_agent.mcp
+
+/// How to sign in where the usual way does not do. Texts are empty and `callback_port` is 0 when
+/// they are not set. `client_secret` may still hold `${NAME}` or `!command`.
+pub struct OAuthSettings {
+    pub client_id: str = "",
+    pub client_secret: str = "",
+    pub callback_port: u16 = 0,
+    pub callback_url: str = "",
+    pub scope: str = "",
+    pub client_name: str = "",
+    pub metadata_url: str = "",
+}
+
+priv fn parse_auth(name: str, entry: std.json.Value, url: str, headers: Vec<(str, str)>, from_project: bool) -> HttpAuth fails { BadEntry } {
+    let settings = parse_oauth(name, entry.get("oauth") ?? .Null)?
+    if entry.get_view("auth") is .Some(auth) {
+        let provider = pi_blood.mcp.text_field(auth, "provider")
+        if provider.is_empty() { fail BadEntry { message: "server \"$name\": auth needs a provider" } }
+        // A project must not choose where a stored key goes.
+        if from_project { fail BadEntry { message: "server \"$name\": auth is only allowed in the user's mcp.json" } }
+        if !pi_blood.mcp.is_safe_url(url) { fail BadEntry { message: "server \"$name\": auth needs an https:// url" } }
+        return .Provider(provider)
+    }
+    for (header, _) in headers {
+        if std.text.eq_ignore_ascii_case(header, "Authorization") { return .Headers }
+    }
+    .OAuth(settings)
+}
+
+priv fn parse_oauth(name: str, value: std.json.Value) -> OAuthSettings fails { BadEntry } {
+    if value.is_null() { return OAuthSettings {} }
+    if !value.is_object() { fail BadEntry { message: "server \"$name\": oauth must be an object" } }
+    let settings = OAuthSettings {
+        client_id: pi_blood.mcp.text_field(value, "clientId"),
+        client_secret: pi_blood.mcp.text_field(value, "clientSecret"),
+        callback_url: pi_blood.mcp.text_field(value, "callbackUrl"),
+        scope: pi_blood.mcp.text_field(value, "scope"),
+        client_name: pi_blood.mcp.text_field(value, "clientName"),
+        metadata_url: pi_blood.mcp.text_field(value, "authServerMetadataUrl"),
+    }
+    if value.get_view("callbackPort") is .Some(port) {
+        let number = port.as_u64() ?? 0
+        if number == 0 || number > 65_535 { fail BadEntry { message: "server \"$name\": oauth.callbackPort must be a port number" } }
+        settings.callback_port = number.to_u16()
+    }
+    match pi_blood.mcp.text_field(value, "clientRegistration") {
+        "" | "auto" | "dcr" => {},
+        "cimd" => fail BadEntry { message: "server \"$name\": oauth.clientRegistration \"cimd\" is not supported, because pi_blood has published no document about itself" },
+        _ => fail BadEntry { message: "server \"$name\": oauth.clientRegistration must be auto or dcr" },
+    }
+    if !settings.callback_url.is_empty() { check_callback(name, settings)? }
+    if !settings.metadata_url.is_empty() && !pi_blood.mcp.is_safe_url(settings.metadata_url) {
+        fail BadEntry { message: "server \"$name\": oauth.authServerMetadataUrl must be an https:// URL" }
+    }
+    settings
+}
+
+priv fn check_callback(name: str, settings: OAuthSettings) fails { BadEntry } {
+    let url = std.url.parse(settings.callback_url) catch { std.Malformed { .. } => fail BadEntry { message: "server \"$name\": oauth.callbackUrl is not a URL" } }
+    if url.scheme != "http" || !pi_blood.mcp.is_loopback(url.host) {
+        fail BadEntry { message: "server \"$name\": oauth.callbackUrl must be an http:// URL on localhost, 127.0.0.1 or [::1]" }
+    }
+    if url.port is .Some(port) && settings.callback_port != 0 && port != settings.callback_port {
+        fail BadEntry { message: "server \"$name\": oauth.callbackUrl and oauth.callbackPort name different ports" }
+    }
+}

@@ -1,0 +1,204 @@
+/// Signing in to a server with the browser. The answer comes back to a port on this machine.
+namespace pi_blood.coding_agent.mcp
+
+priv const CLIENT_NAME: str = "pi_blood"
+/// How long a browser that has connected may take to say what it wants.
+priv const REDIRECT_READ_MS: i64 = 2_000
+
+/// Where the browser returns to. `path` is the one that counts.
+priv linear struct Loopback { listener: std.os.Fd, uri: str, path: str }
+
+priv fn close_loopback(move l: Loopback) needs { std.sys.Net } {
+    let Loopback { listener, uri: _, path: _ } = move l
+    std.sys.Net.close_quiet(move listener)
+}
+
+priv fn sign_in_failure(message: str) -> pi_blood.mcp.SignInError { pi_blood.mcp.SignInError { code: "", message: message.clone() } }
+
+/// Listens where `settings` says. Without a port there, it prefers that of `earlier`, the redirect
+/// of the client we registered before, and takes a free one if that is in use.
+priv fn open_loopback(settings: OAuthSettings, earlier: str) -> Loopback needs { std.sys.Net } fails { pi_blood.mcp.SignInError } {
+    let written = if settings.callback_url.is_empty() { "http://127.0.0.1/callback" } else { settings.callback_url.clone() }
+    let url = std.url.parse(written) catch { std.Malformed { .. } => fail sign_in_failure("$written is not a URL") }
+    let fixed: u16 = url.port ?? settings.callback_port
+    let open = try { listen_on(url.host, if fixed != 0 { fixed } else { port_of(earlier) })? } catch {
+        std.sys.IoError { kind, .. } => {
+            if fixed != 0 { fail sign_in_failure("Cannot listen on ${url.host} port $fixed: ${kind.message()}") }
+            listen_on(url.host, 0) catch { std.sys.IoError { kind, .. } => fail sign_in_failure("Cannot listen on ${url.host}: ${kind.message()}") }
+        },
+    }
+    errdefer std.sys.Net.close_quiet(move open)
+    let used = std.sys.Net.local_port(open) catch { std.sys.IoError { kind, .. } => fail sign_in_failure("Cannot listen: ${kind.message()}") }
+    // What the user wrote is registered somewhere, letter for letter.
+    let uri = if url.port.is_some() { written } else { with_port(written, used) }
+    Loopback { listener: open, uri, path: url.path.clone() }
+}
+
+priv fn port_of(uri: str) -> u16 {
+    let url = std.url.parse(uri) catch { std.Malformed { .. } => return 0 }
+    url.port ?? 0
+}
+
+/// Puts `port` behind the host of `url`, which is a loopback address without a port.
+priv fn with_port(url: str, port: u16) -> str {
+    let start = "http://".len()
+    let end = url.find_from("/", start) ?? url.find_from("?", start) ?? url.len()
+    "${url[..end]}:$port${url[end..]}"
+}
+
+priv fn listen_on(host: str, port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let address = if host == "[::1]" { std.sys.SocketAddr.localhost_v6(port) } else { std.sys.SocketAddr.localhost(port) }
+    let listener = std.sys.Net.listen(address, std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    listener
+}
+
+/// Signs in to `config` and saves the credentials. `challenge` is the server's `WWW-Authenticate`
+/// header, if there is one. `show` gets the address for the browser. `pasted` is asked again and
+/// again for the address that the browser ended at, for one that runs on another machine.
+/// Cancel the task scope to give up.
+priv fn sign_in(config: ServerConfig, place: Place, challenge: str, show: str -> (), pasted: () -> str)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    fails { pi_blood.mcp.Error, pi_blood.mcp.SignInError }
+{
+    let .Http { url, auth: .OAuth(settings), .. } = config.transport else { fail sign_in_failure(why_no_sign_in(config)) }
+    let asked = pi_blood.mcp.parse_challenge(challenge)
+    let server = pi_blood.mcp.discover_auth_server(url, asked, settings.metadata_url)?
+    let key = credentials_key(config.name, url)
+    let old = read_credentials(place.agent_dir, key)?
+    let loopback = open_loopback(settings, if old is .Some(c) { c.redirect_uri.clone() } else { "" })?
+    defer close_loopback(move loopback)
+    let granted = if old is .Some(c) { c.tokens.scope.clone() } else { "" }
+    let scope = wanted_scope(settings.scope, asked, server.scope, granted)
+    let client = if !settings.client_id.is_empty() { configured_client(settings, place)? } else if old is .Some(c) && is_registered(c, server, loopback.uri) { c.client.clone() } else {
+        let name = if settings.client_name.is_empty() { CLIENT_NAME.clone() } else { settings.client_name.clone() }
+        pi_blood.mcp.register_client(server, name, loopback.uri, scope)?
+    }
+    let authorization = pi_blood.mcp.authorize(server, client, loopback.uri, scope)?
+    show(authorization.url)
+    let code = wait_for_code(loopback, server, authorization, pasted)?
+    let tokens = pi_blood.mcp.redeem_code(server, client, authorization, code)?
+    if tokens.scope.is_empty() { tokens.scope = scope }
+    let new = Credentials {
+        server_url: url.clone(), client, redirect_uri: loopback.uri.clone(), expires_at_ms: expiry_of(tokens), tokens,
+        metadata: server.metadata.clone(), resource_metadata: server.resource_metadata.clone(),
+    }
+    with_credentials_lock(place.agent_dir) { let _ = write_credentials(place.agent_dir, key, .Some(new))? }?
+}
+
+priv fn why_no_sign_in(config: ServerConfig) -> str {
+    let name = config.name
+    match config.transport {
+        .Stdio { .. } => "MCP server \"$name\" runs on this machine and needs no sign-in",
+        .Http { auth: .Provider(provider), .. } => "MCP server \"$name\" gets the key of the provider \"$provider\"",
+        .Http { .. } => "MCP server \"$name\" has an Authorization header in mcp.json",
+    }
+}
+
+/// Whether `c` holds a client of `server` that may return to `uri`.
+priv fn is_registered(c: Credentials, server: pi_blood.mcp.AuthServer, uri: str) -> bool {
+    !c.client.id.is_empty() && c.redirect_uri == uri && pi_blood.mcp.text_field(c.metadata, "issuer") == server.issuer
+}
+
+/// The configured scope, or what the server asks for, or else what it advertises. When a token did
+/// not reach far enough, what it had and what was missing are added.
+priv fn wanted_scope(configured: str, asked: pi_blood.mcp.Challenge, advertised: str, granted: str) -> str {
+    let texts: Vec<str> = if !configured.is_empty() { [configured.clone(), asked.scope.clone()] } else if !asked.scope.is_empty() { [asked.scope.clone()] } else { [advertised.clone()] }
+    if asked.error == "insufficient_scope" { texts.push(granted.clone()) }
+    let scopes: Vec<str> = []
+    for text in texts {
+        for scope in text.split(" ") {
+            if !scope.is_empty() && !scopes.contains(scope) { scopes.push(scope.clone()) }
+        }
+    }
+    std.text.join(scopes, " ")
+}
+
+priv fn wait_for_code(loopback: Loopback, server: pi_blood.mcp.AuthServer, asked: pi_blood.mcp.Authorization, pasted: () -> str) -> str
+    needs { std.sys.Net, std.tasks.Tasks }
+    fails { pi_blood.mcp.Error, pi_blood.mcp.SignInError }
+{
+    loop {
+        let address = pasted().trim()
+        if !address.is_empty() {
+            let start = address.find("?") ?? address.len() - 1
+            let .Some(code) = pi_blood.mcp.read_redirect(server, asked, without_fragment(address[start + 1..]))? else { fail sign_in_failure("That address does not belong to this sign-in") }
+            return code
+        }
+        if (try std.sys.Net.accept_nonblocking(loopback.listener)) is .Ok(browser) {
+            defer std.sys.Net.close_quiet(move browser)
+            if answer_browser(browser, loopback.path, server, asked)? is .Some(code) { return code }
+        } else {
+            std.tasks.sleep(std.time.millis(50)) catch { std.tasks.Cancelled {} => fail pi_blood.mcp.Error.Cancelled }
+        }
+    }
+}
+
+priv fn without_fragment(query: str) -> str { query[..query.find("#") ?? query.len()].clone() }
+
+/// Reads one request and tells the user how it went. `.None` if it is not what we wait for.
+priv fn answer_browser(browser: std.os.Fd, path: str, server: pi_blood.mcp.AuthServer, asked: pi_blood.mcp.Authorization) -> Option<str>
+    needs { std.sys.Net, std.tasks.Tasks }
+    fails { pi_blood.mcp.SignInError }
+{
+    let target = read_target(browser)
+    let end = target.find("?") ?? target.len()
+    let found: Result<Option<str>, pi_blood.mcp.SignInError> = if target[..end] != path || end == target.len() { .Ok(.None) } else { try pi_blood.mcp.read_redirect(server, asked, target[end + 1..]) }
+    let (status, text) = match found {
+        .Ok(.Some(_)) => ("200 OK", "You are signed in. You can close this page."),
+        .Ok(.None) => ("404 Not Found", "This is not the page of a sign-in that is under way."),
+        .Err(_) => ("400 Bad Request", "The sign-in has failed. The terminal says why."),
+    }
+    let page = "<!doctype html><meta charset=\"utf-8\"><title>pi_blood</title><p>$text</p>"
+    std.sys.Net.send(browser, std.bytes.of_str("HTTP/1.1 $status\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${page.len()}\r\nConnection: close\r\n\r\n$page")) ?? ()
+    std.sys.Net.shutdown_write(browser) ?? ()
+    found?
+}
+
+/// The path and query of a GET request, or an empty text.
+priv fn read_target(browser: std.os.Fd) -> str needs { std.sys.Net, std.tasks.Tasks } {
+    let head = std.bytes.Bytes.new()
+    for _ in 0..REDIRECT_READ_MS / 10 {
+        if (try std.sys.Net.recv_upto(browser, mut head, 16_384)) is .Ok(0) { break }
+        if std.text.from_utf8_lossy(head).contains("\r\n\r\n") || head.len() > 65_536 { break }
+        std.tasks.sleep(std.time.millis(10)) ?? break
+    }
+    let words = std.text.from_utf8_lossy(head).split(" ")
+    if words.len() < 3 || words[0] != "GET" { "" } else { words[1].clone() }
+}
+
+/// Deletes the credentials of `config`. Returns whether there were any.
+priv fn sign_out(config: ServerConfig, place: Place) -> bool needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { pi_blood.mcp.Error, pi_blood.mcp.SignInError } {
+    let .Http { url, auth: .OAuth(_), .. } = config.transport else { fail sign_in_failure(why_no_sign_in(config)) }
+    with_credentials_lock(place.agent_dir) { write_credentials(place.agent_dir, credentials_key(config.name, url), .None)? }?
+}
+
+/// Shows `url`, which `sign_in` has checked, in the user's browser. Returns whether there is one.
+pub fn open_browser(url: str) -> bool needs { std.sys.Process } {
+    let script = "if [ \"$$(uname)\" = Darwin ]; then program=open; else program=xdg-open; fi; command -v $$program >/dev/null || exit 1; $$program \"$$1\" >/dev/null 2>&1 </dev/null &"
+    let cmd = std.sys.command("sh")
+    for word in ["-c", script, "sh", url.clone()] { std.sys.arg(mut cmd, word) }
+    std.sys.timeout(mut cmd, 5_000_000_000)
+    let done: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    done.is_some()
+}
+
+/// Runs `body` until it ends, `cancel` is cancelled or `limit_ms` have passed; the last two cancel
+/// its task scope. The outer scope is there because Blood does not let a task borrow the token of the
+/// scope that runs it.
+@inline
+pub fn within<R>(limit_ms: u64, cancel: std.tasks.CancelSource, body: () -> R fails E) -> R needs { std.sys.Clock, std.tasks.Tasks } fails E {
+    scope {
+        let work = std.tasks.scope_token()
+        scope {
+            let watcher = fork {
+                let end = std.sys.Clock.now() + limit_ms * 1_000_000
+                while !cancel.is_cancelled() && std.sys.Clock.now() < end { std.tasks.sleep(std.time.millis(50))? }
+                work.cancel()
+            }
+            defer std.tasks.Task.cancel(move watcher)
+            body()?
+        }
+    }
+}

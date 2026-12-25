@@ -1,12 +1,12 @@
 namespace pi_blood.coding_agent.registry
 
 pub struct Registry {
-    /// Overrides every other key of the model in use.
-    pub runtime_key: Option<str>,
     /// What is wrong with the files, ready to show.
     pub warnings: Vec<str>,
     /// The models to choose from, with or without a key. Header values are as written in the file.
     pub models: Vec<pi_blood.ai.provider.Model>,
+    /// The provider that `use_key` named, and its key.
+    priv given: Option<(str, str)>,
     priv env: std.sys.EnvMap,
     /// The object in `auth.json`: a credential for each provider.
     priv stored: std.json.Value,
@@ -14,6 +14,8 @@ pub struct Registry {
     priv config: std.json.Value,
     /// What the commands in `auth.json` printed, by provider. They run once.
     priv printed: Map<str, str>,
+    /// What providers found in place of a key, or why it is of no use.
+    priv sign_ins: Vec<(str, Result<str, pi_blood.ai.provider.SetupError>)>,
 }
 
 /// Reads the files in `agent_dir`. Bad ones are left out with a warning.
@@ -22,12 +24,21 @@ pub fn load(agent_dir: str, env: std.sys.EnvMap) -> Registry needs { std.sys.Fs 
     let stored = read_file(agent_dir, "auth.json", mut warnings)
     let config = member(read_file(agent_dir, "models.json", mut warnings), "providers")
     let models = all_models(config, mut warnings)
-    Registry { runtime_key: .None, warnings, models, env: env.clone(), stored, config, printed: Map.new() }
+    let r = Registry { warnings, models, given: .None, env: env.clone(), stored, config, printed: Map.new(), sign_ins: [] }
+    for provider in pi_blood.ai.provider.providers() {
+        let found = provide { std.sys.Env.Fixed(r.env_of(provider.id)) } { try pi_blood.ai.provider.saved_sign_in(provider.id) }
+        match found {
+            .Ok(.Some(key)) => r.sign_ins.push((provider.id.clone(), .Ok(key.clone()))),
+            .Ok(.None) => {},
+            .Err(problem) => r.sign_ins.push((provider.id.clone(), .Err(problem.clone()))),
+        }
+    }
+    r
 }
 
 /// Reads the files again. Commands that printed a key are not run again.
 pub fn Registry.reload(mut r: Registry, agent_dir: str) needs { std.sys.Fs } {
-    r = Registry { runtime_key: r.runtime_key.clone(), printed: r.printed.clone(), ..load(agent_dir, r.env) }
+    r = Registry { given: r.given.clone(), printed: r.printed.clone(), ..load(agent_dir, r.env) }
 }
 
 priv fn read_file(agent_dir: str, name: str, mut warnings: Vec<str>) -> std.json.Value needs { std.sys.Fs } {
@@ -40,7 +51,7 @@ priv fn read_file(agent_dir: str, name: str, mut warnings: Vec<str>) -> std.json
 }
 
 /// The model named `provider/id` or `id` exactly. Built-in providers also take ids that are not listed.
-pub fn Registry.model(r: Registry, name: str) -> pi_blood.ai.provider.Model needs { std.sys.Fs } fails { pi_blood.ai.provider.SetupError } {
+pub fn Registry.model(r: Registry, name: str) -> pi_blood.ai.provider.Model fails { pi_blood.ai.provider.SetupError } {
     let named: Option<pi_blood.ai.provider.Model> = .None
     for model in r.models {
         if "${model.provider}/${model.id}" == name { return model.clone() }
@@ -57,7 +68,7 @@ pub fn Registry.model(r: Registry, name: str) -> pi_blood.ai.provider.Model need
 pub struct Ready { pub model: pi_blood.ai.provider.Model, pub api_key: str }
 
 /// Resolves what `models.json` says about the key and headers of `model`. Its commands run every time.
-pub fn Registry.ready(r: Registry, model: pi_blood.ai.provider.Model) -> Ready needs { std.sys.Process, std.sys.Fs } fails { pi_blood.ai.provider.SetupError } {
+pub fn Registry.ready(r: Registry, model: pi_blood.ai.provider.Model) -> Ready needs { std.sys.Process } fails { pi_blood.ai.provider.SetupError } {
     let api_key = r.key(model.provider)?
     let env = r.env_of(model.provider)
     let headers: Vec<(str, str)> = []

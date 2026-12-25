@@ -1,0 +1,217 @@
+namespace pi_blood.coding_agent.mcp
+
+/// An MCP server at https://mcp.test/mcp and its authorization server. The n-th token request gets
+/// the token `a<n>`, and only the newest token is good, until something asks for /revoke.
+priv layer Guarded: http.Client needs { http.Client, http.ClientStubCtrl } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let issued: u64 = 0
+        let good = ""
+        for earlier in http.ClientStubCtrl.requests() {
+            if earlier.url == "https://mcp.test/token" {
+                issued += 1
+                good = "Bearer a$issued"
+            } else if earlier.url.ends_with("/revoke") { good = "" }
+        }
+        let headers = http.ClientHeaders.new()
+        let (status, body): (u16, str) = match req.url {
+            "https://mcp.test/.well-known/oauth-protected-resource" => (200, r#"{"resource":"https://mcp.test/","scopes_supported":["read"]}"#),
+            "https://mcp.test/register" => (201, r#"{"client_id":"c1"}"#),
+            "https://mcp.test/token" => if req.body is .Text(form) && form.contains("refresh_token=stale") { (400, r#"{"error":"invalid_grant"}"#) } else {
+                (200, "{\"access_token\":\"a${issued + 1}\",\"refresh_token\":\"r\",\"expires_in\":3600}")
+            },
+            "https://mcp.test/mcp" => {
+                headers.set("WWW-Authenticate", "Bearer scope=\"read write\"") ?? ()
+                if good.is_empty() || req.headers.get("Authorization") != .Some(good) { (401, "") } else { (200, mcp_answer(req)) }
+            },
+            _ => (404, ""),
+        }
+        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status, headers, body: std.bytes.of_str(body) }))
+        http.Client.open(req)?
+    }
+    ..
+}
+
+priv fn mcp_answer(req: http.ClientRequest) -> str {
+    let message: std.json.Value = if req.body is .Json(text) { std.json.Value.parse(text) ?? .Null } else { .Null }
+    let id = (message.get("id") ?? .Null).encode()
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{}},\"tools\":[{\"name\":\"echo\"}],\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}"
+}
+
+priv fn guarded(dir: str, more: str = "") -> Servers needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    open("\"web\":{\"url\":\"https://mcp.test/mcp\",\"exposure\":\"direct\"$more}", dir)?
+}
+
+/// Plays the browser: opens what the sign-in page would redirect to, with `answer` as the rest of
+/// the query.
+priv fn visit(page: str, answer: str) needs { std.sys.Net, std.sys.Stdio } {
+    let query = page[(page.find("?") ?? 0) + 1..]
+    let redirect = std.url.query_param(query, "redirect_uri") ?? ""
+    let state = std.url.query_param(query, "state") ?? ""
+    let target = "/callback?state=$state&$answer"
+    try {
+        let socket = std.sys.Net.connect(std.sys.SocketAddr.localhost(port_of(redirect)), .None)?
+        defer std.sys.Net.close_quiet(move socket)
+        std.sys.Net.send(socket, std.bytes.of_str("GET $target HTTP/1.1\r\nHost: x\r\n\r\n"))?
+    } catch { std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("the browser: ${kind.message()}") }
+}
+
+priv fn note(page: Mutex<str>, url: str) { page.with { mut page => page = url.clone() } }
+
+/// The address after an approval that never reached our port.
+priv fn pasted_after(page: Mutex<str>) -> str {
+    let state = std.url.query_param(page.with { page => page.clone() }, "state") ?? ""
+    "http://127.0.0.1:1/callback?state=$state&code=good#top"
+}
+
+priv fn sent_forms() -> Vec<str> needs { http.ClientStubCtrl } {
+    let forms: Vec<str> = []
+    for req in http.ClientStubCtrl.requests() {
+        if req.body is .Text(form) { forms.push(form.clone()) }
+    }
+    forms
+}
+
+test "signing in saves tokens that later connections use, renew and lose" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), Guarded } {
+        let dir = std.r#test.TempDir.with_prefix("mcp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let file = dir.join("mcp-auth.json")?
+        let servers = guarded(dir.path())?
+        defer close(move servers)
+        servers.connect_once()
+        assert state_of(servers.list[0]) is .NeedsSignIn
+        assert servers.login("web", { page => visit(page, "code=good") }, { => "" })?
+        assert state_of(servers.list[0]) is .Connected
+        assert std.sys.Fs.stat(file)?.mode & 0o77 == 0
+        let saved = std.json.Value.parse(std.sys.Fs.read_text(file)?)?.get("mcp__web|https://mcp.test/mcp")?
+        assert saved.get("tokens")?.encode() == r#"{"access_token":"a1","token_type":"Bearer","refresh_token":"r","scope":"read write"}"#
+        assert !servers.login("web", { _ => () }, { => "" })?
+
+        // The server withdraws the token: a new one is fetched, and the call goes through.
+        let _ = http.Client.execute(http.ClientRequest.get("https://mcp.test/revoke"))?
+        provide { Mcp.Connected(servers) } { assert ask("mcp__web__echo", "{}", cancel)? == "done" }
+        assert std.sys.Fs.read_text(file)?.contains("\"a2\"") && sent_forms()[1].starts_with("grant_type=refresh_token&refresh_token=r&resource=")
+
+        // When that is refused too, only the user can help.
+        std.sys.write_text(file, std.sys.Fs.read_text(file)?.replace("\"r\"", "\"stale\""))?
+        let _ = http.Client.execute(http.ClientRequest.get("https://mcp.test/revoke"))?
+        provide { Mcp.Connected(servers) } { assert ask("mcp__web__echo", "{}", cancel)?.contains("needs a sign-in") }
+        assert state_of(servers.list[0]) is .NeedsSignIn
+        assert servers.logout("web")? && !servers.logout("web")?
+        assert std.sys.Fs.read_text(file)? == "{}\n"
+    }
+}
+
+test "a token about to expire is renewed before it is sent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), Guarded } {
+        let dir = std.r#test.TempDir.with_prefix("mcp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let entry = r#"{"tokens":{"access_token":"old","refresh_token":"r"},"tokensExpireAt":1000,"clientInformation":{"client_id":"c9"},"discovery":{"authorizationServerMetadata":{"issuer":"https://mcp.test","authorization_endpoint":"https://mcp.test/authorize","token_endpoint":"https://mcp.test/token"}}}"#
+        std.sys.write_text(dir.join("mcp-auth.json")?, "{\"mcp__web|https://mcp.test/mcp\":$entry}")?
+        let servers = guarded(dir.path())?
+        defer close(move servers)
+        servers.connect_once()
+        assert state_of(servers.list[0]) is .Connected
+        assert http.ClientStubCtrl.requests()[1].headers.get("Authorization") == .Some("Bearer a1")
+        assert sent_forms()[0].ends_with("&client_id=c9")
+    }
+}
+
+test "a session takes up a sign-in that happened elsewhere" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), Guarded } {
+        let dir = std.r#test.TempDir.with_prefix("mcp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let (running, other) = (guarded(dir.path())?, guarded(dir.path())?)
+        defer close(move running)
+        defer close(move other)
+        running.connect_once()
+        provide { Mcp.Connected(running) } { assert Mcp.offer([], cancel).tools.is_empty() }
+        let _ = other.login("web", { page => visit(page, "code=good") }, { => "" })?
+        provide { Mcp.Connected(running) } { assert names(Mcp.offer([], cancel)) == ["mcp__web__echo"] }
+    }
+}
+
+test "the address can be pasted, and a refusal ends the sign-in" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), Guarded } {
+        let dir = std.r#test.TempDir.with_prefix("mcp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let servers = guarded(dir.path())?
+        defer close(move servers)
+        let page = Mutex.new("")
+        defer { let _ = Mutex.into_inner(move page) }
+        let wrong = try {
+            servers.login("web", { _ => () }, { => "http://127.0.0.1/callback?code=x&state=other" })?
+            ""
+        } catch { pi_blood.mcp.SignInError { message, .. } => message, error => error.text() }
+        assert wrong == "That address does not belong to this sign-in"
+        let refused = try {
+            servers.login("web", { page => visit(page, "error=access_denied") }, { => "" })?
+            ""
+        } catch { pi_blood.mcp.SignInError { message, .. } => message, error => error.text() }
+        assert refused == "The sign-in was refused: access_denied" && !std.sys.Fs.exists(dir.join("mcp-auth.json")?)?
+        assert servers.login("web", { url => note(page, url) }, { => pasted_after(page) })?
+    }
+}
+
+test "nobody waits longer than allowed for a sign-in" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), Guarded } {
+        let dir = std.r#test.TempDir.with_prefix("mcp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let servers = guarded(dir.path())?
+        defer close(move servers)
+        let never = std.tasks.CancelSource.new()
+        defer never.close()
+        let gave_up = try {
+            within(300, never) { servers.login("web", { _ => () }, { => "" })? }
+            "signed in"
+        } catch { pi_blood.mcp.SignInError { message, .. } => message, error => error.text() }
+        assert gave_up == "Cancelled"
+    }
+}
+
+test "the configured client, scope and callback are used" {
+    let settings = OAuthSettings { callback_url: "http://localhost/back?x=1", scope: "a b" }
+    provide { std.sys.Host } {
+        let first = open_loopback(settings, "")?
+        defer close_loopback(move first)
+        let port = port_of(first.uri)
+        assert first.uri == "http://localhost:$port/back?x=1" && first.path == "/back"
+        // The port of the earlier sign-in is taken, so another one has to do.
+        let second = open_loopback(OAuthSettings {}, "http://127.0.0.1:$port/callback")?
+        let taken = try {
+            close_loopback(open_loopback(OAuthSettings { callback_port: port }, "")?)
+            ""
+        } catch { pi_blood.mcp.SignInError { message, .. } => message }
+        assert taken.starts_with("Cannot listen on 127.0.0.1 port $port")
+        let uri = second.uri.clone()
+        close_loopback(move second)
+        assert port_of(uri) != port && uri.ends_with("/callback")
+        let again = open_loopback(OAuthSettings {}, uri)?
+        let same = again.uri == uri
+        close_loopback(move again)
+        assert same
+    }
+    let missing = pi_blood.mcp.parse_challenge(r#"Bearer error="insufficient_scope", scope="c""#)
+    assert wanted_scope("a b", missing, "z", "d a") == "a b c d"
+    assert wanted_scope("", pi_blood.mcp.parse_challenge(""), "y z", "d") == "y z"
+    assert wanted_scope("", missing, "y", "d") == "c d"
+}
+
+test "a provider's key goes to servers that ask for it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), Guarded } {
+        let dir = std.r#test.TempDir.with_prefix("mcp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.write_text(dir.join("auth.json")?, r#"{"anthropic":{"type":"api_key","key":"k1"}}"#)?
+        let servers = guarded(dir.path(), r#","auth":{"provider":"anthropic"}"#)?
+        defer close(move servers)
+        servers.connect_once()
+        assert http.ClientStubCtrl.requests()[0].headers.get("Authorization") == .Some("Bearer k1")
+        assert state_of(servers.list[0]) is .Failed("The server refused the key of the provider \"anthropic\"")
+        let refused: Option<bool> = try servers.logout("web")
+        assert refused.is_none()
+    }
+}

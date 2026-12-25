@@ -172,6 +172,8 @@ describes the file.
 ./pi_blood mcp add docs --url https://example.com/mcp --bearer-token-env-var DOCS_TOKEN
 ./pi_blood mcp list
 ./pi_blood mcp remove docs
+./pi_blood mcp login sentry
+./pi_blood mcp logout sentry
 ```
 
 `add` and `remove` take `-l` for the project's file. `list` connects to every enabled server and exits
@@ -179,8 +181,14 @@ with 1 if one does not work or an entry is invalid; `--json` is for programs.
 
 The model sees tools with `"exposure": "direct"` at once and finds all others with `tool_search`,
 because there is no codemode here. `--exclude-tools` and entries of `--tools` that start with `mcp__` choose among
-MCP tools too. A `--tools` list without such entries has to name `tool_search` for the model to find them. What a server logs goes to `~/.pi/agent/mcp.log`. Not supported yet:
-signing in with OAuth, `auth`, and `/mcp`.
+MCP tools too. A `--tools` list without such entries has to name `tool_search` for the model to find them. What a server logs goes to `~/.pi/agent/mcp.log`. Not supported yet: `/mcp`.
+
+A server over HTTP that wants a sign-in needs nothing in `mcp.json`. `login` opens its page in the browser and
+waits for the answer on this machine; if the browser runs elsewhere, paste the address it ends at. Tokens are
+kept in `~/.pi/agent/mcp-auth.json`, in Pi's format, and renewed when needed. pi_blood always registers itself
+with the server, or uses `oauth.clientId`: it has no Client ID Metadata Document, so
+`"clientRegistration": "cimd"` is refused. With `"auth": { "provider": "..." }` a server gets the key of a
+model provider instead.
 
 ## Options
 
@@ -227,6 +235,22 @@ Prompts are cached at the provider. `PI_CACHE_RETENTION=long` keeps Anthropic's 
 minutes, at a higher price.
 
 ## Models and keys
+
+Choose the model with these flags. A pattern is an id, with or without its provider, or part of an id or name;
+`:high` or another thinking level can follow it.
+
+| Flag | Use |
+|---|---|
+| `--model <pattern>` | The model to use, such as `sonnet:high` |
+| `--provider <name>` | Look for `--model` at this provider only |
+| `--thinking <level>` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`, or the closest that the model has |
+| `--models <patterns>` | Comma-separated patterns, also with `*`, to start with and cycle through |
+| `--api-key <key>` | A key for this run only, for the provider of `--model` or `--models` |
+| `--list-models [search]` | List the models that have a key |
+
+Without them, a resumed session keeps its model and level, and a new one takes `defaultProvider`, `defaultModel`,
+`defaultThinkingLevel`, `modelThinkingLevels` and `enabledModels` from the settings. `thinkingBudgets` sets the tokens for
+models that take a number.
 
 `auth.json` in the agent directory, `~/.pi/agent`, holds keys that go before those in the environment:
 
