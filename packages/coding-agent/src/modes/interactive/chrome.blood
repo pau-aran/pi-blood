@@ -1,80 +1,156 @@
-/// What frames the conversation: the start screen above the first prompt and the two rows below
-/// the editor. The arrangement is Pi's; keys and labels are written as Blood's `tui.kit` does.
+/// What frames the conversation, arranged as Pi arranges it: the header above the first prompt, the
+/// rules around the editor and the two rows below it. Keys and labels are written as Blood's `tui.kit`
+/// writes them, and the mark is in Blood's red.
 namespace pi_blood.coding_agent.interactive
 
 priv const VERSION: str = "0.1.0"
+
+/// Blood's drop beside the letter pi, in block elements: three rows of ten columns.
+priv const MARK: [str; 3] = [" █   ▀█▀█▀", "▟█▙   █ █ ", "▜█▛   █ █▄"]
+
+/// What `quietStartup` leaves above the conversation.
+@derive(Copy, Eq)
+priv enum Startup { Full, Header, Quiet }
+
+priv fn startup_of(settings: pi_blood.coding_agent.settings.Settings) -> Startup {
+    let .Some(value) = settings.values.get_view("quietStartup") else { return .Full }
+    if value.as_str() == .Some("header") { return .Header }
+    if value.as_bool() ?? false { .Quiet } else { .Full }
+}
 
 priv fn part(text: str, style: tui.Style) -> pi_blood.tui.StyledText {
     pi_blood.tui.StyledText { text: text.clone(), style }
 }
 
-/// Whether nothing but notices has been shown yet.
-priv fn is_fresh(s: ViewState) -> bool {
-    for entry in s.transcript {
-        if entry.kind != .Notice { return false }
-    }
-    true
-}
-
-/// The program, the keys to begin with, and the commands that skills and templates add.
-priv fn welcome_rows(s: ViewState, width: u64) -> Vec<Vec<pi_blood.tui.StyledText>> {
+/// Rows of `name meaning` pairs with dots between, as many to a row as fit beside `lead` columns.
+priv fn hint_rows(s: ViewState, hints: Vec<(str, str)>, width: u64, lead: u64) -> Vec<Vec<pi_blood.tui.StyledText>> {
     let key = tui.Style { bold: true, ..s.theme.style("accent") }
-    let label = s.theme.style("muted")
-    let faint = s.theme.style("dim")
-    let rows: Vec<Vec<pi_blood.tui.StyledText>> = [[part("pi_blood", key), part(" $VERSION", faint)]]
-    let hints: Vec<(str, str)> = [
-        (key_hint(s.keys, "app.interrupt"), "interrupt"), (key_hint(s.keys, "app.clear"), "clear, twice to exit"),
-        ("/", "commands"), ("!", "shell"), ("@", "files"),
-        (key_hint(s.keys, "app.model.select"), "model"), (key_hint(s.keys, "app.thinking.cycle"), "thinking"),
-        (key_hint(s.keys, "app.tools.expand"), "full output"),
-    ]
+    let rows: Vec<Vec<pi_blood.tui.StyledText>> = []
     let row: Vec<pi_blood.tui.StyledText> = []
     let used: u64 = 0
     for (name, meaning) in hints {
         if name.is_empty() { continue }
         let wide = columns(name) + 1 + columns(meaning)
-        if used > 0 && used + 3 + wide > width {
+        let room = width.saturating_sub(lead)
+        if used > 0 && used + 3 + wide > room {
             rows.push(std.mem.take(mut row))
             used = 0
         }
         if used > 0 {
-            row.push(part(" · ", faint))
+            row.push(part(" · ", s.theme.style("dim")))
             used += 3
         }
         row.push(part(name, key))
-        row.push(part(" $meaning", label))
+        row.push(part(" $meaning", s.theme.style("muted")))
         used += wide
     }
     if !row.is_empty() { rows.push(move row) }
-    if !s.commands.is_empty() {
+    rows
+}
+
+/// `[label]` and, indented below it, `items` with commas between.
+priv fn push_section(mut rows: Vec<Vec<pi_blood.tui.StyledText>>, s: ViewState, label: str, items: Vec<str>, width: u64) {
+    if items.is_empty() { return }
+    rows.push([])
+    rows.push([part("[$label]", s.theme.style("mdHeading"))])
+    let wrapped = pi_blood.tui.new_rows(width.saturating_sub(2))
+    pi_blood.tui.push_plain(mut wrapped, std.text.join(items, ", "), s.theme.style("muted"))
+    for line in wrapped.rows {
+        let indented: Vec<pi_blood.tui.StyledText> = [part("  ", tui.Style {})]
+        for piece in line { indented.push(piece.clone()) }
+        rows.push(move indented)
+    }
+}
+
+/// The mark with the version and the first keys beside it, then what was loaded. The key for full
+/// tool output also lists every key here.
+priv fn header_rows(s: ViewState, width: u64) -> Vec<Vec<pi_blood.tui.StyledText>> {
+    if s.startup == .Quiet { return [] }
+    let mark = tui.Style { foreground: tui.Color.hex(0xdc1f3au32) }
+    let faint = s.theme.style("dim")
+    // On a narrow screen the keys go below the mark, not beside it.
+    let is_wide = width >= 60
+    let lead = if is_wide { columns(MARK[0]) + 1 } else { 0 }
+    let rows: Vec<Vec<pi_blood.tui.StyledText>> = [
+        [part(MARK[0], mark), part(" pi_blood", tui.Style { bold: true, ..s.theme.style("text") }), part(" v$VERSION", faint)],
+    ]
+    let brief: Vec<(str, str)> = [
+        (key_hint(s.keys, "app.interrupt"), "interrupt"), ("${key_hint(s.keys, "app.clear")}/${key_hint(s.keys, "app.exit")}", "clear/exit"),
+        ("/", "commands"), ("!", "shell"), (key_hint(s.keys, "app.tools.expand"), "more"),
+    ]
+    let beside = hint_rows(s, brief, width, lead)
+    let more = key_hint(s.keys, "app.tools.expand")
+    if !s.full_output && !more.is_empty() { beside.push([part("$more lists every key.", faint)]) }
+    if !is_wide {
+        rows.push([part(MARK[1], mark)])
+        rows.push([part(MARK[2], mark)])
+    }
+    while is_wide && beside.len() < 2 { beside.push([]) }
+    for i in 0..beside.len() {
+        let line: Vec<pi_blood.tui.StyledText> = if is_wide && i < 2 { [part("${MARK[i + 1]} ", mark)] } else { [] }
+        for piece in beside[i] { line.push(piece.clone()) }
+        rows.push(move line)
+    }
+    if s.full_output {
         rows.push([])
-        rows.push([part("[Commands]", s.theme.style("mdHeading"))])
-        let names = pi_blood.tui.new_rows(width.saturating_sub(2))
-        pi_blood.tui.push_plain(mut names, std.text.join(["/${c.name}" for c in s.commands], ", "), label)
-        for line in names.rows {
-            let indented: Vec<pi_blood.tui.StyledText> = [part("  ", label)]
-            for piece in line { indented.push(piece.clone()) }
-            rows.push(move indented)
+        for (action, _, meaning) in ACTIONS {
+            let name = key_hint(s.keys, action)
+            if name.is_empty() || !action.starts_with("app.") || action.starts_with("app.tree.") || action.starts_with("app.session.") || action.starts_with("app.models.") { continue }
+            rows.push([part(name, tui.Style { bold: true, ..s.theme.style("accent") }), part("  $meaning", s.theme.style("muted"))])
         }
+    }
+    if s.startup == .Full {
+        let skills: Vec<str> = []
+        let prompts: Vec<str> = []
+        for c in s.commands {
+            match (try std.text.strip_prefix(c.name, "skill:")).ok() {
+                .Some(name) => skills.push(name),
+                .None => prompts.push("/${c.name}"),
+            }
+        }
+        push_section(mut rows, s, "Context", s.context, width)
+        push_section(mut rows, s, "Skills", skills, width)
+        push_section(mut rows, s, "Prompts", prompts, width)
+        let themes: Vec<str> = []
+        for i in 3..s.themes.all.len() { themes.push(s.themes.all[i].name.clone()) }
+        push_section(mut rows, s, "Themes", themes, width)
     }
     rows.push([])
     rows
 }
 
+/// What the rule above the editor says while a turn runs.
+priv fn activity(s: ViewState) -> str {
+    if s.cancelling { "Cancelling..." } else if s.running { "Working..." } else { "" }
+}
+
+/// A line across the screen in the color of the thinking level, with `label` near its start.
+priv fn draw_rule(s: ViewState, label: str, mut v: tui.View<Update>) {
+    let line = tui.Style { foreground: editor_border(s) }
+    let width = v.width().to_u64()
+    v.rich(tui.TextOptions { width: .Fill, height: .fixed(1) }) { mut v =>
+        if label.is_empty() {
+            v.span("─".repeat(width), line)
+        } else {
+            v.span("── ", line)
+            v.span(label, s.theme.style("muted"))
+            v.span(" ${"─".repeat(width.saturating_sub(columns(label) + 4))}", line)
+        }
+    }
+}
+
 /// The directory, then what the session has used on the left and the model on the right.
 priv fn draw_footer(s: ViewState, mut v: tui.View<Update>) {
     let faint = s.theme.style("dim")
-    let quiet = s.theme.style("muted")
-    v.rich(tui.TextOptions { width: .Fill, height: .fixed(1) }) { mut v => v.span(" ${s.cwd}", faint) }
-    v.row_keyed("footer", width: .Fill, height: .fixed(1), gap: 1, padding: .x(1)) { mut v =>
+    v.rich(tui.TextOptions { width: .Fill, height: .fixed(1) }) { mut v => v.span(s.cwd, faint) }
+    v.row_keyed("footer", width: .Fill, height: .fixed(1), gap: 1) { mut v =>
         v.rich { mut v =>
-            if s.cancelling { v.span("cancelling ", s.theme.style("warning")) } else if s.running { v.span("working ", s.theme.style("accent")) }
             if s.exit_armed { v.span("${key_hint(s.keys, "app.clear")} again to exit ", s.theme.style("warning")) }
             v.span(footer_usage(s), faint)
         }
         v.spacer(.Fill, .fixed(1))
         v.rich { mut v =>
-            v.span(s.model, quiet)
+            v.span(s.model, faint)
             if s.thinking != .Off { v.span(" • ${s.thinking.name()}", faint) }
         }
     }

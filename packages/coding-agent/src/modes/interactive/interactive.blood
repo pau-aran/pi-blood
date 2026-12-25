@@ -89,6 +89,11 @@ priv struct ViewState {
     /// Tool output in full, and thinking not at all.
     priv full_output: bool = false,
     priv hide_thinking: bool = false,
+    /// How much is shown above the conversation, and the context files it names.
+    priv startup: Startup = .Full,
+    priv context: Vec<str> = [],
+    /// The rows above the conversation, as last drawn.
+    priv header: Vec<Vec<pi_blood.tui.StyledText>> = [],
     /// The setting, or empty.
     priv external_editor: str = "",
     /// Commands and prompts to run when the turn has ended.
@@ -434,7 +439,7 @@ priv fn scroll_key(mut s: ViewState, event: terminal.Event) -> bool {
 /// Puts the nearest prompt above or below the top of the screen at the top.
 priv fn scroll_to_prompt(mut s: ViewState, below: bool) {
     let top = s.top ?? s.last_top
-    let row: u64 = 0
+    let row: u64 = s.header.len()
     let target: Option<u64> = .None
     for entry in s.transcript {
         if entry.kind == .User {
@@ -465,14 +470,14 @@ priv fn draw_screen(mut s: ViewState, mut v: tui.View<Update>) {
     let list_rows = if s.dialog is .Some(d) { dialog_rows(d, height) } else { 0 }
     let below = if s.dialog.is_some() { pi_blood.tui.picker_height(list_rows) } else { editor_rows + 2 }
     s.page = height.saturating_sub(below + 2 + waiting.len() + menu.len())
-    s.editor.sync_scroll(width.to_u16(), editor_rows.to_u16())
+    s.editor.sync_scroll(v.width(), editor_rows.to_u16())
+    s.header = header_rows(s, width)
     let total = wrap_transcript(mut s, width)
     s.last_top = total.saturating_sub(s.page)
     if s.top is .Some(row) && row >= s.last_top { s.top = .None }
     let top = s.top ?? s.last_top
     v.col(tui.Box.fill()) { mut v =>
         v.col(tui.Box { width: .Fill, height: .fixed(s.page.to_u16()) }) { mut v =>
-            if is_fresh(s) { draw_rows(welcome_rows(s, width), mut v) }
             draw_transcript(mut s, top, mut v)
         }
         draw_rows(waiting, mut v)
@@ -480,11 +485,9 @@ priv fn draw_screen(mut s: ViewState, mut v: tui.View<Update>) {
             draw_dialog(mut d, list_rows, s.keys, s.theme, mut v)
             s.dialog = .Some(d)
         } else {
-            let border_color = editor_border(s)
-            tui.text_input_themed(
-                mut v, "editor", mut s.editor, "Ask for a change, or ask a question",
-                tui.TextInputOptions { border: .Rounded, border_color, height: .fixed(editor_rows.to_u16() + 2) },
-            )
+            draw_rule(s, activity(s), mut v)
+            tui.text_input_themed(mut v, "editor", mut s.editor, "", tui.TextInputOptions { height: .fixed(editor_rows.to_u16()) })
+            draw_rule(s, "", mut v)
         }
         draw_rows(menu, mut v)
         draw_footer(s, mut v)
@@ -507,7 +510,7 @@ priv fn editor_border(s: ViewState) -> tui.Color {
 
 /// Brings every entry's rows up to date and returns how many there are, with a gap after each entry.
 priv fn wrap_transcript(mut s: ViewState, width: u64) -> u64 {
-    let total: u64 = 0
+    let total: u64 = s.header.len()
     let theme = s.theme.clone()
     let display = display_of(s)
     let pictures = s.pictures.settings
@@ -532,14 +535,18 @@ priv fn entry_rows(entry: Entry, width: u64, theme: pi_blood.coding_agent.theme.
         .Error => pi_blood.tui.push_plain(mut r, entry.text, theme.style("error")),
         .Notice => pi_blood.tui.push_plain(mut r, entry.text, theme.style("dim")),
         .Thinking if display.hide_thinking => pi_blood.tui.push_cut(mut r, "Thinking…${in_brackets(display.thinking_key, "shows it")}", theme.style("thinkingText")),
-        .Thinking => pi_blood.tui.push_plain(mut r, entry.text, theme.style("thinkingText")),
+        .Thinking => pi_blood.tui.push_plain(mut r, entry.text, tui.Style { italic: true, ..theme.style("thinkingText") }),
         .Assistant => pi_blood.tui.push_markdown(mut r, entry.text, theme.markdown()),
         .ToolRunning | .ToolOk | .ToolFailed if display.full_output => {
-            pi_blood.tui.push_plain(mut r, entry.title, tui.Style { bold: true, ..theme.style("toolTitle") })
+            pi_blood.tui.push_plain(mut r, shown_title(entry.title), tui.Style { bold: true, ..theme.style("toolTitle") })
+            color_argument(mut r, entry.title, theme.style("mdLink"))
+            if !entry.text.trim().is_empty() { r.rows.push([]) }
             pi_blood.tui.push_plain(mut r, entry.text, theme.style("toolOutput"))
         },
         .ToolRunning | .ToolOk | .ToolFailed => {
-            push_tool_title(mut r, entry.title, theme.style("toolTitle"))
+            push_tool_title(mut r, shown_title(entry.title), theme.style("toolTitle"))
+            color_argument(mut r, entry.title, theme.style("mdLink"))
+            if !entry.text.trim().is_empty() { r.rows.push([]) }
             push_tool_result(mut r, entry.text, theme.style("toolOutput"), display.output_key)
         },
     }
@@ -554,6 +561,25 @@ priv fn push_tool_result(mut r: pi_blood.tui.StyledRows, text: str, style: tui.S
     for i in hidden..lines.len() { pi_blood.tui.push_cut(mut r, lines[i], style) }
 }
 
+/// A command is shown as it would be typed at a prompt; any other tool by its name and its argument.
+priv fn shown_title(title: str) -> str {
+    match (try std.text.strip_prefix(title, "bash ")).ok() {
+        .Some(command) => "$$ $command",
+        .None => title.clone(),
+    }
+}
+
+/// Gives the argument of a tool other than a command the color of a link, where the title is one row.
+priv fn color_argument(mut r: pi_blood.tui.StyledRows, title: str, style: tui.Style) {
+    let n = r.rows.len()
+    if title.starts_with("bash ") || title.starts_with("!") || n == 0 || r.rows[n - 1].len() != 1 { return }
+    let text = r.rows[n - 1][0].text.clone()
+    let .Some(at) = (try text.find(" ")).ok() else { return }
+    let name = pi_blood.tui.StyledText { text: text[0..at].clone(), style: r.rows[n - 1][0].style }
+    let argument = pi_blood.tui.StyledText { text: text[at..text.len()].clone(), style }
+    r.rows[n - 1] = [name, argument]
+}
+
 priv fn push_tool_title(mut r: pi_blood.tui.StyledRows, title: str, style: tui.Style) {
     pi_blood.tui.push_cut(mut r, pi_blood.tui.printable(title).replace("\n", " "), tui.Style { bold: true, ..style })
 }
@@ -564,6 +590,10 @@ priv fn is_panel(kind: EntryKind) -> bool { kind is .User | .ToolRunning | .Tool
 priv fn draw_transcript(mut s: ViewState, top: u64, mut v: tui.View<Update>) {
     let at: u64 = 0
     let wanted: Vec<pi_blood.tui.Placement> = []
+    for row in s.header {
+        if at >= top && at < top + s.page { draw_rows([row.clone()], mut v) }
+        at += 1
+    }
     for entry in s.transcript {
         want_pictures(mut wanted, entry, at, top, s.page, s.pictures.settings.protocol)
         for i in 0..=entry.rows.len() {
@@ -576,20 +606,18 @@ priv fn draw_transcript(mut s: ViewState, top: u64, mut v: tui.View<Update>) {
 
 /// Draws row `i`, or the gap below the entry when `i` is past its rows.
 priv fn draw_row(entry: Entry, i: u64, theme: pi_blood.coding_agent.theme.Theme, mut v: tui.View<Update>) {
-    let (mark, role, background) = match entry.kind {
-        .User => ("▌ ", "accent", "userMessageBg"),
-        .Error => ("▌ ", "error", ""),
-        .ToolRunning => ("◌ ", "muted", "toolPendingBg"),
-        .ToolOk => ("● ", "success", "toolSuccessBg"),
-        .ToolFailed => ("● ", "error", "toolErrorBg"),
-        .Assistant | .Thinking | .Notice => ("  ", "muted", ""),
+    let background = match entry.kind {
+        .User => "userMessageBg",
+        .ToolRunning => "toolPendingBg",
+        .ToolOk => "toolSuccessBg",
+        .ToolFailed => "toolErrorBg",
+        .Assistant | .Thinking | .Notice | .Error => "",
     }
-    let is_tool = entry.kind is .ToolRunning | .ToolOk | .ToolFailed
     let is_gap = i >= entry.rows.len()
     let color = if is_gap || is_picture_row(entry, i) { tui.Color {} } else { theme.color(background) }
     v.rich(tui.TextOptions { width: .Fill, height: .fixed(1), background: color }) { mut v =>
         if !is_gap {
-            v.span(if is_tool && i != 1 { "  " } else { mark }, tui.Style { background: color, ..theme.style(role) })
+            v.span(" ", tui.Style { background: color })
             for part in entry.rows[i] { v.span(part.text, tui.Style { background: color, ..part.style }) }
         }
     }
