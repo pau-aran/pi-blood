@@ -65,6 +65,7 @@ The first provider in this table with a key is the one to start with. Without an
 | `xiaomi-token-plan-cn` | `XIAOMI_TOKEN_PLAN_CN_API_KEY` |
 | `xiaomi-token-plan-ams` | `XIAOMI_TOKEN_PLAN_AMS_API_KEY` |
 | `xiaomi-token-plan-sgp` | `XIAOMI_TOKEN_PLAN_SGP_API_KEY` |
+| `typesafe` | `TYPESAFE_API_KEY`, for [decisions in scripts](docs/codemode.md#models) only |
 
 A provider also takes ids that are not in the list, as in `openrouter/<vendor>/<model>`; they are taken to be like its usual model.
 [`models.json`](#models-and-keys) can say more about them. The Cloudflare providers also need `CLOUDFLARE_ACCOUNT_ID`, and the gateway
@@ -209,8 +210,14 @@ shown as `$ command` with how long it took; a file that was read shows only its 
 on, and an edit shows its diff. Replies, prompts and thoughts are laid out as Markdown,
 with framed tables, and a code block keeps its fences and is colored by the rules of the language it names; a language
 without rules has one color. The editor is
-between two rules in the color of the thinking level. While the model works, waits to retry or compacts, a sign
-turns on the upper one beside what goes on. With `tuiMode` set to `regular`, or `--tui-mode regular`, the view stays on the terminal's main screen: it takes only the
+between two rules in the color of the thinking level. It breaks long lines between words and takes up to three tenths
+of the screen; the rules then say how many rows are above and below. A click puts the cursor in the text. A backslash
+before Enter also makes a new line, for terminals that do not tell Shift-Enter from Enter. `editorPaddingX` (0 to 3)
+is the margin beside the text, and `showHardwareCursor` or `PI_HARDWARE_CURSOR=1` shows the terminal's own cursor in
+place of a block. While the model works, waits to retry or compacts, a sign
+turns on the upper rule beside what goes on.
+
+With `tuiMode` set to `regular`, or `--tui-mode regular`, the view stays on the terminal's main screen: it takes only the
 rows it needs, and what no longer fits goes into the terminal's own history, so that its scrolling, search and
 selection work. Images are not shown there. The history is written again when the terminal changes its size, or
 something in it changes, as with the key for full tool output. The usual full screen writes the conversation to the
@@ -263,8 +270,8 @@ and answers any other with an error:
 - `get_state`, `get_messages`, `get_last_assistant_text`, `get_session_stats`
 - `new_session`, `switch_session`, `fork`, `clone`, `set_session_name`
 - `get_fork_messages`, `get_entries`, `get_tree`, `export_html`
-- `get_commands`, for the prompt templates and skills
-- `extension_ui_response`, which is passed over because there are no extensions
+- `get_commands`, for `/mcp`, the prompt templates and the skills
+- `extension_ui_response`, for what `/mcp` asks
 - `bash`, `abort_bash`
 
 After an `abort`, queued messages stay queued until the next `prompt`; `clear_queue` removes them. Messages can have
@@ -331,7 +338,9 @@ earlier ones.
 out, change its exposure, or enable and disable it. Each choice is also a command, such as `/mcp login sentry`,
 `/mcp expose docs direct` or `/mcp disable docs --project`, and is saved in the file that defines the server.
 With `--project` it goes to the project's `.pi/mcp.json`, and later choices for that server too.
-`pi_blood -p /mcp` prints the list.
+`login`, `logout` and `reconnect` need no name if it is clear which server is meant, and ask otherwise.
+`pi_blood -p /mcp` prints the list. In RPC mode the answer to a prompt with `/mcp` is a `notify` of `extension_ui_request`, and
+what it asks a `select` or an `input`, as in Pi. With `--mode json` it goes to stderr.
 
 A server over HTTP that wants a sign-in needs nothing in `mcp.json`. `login` opens its page in the browser and
 waits for the answer on this machine; if the browser runs elsewhere, paste the address it ends at. Tokens are
@@ -508,7 +517,8 @@ those to `openai`, `openrouter`, `meta` and `github-copilot` can be renewed too.
 ```
 
 That model is `ollama/qwen2.5-coder:7b`. The fields are those of
-[Pi's reference](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models-configuration.md) for chat models;
+[Pi's reference](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models-configuration.md), also for the image and decision models
+that [scripts](docs/codemode.md#models) call;
 [PLAN.md](PLAN.md) lists what is left out. Keys and headers are written as in `auth.json`, but their commands run for every request.
 
 Programs that `pi_blood` starts see `AI_AGENT=pi` and `PI_CODING_AGENT=true`. Commands of the model's `bash` tool also see
@@ -518,6 +528,8 @@ Programs that `pi_blood` starts see `AI_AGENT=pi` and `PI_CODING_AGENT=true`. Co
 
 Needs Clang 16+ and Blood; `workspace.blood` pins the version. Run the commands from the repository
 root, where the tests look for their data.
+
+To use the packages in a program of your own, see [the SDK page](docs/sdk.md) and `examples/sdk`.
 
 The layout follows Pi's. Each package has its sources in `src/` and its tests in `test/`.
 

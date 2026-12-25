@@ -1,0 +1,245 @@
+/// The rows of an `Editor`, and moving in it by characters, words and rows.
+namespace pi_blood.tui
+
+/// A row of the screen: the bytes of the text that it shows, and whether a line of the text ends with it.
+@derive(Copy)
+priv struct EditorRow { priv from: u64, priv to: u64, priv ends_line: bool }
+
+/// The rows of an editor to draw, and how many there are above and below them. The cursor is on `under`,
+/// which is a character or a marker, or empty at the end of a row.
+pub struct EditorPage { pub rows: Vec<str>, pub above: u64, pub below: u64, pub caret_row: u64, pub caret_col: u64, pub under: str }
+
+/// Lays the text out in rows of `width` columns and picks at most `page` of them, with the cursor among them.
+pub fn Editor.lay_out(mut e: Editor, width: u64, page: u64) -> EditorPage {
+    e.width = std.num.max(width, 1)
+    e.page = std.num.max(page, 1)
+    let rows = editor_rows(e)
+    let at = row_of(rows, e.at)
+    if at < e.scroll { e.scroll = at }
+    if at >= e.scroll + e.page { e.scroll = at + 1 - e.page }
+    e.scroll = std.num.min(e.scroll, rows.len().saturating_sub(e.page))
+    let end = std.num.min(e.scroll + e.page, rows.len())
+    let next = segment_after(e, e.at)
+    if next > rows[at].to && e.at < rows[at].to { next = std.text.cluster_at(e.value, e.at).end }
+    EditorPage {
+        rows: [e.value[rows[i].from..rows[i].to].clone() for i in e.scroll..end],
+        above: e.scroll, below: rows.len() - end, caret_row: at - e.scroll, caret_col: columns_of(e.value[rows[at].from..e.at]),
+        under: if e.at < rows[at].to { e.value[e.at..next].clone() } else { "" },
+    }
+}
+
+/// How many rows the text has at `width`.
+pub fn Editor.height(e: Editor, width: u64) -> u64 { rows_at(e, std.num.max(width, 1)).len() }
+
+/// Moves the cursor to a column of a row that is shown, as a click does.
+pub fn Editor.place(mut e: Editor, row: u64, col: u64) {
+    let rows = editor_rows(e)
+    let index = e.scroll + row
+    if index >= rows.len() { return }
+    let target = rows[index].from
+    let used: u64 = 0
+    let last = target
+    while target < rows[index].to {
+        let next = segment_after(e, target)
+        used += columns_of(e.value[target..next])
+        if col < used { break }
+        last = target
+        target = next
+    }
+    if target >= rows[index].to && !rows[index].ends_line { target = last }
+    leave_history(mut e)
+    move_to(mut e, target)
+}
+
+priv fn editor_rows(e: Editor) -> Vec<EditorRow> { rows_at(e, e.width) }
+
+priv fn rows_at(e: Editor, width: u64) -> Vec<EditorRow> {
+    let rows: Vec<EditorRow> = []
+    let start: u64 = 0
+    for line in e.value.split("\n") {
+        push_line_rows(mut rows, e, start, start + line.len(), width)
+        start += line.len() + 1
+    }
+    rows
+}
+
+/// Breaks a line after spaces and around Chinese and Japanese characters; a word only if it is longer than a row.
+priv fn push_line_rows(mut rows: Vec<EditorRow>, e: Editor, start: u64, end: u64, width: u64) {
+    let from = start
+    loop {
+        // As far as the row goes, and the last place in it where it may break.
+        let at = from
+        let used: u64 = 0
+        let place = from
+        let next_width: u64 = 0
+        while at < end {
+            let next = segment_after(e, at)
+            next_width = columns_of(e.value[at..next])
+            // A marker that is wider than a row is broken like text.
+            if next_width > width && at == from {
+                next = std.text.cluster_at(e.value, at).end
+                next_width = columns_of(e.value[at..next])
+            }
+            if used + next_width > width && at > from { break }
+            used += next_width
+            at = next
+            if at < end && may_break(e, at) { place = at }
+        }
+        if at >= end {
+            rows.push(EditorRow { from, to: end, ends_line: true })
+            return
+        }
+        let to = if place > from && next_width <= width { place } else { at }
+        rows.push(EditorRow { from, to, ends_line: false })
+        from = to
+    }
+}
+
+/// Whether a row may end before byte `at`, which is inside a line.
+priv fn may_break(e: Editor, at: u64) -> bool {
+    let before = char_before(e.value, at)
+    let after = char_after(e.value, at)
+    if is_space(after) { return false }
+    is_space(before) || breaks_anywhere(before) || breaks_anywhere(after)
+}
+
+priv fn is_space(c: u32) -> bool { kind_of(c) == .Space }
+
+/// The row that has the cursor before byte `at`.
+priv fn row_of(rows: Vec<EditorRow>, at: u64) -> u64 {
+    let row: u64 = 0
+    while row + 1 < rows.len() && rows[row + 1].from <= at { row += 1 }
+    row
+}
+
+/// The characters before the cursor in its row.
+priv fn column_of(e: Editor) -> u64 {
+    let rows = editor_rows(e)
+    characters_in(e.value[rows[row_of(rows, e.at)].from..e.at])
+}
+
+/// Moves the cursor by `count` rows, as far as there are any. It keeps its column, and has it again
+/// after rows that are too short for it. At a marker it stops once.
+priv fn move_rows(mut e: Editor, count: i64) {
+    e.last = .Other
+    let rows = editor_rows(e)
+    let source = row_of(rows, e.at)
+    let target = if count < 0 { source.saturating_sub((-count).to_u64()) } else { std.num.min(source + count.to_u64(), rows.len() - 1) }
+    if target == source { return }
+    // Where the cursor was before a marker drew it to its start.
+    let real = e.inside ?? e.at
+    let real_row = rows[row_of(rows, real)]
+    let column = characters_in(e.value[real_row.from..real])
+    loop {
+        let room = last_column(e, rows[target])
+        let column_now = if e.wanted is .Some(wanted) && column >= last_column(e, rows[source]) {
+            if room >= wanted { e.wanted = .None }
+            std.num.min(room, wanted)
+        } else {
+            e.wanted = if room < column { .Some(column) } else { .None }
+            std.num.min(room, column)
+        }
+        let at = after_characters(e.value, rows[target].from, column_now)
+        e.inside = .None
+        let (start, end) = segment_around(e, at)
+        if start < at && at < end {
+            // Further down, the rest of a marker that has been stopped at is skipped.
+            if start < rows[target].from && count > 0 {
+                let next = target + 1
+                while next < rows.len() && !rows[next - 1].ends_line && rows[next].from < end { next += 1 }
+                if next < rows.len() {
+                    target = next
+                    continue
+                }
+            }
+            e.inside = .Some(at)
+            at = start
+        }
+        e.at = at
+        return
+    }
+}
+
+priv fn characters_in(text: str) -> u64 {
+    let count: u64 = 0
+    for _ in text.chars() { count += 1 }
+    count
+}
+
+/// The last column of `row` where the cursor can be: past the end belongs to the next row, if the line goes on.
+priv fn last_column(e: Editor, row: EditorRow) -> u64 {
+    let length = characters_in(e.value[row.from..row.to])
+    if row.ends_line { length } else { length.saturating_sub(1) }
+}
+
+priv fn after_characters(text: str, from: u64, count: u64) -> u64 {
+    let at = from
+    for _ in 0..count { at += std.text.from_scalar(char_after(text, at)).len() }
+    at
+}
+
+/// The start and the end of the marker or character that has byte `at` in it.
+priv fn segment_around(e: Editor, at: u64) -> (u64, u64) {
+    let start = at
+    while start > 0 && e.value.byte(start - 1) != '\n' { start -= 1 }
+    while start < e.value.len() {
+        let end = segment_after(e, start)
+        if at < end { return (start, end) }
+        start = end
+    }
+    (at, at)
+}
+
+/// Where the marker or character at byte `at` ends.
+priv fn segment_after(e: Editor, at: u64) -> u64 {
+    if at >= e.value.len() { return at }
+    if marker_at(e, at) is .Some((end, _)) { return end }
+    std.text.cluster_at(e.value, at).end
+}
+
+/// Where the marker or character that ends before byte `at` starts.
+priv fn segment_before(e: Editor, at: u64) -> u64 {
+    if at == 0 { return 0 }
+    if e.value.byte(at - 1) == ']' && !e.pastes.is_empty() {
+        let start = at - 1
+        while start > 0 && e.value.byte(start) != '[' && e.value.byte(start) != '\n' { start -= 1 }
+        if marker_at(e, start) is .Some((end, _)) && end == at { return start }
+    }
+    std.text.prev_grapheme(e.value, at)
+}
+
+@derive(Copy, Eq)
+priv enum WordPart { Space, Mark, Word, Marker }
+
+priv fn part_at(e: Editor, at: u64) -> WordPart {
+    if marker_at(e, at).is_some() { return .Marker }
+    let c = char_after(e.value, at)
+    if c == '_' { return .Word }
+    match kind_of(c) { .Space => .Space, .Mark => .Mark, .Word | .Edge => .Word }
+}
+
+/// Past the spaces after byte `at`, then the end of a word, a run of marks or a paste; from the end of
+/// a line, the start of the next.
+priv fn word_after(e: Editor, at: u64) -> u64 {
+    let end = at
+    while end < e.value.len() && e.value.byte(end) != '\n' && part_at(e, end) == .Space { end = segment_after(e, end) }
+    if end >= e.value.len() { return end }
+    if e.value.byte(end) == '\n' { return if end == at { end + 1 } else { end } }
+    let part = part_at(e, end)
+    end = segment_after(e, end)
+    while part != .Marker && end < e.value.len() && part_at(e, end) == part { end = segment_after(e, end) }
+    end
+}
+
+/// The same the other way.
+priv fn word_before(e: Editor, at: u64) -> u64 {
+    if at == 0 { return 0 }
+    if e.value.byte(at - 1) == '\n' { return at - 1 }
+    let start = at
+    while start > 0 && e.value.byte(start - 1) != '\n' && part_at(e, segment_before(e, start)) == .Space { start = segment_before(e, start) }
+    if start == 0 || e.value.byte(start - 1) == '\n' { return start }
+    let part = part_at(e, segment_before(e, start))
+    start = segment_before(e, start)
+    while part != .Marker && start > 0 && e.value.byte(start - 1) != '\n' && part_at(e, segment_before(e, start)) == part { start = segment_before(e, start) }
+    start
+}

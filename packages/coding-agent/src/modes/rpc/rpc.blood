@@ -42,8 +42,8 @@ pub enum Command {
     ExportHtml { output: Option<str> },
     Bash { command: str, exclude: bool },
     AbortBash,
-    /// For an extension, of which there are none.
-    AnswerExtension,
+    /// What the user of the client says to the question `to`, or `.None` if they do not want to.
+    AnswerQuestion { to: str, value: Option<str> },
 }
 
 pub struct Request { pub id: Option<std.json.Value>, pub name: str, pub command: Command }
@@ -132,7 +132,7 @@ priv fn command_from(name: str, v: std.json.Value) -> Command fails { BadCommand
         "get_entries" => .GetEntries { since: opt_str(v, "since") },
         "export_html" => .ExportHtml { output: opt_str(v, "outputPath") },
         "bash" => .Bash { command: required(v, "command")?, exclude: opt_bool(v, "excludeFromContext") },
-        "extension_ui_response" => .AnswerExtension,
+        "extension_ui_response" => .AnswerQuestion { to: opt_str(v, "id") ?? "", value: if opt_bool(v, "cancelled") { .None } else { opt_str(v, "value") } },
         _ => fail BadCommand { error: "Unknown command: $name" },
     }
 }
@@ -266,6 +266,9 @@ pub struct State {
     priv retries: u64,
     /// Accepted `bash` commands that have not ended.
     priv bash_count: u64,
+    /// Accepted `/mcp` commands that have not ended, and what they have asked.
+    priv command_count: u64,
+    priv questions: Vec<Question>,
     /// `agent_start` was written and `agent_end` was not.
     priv open: bool,
     /// `turn_start` was written and `turn_end` was not.
@@ -313,6 +316,8 @@ pub fn State.new(move model: pi_blood.ai.provider.Model, move session: SessionIn
         retry_aborted: false,
         retries: 0,
         bash_count: 0,
+        command_count: 0,
+        questions: [],
         open: false,
         turn_open: false,
         run_messages: [],
@@ -350,9 +355,9 @@ pub fn state_of(c: pi_blood.coding_agent.conversation.Conversation) -> State {
     state
 }
 
-/// Whether a run, a compaction or a `bash` command has yet to end.
+/// Whether a run, a compaction, a `bash` command or `/mcp` has yet to end.
 pub fn State.is_busy(s: State) -> bool {
-    s.is_working() || s.bash_count > 0
+    s.is_working() || s.bash_count > 0 || s.command_count > 0
 }
 
 /// Whether the conversation is taken by a run or a compaction.
@@ -393,7 +398,10 @@ pub fn State.handle(mut s: State, r: Request) -> Step {
             execute([])
         },
         .AbortBash => execute([r.ok(.None)]),
-        .AnswerExtension => Step { records: [], execute: false },
+        .AnswerQuestion { to, value } => {
+            s.keep_answer(to, value)
+            Step { records: [], execute: false }
+        },
         _ => execute([]),
     }
 }
@@ -402,7 +410,7 @@ pub fn State.handle(mut s: State, r: Request) -> Step {
 priv fn query(s: State, command: Command) -> Option<std.json.Value> {
     match command {
         .GetState => .Some(state_data(s)),
-        .GetAvailableModels => .Some(object([("models", .List { items: [model_value(model) for model in s.available].items })])),
+        .GetAvailableModels => .Some(object([("models", .List { items: [pi_blood.coding_agent.message_json.model_value(model) for model in s.available].items })])),
         .GetAvailableThinkingLevels => .Some(object([("levels", strings(level_names(s.model)))])),
         .GetCommands => .Some(s.commands.clone()),
         .GetMessages => .Some(object([("messages", .List { items: transcript(s).items })])),
@@ -477,6 +485,10 @@ pub fn State.begin_compaction(mut s: State) -> Vec<str> {
 }
 
 priv fn prompt(mut s: State, r: Request, input: pi_blood.coding_agent.conversation.Input, behavior: Option<Behavior>) -> Step {
+    if r.mcp_argument().is_some() {
+        s.command_count += 1
+        return execute([])
+    }
     if !s.running {
         if s.is_working() { return answered(r.failed("Cannot prompt: a compaction is running")) }
         s.running = true
@@ -491,6 +503,7 @@ priv fn prompt(mut s: State, r: Request, input: pi_blood.coding_agent.conversati
 
 /// A message queued while the agent is idle waits for the next prompt's run.
 priv fn queue(mut s: State, r: Request, input: pi_blood.coding_agent.conversation.Input, behavior: Behavior) -> Step {
+    if pi_blood.coding_agent.mcp.read_command(input.text).is_some() { return answered(r.failed("/mcp does not wait in a queue. Send it as a prompt")) }
     match behavior {
         .Steer => s.steering.push(input.clone()),
         .FollowUp => s.follow_up.push(input.clone()),
@@ -744,6 +757,7 @@ priv fn nested(kind: str, move fields: Vec<(str, std.json.Value)>, parent: Optio
 
 /// The last result of a reply ends the turn.
 priv fn tool_message(mut s: State, mut out: Vec<str>, result: pi_blood.ai.message.ToolResult) {
+    if result.usage is .Some(usage) { s.spent.add(usage) }
     push_whole(mut s, mut out, .ToolResult { result: result.clone() })
     let at = turn_reply(s)
     if s.messages[at] is .Assistant { message: reply } && s.messages.len() - at - 1 == tool_call_count(reply) {
@@ -985,7 +999,7 @@ priv fn bash_data(outcome: pi_blood.coding_agent.bash_tool.Outcome) -> std.json.
 
 priv fn state_data(s: State) -> std.json.Value {
     let fields: Vec<(str, std.json.Value)> = [
-        ("model", model_value(s.model)),
+        ("model", pi_blood.coding_agent.message_json.model_value(s.model)),
         ("thinkingLevel", .Str(s.thinking.name())),
         ("isStreaming", .Bool(s.running)),
         ("isCompacting", .Bool(s.is_compacting())),
@@ -1005,66 +1019,7 @@ priv fn mode_name(all: bool) -> str {
     if all { "all" } else { "one-at-a-time" }
 }
 
-/// A model of Pi's own list says that it is for chat. The fields of one from `models.json` come in another order there.
-priv fn model_value(m: pi_blood.ai.provider.Model) -> std.json.Value {
-    let listed = pi_blood.ai.provider.find_provider(m.provider).is_some()
-    let of_api: Vec<(str, std.json.Value)> = [("api", .Str(m.api.clone()))]
-    let whose: Vec<(str, std.json.Value)> = [("provider", .Str(m.provider.clone())), ("baseUrl", .Str(m.base_url.clone()))]
-    let reasons: Vec<(str, std.json.Value)> = [("reasoning", .Bool(!m.efforts.is_empty()))]
-    let input: Vec<(str, std.json.Value)> = [("input", strings(if m.images { ["text", "image"].to_vec() } else { ["text"].to_vec() })), ("cost", cost_value(m))]
-    let fields: Vec<(str, std.json.Value)> = [("id", .Str(m.id.clone())), ("name", .Str(m.label()))]
-    for part in if listed { [of_api, whose, reasons, input] } else { [whose, input, of_api, reasons] } { fields.append_cloned(part) }
-    fields.append_move([
-        ("contextWindow", std.json.Value.from_u64(m.context_window)),
-        ("maxTokens", std.json.Value.from_u64(m.max_output)),
-    ])
-    if thinking_map(m) is .Some(levels) { fields.push(("thinkingLevelMap", levels.clone())) }
-    if m.compat.is_object() && m.compat.len() > 0 { fields.push(("compat", m.compat.clone())) }
-    if listed { fields.push(("type", .Str("chat"))) }
-    object(move fields)
-}
-
-/// What the model calls the levels, and null for those it does not have. One that is not here goes
-/// by its own name, but for xhigh and max, which most models lack.
-priv fn thinking_map(m: pi_blood.ai.provider.Model) -> Option<std.json.Value> {
-    if m.efforts.is_empty() { return .None }
-    let all: Vec<pi_blood.ai.message.ThinkingLevel> = [.Off, .Minimal, .Low, .Medium, .High, .XHigh, .Max]
-    let o = std.json.object()
-    let count: u64 = 0
-    for level in all {
-        let known = m.efforts.filter { effort => effort.level == level }
-        if known.is_empty() && level <= .High { o.push(level.name(), .Null) }
-        else if !known.is_empty() && (known[0].named || level > .High) { o.push(level.name(), .Str(if known[0].named { known[0].value.clone() } else { level.name() })) }
-        else { continue }
-        count += 1
-    }
-    if count == 0 { .None } else { .Some(o.finish()) }
-}
-
-priv fn cost_value(m: pi_blood.ai.provider.Model) -> std.json.Value {
-    let fields = rates_fields(m.rates)
-    if !m.rate_tiers.is_empty() {
-        let tiers: Vec<std.json.Value> = []
-        for tier in m.rate_tiers {
-            let own: Vec<(str, std.json.Value)> = [("inputTokensAbove", std.json.Value.from_u64(tier.input_above))]
-            own.append_move(rates_fields(tier.rates))
-            tiers.push(object(move own))
-        }
-        fields.push(("tiers", .List { items: tiers.items }))
-    }
-    object(move fields)
-}
-
-priv fn rates_fields(rates: pi_blood.ai.provider.Rates) -> Vec<(str, std.json.Value)> {
-    [
-        ("input", pi_blood.coding_agent.message_json.dollars_value(rates.input)),
-        ("output", pi_blood.coding_agent.message_json.dollars_value(rates.output)),
-        ("cacheRead", pi_blood.coding_agent.message_json.dollars_value(rates.cache_read)),
-        ("cacheWrite", pi_blood.coding_agent.message_json.dollars_value(rates.cache_write)),
-    ]
-}
-
-/// `text` is that of the newest reply that has any.
+/// The text of the newest reply that has any.
 priv fn last_assistant_text(messages: [pi_blood.ai.message.Message]) -> std.json.Value {
     let at = messages.len()
     while at > 0 {

@@ -100,12 +100,35 @@ test "a stored key goes before the one in models.json, and that before the envir
     }
 }
 
-test "entries that cannot work are skipped with a warning, and other kinds of model without one" {
+test "entries that cannot work are skipped with a warning" {
     let r = with_models(r#"{"providers":{"p":{"api":"openai-completions","models":[{"id":"a"},{"name":"b"},{"id":"c","baseUrl":"http://c"},{"id":"d","baseUrl":"http://d","api":"typesafe-system-one"},
         {"type":"classifier","id":"c","api":"typesafe-system-one"},{"type":"image","id":"e"}]},"q":{"baseUrl":"http://q","models":[{"id":"f"}]},"r":7}}"#)?
     let skipped = "models.json: skipped a model of"
-    assert std.text.join(r.warnings, "\n") == "$skipped p: a has no baseUrl\n$skipped p: it has no id\n$skipped p: typesafe-system-one is not an API for chat models\n$skipped q: f has no api"
+    assert std.text.join(r.warnings, "\n") == "$skipped p: a has no baseUrl\n$skipped p: it has no id\n$skipped p: typesafe-system-one is not an API for chat models\n$skipped q: f has no api\n$skipped p: c has no baseUrl\n$skipped p: e needs an api of its own"
     assert r.model("p/c")?.api == "openai-completions" && !r.models.any { m => m.id == "e" }
     let broken = with_models("nope")?
     assert broken.warnings.len() == 1 && broken.model("claude-opus-5-6")?.provider == "anthropic"
+}
+
+test "image and decision models are read as Pi writes them, and built-in ones can change" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let r = with_models(r#"{"providers":{
+            "typesafe":{"baseUrl":"http://proxy/v1","compat":{"imageInput":"images","other":1},"headers":{"x-team":"$TEAM"},"classifierModelOverrides":{"jev-latest":{"name":"Mine","cost":{"input":9}}}},
+            "own":{"baseUrl":"http://own","apiKey":"secret","compat":{"imageInput":"assets"},"models":[
+                {"type":"classifier","id":"d","api":"typesafe-system-one","contextWindow":100,"compat":{"sendImageOptInHeader":false}},
+                {"type":"image","id":"i","api":"openrouter-images","baseUrl":"http://images","headers":{"x-a":"b"}},
+                {"type":"image","id":"wrong","api":"typesafe-system-one"},{"type":"video","id":"v"}]}}}"#, [("TYPESAFE_API_KEY", "k"), ("TEAM", "red")])?
+        assert std.text.join(r.warnings, "\n") == "models.json: skipped a model of own: typesafe-system-one is an API for classifier models, and wrong is of the type image\nmodels.json: skipped a model of own: v has the type video, and there are only chat, image and classifier"
+        let decisions = r.special_of("classifier", "own")
+        assert decisions.len() == 1 && decisions[0].encode() == r#"{"type":"classifier","id":"d","name":"d","api":"typesafe-system-one","provider":"own","baseUrl":"http://own","input":["text"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":100,"compat":{"imageInput":"assets","sendImageOptInHeader":false}}"#
+        let known = r.special_of("classifier", "typesafe")
+        assert known.len() == 1 && text_at(known[0], "name") == .Some("Mine")
+        assert member(known[0], "compat").encode() == r#"{"imageInput":"images","sendImageOptInHeader":true}"#
+        assert member(member(known[0], "cost"), "input").as_f64() == .Some(9.0) && member(member(known[0], "cost"), "output").as_f64() == .Some(0.0)
+        let task = r.ready_special(known[0])?
+        assert task.api_key == "k" && task.model.base_url == "http://proxy/v1"
+        assert task.model.headers == [("x-team", "red")]
+        let image = r.ready_special(r.special_of("image", "own")[0])?
+        assert image.api_key == "secret" && image.model.base_url == "http://images" && image.model.headers == [("x-a", "b")]
+    }
 }
