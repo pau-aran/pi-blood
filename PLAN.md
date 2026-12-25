@@ -102,6 +102,12 @@ milestone is done when every documented item in its pages has a test or is liste
   answers no queries, instead of building colors from the palette. A changed theme file is not noticed while
   running. `mdCodeBlockBorder`, `syntax*`, `toolDiff*`, `scrollbar*`, `searchMatch*` and `export.*` are checked
   but have nothing to color yet: code is not highlighted, and exported pages keep their own style.
+- **Sessions.** `/resume` lists the sessions of every directory together, those of this one without a path, instead of
+  switching between the two with a key. Deleting one removes the file; there is no `trash`.
+- **Settings.** `/settings` has only settings that something here reads. The others of Pi are for features that are
+  not there, such as `tuiMode: "regular"`, mermaid diagrams, cache warming and packages.
+- **Images.** None inside tmux, screen or Zellij, unless forced: they do not pass them on. iTerm2 cannot show part of an
+  image, so one that is partly scrolled off is blank. Only the first frame of an animation is sent to Kitty.
 
 ### Left out of milestone 13
 

@@ -93,6 +93,10 @@ In a terminal, `pi_blood` opens the interactive view and asks the prompt, if the
 | Ctrl-Z | Suspend; `fg` in the shell goes on. The turn stops meanwhile, but not the commands it runs |
 | Page Up, Page Down, mouse wheel | Scroll; Ctrl-Home and Ctrl-End go to the ends, Ctrl-Up and Ctrl-Down to a prompt |
 
+Images in prompts and tool results are shown in Kitty, Ghostty, iTerm2 and WezTerm, and elsewhere as a line of text.
+`terminal.images` (`"kitty"`, `"iterm2"`, `false`) or `PI_IMAGE_PROTOCOL` decides where that is not found out, and
+`terminal.showImages` and `terminal.imageWidthCells` say whether and how wide.
+
 A paste of more than 10 lines or 1000 characters shows as a marker such as `[paste #1 +50 lines]`; the prompt gets
 the whole text.
 

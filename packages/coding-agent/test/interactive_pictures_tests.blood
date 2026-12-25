@@ -1,0 +1,127 @@
+namespace pi_blood.coding_agent.interactive
+
+/// A picture of `w` by `h` pixels.
+priv fn picture_part(w: u32, h: u32) -> pi_blood.ai.message.Part fails { image.Error } {
+    let source = image.Image { w, h, pixels: [200u8 for _ in 0..w.to_u64() * h.to_u64() * 4] }
+    .Image { data: std.enc.base64_str(image.png_encode(source)?, .Standard), mime_type: "image/png" }
+}
+
+priv fn picture_screen(protocol: pi_blood.tui.PictureProtocol) -> Screen {
+    let screen = open_screen(60, 30)
+    screen.state.pictures.settings.protocol = .Some(protocol)
+    screen
+}
+
+test "an image has blank rows below its text, and is shown after the frame" {
+    let screen = picture_screen(.Kitty)
+    show_history(mut screen.state, [.User { content: [.Text("look"), picture_part(80, 64)?], timestamp: 1 }])
+    redraw(mut screen)
+    let wanted = screen.state.pictures.wanted.clone()
+    assert wanted.len() == 1 && wanted[0].cols == 10 && wanted[0].rows == 4 && wanted[0].shown == 4 && wanted[0].row == 2
+    assert screen.app.contains("▌ look") && screen.app.contains("[image: image/png]")
+    assert hide_pictures(mut screen.state.pictures).is_empty()
+    let first = show_pictures(mut screen.state)
+    assert first.contains("a=t,f=100") && first.contains("a=p,i=1") && screen.state.pictures.on_screen == wanted
+    // It moves without being sent again.
+    screen.state.transcript.insert(0, Entry { kind: .Notice, text: "above" })?
+    redraw(mut screen)
+    assert hide_pictures(mut screen.state.pictures).contains("a=d,d=a")
+    let second = show_pictures(mut screen.state)
+    assert !second.contains("a=t") && second.contains("\u{1b}[5;3H")
+    screen.state.transcript = []
+    redraw(mut screen)
+    let _ = hide_pictures(mut screen.state.pictures)
+    assert show_pictures(mut screen.state).contains("a=d,d=I,i=1") && screen.state.pictures.sent.is_empty()
+}
+
+test "only Kitty shows a part of an image" {
+    for (protocol, count) in [(pi_blood.tui.PictureProtocol.Kitty, 1u64), (.Iterm2, 0u64)] {
+        let screen = picture_screen(protocol)
+        attach_pictures(mut screen.state, "none", [picture_part(8, 8)?])
+        screen.state.transcript.push(Entry { kind: .User, text: "look" })
+        attach_pictures(mut screen.state, "look", [picture_part(80, 320)?])
+        for i in 0..14u64 { screen.state.transcript.push(Entry { kind: .Notice, text: "$i" }) }
+        redraw(mut screen)
+        assert screen.state.pictures.wanted.len() == 0
+        let _ = send_keys(mut screen, "\u{1b}[1;5A")
+        let _ = send_keys(mut screen, "\u{1b}[<65;1;1M")
+        assert screen.state.pictures.wanted.len() == count
+        if count == 1 { assert screen.state.pictures.wanted[0].skipped > 0 && screen.state.pictures.wanted[0].row == 0 }
+    }
+}
+
+test "iTerm2 gets the file itself, and blanks go over what moves" {
+    let screen = picture_screen(.Iterm2)
+    finish_tool(mut screen.state, pi_blood.ai.message.ToolResult { call_id: "gone", tool_name: "read", content: [], is_error: false, timestamp: 1 })
+    screen.state.transcript.push(Entry { kind: .User, text: "look" })
+    attach_pictures(mut screen.state, "look", [picture_part(8, 16)?])
+    redraw(mut screen)
+    let shown = show_pictures(mut screen.state)
+    assert shown.contains("]1337;File=inline=1;width=1;height=1;") && shown.starts_with("\u{1b}7") && shown.ends_with("\u{1b}8")
+    screen.state.pictures.settings.is_on = false
+    rewrap(mut screen.state)
+    redraw(mut screen)
+    assert screen.state.pictures.wanted.is_empty() && hide_pictures(mut screen.state.pictures).contains("\u{1b}[1X")
+}
+
+test "a terminal without pictures keeps none, and a new size repaints them" {
+    let screen = open_screen(60, 30)
+    assert pictures_in(mut screen.state.pictures, [picture_part(8, 8)?]).is_empty()
+    screen.state.pictures.settings.protocol = .Some(.Kitty)
+    assert pictures_in(mut screen.state.pictures, [.Image { data: "nonsense", mime_type: "image/png" }]).is_empty()
+    screen.state.pictures.on_screen = [pi_blood.tui.Placement { id: 1, col: 0, row: 0, cols: 1, rows: 1, shown: 1, width: 1, height: 1 }]
+    note_event(mut screen.state, .Focus(true))
+    assert screen.state.pictures.on_screen.len() == 1
+    note_event(mut screen.state, .Resize { cols: 100, rows: 50, width: 1000, height: 1000, inband: false })
+    assert screen.state.pictures.on_screen.is_empty() && screen.state.pictures.cell == pi_blood.tui.CellSize { width: 10, height: 20 }
+}
+
+test "the setting goes before the environment, and that before the terminal" {
+    let kitty = std.sys.EnvMap.from([("TERM", "xterm-kitty")])?
+    let tmux = std.sys.EnvMap.from([("TERM", "xterm-kitty"), ("TMUX", "/tmp/tmux")])?
+    let forced = std.sys.EnvMap.from([("TERM", "xterm-kitty"), ("PI_IMAGE_PROTOCOL", "iterm2")])?
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pictures")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("settings.json")?
+        for (text, env, expected) in [
+            ("{}", kitty.clone(), "Kitty 60 true"), ("{}", forced.clone(), "Iterm2 60 true"), ("{}", tmux, "none 60 true"),
+            (r#"{"terminal":{"images":false,"showImages":false}}"#, forced.clone(), "none 60 false"),
+            (r#"{"terminal":{"images":"kitty","imageWidthCells":30}}"#, forced.clone(), "Kitty 30 true"),
+        ] {
+            std.sys.write_text(path, text)?
+            let settings = pi_blood.coding_agent.settings.load_settings(dir.path(), dir.path(), "/", .None)
+            let found = provide { std.sys.Env.Fixed(env.clone()) } { picture_settings(settings) }
+            let name = if found.protocol is .Some(protocol) { if protocol == .Kitty { "Kitty" } else { "Iterm2" } } else { "none" }
+            assert "$name ${found.width} ${found.is_on}" == expected
+        }
+    }
+}
+
+test "a terminal that says what it is decides an open protocol" {
+    let screen = open_screen(60, 30)
+    screen.state.pictures.settings.is_open = true
+    screen.state.transcript.push(Entry { kind: .User, text: "look" })
+    attach_pictures(mut screen.state, "look", [picture_part(80, 64)?])
+    redraw(mut screen)
+    assert screen.state.pictures.wanted.is_empty()
+    note_event(mut screen.state, .TermVersion { kind: .Kitty, major: 0, minor: 40, patch: 0 })
+    redraw(mut screen)
+    assert screen.state.pictures.wanted.len() == 1
+    // As after /reload.
+    set_pictures(mut screen.state, PictureSettings { is_open: true })
+    assert screen.state.pictures.settings.protocol == .Some(.Kitty)
+}
+
+test "a screen of another size has none of the pictures" {
+    let screen = picture_screen(.Kitty)
+    screen.state.transcript.push(Entry { kind: .User, text: "look" })
+    attach_pictures(mut screen.state, "look", [picture_part(80, 64)?])
+    redraw(mut screen)
+    let _ = show_pictures(mut screen.state)
+    redraw(mut screen)
+    assert screen.state.pictures.on_screen == screen.state.pictures.wanted
+    screen.app = tui.TestApp.new<Update>(70, 25)
+    redraw(mut screen)
+    assert screen.state.pictures.on_screen.is_empty() && screen.state.pictures.wanted.len() == 1
+}

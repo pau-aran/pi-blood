@@ -1,0 +1,262 @@
+/// The images of messages and tool results, where the terminal can show them. Where it cannot, a line
+/// of text says that there is one.
+namespace pi_blood.coding_agent.interactive
+
+priv const MAX_PICTURE_ROWS: u64 = 24
+/// Of 64,000,000 pixels, as for images that go to a model.
+priv const PICTURE_LIMIT: image.Caps = image.Caps { max_pixels: 64_000_000 }
+
+/// `data` is a file as base64.
+priv struct Picture { priv id: u64, priv data: str, priv width: u64, priv height: u64 }
+
+/// Where a picture is among the rows of its entry.
+priv struct PictureSpot { priv at: u64, priv cols: u64, priv rows: u64 }
+
+/// What the settings and the environment say.
+@derive(Copy)
+priv struct PictureSettings {
+    priv protocol: Option<pi_blood.tui.PictureProtocol> = .None,
+    /// The environment does not tell. The terminal may, when it says what it is.
+    priv is_open: bool = false,
+    priv is_on: bool = true,
+    priv width: u64 = 60,
+}
+
+priv struct Pictures {
+    priv settings: PictureSettings = PictureSettings {},
+    /// What the terminal said that it is.
+    priv kind: Option<terminal.Kind> = .None,
+    /// The size of a cell in pixels. Many terminals do not say.
+    priv cell: pi_blood.tui.CellSize = pi_blood.tui.CellSize {},
+    priv last_id: u64 = 0,
+    /// Those that the terminal keeps by their id.
+    priv sent: Vec<u64> = [],
+    /// The columns and rows of the screen as last drawn. A new size repaints all of it.
+    priv screen_cols: u64 = 0,
+    priv screen_rows: u64 = 0,
+    priv on_screen: Vec<pi_blood.tui.Placement> = [],
+    /// What the frame that was drawn last leaves room for.
+    priv wanted: Vec<pi_blood.tui.Placement> = [],
+    /// `ShowPictures` is on its way.
+    priv is_asked: bool = false,
+    /// `Settle` is on its way.
+    priv is_settling: bool = false,
+}
+
+/// The setting `terminal.images` goes before `PI_IMAGE_PROTOCOL`, and that before what the terminal is.
+priv fn picture_settings(settings: pi_blood.coding_agent.settings.Settings) -> PictureSettings needs { std.sys.Env } {
+    let asked = setting_at(settings, "terminal.images")
+    if asked.is_empty() || asked == "auto" { asked = std.sys.Env.var("PI_IMAGE_PROTOCOL") ?? "auto" }
+    let (protocol, is_open): (Option<pi_blood.tui.PictureProtocol>, bool) = match asked {
+        "kitty" => (.Some(.Kitty), false),
+        "iterm2" => (.Some(.Iterm2), false),
+        "none" | "false" => (.None, false),
+        _ => detected_protocol(),
+    }
+    PictureSettings {
+        protocol, is_open,
+        is_on: setting_at(settings, "terminal.showImages") != "false",
+        width: std.num.max((try std.num.parse_u64(setting_at(settings, "terminal.imageWidthCells"))).ok() ?? 60, 1),
+    }
+}
+
+/// The protocol, and whether that is still open. A multiplexer does not pass pictures on.
+priv fn detected_protocol() -> (Option<pi_blood.tui.PictureProtocol>, bool) needs { std.sys.Env } {
+    let caps = terminal.caps_from_env()
+    if caps.mux != .None { return (.None, false) }
+    let name = std.sys.Env.var("TERM") ?? ""
+    if name == "xterm-kitty" || name == "xterm-ghostty" { return (.Some(.Kitty), false) }
+    let protocol = pi_blood.tui.picture_protocol(caps.kind)
+    (protocol, protocol.is_none())
+}
+
+/// The images in `content` that can be shown. It is empty in a terminal that shows none.
+priv fn pictures_in(mut p: Pictures, content: [pi_blood.ai.message.Part]) -> Vec<Picture> {
+    let found: Vec<Picture> = []
+    if p.settings.protocol.is_none() && !p.settings.is_open { return found }
+    for part in content {
+        let .Image { data, .. } = part else { continue }
+        try {
+            let header = image.inspect(std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard)?, PICTURE_LIMIT)?
+            p.last_id += 1
+            found.push(Picture { id: p.last_id, data: data.clone(), width: header.w.to_u64(), height: header.h.to_u64() })
+        } catch {
+            std.Malformed { .. } => (),
+            image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => (),
+        }
+    }
+    found
+}
+
+/// Gives the prompt `text` its pictures.
+priv fn attach_pictures(mut s: ViewState, text: str, images: [pi_blood.ai.message.Part]) {
+    let found = pictures_in(mut s.pictures, images)
+    for back in 1..=s.transcript.len() {
+        let at = s.transcript.len() - back
+        if s.transcript[at].kind == .User && s.transcript[at].text == text {
+            s.transcript[at].pictures = found
+            s.transcript[at].wrapped_at = 0
+            return
+        }
+    }
+}
+
+/// Leaves blank rows for the pictures of `entry` below its text.
+priv fn make_room(mut entry: Entry, width: u64, p: PictureSettings, cell: pi_blood.tui.CellSize) {
+    entry.spots = []
+    if !p.is_on || p.protocol.is_none() { return }
+    for picture in entry.pictures {
+        let (cols, rows) = pi_blood.tui.picture_cells(picture.width, picture.height, cell, std.num.min(p.width, width), MAX_PICTURE_ROWS)
+        entry.spots.push(PictureSpot { at: entry.rows.len(), cols, rows })
+        for _ in 0..rows { entry.rows.push([]) }
+    }
+}
+
+priv fn is_picture_row(entry: Entry, row: u64) -> bool { entry.spots.any({ spot => row >= spot.at && row < spot.at + spot.rows }) }
+
+/// The pictures of `entry`, whose first row is `at` of the transcript, that the screen shows from row
+/// `top` on. iTerm2 cannot show part of one.
+priv fn want_pictures(mut wanted: Vec<pi_blood.tui.Placement>, entry: Entry, at: u64, top: u64, page: u64, protocol: Option<pi_blood.tui.PictureProtocol>) {
+    for i in 0..entry.spots.len() {
+        let spot = entry.spots[i]
+        let start = at + spot.at
+        let from = std.num.max(start, top)
+        let to = std.num.min(start + spot.rows, top + page)
+        if from >= to { continue }
+        if to - from < spot.rows && protocol != .Some(.Kitty) { continue }
+        wanted.push(pi_blood.tui.Placement {
+            id: entry.pictures[i].id, col: 2, row: from - top, cols: spot.cols, rows: spot.rows, skipped: from - start, shown: to - from,
+            width: entry.pictures[i].width, height: entry.pictures[i].height,
+        })
+    }
+}
+
+/// What to write before a frame that wants other pictures than there are; empty when nothing changes.
+priv fn hide_pictures(mut p: Pictures) -> str {
+    if p.on_screen.is_empty() || p.on_screen == p.wanted { return "" }
+    let gone = if p.settings.protocol == .Some(.Iterm2) {
+        std.text.join([pi_blood.tui.erase_picture(place) for place in p.on_screen], "")
+    } else {
+        pi_blood.tui.kitty_clear()
+    }
+    p.on_screen = []
+    pi_blood.tui.aside(gone)
+}
+
+/// What to write after the frame.
+priv fn show_pictures(mut s: ViewState) -> str {
+    s.pictures.is_asked = false
+    let is_kitty = s.pictures.settings.protocol == .Some(.Kitty)
+    let out = if is_kitty { pi_blood.tui.kitty_clear() } else { "" }
+    if is_kitty { out.push(forget_pictures(mut s)) }
+    for place in s.pictures.wanted {
+        let .Some(data) = picture_data(s.transcript, place.id) else { continue }
+        if !is_kitty {
+            out.push(pi_blood.tui.iterm2_show(place, data))
+            continue
+        }
+        if !s.pictures.sent.contains(place.id) {
+            let .Some(png) = as_png(data) else { continue }
+            out.push(pi_blood.tui.kitty_send(place.id, png))
+            s.pictures.sent.push(place.id)
+        }
+        out.push(pi_blood.tui.kitty_show(place))
+    }
+    s.pictures.on_screen = s.pictures.wanted.clone()
+    pi_blood.tui.aside(out)
+}
+
+/// Lets Kitty drop the pictures of a session that is no longer shown.
+priv fn forget_pictures(mut s: ViewState) -> str {
+    let out = ""
+    let kept: Vec<u64> = []
+    for id in s.pictures.sent {
+        if picture_data(s.transcript, id).is_some() { kept.push(id) } else { out.push(pi_blood.tui.kitty_forget(id)) }
+    }
+    s.pictures.sent = kept
+    out
+}
+
+priv fn picture_data(transcript: Vec<Entry>, id: u64) -> Option<str> {
+    for entry in transcript {
+        for picture in entry.pictures {
+            if picture.id == id { return .Some(picture.data.clone()) }
+        }
+    }
+    .None
+}
+
+/// Kitty reads only PNG files.
+priv fn as_png(data: str) -> Option<str> {
+    if data.starts_with("iVBORw0KGgo") { return .Some(data.clone()) }
+    try {
+        let decoded = image.decode(std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard)?, PICTURE_LIMIT)?
+        .Some(std.enc.base64_str(image.png_encode(decoded)?, .Standard))
+    } catch {
+        std.Malformed { .. } => .None,
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None,
+    }
+}
+
+priv fn set_pictures(mut s: ViewState, settings: PictureSettings) {
+    s.pictures.settings = settings
+    if settings.is_open && s.pictures.kind is .Some(kind) { s.pictures.settings.protocol = pi_blood.tui.picture_protocol(kind) }
+    rewrap(mut s)
+}
+
+/// Notes what an event from the terminal means for the pictures. After most of them, such as a new
+/// size, the next frame repaints the whole screen, pictures and all.
+priv fn note_event(mut s: ViewState, event: terminal.Event) {
+    if event is .Resize { cols, rows, width, height, .. } && width > 0 && height > 0 && cols > 0 && rows > 0 {
+        let cell = pi_blood.tui.CellSize { width: std.num.max(width / cols, 1).to_u64(), height: std.num.max(height / rows, 1).to_u64() }
+        if cell != s.pictures.cell {
+            s.pictures.cell = cell
+            rewrap(mut s)
+        }
+    }
+    if event is .TermVersion { kind, .. } {
+        s.pictures.kind = .Some(kind)
+        let settings = s.pictures.settings
+        set_pictures(mut s, settings)
+    }
+    match event {
+        .None | .Key { .. } | .Mouse { .. } | .Paste(_) | .Focus(_) => (),
+        _ => s.pictures.on_screen = [],
+    }
+}
+
+/// Call it after an event. The frame that is drawn while more events are read never gets to the
+/// screen, so the pictures wait for the one after `Settle`.
+priv fn settle_later(mut s: ViewState, updates: std.sync.Channel<Update>, wake: terminal.WakeChannel) needs { terminal.TermWakeSys } {
+    if s.pictures.last_id == 0 || s.pictures.is_settling { return }
+    s.pictures.is_settling = updates.try_send(.Settle).is_ok()
+    let _ = wake.waker().wake()
+}
+
+/// Call it when a frame has been drawn, before it is on the screen.
+priv fn picture_frame(mut s: ViewState, updates: std.sync.Channel<Update>, wake: terminal.WakeChannel) needs { std.sys.Stdio, terminal.TermWakeSys } {
+    if s.pictures.is_settling { return }
+    write_aside(hide_pictures(mut s.pictures))
+    if s.pictures.on_screen == s.pictures.wanted || s.pictures.is_asked { return }
+    s.pictures.is_asked = updates.try_send(.ShowPictures).is_ok()
+    let _ = wake.waker().wake()
+}
+
+priv fn write_aside(text: str) needs { std.sys.Stdio } {
+    if !text.is_empty() { std.sys.Stdio.write_out(text) ?? () }
+}
+
+/// Another program may have had the terminal: it has none of the pictures any more.
+priv fn restart_pictures(mut s: ViewState) needs { std.sys.Stdio } {
+    if s.pictures.settings.protocol == .Some(.Kitty) && !s.pictures.sent.is_empty() { write_aside(pi_blood.tui.kitty_clear(true)) }
+    s.pictures.sent = []
+    s.pictures.on_screen = []
+    s.pictures.is_asked = false
+    s.pictures.is_settling = false
+}
+
+/// The pictures that go along with the prompt `text`.
+priv fn send_pictures(text: str, reporter: Reporter) needs { std.sys.Fs, terminal.TermWakeSys } {
+    let images = pi_blood.coding_agent.pasted_images.attached(text, true)
+    if !images.is_empty() { send_update(reporter, .Attached { text: text.clone(), images }) }
+}

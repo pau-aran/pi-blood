@@ -1,0 +1,89 @@
+/// Pictures in the terminal, by the escape sequences of Kitty and of iTerm2. They lie over cells that
+/// the grid leaves blank, so they are shown after a frame and taken away before the next one.
+namespace pi_blood.tui
+
+@derive(Copy, Eq, Show)
+pub enum PictureProtocol { Kitty, Iterm2 }
+
+/// What this kind of terminal understands.
+pub fn picture_protocol(kind: terminal.Kind) -> Option<PictureProtocol> {
+    match kind {
+        .Kitty | .Ghostty | .Libghostty => .Some(.Kitty),
+        .ITerm2 | .WezTerm => .Some(.Iterm2),
+        _ => .None,
+    }
+}
+
+/// A picture of `rows` rows of which `shown` are on screen, from the one after the first `skipped`.
+/// `row` is where the first shown one is. Positions count from 0.
+@derive(Copy, Eq, Show)
+pub struct Placement {
+    pub id: u64,
+    pub col: u64,
+    pub row: u64,
+    pub cols: u64,
+    pub rows: u64,
+    pub skipped: u64 = 0,
+    pub shown: u64,
+    /// The size of the picture itself in pixels.
+    pub width: u64,
+    pub height: u64,
+}
+
+/// In pixels.
+@derive(Copy, Eq, Show)
+pub struct CellSize { pub width: u64 = 8, pub height: u64 = 16 }
+
+/// Columns and rows for a picture of `width` by `height` pixels, no larger than it is, in cells of
+/// `cell` pixels.
+pub fn picture_cells(width: u64, height: u64, cell: CellSize, max_cols: u64, max_rows: u64) -> (u64, u64) {
+    if width == 0 || height == 0 || cell.width == 0 || cell.height == 0 { return (1, 1) }
+    let cols = std.num.clamp((width + cell.width - 1) / cell.width, 1, std.num.max(max_cols, 1))
+    let line = width * cell.height
+    let rows = (height * cols * cell.width + line - 1) / line
+    if rows <= max_rows { return (cols, std.num.max(rows, 1)) }
+    (std.num.clamp(max_rows * cell.height * width / (height * cell.width), 1, cols), max_rows)
+}
+
+/// Bytes of base64 in one of Kitty's sequences.
+priv const CHUNK: u64 = 4096
+
+/// Gives Kitty a PNG file, as base64, to show later by its `id`.
+pub fn kitty_send(id: u64, data: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < data.len() || at == 0 {
+        let end = std.num.min(at + CHUNK, data.len())
+        let first = if at == 0 { "a=t,f=100,t=d,i=$id," } else { "" }
+        out.push("\u{1b}_G${first}q=2,m=${if end < data.len() { "1" } else { "0" }};${data[at..end]}\u{1b}\\")
+        if end == at { break }
+        at = end
+    }
+    out
+}
+
+pub fn kitty_show(p: Placement) -> str {
+    let y = p.height * p.skipped / p.rows
+    let h = std.num.max(p.height * p.shown / p.rows, 1)
+    "${go_to(p.col, p.row)}\u{1b}_Ga=p,i=${p.id},p=1,x=0,y=$y,w=${p.width},h=$h,c=${p.cols},r=${p.shown},C=1,q=2\u{1b}\\"
+}
+
+/// Takes all pictures off the screen, and with `forget` out of the terminal's memory.
+pub fn kitty_clear(forget: bool = false) -> str { "\u{1b}_Ga=d,d=${if forget { "A" } else { "a" }},q=2\u{1b}\\" }
+
+pub fn kitty_forget(id: u64) -> str { "\u{1b}_Ga=d,d=I,i=$id,q=2\u{1b}\\" }
+
+/// Shows a whole picture. `data` is any file that the terminal can read, as base64.
+pub fn iterm2_show(p: Placement, data: str) -> str {
+    "${go_to(p.col, p.row)}\u{1b}]1337;File=inline=1;width=${p.cols};height=${p.rows};preserveAspectRatio=1;doNotMoveCursor=1:$data\u{7}"
+}
+
+/// Blanks the cells below `p`.
+pub fn erase_picture(p: Placement) -> str {
+    std.text.join(["${go_to(p.col, p.row + i)}\u{1b}[${p.cols}X" for i in 0..p.shown], "")
+}
+
+/// `sequences` without a trace on the cursor or its colors, which the grid keeps track of.
+pub fn aside(sequences: str) -> str { "\u{1b}7\u{1b}[0m$sequences\u{1b}8" }
+
+priv fn go_to(col: u64, row: u64) -> str { "\u{1b}[${row + 1};${col + 1}H" }

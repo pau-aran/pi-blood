@@ -16,6 +16,11 @@ priv enum Update {
     Delivered { text: str },
     /// The model for the next turn.
     Model { id: str, thinking: pi_blood.ai.message.ThinkingLevel },
+    /// The images that go along with a prompt.
+    Attached { text: str, images: Vec<pi_blood.ai.message.Part> },
+    /// The view sends itself these two: see `picture_frame` and `settle_later`.
+    ShowPictures,
+    Settle,
     /// Text for the editor.
     Edit { text: str },
     /// Something to choose from.
@@ -43,6 +48,9 @@ priv struct Entry {
     priv rows: Vec<Vec<pi_blood.tui.StyledText>> = [],
     /// The width `rows` was wrapped at; 0 when `rows` is out of date.
     priv wrapped_at: u64 = 0,
+    priv pictures: Vec<Picture> = [],
+    /// Where each of `pictures` is in `rows`; empty when they are not shown.
+    priv spots: Vec<PictureSpot> = [],
 }
 
 priv struct ViewState {
@@ -76,6 +84,7 @@ priv struct ViewState {
     priv commands: Vec<CommandInfo> = [],
     priv queued: Vec<Queued> = [],
     priv completion: Completion = Completion {},
+    priv pictures: Pictures = Pictures {},
     priv visible_choices: u64 = 5,
     /// Tool output in full, and thinking not at all.
     priv full_output: bool = false,
@@ -112,7 +121,10 @@ priv fn apply_theme(mut s: ViewState) {
 priv fn show_history(mut s: ViewState, history: [pi_blood.ai.message.Message]) {
     for message in history {
         match message {
-            .User { content, .. } => s.transcript.push(Entry { kind: .User, text: pi_blood.ai.message.text_of(content) }),
+            .User { content, .. } => {
+                let pictures = pictures_in(mut s.pictures, content)
+                s.transcript.push(Entry { kind: .User, text: pi_blood.ai.message.text_of(content), pictures })
+            },
             .Assistant(reply) => show_reply(mut s, reply),
             .ToolResult(result) => finish_tool(mut s, result),
         }
@@ -156,6 +168,9 @@ priv fn apply_update(mut s: ViewState, move update: Update) {
             s.model = pi_blood.tui.printable(id)
             s.thinking = thinking
         },
+        .Attached { text, images } => attach_pictures(mut s, text, images),
+        .Settle => s.pictures.is_settling = false,
+        .ShowPictures => (),
         .Edit(text) => if !text.is_empty() {
             clear_editor(mut s)
             let _ = s.editor.paste(text)
@@ -234,10 +249,12 @@ priv fn update_tool(mut s: ViewState, id: str, partial: pi_blood.ai.message.Tool
 }
 
 priv fn finish_tool(mut s: ViewState, result: pi_blood.ai.message.ToolResult) {
+    let pictures = pictures_in(mut s.pictures, result.content)
     for entry in mut s.transcript {
         if entry.kind == .ToolRunning && entry.call_id == result.call_id {
             entry.kind = if result.is_error { .ToolFailed } else { .ToolOk }
             entry.text = pi_blood.ai.message.text_of(result.content)
+            entry.pictures = std.mem.take(mut pictures)
             entry.wrapped_at = 0
         }
     }
@@ -439,6 +456,11 @@ priv fn draw_screen(mut s: ViewState, mut v: tui.View<Update>) {
     let waiting = queue_rows(s, width)
     let menu = if s.dialog.is_some() { [] } else { completion_rows(s, width) }
     let height = v.height().to_u64()
+    if s.pictures.screen_cols != width || s.pictures.screen_rows != height {
+        s.pictures.screen_cols = width
+        s.pictures.screen_rows = height
+        s.pictures.on_screen = []
+    }
     let list_rows = if s.dialog is .Some(d) { dialog_rows(d, height) } else { 0 }
     let below = if s.dialog.is_some() { pi_blood.tui.picker_height(list_rows) } else { editor_rows + 2 }
     s.page = height.saturating_sub(below + 1 + waiting.len() + menu.len())
@@ -449,7 +471,7 @@ priv fn draw_screen(mut s: ViewState, mut v: tui.View<Update>) {
     let top = s.top ?? s.last_top
     v.col(tui.Box.fill()) { mut v =>
         v.col(tui.Box { width: .Fill, height: .fixed(s.page.to_u16()) }) { mut v =>
-            draw_transcript(s, top, mut v)
+            draw_transcript(mut s, top, mut v)
         }
         draw_rows(waiting, mut v)
         if std.mem.take(mut s.dialog) is .Some(d) {
@@ -486,9 +508,12 @@ priv fn wrap_transcript(mut s: ViewState, width: u64) -> u64 {
     let total: u64 = 0
     let theme = s.theme.clone()
     let display = display_of(s)
+    let pictures = s.pictures.settings
+    let cell = s.pictures.cell
     for entry in mut s.transcript {
         if entry.wrapped_at != width {
             entry.rows = entry_rows(entry, width, theme, display)
+            make_room(mut entry, width, pictures, cell)
             entry.wrapped_at = width
         }
         total += entry.rows.len() + 1
@@ -529,14 +554,17 @@ priv fn push_tool_title(mut r: pi_blood.tui.StyledRows, title: str, style: tui.S
     pi_blood.tui.push_cut(mut r, pi_blood.tui.printable(title).replace("\n", " "), tui.Style { bold: true, ..style })
 }
 
-priv fn draw_transcript(s: ViewState, top: u64, mut v: tui.View<Update>) {
+priv fn draw_transcript(mut s: ViewState, top: u64, mut v: tui.View<Update>) {
     let at: u64 = 0
+    let wanted: Vec<pi_blood.tui.Placement> = []
     for entry in s.transcript {
+        want_pictures(mut wanted, entry, at, top, s.page, s.pictures.settings.protocol)
         for i in 0..=entry.rows.len() {
             if at >= top && at < top + s.page { draw_row(entry, i, s.theme, mut v) }
             at += 1
         }
     }
+    s.pictures.wanted = wanted
 }
 
 /// Draws row `i`, or the gap below the entry when `i` is past its rows.
@@ -551,7 +579,7 @@ priv fn draw_row(entry: Entry, i: u64, theme: pi_blood.coding_agent.theme.Theme,
     }
     let is_tool = entry.kind is .ToolRunning | .ToolOk | .ToolFailed
     let is_gap = i >= entry.rows.len()
-    let color = if is_gap { tui.Color {} } else { theme.color(background) }
+    let color = if is_gap || is_picture_row(entry, i) { tui.Color {} } else { theme.color(background) }
     v.rich(tui.TextOptions { width: .Fill, height: .fixed(1), background: color }) { mut v =>
         if !is_gap {
             v.span(if is_tool && i > 0 { "  " } else { mark }, tui.Style { background: color, ..theme.style(role) })
