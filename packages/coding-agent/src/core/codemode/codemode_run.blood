@@ -57,14 +57,14 @@ priv struct Script {
 }
 
 /// Runs the script of `call`. `find` gives the tools once the spaces of the names it gets are connected; `order` and
-/// `execute` are those of the agent. `emit` hears of the calls that the script makes.
+/// `execute` are those of the agent, and what `execute` gets is cancelled once the script has ended. `emit` hears of the calls that the script makes.
 pub fn run(
     call: pi_blood.ai.message.ToolCall,
     setting: Setting,
     cancel: std.tasks.CancelSource,
     find: Vec<str> -> Catalog,
     order: pi_blood.ai.message.ToolCall -> pi_blood.agent.Order,
-    execute: (pi_blood.ai.message.ToolCall, pi_blood.ai.message.Event -> ()) -> Option<pi_blood.ai.message.ToolResult>,
+    execute: (pi_blood.ai.message.ToolCall, std.tasks.CancelSource, pi_blood.ai.message.Event -> ()) -> Option<pi_blood.ai.message.ToolResult>,
     emit: pi_blood.ai.message.Event -> (),
 ) -> pi_blood.ai.message.ToolResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
     let started = std.sys.Clock.now()
@@ -132,7 +132,7 @@ priv fn start(
     until: u64,
     find: Vec<str> -> Catalog,
     order: pi_blood.ai.message.ToolCall -> pi_blood.agent.Order,
-    execute: (pi_blood.ai.message.ToolCall, pi_blood.ai.message.Event -> ()) -> Option<pi_blood.ai.message.ToolResult>,
+    execute: (pi_blood.ai.message.ToolCall, std.tasks.CancelSource, pi_blood.ai.message.Event -> ()) -> Option<pi_blood.ai.message.ToolResult>,
     emit: pi_blood.ai.message.Event -> (),
 ) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Stop } {
     let dir = std.r#test.TempDir.with_prefix("pi-codemode") catch { std.sys.IoError { kind, path } => fail .Failed("Cannot make $path: ${kind.message()}") }
@@ -171,7 +171,7 @@ priv fn with_workers(
     until: u64,
     find: Vec<str> -> Catalog,
     order: pi_blood.ai.message.ToolCall -> pi_blood.agent.Order,
-    execute: (pi_blood.ai.message.ToolCall, pi_blood.ai.message.Event -> ()) -> Option<pi_blood.ai.message.ToolResult>,
+    execute: (pi_blood.ai.message.ToolCall, std.tasks.CancelSource, pi_blood.ai.message.Event -> ()) -> Option<pi_blood.ai.message.ToolResult>,
     emit: pi_blood.ai.message.Event -> (),
 ) needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Stop } {
     if count == 0 {
@@ -181,7 +181,7 @@ priv fn with_workers(
         return ended?
     }
     scope {
-        let worker = fork { work(jobs, notes, find, execute) }
+        let worker = fork { work(jobs, notes, inner, find, execute) }
         let ended = try with_workers(count - 1, mut s, mut child, jobs, notes, inner, cancel, until, find, order, execute, emit)
         std.tasks.Task.join_ok(move worker)
         ended?
@@ -191,14 +191,15 @@ priv fn with_workers(
 priv fn work(
     jobs: std.sync.Channel<Job>,
     notes: std.sync.Channel<Note>,
+    inner: std.tasks.CancelSource,
     find: Vec<str> -> Catalog,
-    execute: (pi_blood.ai.message.ToolCall, pi_blood.ai.message.Event -> ()) -> Option<pi_blood.ai.message.ToolResult>,
+    execute: (pi_blood.ai.message.ToolCall, std.tasks.CancelSource, pi_blood.ai.message.Event -> ()) -> Option<pi_blood.ai.message.ToolResult>,
 ) {
     loop {
         let job = jobs.recv() ?? return
         match job {
             .Tool { question, at, call, wants_image } => {
-                let result = execute(call, { event => let _ = notes.try_send(.Event(event.clone())) }) ?? call.text_result("Unknown tool: ${call.name}", true, 0)
+                let result = execute(call, inner, { event => let _ = notes.try_send(.Event(event.clone())) }) ?? call.text_result("Unknown tool: ${call.name}", true, 0)
                 let _ = notes.try_send(.Done { question, at, result, wants_image })
             },
             .Find { question, names } => {
