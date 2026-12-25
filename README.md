@@ -123,6 +123,9 @@ and kills the running command. In both modes SIGTERM, SIGHUP and closing the ter
 and `pi_blood` then exits with status 1. The exit status is 0 only when the reply is complete. Piped stdin
 goes in front of the prompt.
 
+When the model asks for several tools at once, they run at the same time. Only `edit` and `write` calls for the same
+file, and calls to the same MCP server, wait for each other. The model gets the results in the order it asked.
+
 Several prompts run one after the other. `@path` puts a text file in front of the first one, and `--` ends the options:
 
 ```sh

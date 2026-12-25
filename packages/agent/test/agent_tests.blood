@@ -61,6 +61,7 @@ priv fn describe_event(event: pi_blood.ai.message.Event) -> str {
         .ToolStart(call) => "start ${call.id}",
         .ToolUpdate { partial, .. } => "update ${describe_result(partial)}",
         .ToolEnd(result) => describe_result(result),
+        .ToolMessage(result) => "answer ${result.call_id}",
     }
 }
 
@@ -74,8 +75,8 @@ priv fn describe_message(message: pi_blood.ai.message.Message) -> str {
 
 priv struct Played { stop: pi_blood.ai.message.StopReason, events: Vec<str>, messages: Vec<str>, persisted: Vec<str>, asked: Vec<str> }
 
-/// Runs the script from one user message. The delta "^C" cancels, as Ctrl-C would.
-priv fn play(move script: Vec<pi_blood.ai.message.Assistant>) -> Played {
+/// Runs the script from one user message, its calls one by one. The delta "^C" cancels, as Ctrl-C would.
+priv fn play(move script: Vec<pi_blood.ai.message.Assistant>) -> Played needs { std.tasks.Tasks } {
     provide { std.sys.Clock.Fixed } {
         let messages: Vec<pi_blood.ai.message.Message> = [pi_blood.ai.message.user_message("hi", 1)]
         let cancel = std.tasks.CancelSource.new()
@@ -92,10 +93,12 @@ priv fn play(move script: Vec<pi_blood.ai.message.Assistant>) -> Played {
                 let scripted = script.pop() ?? reply([.Text { text: "script ran out" }], .Error)
                 stream(move scripted, cancel, emit)
             },
+            { _ => .Sequential },
             { call, emit => execute(call, cancel, emit) },
             { event =>
                 events.push(describe_event(event))
-                if event is .AssistantEnd(_) | .ToolEnd(_) { persisted.push(describe_event(event)) }
+                if event is .AssistantEnd(_) { persisted.push(describe_event(event)) }
+                if event is .ToolMessage(result) { persisted.push(describe_result(result)) }
                 if event is .TextDelta(text) && text == "^C" { cancel.cancel() }
             },
         )
@@ -104,47 +107,55 @@ priv fn play(move script: Vec<pi_blood.ai.message.Assistant>) -> Played {
 }
 
 test "a reply without tool calls ends the run" {
-    let played = play([reply([.Text { text: "hello" }], .Stop)])
-    assert played.stop == .Stop
-    assert played.events == ["text hello", "reply of 1, stop"]
-    assert played.messages == ["user hi", "reply of 1, stop"]
+    provide { std.tasks.PoolTasks } {
+        let played = play([reply([.Text { text: "hello" }], .Stop)])
+        assert played.stop == .Stop
+        assert played.events == ["text hello", "reply of 1, stop"]
+        assert played.messages == ["user hi", "reply of 1, stop"]
+    }
 }
 
-test "several tool calls run in order and their results reach the model" {
-    let played = play([
-        reply([.Text { text: "on it" }, call("c1", "echo", r#"{"n":1}"#)?, call("c2", "echo", r#"{"n":2}"#)?], .ToolUse),
-        reply([.Text { text: "done" }], .Stop),
-    ])
-    assert played.stop == .Stop
-    assert played.events == [
-        "text on it",
-        "reply of 3, tool use",
-        "start c1",
-        r#"c1 echo ok: {"n":1}"#,
-        "start c2",
-        r#"c2 echo ok: {"n":2}"#,
-        "text done",
-        "reply of 1, stop",
-    ]
-    assert played.asked == ["user hi", r#"c2 echo ok: {"n":2}"#]
-    assert played.messages == [
-        "user hi",
-        "reply of 3, tool use",
-        r#"c1 echo ok: {"n":1}"#,
-        r#"c2 echo ok: {"n":2}"#,
-        "reply of 1, stop",
-    ]
-    assert played.persisted == played.messages
+test "calls that must not overlap run one by one, and their results reach the model" {
+    provide { std.tasks.PoolTasks } {
+        let played = play([
+            reply([.Text { text: "on it" }, call("c1", "echo", r#"{"n":1}"#)?, call("c2", "echo", r#"{"n":2}"#)?], .ToolUse),
+            reply([.Text { text: "done" }], .Stop),
+        ])
+        assert played.stop == .Stop
+        assert played.events == [
+            "text on it",
+            "reply of 3, tool use",
+            "start c1",
+            r#"c1 echo ok: {"n":1}"#,
+            "answer c1",
+            "start c2",
+            r#"c2 echo ok: {"n":2}"#,
+            "answer c2",
+            "text done",
+            "reply of 1, stop",
+        ]
+        assert played.asked == ["user hi", r#"c2 echo ok: {"n":2}"#]
+        assert played.messages == [
+            "user hi",
+            "reply of 3, tool use",
+            r#"c1 echo ok: {"n":1}"#,
+            r#"c2 echo ok: {"n":2}"#,
+            "reply of 1, stop",
+        ]
+        assert played.persisted == played.messages
+    }
 }
 
 test "a running tool reports what it has so far" {
-    let played = play([reply([call("c1", "slow", "{}")?], .ToolUse), reply([.Text { text: "done" }], .Stop)])
-    assert played.events == ["reply of 1, tool use", "start c1", "update c1 slow ok: half", "c1 slow ok: whole", "text done", "reply of 1, stop"]
-    assert played.messages == ["user hi", "reply of 1, tool use", "c1 slow ok: whole", "reply of 1, stop"]
+    provide { std.tasks.PoolTasks } {
+        let played = play([reply([call("c1", "slow", "{}")?], .ToolUse), reply([.Text { text: "done" }], .Stop)])
+        assert played.events == ["reply of 1, tool use", "start c1", "update c1 slow ok: half", "c1 slow ok: whole", "answer c1", "text done", "reply of 1, stop"]
+        assert played.messages == ["user hi", "reply of 1, tool use", "c1 slow ok: whole", "reply of 1, stop"]
+    }
 }
 
 test "only a tool that ran has a duration" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let durations: Vec<Option<u64>> = []
         let messages: Vec<pi_blood.ai.message.Message> = []
         let cancel = std.tasks.CancelSource.new()
@@ -154,6 +165,7 @@ test "only a tool that ran has a duration" {
             mut messages,
             cancel,
             { _, _ => script.pop() ?? reply([], .Error) },
+            { _ => .Parallel },
             { call, emit => execute(call, cancel, emit) },
             { event => if event is .ToolEnd(result) { durations.push(result.duration_ms) } },
         )
@@ -162,51 +174,59 @@ test "only a tool that ran has a duration" {
 }
 
 test "calls that cannot succeed go back to the model as errors" {
-    let played = play([
-        reply([call("c1", "fail", "{}")?, call("c2", "nope", "{}")?, call("c3", "echo", r#""{\"path\":""#)?], .ToolUse),
-        reply([.Text { text: "sorry" }], .Stop),
-    ])
-    assert played.stop == .Stop
-    assert played.messages == [
-        "user hi",
-        "reply of 3, tool use",
-        "c1 fail error: no such file",
-        "c2 nope error: Unknown tool: nope",
-        "c3 echo error: Tool arguments must be a JSON object",
-        "reply of 1, stop",
-    ]
+    provide { std.tasks.PoolTasks } {
+        let played = play([
+            reply([call("c1", "fail", "{}")?, call("c2", "nope", "{}")?, call("c3", "echo", r#""{\"path\":""#)?], .ToolUse),
+            reply([.Text { text: "sorry" }], .Stop),
+        ])
+        assert played.stop == .Stop
+        assert played.messages == [
+            "user hi",
+            "reply of 3, tool use",
+            "c1 fail error: no such file",
+            "c2 nope error: Unknown tool: nope",
+            "c3 echo error: Tool arguments must be a JSON object",
+            "reply of 1, stop",
+        ]
+    }
 }
 
 test "calls in a reply cut off by the output limit are not run" {
-    let played = play([
-        reply([.Text { text: "on it" }, call("c1", "echo", "{}")?], .Length),
-        reply([.Text { text: "shorter" }], .Stop),
-    ])
-    assert played.stop == .Stop
-    assert played.messages == [
-        "user hi",
-        "reply of 2, length",
-        "c1 echo error: Not run: the reply hit the output limit, so this call may be incomplete",
-        "reply of 1, stop",
-    ]
+    provide { std.tasks.PoolTasks } {
+        let played = play([
+            reply([.Text { text: "on it" }, call("c1", "echo", "{}")?], .Length),
+            reply([.Text { text: "shorter" }], .Stop),
+        ])
+        assert played.stop == .Stop
+        assert played.messages == [
+            "user hi",
+            "reply of 2, length",
+            "c1 echo error: Not run: the reply hit the output limit, so this call may be incomplete",
+            "reply of 1, stop",
+        ]
+    }
 }
 
 test "a model error ends the run and drops its unfinished calls" {
-    let played = play([reply([.Text { text: "let me" }, call("c1", "echo", "{}")?], .Error)])
-    assert played.stop == .Error
-    assert played.events == ["text let me", "reply of 1, error"]
-    assert played.messages == ["user hi", "reply of 1, error"]
+    provide { std.tasks.PoolTasks } {
+        let played = play([reply([.Text { text: "let me" }, call("c1", "echo", "{}")?], .Error)])
+        assert played.stop == .Error
+        assert played.events == ["text let me", "reply of 1, error"]
+        assert played.messages == ["user hi", "reply of 1, error"]
+    }
 }
 
 test "cancelling while the model streams keeps the partial text and runs nothing" {
-    let played = play([reply([.Text { text: "one" }, .Text { text: "^C" }, .Text { text: "three" }, call("c1", "echo", "{}")?], .ToolUse)])
-    assert played.stop == .Aborted
-    assert played.messages == ["user hi", "reply of 2, aborted"]
-    assert played.persisted == played.messages
+    provide { std.tasks.PoolTasks } {
+        let played = play([reply([.Text { text: "one" }, .Text { text: "^C" }, .Text { text: "three" }, call("c1", "echo", "{}")?], .ToolUse)])
+        assert played.stop == .Aborted
+        assert played.messages == ["user hi", "reply of 2, aborted"]
+        assert played.persisted == played.messages
+    }
 }
 
 test "a cancel the model missed still answers its calls without running them" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let messages: Vec<pi_blood.ai.message.Message> = []
         let cancel = std.tasks.CancelSource.new()
         defer cancel.close()
@@ -218,6 +238,7 @@ test "a cancel the model missed still answers its calls without running them" {
                 cancel.cancel()
                 requested.clone()
             },
+            { _ => .Parallel },
             { call, emit => execute(call, cancel, emit) },
             { _ => () },
         )
@@ -236,17 +257,161 @@ test "tool results are stamped in Unix milliseconds" {
 }
 
 test "cancelling while a tool runs answers the remaining calls and does not ask again" {
-    let played = play([
-        reply([call("c1", "interrupted", "{}")?, call("c2", "echo", "{}")?], .ToolUse),
-        reply([.Text { text: "never" }], .Stop),
-    ])
-    assert played.stop == .Aborted
-    assert played.asked.len() == 1
-    assert played.messages == [
-        "user hi",
-        "reply of 2, tool use",
-        "c1 interrupted error: killed",
-        "c2 echo error: Cancelled before the tool ran",
+    provide { std.tasks.PoolTasks } {
+        let played = play([
+            reply([call("c1", "interrupted", "{}")?, call("c2", "echo", "{}")?], .ToolUse),
+            reply([.Text { text: "never" }], .Stop),
+        ])
+        assert played.stop == .Aborted
+        assert played.asked.len() == 1
+        assert played.messages == [
+            "user hi",
+            "reply of 2, tool use",
+            "c1 interrupted error: killed",
+            "c2 echo error: Cancelled before the tool ran",
+        ]
+        assert played.persisted == played.messages
+    }
+}
+
+/// What calls that overlap share.
+priv struct Meeting { arrived: std.sync.Atomic<u64>, open: std.sync.Atomic<bool> }
+
+priv fn new_meeting() -> Meeting {
+    Meeting { arrived: std.sync.Atomic.new(0), open: std.sync.Atomic.new(false) }
+}
+
+/// Whether `until` came true before the test has to be called a failure.
+@inline
+priv fn eventually(until: () -> bool) -> str needs { std.sys.Clock } {
+    for _ in 0u64..1000 {
+        if until() { return "ok" }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    "gave up"
+}
+
+/// "all20" waits until 20 calls have come, "opens" lets those of "waits" go on, "cancels" cancels
+/// the run once two calls have come, and then ends as each of them does.
+priv fn attend(m: Meeting, call: pi_blood.ai.message.ToolCall, cancel: std.tasks.CancelSource, emit: pi_blood.ai.message.Event -> ()) -> Option<pi_blood.ai.message.ToolResult> needs { std.sys.Clock } {
+    emit(.ToolUpdate { call: call.clone(), partial: call.text_result("half", false, 0) })
+    let before = m.arrived.fetch_add(1, .AcqRel)
+    let outcome = match call.name {
+        "all20" => eventually({ => m.arrived.load(.Acquire) >= 20 }),
+        "opens" => {
+            m.open.store(true, .Release)
+            "ok"
+        }
+        "cancels" => {
+            if before == 1 { cancel.cancel() }
+            eventually({ => cancel.is_cancelled() })
+        }
+        _ => eventually({ => m.open.load(.Acquire) }),
+    }
+    .Some(call.text_result(outcome, false, 0))
+}
+
+/// Runs one reply with these calls, each an id and a name, and returns their results.
+priv fn hold(
+    m: Meeting,
+    calls: [(str, str)],
+    cancel: std.tasks.CancelSource,
+    order: pi_blood.ai.message.ToolCall -> Order,
+    on_event: str -> (),
+) -> Vec<str> needs { std.sys.Clock, std.tasks.Tasks } {
+    let messages: Vec<pi_blood.ai.message.Message> = []
+    let script: Vec<pi_blood.ai.message.Assistant> = [
+        reply([], .Stop),
+        reply([.Call(pi_blood.ai.message.ToolCall { id: id.clone(), name: name.clone(), arguments: std.json.object().finish() }) for (id, name) in calls], .ToolUse),
     ]
-    assert played.persisted == played.messages
+    let _ = run(
+        mut messages,
+        cancel,
+        { _, _ => script.pop() ?? reply([], .Error) },
+        order,
+        { call, emit => attend(m, call, cancel, emit) },
+        { event => on_event(describe_event(event)) },
+    )
+    [describe_message(message) for message in messages if message is .ToolResult(_)]
+}
+
+test "calls overlap, end as they finish and are answered in the order they were made" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let m = new_meeting()
+        let events: Vec<str> = []
+        let results = hold(m, [("c1", "waits"), ("c2", "all20")], cancel, { _ => .Parallel }) { event =>
+            if event.starts_with("update c1") { let _ = m.arrived.fetch_add(20, .AcqRel) }
+            if event.starts_with("c2 ") { m.open.store(true, .Release) }
+            if !event.starts_with("update") { events.push(event.clone()) }
+        }
+        assert events == ["reply of 2, tool use", "start c1", "start c2", "c2 all20 ok: ok", "c1 waits ok: ok", "answer c1", "answer c2", "reply of 0, stop"]
+        assert results == ["c1 waits ok: ok", "c2 all20 ok: ok"]
+    }
+}
+
+test "more calls than there are processors overlap" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let calls = [("c$n", "all20") for n in 0u64..20]
+        assert hold(new_meeting(), calls, cancel, { _ => .Parallel }) { _ => () } == ["$id all20 ok: ok" for (id, _) in calls]
+    }
+}
+
+test "calls with the same key wait for each other but not for the rest" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let m = new_meeting()
+        let events: Vec<str> = []
+        let results = hold(m, [("a1", "waits"), ("b1", "opens"), ("a2", "waits"), ("a3", "waits")], cancel, { call => .Queued(call.id[..1].clone()) }) { event =>
+            if event.starts_with("a") || event.starts_with("update a") { events.push(event[..9].clone()) }
+        }
+        assert events == ["update a1", "a1 waits ", "update a2", "a2 waits ", "update a3", "a3 waits ", "answer a1", "answer b1", "answer a2", "answer a3"]
+        assert results == ["a1 waits ok: ok", "b1 opens ok: ok", "a2 waits ok: ok", "a3 waits ok: ok"]
+    }
+}
+
+test "one sequential call keeps all calls of the reply from overlapping" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let events: Vec<str> = []
+        let _ = hold(new_meeting(), [("c1", "opens"), ("c2", "opens")], cancel, { call => if call.id == "c2" { .Sequential } else { .Parallel } }) { event => events.push(event.clone()) }
+        assert events == [
+            "reply of 2, tool use",
+            "start c1", "update c1 opens ok: half", "c1 opens ok: ok", "answer c1",
+            "start c2", "update c2 opens ok: half", "c2 opens ok: ok", "answer c2",
+            "reply of 0, stop",
+        ]
+    }
+}
+
+test "cancelling reaches every running call and keeps queued ones from starting" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let results = hold(new_meeting(), [("a1", "cancels"), ("b1", "cancels"), ("a2", "cancels")], cancel, { call => .Queued(call.id[..1].clone()) }) { _ => () }
+        assert results == ["a1 cancels ok: ok", "b1 cancels ok: ok", "a2 cancels error: Cancelled before the tool ran"]
+    }
+}
+
+test "results are kept when the task that runs the agent is cancelled" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let m = new_meeting()
+        scope {
+            let token = std.tasks.scope_token()
+            let results = hold(m, [("c1", "waits"), ("c2", "waits")], cancel, { _ => .Parallel }) { event =>
+                if event.starts_with("update") {
+                    token.cancel()
+                    m.open.store(true, .Release)
+                }
+            }
+            assert results == ["c1 waits ok: ok", "c2 waits ok: ok"]
+        }
+    }
 }

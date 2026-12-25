@@ -1,0 +1,34 @@
+namespace pi_blood.coding_agent.file_tools
+
+/// The key of the queue that a call belongs to, or "" if it may overlap every other call.
+priv fn queue_of(name: str, arguments: str, cwd: str) -> str needs { std.sys.Fs } fails { std.json.Bad } {
+    let call = pi_blood.ai.message.ToolCall { id: "c1", name: name.clone(), arguments: std.json.Value.parse(arguments)? }
+    if order_of(call, cwd) is .Queued { key } { key.clone() } else { "" }
+}
+
+test "calls that change the same file share a queue" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("order")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cwd = dir.path()
+        std.sys.write_text(dir.join("a.txt")?, "a")?
+        std.sys.Fs.symlink("a.txt", dir.join("link.txt")?)?
+        std.sys.Fs.symlink(".", dir.join("here")?)?
+        let a = queue_of("edit", r#"{"path":"a.txt"}"#, cwd)?
+        assert !a.is_empty()
+        for path in ["link.txt", "./a.txt", "here/a.txt", "$cwd/a.txt"] { assert queue_of("write", "{\"path\":\"$path\"}", cwd)? == a }
+        // A file that is not there yet.
+        let new = queue_of("write", r#"{"path":"new.txt"}"#, cwd)?
+        assert new != a && queue_of("edit", r#"{"path":"here/new.txt"}"#, cwd)? == new
+        assert queue_of("write", r#"{"path":"no/dir/new.txt"}"#, cwd)? == queue_of("edit", r#"{"path":"no/../no/dir/new.txt"}"#, cwd)?
+        assert queue_of("read", r#"{"path":"a.txt"}"#, cwd)?.is_empty() && queue_of("edit", "{}", cwd)?.is_empty()
+    }
+}
+
+test "calls to the same MCP server share a queue" {
+    provide { std.sys.Host } {
+        let one = queue_of("mcp__one__a", "{}", "/")?
+        assert !one.is_empty() && queue_of("mcp__one__b", "{}", "/")? == one && queue_of("mcp__two__a", "{}", "/")? != one
+        assert queue_of("tool_search", "{}", "/")?.is_empty()
+    }
+}
