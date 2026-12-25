@@ -1,0 +1,214 @@
+/// The request for the Messages API, field by field as Pi sends it.
+namespace pi_blood.ai.anthropic
+
+priv fn string(s: str) -> std.json.Value { .Str(s.clone()) }
+
+priv fn list(items: Vec<std.json.Value>) -> std.json.Value { .List { items: items.clone().items } }
+
+priv fn object(fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o = std.json.object()
+    for (key, value) in fields { o.push(key, value) }
+    o.finish()
+}
+
+/// Whether the model refuses thinking once anything before it changed: the system prompt, the tools
+/// or a message. Within a run nothing does, but a session can resume with another date or `AGENTS.md`.
+/// Anthropic then drops the thinking that no longer fits, if asked to, and keeps the rest:
+/// https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks
+priv fn checks_thinking(model: pi_blood.ai.provider.Model) -> bool { model.flag("supportsMidConvoEffort") }
+
+priv fn eager_tools(model: pi_blood.ai.provider.Model) -> bool { model.flag("supportsEagerToolInputStreaming", true) }
+
+/// The effort to put behind the conversation, for a model that takes one for each reply:
+/// https://platform.claude.com/docs/en/build-with-claude/effort-per-message
+priv fn reply_effort(request: pi_blood.ai.provider.Request) -> Option<str> {
+    if !checks_thinking(request.model) { return .None }
+    let .Some(effort) = request.model.effort(request.thinking) else { return .Some("high") }
+    if effort.level is .Off { .None } else { .Some(wire_effort(effort)) }
+}
+
+/// Anthropic has no word for minimal.
+priv fn wire_effort(effort: pi_blood.ai.provider.Effort) -> str {
+    if effort.value is "" | "minimal" { "low" } else { effort.value.clone() }
+}
+
+/// Fails when a tool's `parameters` is not JSON.
+priv fn encode_request(request: pi_blood.ai.provider.Request) -> str fails { std.json.Bad } {
+    let cache = cache_control(request)
+    let messages = encode_messages(request, pi_blood.ai.provider.replayable(request), cache)
+    let limit = request.reply_limit()
+    let body = std.json.object()
+    body.push("model", string(request.model.id))
+    body.push("messages", list(messages))
+    body.push("max_tokens", std.json.Value.from_u64(limit))
+    body.push("stream", .Bool(true))
+    if !request.system.is_empty() {
+        body.push("system", list([object([("type", string("text")), ("text", string(request.system)), ("cache_control", cache.clone())])]))
+    }
+    if !request.tools.is_empty() { body.push("tools", encode_tools(request, cache)?) }
+    if request.model.effort(request.thinking) is .Some(effort) { push_thinking(mut body, request, effort, limit) }
+    body.finish().encode()
+}
+
+/// https://platform.claude.com/docs/en/build-with-claude/prompt-caching
+priv fn cache_control(request: pi_blood.ai.provider.Request) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = [("type", string("ephemeral"))]
+    if request.long_cache && request.model.flag("supportsLongCacheRetention", true) { fields.push(("ttl", string("1h"))) }
+    object(fields)
+}
+
+/// Newer models take an effort, older ones a budget; each kind refuses the other's request. Where every
+/// reply has its own effort, the one for the whole request never changes, since it is part of what is
+/// cached, and it is the lowest, since an organization can forbid those above some level.
+/// https://platform.claude.com/docs/en/build-with-claude/thinking/reference/configuration
+priv fn push_thinking(mut body: std.json.ObjectBuilder, request: pi_blood.ai.provider.Request, effort: pi_blood.ai.provider.Effort, limit: u64) {
+    if effort.level is .Off {
+        body.push("thinking", object([("type", string("disabled"))]))
+        return
+    }
+    if checks_thinking(request.model) {
+        let binding = object([("prefix_mismatch_behavior", string("drop_block"))])
+        body.push("thinking", object([("type", string("adaptive")), ("display", string("summarized")), ("block_binding", binding)]))
+        body.push("output_config", object([("effort", string("low"))]))
+    } else if request.model.flag("forceAdaptiveThinking") {
+        body.push("thinking", object([("type", string("adaptive")), ("display", string("summarized"))]))
+        body.push("output_config", object([("effort", string(wire_effort(effort)))]))
+    } else {
+        let budget = std.num.min(request.budget(effort.level), limit.saturating_sub(1024))
+        if budget == 0 { budget = 1024 }
+        body.push("thinking", object([("type", string("enabled")), ("budget_tokens", std.json.Value.from_u64(budget)), ("display", string("summarized"))]))
+    }
+}
+
+priv fn encode_tools(request: pi_blood.ai.provider.Request, cache: std.json.Value) -> std.json.Value fails { std.json.Bad } {
+    let items: Vec<std.json.Value> = []
+    let can_be_strict = request.model.flag("supportsStrictTools")
+    for tool in request.tools {
+        let schema = std.json.Value.parse(tool.parameters)?
+        let strict = if can_be_strict && tool.strict { pi_blood.ai.strict_schema.of(schema, true) } else { Option<std.json.Value>.None }
+        let fields: Vec<(str, std.json.Value)> = [("name", string(tool.name)), ("description", string(tool.description))]
+        if eager_tools(request.model) { fields.push(("eager_input_streaming", .Bool(true))) }
+        if strict.is_some() { fields.push(("strict", .Bool(true))) }
+        fields.push(("input_schema", if strict is .Some(exact) { exact.clone() } else { input_schema(schema) }))
+        if items.len() + 1 == request.tools.len() && request.model.flag("supportsCacheControlOnTools", true) { fields.push(("cache_control", cache.clone())) }
+        items.push(object(fields))
+    }
+    list(items)
+}
+
+/// Anthropic refuses most other keywords at the root of a schema.
+priv fn input_schema(schema: std.json.Value) -> std.json.Value {
+    let none: Vec<std.json.Value> = []
+    let o = std.json.object()
+    o.push("type", string("object"))
+    o.push("properties", if schema.get_view("properties") is .Some(all) { all.to_owned() } else { std.json.object().finish() })
+    o.push("required", if schema.get_view("required") is .Some(names) { names.to_owned() } else { list(none) })
+    for key in ["additionalProperties", "$$schema", "$$defs", "definitions"] {
+        if schema.get_view(key) is .Some(value) { o.push(key, value.to_owned()) }
+    }
+    o.finish()
+}
+
+/// Anthropic wants the results of one turn's calls together in one user message. The end of the last
+/// user message is marked, so that the next request finds everything up to there in the cache.
+priv fn encode_messages(request: pi_blood.ai.provider.Request, messages: Vec<pi_blood.ai.message.Message>, cache: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let now = reply_effort(request)
+    let i: u64 = 0
+    while i < messages.len() {
+        match messages[i] {
+            .User { content, .. } => {
+                let blocks = [part_value(part) for part in content]
+                if !blocks.is_empty() { out.push(turn("user", blocks, cache, i + 1 == messages.len())) }
+            },
+            .Assistant(reply) => {
+                let blocks: Vec<std.json.Value> = []
+                for block in reply.content { if block_value(request.model, block) is .Some(value) { blocks.push(value) } }
+                if !blocks.is_empty() {
+                    if now.is_some() && reply.api == "anthropic-messages" && reply.provider == request.model.provider && reply.effort is .Some(effort) { out.push(effort_marker(effort)) }
+                    out.push(turn("assistant", blocks, cache, false))
+                }
+            },
+            .ToolResult(_) => {
+                let results: Vec<std.json.Value> = []
+                let extra: Vec<std.json.Value> = []
+                while i < messages.len() && messages[i] is .ToolResult(result) {
+                    results.push(result_value(result, mut extra))
+                    i += 1
+                }
+                i -= 1
+                results.append_move(move extra)
+                out.push(turn("user", results, cache, i + 1 == messages.len()))
+            },
+        }
+        i += 1
+    }
+    if now is .Some(effort) { out.push(effort_marker(effort)) }
+    out
+}
+
+priv fn effort_marker(effort: str) -> std.json.Value {
+    let nothing: Vec<std.json.Value> = []
+    object([("role", string("system")), ("content", list(nothing)), ("output_config", object([("effort", string(effort))]))])
+}
+
+/// A message of `blocks`, the last of them marked with `cache` if it is the end of the conversation.
+priv fn turn(role: str, blocks: Vec<std.json.Value>, cache: std.json.Value, is_end: bool) -> std.json.Value {
+    let content = blocks.clone()
+    if is_end {
+        let last = content.len() - 1
+        content[last] = pi_blood.ai.provider.merged(content[last], object([("cache_control", cache.clone())]))
+    }
+    object([("role", string(role)), ("content", list(content))])
+}
+
+priv fn text_value(text: str) -> std.json.Value { object([("type", string("text")), ("text", string(text))]) }
+
+priv fn part_value(part: pi_blood.ai.message.Part) -> std.json.Value {
+    match part {
+        .Text(text) => text_value(text),
+        .Image { data, mime_type } => object([
+            ("type", string("image")),
+            ("source", object([("type", string("base64")), ("media_type", string(mime_type)), ("data", string(data))])),
+        ]),
+    }
+}
+
+/// Thinking without a signature is only good as text, except for a provider that never signs.
+priv fn block_value(model: pi_blood.ai.provider.Model, block: pi_blood.ai.message.Block) -> Option<std.json.Value> {
+    match block {
+        .Text { text, .. } => if text.trim().is_empty() { .None } else { .Some(text_value(text)) },
+        .Thinking { signature, redacted: true, .. } => .Some(object([("type", string("redacted_thinking")), ("data", string(signature))])),
+        .Thinking { text, signature, .. } => {
+            if signature.trim().is_empty() {
+                if text.trim().is_empty() { return .None }
+                if !model.flag("allowEmptySignature") { return .Some(text_value(text)) }
+            }
+            .Some(object([("type", string("thinking")), ("thinking", string(text)), ("signature", string(if signature.trim().is_empty() { "" } else { signature.clone() }))]))
+        },
+        .Call(call) => .Some(object([("type", string("tool_use")), ("id", string(call.id)), ("name", string(call.name)), ("input", call.arguments.clone())])),
+    }
+}
+
+/// Anthropic takes only text in the result of a call that failed. Its images go into `extra`, which
+/// follows the results of the turn.
+priv fn result_value(result: pi_blood.ai.message.ToolResult, mut extra: Vec<std.json.Value>) -> std.json.Value {
+    let has_images = result.content.any { part => part is .Image { .. } }
+    let texts: Vec<str> = []
+    let was_image = false
+    for part in result.content {
+        if part is .Text(text) { texts.push(text.clone()) } else if result.is_error && !was_image { texts.push("(the image is after the tool results)") }
+        was_image = part is .Image { .. }
+    }
+    let content = string(std.text.join(texts, "\n"))
+    if has_images && result.is_error {
+        extra.push(text_value("Images from the failed call ${result.call_id} of ${result.tool_name}:"))
+        for part in result.content { if part is .Image { .. } { extra.push(part_value(part)) } }
+    } else if has_images {
+        let shown: Vec<std.json.Value> = []
+        if texts.is_empty() { shown.push(text_value("(the result is an image)")) }
+        for part in result.content { shown.push(part_value(part)) }
+        content = list(shown)
+    }
+    object([("type", string("tool_result")), ("tool_use_id", string(result.call_id)), ("content", content), ("is_error", .Bool(result.is_error))])
+}

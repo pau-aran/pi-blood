@@ -64,6 +64,9 @@ priv fn thinking_sent(model: str, level: pi_blood.ai.message.ThinkingLevel) -> s
         for name in ["thinking", "output_config", "reasoning"] {
             if body.get_view(name) is .Some(value) { out.push(value.encode()) }
         }
+        if body.get_view("messages") is .Some(turns) && turns.at_view(turns.len() - 1) is .Some(last) && last.get_view("output_config") is .Some(own) {
+            out.push("then ${if own.get_view("effort") is .Some(effort) { effort.as_str() ?? "" } else { "" }}")
+        }
         if sent[0].headers.get("anthropic-beta") is .Some(beta) { out.push(beta) }
         std.text.join(out, " ")
     }
@@ -72,14 +75,14 @@ priv fn thinking_sent(model: str, level: pi_blood.ai.message.ThinkingLevel) -> s
 test "each model is asked to think in the way it takes" {
     let adaptive = r#"{"type":"adaptive","display":"summarized","block_binding":{"prefix_mismatch_behavior":"drop_block"}}"#
     let beta = "mid-conversation-output-config-2026-07-01,thinking-binding-controls-2026-08-01"
-    assert thinking_sent("claude-opus-5-6", .High)? == "high $adaptive {\"effort\":\"high\"} $beta"
-    assert thinking_sent("claude-opus-5-6", .Off)? == "low $adaptive {\"effort\":\"low\"} $beta"
+    assert thinking_sent("claude-opus-5-6", .High)? == "high $adaptive {\"effort\":\"low\"} then high $beta"
+    assert thinking_sent("claude-opus-5-6", .Off)? == "low $adaptive {\"effort\":\"low\"} then low $beta"
     assert thinking_sent("claude-haiku-5-5", .Off)? == "off {\"type\":\"disabled\"} $beta"
     assert thinking_sent("claude-opus-4-8", .Max)? == r#"max {"type":"adaptive","display":"summarized"} {"effort":"max"}"#
-    assert thinking_sent("claude-haiku-4-5", .Medium)? == r#"medium {"type":"enabled","budget_tokens":8192,"display":"summarized"}"#
+    assert thinking_sent("claude-haiku-4-5", .Medium)? == r#"medium {"type":"enabled","budget_tokens":8192,"display":"summarized"} interleaved-thinking-2025-05-14"#
     assert thinking_sent("gpt-6.3-astra", .XHigh)? == r#"xhigh {"effort":"xhigh","summary":"auto"}"#
     assert thinking_sent("gpt-6-luna", .Off)? == r#"off {"effort":"none"}"#
-    assert thinking_sent("gpt-4.1", .High)? == "-"
+    assert thinking_sent("gpt-4.1", .High)? == "off"
 }
 
 /// Whether the failure that `reply` causes is worth another try.
@@ -146,7 +149,7 @@ test "a model's address and headers reach the request" {
         let model = Model { base_url: "http://localhost:1", headers: [("x-api-key", "other"), ("x-team", "a")], ..select_model("claude-next")? }
         let _ = stream(Request { model, api_key: "k", messages: [], timeout_ms: 7 }) { _ => () }
         let sent = http.ClientStubCtrl.requests()
-        assert sent[0].url == "http://localhost:1/v1/messages" && sent[0].timeout.idle_ms == 7 && sent[0].timeout.headers_ms == 7
+        assert sent[0].url == "http://localhost:1/v1/messages?beta=true" && sent[0].timeout.idle_ms == 7 && sent[0].timeout.headers_ms == 7
         assert sent[0].headers.get_all("x-api-key") == ["other"] && sent[0].headers.get("x-team") == .Some("a")
     }
 }
@@ -156,14 +159,14 @@ test "a model that sees no images is told where they were" {
         let model = Model { images: false, ..select_model("gpt-next")? }
         let request = Request { model, api_key: "", messages: with_images()? }
         let kept = replayable(request)
-        assert kept[0] is .User { content, .. } && pi_blood.ai.message.text_of(content).contains("Look\n[image: image/png]")
-        assert kept[2] is .ToolResult(shown) && shown.content.len() == 1
+        assert kept[0] is .User { content, .. } && pi_blood.ai.message.text_of(content) == "Look\n(an image was here, which this model cannot see)"
+        assert kept[2] is .ToolResult(shown) && pi_blood.ai.message.text_of(shown.content) == "x.png\n(an image was here, which this model cannot see)"
     }
 }
 
 test "stream asks the model's own provider with its limits" {
     let (url, body, reply) = ask("claude-opus-5-6", "event: message_start\ndata: {\"message\":{\"id\":\"msg_1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":0}}}\n\nevent: message_delta\ndata: {\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":100,\"output_tokens_details\":{\"thinking_tokens\":60}}}\n\n")?
-    assert url == "https://api.anthropic.com/v1/messages"
+    assert url == "https://api.anthropic.com/v1/messages?beta=true"
     assert body.get("model")?.encode() == "\"claude-opus-5-6\"" && body.get("max_tokens")?.encode() == "128000"
     assert reply.usage.cost.output == 0.002 && reply.usage.reasoning == .Some(60)
     assert reply.stop is .Stop && reply.provider == "anthropic" && reply.model == "claude-opus-5-6"
@@ -183,7 +186,8 @@ priv fn user(text: str) -> pi_blood.ai.message.Message {
 
 priv fn turn(api: str, stop: pi_blood.ai.message.StopReason, move content: Vec<pi_blood.ai.message.Block>) -> pi_blood.ai.message.Message {
     let provider = match api { "anthropic-messages" => "anthropic", "openai-responses" => "openai", _ => "p" }
-    let reply = unfinished_reply(api, provider, "m", 0)
+    let model = match api { "anthropic-messages" => "claude-opus-5-6", "openai-responses" => "gpt-6.3-astra", _ => "m" }
+    let reply = unfinished_reply(api, provider, model, 0)
     reply.stop = stop
     reply.content = content
     .Assistant(reply)
@@ -241,8 +245,7 @@ test "Anthropic gets a resumed session it can accept" {
         r#"{"role":"assistant","content":[{"type":"tool_use","id":"c","name":"read","input":{}}]},"#,
         r#"{"role":"user","content":[{"type":"tool_result","tool_use_id":"c","content":"No result was recorded for this call","is_error":true}]},"#,
         r#"{"role":"user","content":[{"type":"text","text":"Again"}]},"#,
-        r#"{"role":"assistant","content":[{"type":"text","text":"Par"}]},"#,
-        r#"{"role":"user","content":[{"type":"text","text":"End"}]}]"#,
+        r#"{"role":"user","content":[{"type":"text","text":"End","cache_control":{"type":"ephemeral"}}]},{"role":"system","content":[],"output_config":{"effort":"medium"}}]"#,
     ]
     assert replayed("claude-opus-5-6", "messages", resumed_session()?)? == std.text.join(want, "")
 }
@@ -260,16 +263,18 @@ test "OpenAI gets a resumed session it can accept" {
         r#",{"type":"function_call","call_id":"c","name":"read","arguments":"{}"},"#,
         r#"{"type":"function_call_output","call_id":"c","output":"No result was recorded for this call"},"#,
         r#"{"role":"user","content":"Again"},"#,
-        r#"{"type":"message","role":"assistant","content":"Par"},"#,
         r#"{"role":"user","content":"End"}]"#,
     ]
     assert replayed("gpt-6.3-astra", "input", resumed_session()?)? == std.text.join(want, "")
 }
 
+const MOVING: str = r#",{"role":"system","content":[],"output_config":{"effort":"medium"}}"#
+const CACHED: str = r#","cache_control":{"type":"ephemeral"}"#
+
 test "a request begins with the whole of the one before, so its prompt cache stays good" {
     for (model, api, field) in [("claude-opus-5-6", "anthropic-messages", "messages"), ("gpt-6.3-astra", "openai-responses", "input")] {
         let history: Vec<pi_blood.ai.message.Message> = [user("Read x")]
-        let before = replayed(model, field, history)?
+        let before = replayed(model, field, history)?.replace(MOVING, "").replace(CACHED, "")
         for message in [
             turn(api, .ToolUse, [thinking(REASONING), call("a", "{}")?]),
             result("a"),
@@ -280,7 +285,8 @@ test "a request begins with the whole of the one before, so its prompt cache sta
         ] {
             history.push(message.clone())
             if message is .Assistant(_) { continue }
-            let now = replayed(model, field, history)?
+            // The marks for the cache and the effort move on with every request.
+            let now = replayed(model, field, history)?.replace(MOVING, "").replace(CACHED, "")
             assert now.starts_with(before[..before.len() - 1])
             before = now
         }
@@ -295,6 +301,12 @@ priv fn turn_at(api: str, level: pi_blood.ai.message.ThinkingLevel) -> pi_blood.
     .Assistant(reply)
 }
 
+/// `turn_at` in the words of Claude Opus 5.6.
+priv fn claude_at(level: pi_blood.ai.message.ThinkingLevel) -> pi_blood.ai.message.Message {
+    let .Assistant(reply) = turn_at("anthropic-messages", level) else { return user("") }
+    .Assistant(pi_blood.ai.message.Assistant { provider: "anthropic", model: "claude-opus-5-6", effort: .Some(level.name()), ..reply.clone() })
+}
+
 /// The body of the request for `model` at `level` after `history`.
 priv fn body_at(model: str, level: pi_blood.ai.message.ThinkingLevel, history: Vec<pi_blood.ai.message.Message>) -> str fails { SetupError } {
     provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
@@ -305,17 +317,19 @@ priv fn body_at(model: str, level: pi_blood.ai.message.ThinkingLevel, history: V
 
 test "changing the thinking level leaves what was sent before as it was" {
     let history: Vec<pi_blood.ai.message.Message> = [user("one"), turn_at("a", .Low), user("two")]
-    let claude = body_at("claude-opus-5-6", .High, history)?
-    assert claude.contains("},\"output_config\":{\"effort\":\"low\"},\"cache_control\"")
-    assert claude.ends_with(r#"{"type":"text","text":"two"}]},{"role":"system","content":[],"output_config":{"effort":"high"}}]}"#)
     let gpt = body_at("gpt-6.3-astra", .High, history)?
     assert gpt.contains(r#"{"type":"configuration_update","reasoning":{"effort":"high"}},{"role":"user","content":"two"}]"#)
     assert gpt.ends_with(r#""reasoning":{"effort":"low","summary":"auto"}}"#)
 
-    history.push(turn_at("a", .High))
-    history.push(user("three"))
-    let later = body_at("claude-opus-5-6", .High, history)?
-    assert later.starts_with(claude[..claude.len() - 2]) && later.split("\"role\":\"system\"").len() == 2
+    let marker = r#"{"role":"system","content":[],"output_config":{"effort":"#
+    let turns = [user("one"), claude_at(.Low), user("two"), claude_at(.High), user("three")]
+    let sent = std.json.Value.parse(body_at("claude-opus-5-6", .Medium, turns.to_vec())?)?.get("messages")?.encode()
+    let want: Vec<str> = [
+        r#"[{"role":"user","content":[{"type":"text","text":"one"}]},"#, marker.clone(), r#""low"}},{"role":"assistant","content":[{"type":"text","text":"Ok"}]},"#,
+        r#"{"role":"user","content":[{"type":"text","text":"two"}]},"#, marker.clone(), r#""high"}},{"role":"assistant","content":[{"type":"text","text":"Ok"}]},"#,
+        r#"{"role":"user","content":[{"type":"text","text":"three","cache_control":{"type":"ephemeral"}}]},"#, marker, r#""medium"}}]"#,
+    ]
+    assert sent == std.text.join(want, "")
 }
 
 test "a model that cannot change its effort midway, or is not to think, gets one for everything" {
@@ -326,24 +340,27 @@ test "a model that cannot change its effort midway, or is not to think, gets one
     assert body_at("gpt-6-luna", .Off, history)?.ends_with(r#""reasoning":{"effort":"none"}}"#)
 }
 
-test "thinking goes back only to the provider and the API it came from" {
+test "thinking goes back only to the model it came from" {
     let history = [turn("anthropic-messages", .Stop, [thinking("sig"), .Text { text: "Hi" }])]
-    let same = Request { model: select_model("claude-haiku-5-5")?, api_key: "", messages: history.to_vec() }
+    let same = Request { model: select_model("claude-opus-5-6")?, api_key: "", messages: history.to_vec() }
     let proxy = Request { model: Model { provider: "proxy", ..same.model.clone() }, ..same.clone() }
     let other_api = Request { model: Model { api: "openai-responses", ..same.model.clone() }, ..same.clone() }
-    for (request, blocks) in [(same, 2u64), (proxy, 1), (other_api, 1)] {
+    let other_model = Request { model: select_model("claude-haiku-5-5")?, ..same.clone() }
+    for (request, blocks) in [(same, 2u64), (proxy, 1), (other_api, 1), (other_model, 1)] {
         assert replayable(request)[0] is .Assistant(reply) && reply.content.len() == blocks
     }
 }
 
-test "a reply cut at the token limit keeps its finished calls and no trailing thinking" {
+test "a reply cut at the token limit goes back whole, but for thinking that OpenAI would find nothing behind" {
     let history: Vec<pi_blood.ai.message.Message> = [
         turn("anthropic-messages", .Length, [thinking("sig"), call("a", "{}")?, thinking("sig")]),
         result("a"),
-        turn("anthropic-messages", .Length, [thinking("sig")]),
+        user("Go on"),
     ]
     assert replayed("claude-opus-5-6", "messages", history)?
-        == r#"[{"role":"assistant","content":[{"type":"thinking","thinking":"hm","signature":"sig"},{"type":"tool_use","id":"a","name":"read","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"out a","is_error":false}]}]"#
+        == r#"[{"role":"assistant","content":[{"type":"thinking","thinking":"hm","signature":"sig"},{"type":"tool_use","id":"a","name":"read","input":{}},{"type":"thinking","thinking":"hm","signature":"sig"}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"out a","is_error":false}]},{"role":"user","content":[{"type":"text","text":"Go on","cache_control":{"type":"ephemeral"}}]},{"role":"system","content":[],"output_config":{"effort":"medium"}}]"#
+    assert replayed("gpt-6.3-astra", "input", [turn("openai-responses", .Length, [.Text { text: "Hi" }, thinking(REASONING)])])?
+        == r#"[{"type":"message","role":"assistant","content":"Hi"}]"#
 }
 
 test "a long call id keeps its result under OpenAI's length limit" {
@@ -400,7 +417,7 @@ test "Anthropic gets images from prompts and tool results" {
     let want: Vec<str> = [
         r#"[{"role":"user","content":[{"type":"text","text":"Look"},"#, image.clone(), r#"]},"#,
         r#"{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"read","input":{}}]},"#,
-        r#"{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":[{"type":"text","text":"x.png"},"#, image, r#"],"is_error":false}]}]"#,
+        r#"{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":[{"type":"text","text":"x.png"},"#, image, r#"],"is_error":false,"cache_control":{"type":"ephemeral"}}]},{"role":"system","content":[],"output_config":{"effort":"medium"}}]"#,
     ]
     assert replayed("claude-opus-5-6", "messages", with_images()?)? == std.text.join(want, "")
 }
@@ -426,5 +443,5 @@ test "a reply that was asked again is left out, then and later" {
 test "a blank prompt is left out" {
     let history: Vec<pi_blood.ai.message.Message> = [user("Go"), turn("anthropic-messages", .Stop, [.Text { text: "Hi" }]), user(""), user(" \n"), user("End")]
     assert replayed("claude-opus-5-6", "messages", history)?
-        == r#"[{"role":"user","content":[{"type":"text","text":"Go"}]},{"role":"assistant","content":[{"type":"text","text":"Hi"}]},{"role":"user","content":[{"type":"text","text":"End"}]}]"#
+        == r#"[{"role":"user","content":[{"type":"text","text":"Go"}]},{"role":"assistant","content":[{"type":"text","text":"Hi"}]},{"role":"user","content":[{"type":"text","text":"End","cache_control":{"type":"ephemeral"}}]},{"role":"system","content":[],"output_config":{"effort":"medium"}}]"#
 }

@@ -1,0 +1,105 @@
+/// Fits the arguments of a call to the schema of its tool, as models often get the types a little wrong.
+namespace pi_blood.coding_agent.tool_arguments
+
+/// `reason` tells the model what to change.
+pub struct Misfit { pub reason: str }
+
+/// `arguments` with what `tool` can use: optional properties that are null are gone, a number written as
+/// a string is a number, and a single value stands for a list of one.
+pub fn fitted(tool: pi_blood.ai.message.ToolSpec, arguments: std.json.Value) -> std.json.Value fails { Misfit } {
+    let schema = std.json.Value.parse(tool.parameters) ?? return arguments.clone()
+    let problems: Vec<str> = []
+    let out = fit(schema, arguments, "", mut problems)
+    if problems.is_empty() { return out }
+    fail Misfit { reason: "The arguments do not fit the tool `${tool.name}`:\n${std.text.join(problems, "\n")}\n\nReceived arguments:\n${arguments.encode()}" }
+}
+
+priv fn fit(schema: std.json.Value, value: std.json.Value, at: str, mut problems: Vec<str>) -> std.json.Value {
+    let kind = if schema.get_view("type") is .Some(name) { name.as_str() ?? "" } else { "" }
+    let out = match kind {
+        "string" => as_text(value),
+        "number" => as_number(value),
+        "integer" => as_integer(value),
+        "boolean" => as_bool(value),
+        "array" => return fit_list(schema, value, at, mut problems),
+        "object" if value.is_object() => return fit_object(schema, value, at, mut problems),
+        _ => value.clone(),
+    }
+    let fits = match kind {
+        "string" => out.as_str().is_some(),
+        "number" => out.as_f64().is_some(),
+        "integer" => out.as_f64().is_some() && !out.encode().contains("."),
+        "boolean" => out.as_bool().is_some(),
+        "object" => false,
+        _ => true,
+    }
+    if !fits { problems.push("- ${if at.is_empty() { "the arguments" } else { at.clone() }} must be of type $kind") }
+    out
+}
+
+priv fn fit_list(schema: std.json.Value, value: std.json.Value, at: str, mut problems: Vec<str>) -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    let is_list = value is .List { .. }
+    for i in 0..if is_list { value.len() } else { 1 } {
+        let item = if is_list { value.at(i) ?? .Null } else { value.clone() }
+        items.push(if schema.get_view("items") is .Some(of) { fit(of, item, "$at[$i]", mut problems) } else { item })
+    }
+    .List { items: items.items }
+}
+
+priv fn fit_object(schema: std.json.Value, value: std.json.Value, at: str, mut problems: Vec<str>) -> std.json.Value {
+    let prefix = if at.is_empty() { "" } else { "$at." }
+    let required = required_names(schema)
+    let o = std.json.object()
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let name = keys[i].clone()
+            let property = schema.get_view("properties").and_then({ move all => all.get_view(name).map({ move of => of.to_owned() }) })
+            if property is .Some(of) {
+                if values[i].is_null() && !required.contains(name) { continue }
+                o.push(name, fit(of, values[i], "$prefix$name", mut problems))
+            } else {
+                o.push(name, values[i].clone())
+            }
+        }
+    }
+    for name in required {
+        if value.get_view(name).is_none() { problems.push("- $prefix$name is missing") }
+    }
+    o.finish()
+}
+
+priv fn required_names(schema: std.json.Value) -> Vec<str> {
+    let names: Vec<str> = []
+    let .Some(all) = schema.get_view("required") else { return names }
+    for i in 0..all.len() { if all.at_view(i) is .Some(name) { names.push(name.as_str() ?? "") } }
+    names
+}
+
+priv fn as_text(v: std.json.Value) -> std.json.Value {
+    if v.is_null() || v.as_bool().is_some() || v.as_f64().is_some() { .Str(v.encode()) } else { v.clone() }
+}
+
+priv fn as_number(v: std.json.Value) -> std.json.Value {
+    if v.is_null() { return std.json.Value.from_u64(0) }
+    if v.as_bool() is .Some(yes) { return std.json.Value.from_u64(if yes { 1 } else { 0 }) }
+    let .Some(text) = v.as_str() else { return v.clone() }
+    let parsed = std.json.Value.parse(text.trim()) ?? .Null
+    if parsed.as_f64().is_some() { parsed } else { v.clone() }
+}
+
+priv fn as_integer(v: std.json.Value) -> std.json.Value {
+    let number = as_number(v)
+    if number.as_f64().is_none() { return number }
+    let digits = number.encode()
+    std.json.Value.parse(digits[..digits.find(".") ?? digits.len()].clone()) ?? number
+}
+
+priv fn as_bool(v: std.json.Value) -> std.json.Value {
+    if v.is_null() { return .Bool(false) }
+    match v.as_str() ?? v.encode() {
+        "true" | "True" | "TRUE" | "1" => .Bool(true),
+        "false" | "False" | "FALSE" | "0" => .Bool(false),
+        _ => v.clone(),
+    }
+}
