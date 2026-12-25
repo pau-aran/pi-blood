@@ -246,6 +246,14 @@ priv fn exchange_opened(
     }
 }
 
+/// Sends `ask` and reads the whole answer, whatever its status. `headers` are all that it gets: the model's
+/// own headers are not sent.
+pub fn fetch(request: Request, move ask: http.ClientRequest, headers: Vec<(str, str)>) -> (u16, str) needs { http.Client } fails { Failure } {
+    let whole = prepared(request, move ask, headers)?
+    let reply = http.Client.execute(whole) catch { e => fail client_failure(e) }
+    (reply.status, std.text.from_utf8_lossy(reply.body))
+}
+
 priv fn prepared(request: Request, move ask: http.ClientRequest, headers: Vec<(str, str)>) -> http.ClientRequest fails { Failure } {
     let timeout = http.ClientTimeout { headers_ms: request.timeout_ms, idle_ms: request.timeout_ms, ..http.ClientTimeout.streaming() }
     let out = ask.with_timeout(timeout)
@@ -314,14 +322,17 @@ priv fn unread_error(name: str, status: u16, body: str) -> Failure {
     Failure { stop: .Error, error: "$name returned HTTP $status$shown" }
 }
 
-/// How long the provider asks to be left alone.
-priv fn asked_wait(headers: http.ClientHeaders) -> Option<u64> {
+/// How long the provider asks to be left alone, or until when:
+/// https://www.rfc-editor.org/rfc/rfc9110#field.retry-after
+priv fn asked_wait(headers: http.ClientHeaders) -> Option<u64> needs { std.sys.Clock } {
     for (name, unit) in [("retry-after-ms", 1.0f64), ("retry-after", 1000.0)] {
         let .Some(text) = headers.get(name) else { continue }
         let count = std.num.parse_f64(text.trim()) ?? -1.0
         if count >= 0.0 { return .Some((count * unit).to_u64()) }
     }
-    .None
+    let until = http.parse_date(headers.get("retry-after")?)?
+    let left = (until.ns - std.sys.Clock.wall().ns) / 1_000_000
+    .Some(if left < 0 { 0 } else { left.to_u64() })
 }
 
 /// Reads the `error` object that the providers send. OpenAI's `code` says more than its `type`, but

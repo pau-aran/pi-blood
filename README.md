@@ -65,6 +65,7 @@ The first provider in this table with a key is the one to start with. Without an
 | `xiaomi-token-plan-cn` | `XIAOMI_TOKEN_PLAN_CN_API_KEY` |
 | `xiaomi-token-plan-ams` | `XIAOMI_TOKEN_PLAN_AMS_API_KEY` |
 | `xiaomi-token-plan-sgp` | `XIAOMI_TOKEN_PLAN_SGP_API_KEY` |
+| `typesafe` | `TYPESAFE_API_KEY`, for [decisions in scripts](docs/codemode.md#models) only |
 
 A provider also takes ids that are not in the list, as in `openrouter/<vendor>/<model>`; they are taken to be like its usual model.
 [`models.json`](#models-and-keys) can say more about them. The Cloudflare providers also need `CLOUDFLARE_ACCOUNT_ID`, and the gateway
@@ -175,7 +176,7 @@ A line that starts with `/` is a command:
 | `/thinking [level]` | Set how much the model thinks, or choose from the levels it has |
 | `/new` | Start a new session, cancelling the turn |
 | `/resume` | Continue another session. Tab switches between those of this directory and all; typing searches what was said, with `"phrases"` and `re:patterns`. Ctrl+S orders, Ctrl+N shows only named ones, Ctrl+R renames and Ctrl+D deletes, with the `trash` command if there is one |
-| `/tree` | Go back to an earlier point of the session, on any of its branches |
+| `/tree` | Go back to an earlier point of the session, on any of its branches. Typing searches the entries, the keys on top fold branches, filter the entries, copy one and label it |
 | `/fork` | Start a new session from an earlier prompt |
 | `/scoped-models` | Choose and order the models that Ctrl-P goes through, at once for this session; Ctrl-S saves them as `enabledModels` |
 | `/settings` | Change settings in the settings file of the agent directory. Enter goes through the values, and typing searches |
@@ -188,7 +189,7 @@ A line that starts with `/` is a command:
 | `/copy` | Copy the last reply |
 | `/reload` | Read settings, `keybindings.json`, `models.json`, themes, skills, prompt templates, context files and MCP servers again |
 | `/mcp [server]` | Show the MCP servers and change how they are used |
-| `/trust` | Decide whether to trust the project from the next run on |
+| `/trust` | Show what is decided about the project, and trust it, the folder above or neither from the next run on |
 | `/hotkeys` | Show the keyboard shortcuts |
 | `/quit` | Exit |
 | `/skill:name [text]`, `/template [text]` | Send the skill's or the prompt template's text |
@@ -237,8 +238,8 @@ that cannot be used is reported at startup and by `/reload`. Saving the file of 
 
 With `-p`, the last reply goes to stdout once every prompt has been answered. If it failed, the reason goes to stderr
 instead and the exit status is 1; it is 0 only when that reply is complete. Of tools, retries and compaction nothing is said. Ctrl-C, SIGTERM and SIGHUP
-abort the turn, kill the running command and exit with 130, 143 or 129; a second one does not wait for the turn to end. Piped stdin
-goes in front of the prompt.
+abort the turn, kill the running command and exit with 130, 143 or 129; a second one does not wait for the turn to end. Piped stdin,
+without the space around it, goes right in front of the first prompt; without any prompt nothing happens.
 
 When the model asks for several tools at once, they run at the same time. Only `edit` and `write` calls for the same
 file, and calls to the same MCP server, wait for each other. The model gets the results in the order it asked.
@@ -271,11 +272,14 @@ and answers any other with an error:
 - `new_session`, `switch_session`, `fork`, `clone`, `set_session_name`
 - `get_fork_messages`, `get_entries`, `get_tree`, `export_html`
 - `get_commands`, for the prompt templates and skills
+- `extension_ui_response`, which is passed over because there are no extensions
 - `bash`, `abort_bash`
 
-An `abort` lets queued messages go on; send `clear_queue` first to keep them back. Messages can have
-`images`. During a run, a new model, thinking level or session name and the two `set_auto` commands take effect
-when it ends, and so do queries for entries when the session is not saved. Closing stdin, or SIGTERM, cancels
+After an `abort`, queued messages stay queued until the next `prompt`; `clear_queue` removes them. Messages can have
+`images`. A new model or thinking level goes for the next request, also during a run; `compact` ends the run first. The
+queue modes and the two `set_auto` commands are kept in `settings.json`, as in Pi. Up to eight `bash` commands run
+beside each other, and `abort_bash` ends them all. Only queries for the entries of a session that is not saved wait for the
+end of a run. Closing stdin, or SIGTERM, cancels
 what is running, kills its processes and exits; a second signal
 only kills the processes and exits.
 
@@ -292,14 +296,17 @@ session storage, shell path and command prefix take effect at startup, and with 
 Invalid JSON is reported.
 
 Project trust uses the nearest saved directory decision in the agent directory's `trust.json`, then
-`defaultProjectTrust` (`ask`, `always` or `never`). `ask` skips protected resources outside interactive
-mode. Use `/trust` to save a decision for future runs. Context files and the initial `sessionDir`
+`defaultProjectTrust` (`ask`, `always` or `never`). `ask` asks at the start of interactive mode, where an answer can
+also be for that run only, and skips protected resources elsewhere. Use `/trust` to save a decision for future runs. Context files and the initial `sessionDir`
 lookup do not require trust. Trust does not sandbox tools.
 
 A request that fails for a reason that may pass, such as an overloaded provider, is sent again up to three
-times, after two, four and eight seconds. The `retry` settings change that.
+times, after two, four and eight seconds. The `retry` settings change that, and with `retry.provider.maxRetries`
+the request itself is opened again first, as soon as the provider's `retry-after` allows. A reply that failed stays
+in the session, but the model does not see it.
 
-When the context is nearly full, a summary replaces its older messages.
+When the context is nearly full, a summary replaces its older messages. That also happens, once, when the
+provider finds a request too long or cuts the reply short, and the model is then asked again.
 
 ## MCP servers
 
@@ -382,7 +389,7 @@ What is different from Pi:
 | Option | Meaning |
 |---|---|
 | `-p`, `--print` | Run the prompt and exit; implied when stdin or stdout is redirected |
-| `--mode <mode>` | `text`, the default; `json`: write events as JSON lines; `rpc`: serve JSON commands on stdin, without a prompt |
+| `--mode <mode>` | `text`, the default; `json`: write events as JSON lines; `rpc`: serve JSON commands on stdin; a prompt on the command line is passed over |
 | `--model <id>` | `<provider>/<id>`, an id, or part of one; defaults to the resumed model, then settings, then the usual model of the first provider with a key |
 | `-c`, `--continue` | Continue the newest session of the current directory |
 | `-r`, `--resume` | Choose the session to continue from all saved ones |
@@ -506,7 +513,8 @@ those to `openai`, `openrouter`, `meta` and `github-copilot` can be renewed too.
 ```
 
 That model is `ollama/qwen2.5-coder:7b`. The fields are those of
-[Pi's reference](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models-configuration.md) for chat models;
+[Pi's reference](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models-configuration.md), also for the image and decision models
+that [scripts](docs/codemode.md#models) call;
 [PLAN.md](PLAN.md) lists what is left out. Keys and headers are written as in `auth.json`, but their commands run for every request.
 
 Programs that `pi_blood` starts see `AI_AGENT=pi` and `PI_CODING_AGENT=true`. Commands of the model's `bash` tool also see
@@ -516,6 +524,8 @@ Programs that `pi_blood` starts see `AI_AGENT=pi` and `PI_CODING_AGENT=true`. Co
 
 Needs Clang 16+ and Blood; `workspace.blood` pins the version. Run the commands from the repository
 root, where the tests look for their data.
+
+To use the packages in a program of your own, see [the SDK page](docs/sdk.md) and `examples/sdk`.
 
 The layout follows Pi's. Each package has its sources in `src/` and its tests in `test/`.
 

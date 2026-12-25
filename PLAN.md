@@ -59,16 +59,16 @@ milestone is done when every documented item in its pages has a test or is liste
 12. **Prompts, JSON and RPC modes.** Prompt templates, `@file`, system prompt files, `--mode json`,
     the remaining RPC commands.
 13. **MCP.** Servers over stdio and HTTP, `mcp.json`, exposure, OAuth, `pi_blood mcp`.
-14. **Extensions, packages and codemode.** All three are in Blood where Pi has TypeScript and JavaScript: packages from git and
+14. **Extensions, packages, codemode and the SDK.** All are in Blood where Pi has TypeScript and JavaScript: packages from git and
     local paths, and `codemode` scripts that are compiled when they run.
 
 ### Left out of milestone 8
 
 - Sign-ins: Radius, which is Pi's own service. Pi's OAuth clients
   are its own, so most providers need a client that the user registers (see `oauth` in README.md).
-- `models.json`: image and decision models and their overrides, which only `codemode` can call; `oauth`; `inputLimits`, which changes no request in Pi either;
-  `promptCache`, as caches are not kept warm; and `cost.imageOutput`.
-- TypeSafe, which has no chat models, and GitHub Copilot's models for decisions. ChatGPT plans are asked over HTTP and not over a
+- `models.json`: `oauth`; `inputLimits`, which changes no request in Pi either;
+  `promptCache`, as caches are not kept warm; and the APIs `pi-decision` and `pi-image`, which are Pi's own service.
+- ChatGPT plans are asked over HTTP and not over a
   WebSocket, which Pi tries first. Requests with a sign-in say that pi_blood asks: Pi names GitHub's editor to Copilot and Anthropic's own
   program to Anthropic, and a provider may refuse a request that does not. OpenRouter's list of the models that a key may use is not fetched.
 - Models: `rank` and `label`, which only extensions set, and catalog updates from pi.dev (`pi update --models`): the
@@ -120,16 +120,17 @@ milestone is done when every documented item in its pages has a test or is liste
 ### Left out of milestone 12
 
 - **Extension UI.** The records of Pi's `rpc-extension-ui.md` wait for the decision on extensions. No
-  `extension_ui_request` is sent, and `extension_ui_response` is answered as an unknown command. With extensions go the
-  events `extension_error` and `entry_appended`, the disposition `handled`, `cancelled: true` for a session command, and
+  `extension_ui_request` is sent, and `extension_ui_response` is passed over. With extensions go the
+  event `extension_error`, the disposition `handled`, `cancelled: true` for a session command, and
   extension commands in `get_commands`.
-- **Commands during a run.** The model, the thinking level, the session name, `set_auto_compaction`, `set_auto_retry` and
-  the entries of an unsaved session wait until the run ends, because the run holds the conversation.
+- **Queries during a run.** `get_entries`, `get_tree` and `get_fork_messages` wait for the end of the run if the session is
+  not saved. For a saved one a change of model, level or name is answered at once but shows there only with the next message.
+- **RPC without a key.** Without a key for any model pi_blood does not start; Pi starts with a model named `unknown`.
+- **Models in RPC.** `promptCache` and `inputLimits` are not sent, and `thinkingLevelMap` leaves out a level that the
+  provider calls by its own name.
+- **Arguments in RPC.** An unknown thinking level, queue mode or `streamingBehavior`, an empty message and a line that is
+  `null` get an error. Pi takes the first four as they are, and ends on the last.
 - **Images.** `@image` arguments work with `-p` and `--mode json`; interactive mode refuses them.
-- **Print mode.** A reply that was cut off or that did not fit the context is an error with status 1. Pi prints nothing
-  then and exits with 0.
-- **Retries.** A reply cut at the output limit is not compacted and asked again, unless the context left no room for any reply.
-  `retry-after` as a date is not read, only as a number.
 
 ### Left out of milestone 13
 
@@ -150,7 +151,10 @@ milestone is done when every documented item in its pages has a test or is liste
   that is not trusted yet does not ask; `-a` shows the project's part. Git's own output is not passed on. Packages for one
   run with `-e git:…` are not fetched.
 - **Codemode.** Scripts are Blood, so those that Pi's documents show do not run. They start slower, as they are compiled, and
-  none run without the `blood` toolchain.
+  none run without the `blood` toolchain. The functions have Blood's names, so a call to a model shows as
+  `models.generate_images` where Pi has `models.generateImages`.
+
+- **SDK.** The public functions of the packages, in Blood ([docs/sdk.md](docs/sdk.md)). There is no JavaScript client.
 
 ## Verified on 2026-12-24 with Blood 0.0.22
 

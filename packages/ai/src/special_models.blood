@@ -1,0 +1,165 @@
+/// Models that do not chat: decision models, which answer typed questions about a state, and image models. Scripts
+/// call them with `models.classify` and `models.generate_images` (Pi's docs/codemode.md).
+namespace pi_blood.ai.special
+
+priv const CLASSIFY_RETRIES: u64 = 2
+
+/// `entry` is the model as the catalog and `models.json` have it, and `model` the same as requests need it, with its
+/// headers resolved.
+pub struct Task {
+    pub entry: std.json.Value,
+    pub model: pi_blood.ai.provider.Model,
+    pub api_key: str,
+    pub session_id: str = "",
+}
+
+/// What the provider made of a task. `fields` are those of Pi's result that depend on the kind of model: `answers` or
+/// `output`. `id` is what the provider calls the reply. With an `error` they are empty.
+pub struct Outcome {
+    pub fields: Vec<(str, std.json.Value)>,
+    pub id: str = "",
+    pub usage: Option<pi_blood.ai.message.Usage> = .None,
+    pub stop: pi_blood.ai.message.StopReason = .Stop,
+    pub error: str = "",
+}
+
+/// Why there is no answer, where asking again would not help.
+fn trouble(message: str) -> pi_blood.ai.provider.Failure { pi_blood.ai.provider.Failure { stop: .Error, error: message.clone() } }
+
+/// The API of each kind of model, by the names in `models.json`. `.None` for one that is not here.
+pub fn kind_of_api(api: str) -> Option<str> {
+    match api {
+            "typesafe-system-one" | "cloudflare-workers-ai-system-one" | "openai-decisions" | "llama-cpp-classify" | "pi-decision" => .Some("classifier"),
+        "openrouter-images" | "openrouter-chat-images" | "pi-image" => .Some("image"),
+        "anthropic-messages" | "google-generative-ai" | "bedrock-converse-stream" | "google-vertex" | "mistral-conversations" | "openai-completions"
+            | "openai-responses" | "azure-openai-responses" | "openai-codex-responses" => .Some("chat"),
+        _ => .None,
+    }
+}
+
+/// Answers the `questions` in `context` about its `state` and `images`, which have been checked.
+pub fn classify(task: Task, context: std.json.Value) -> Outcome needs { http.Client, std.tasks.Tasks } {
+    let outcome = Outcome { fields: [] }
+    let ended = try {
+        match task.model.api {
+            "typesafe-system-one" | "cloudflare-workers-ai-system-one" => ask_system_one(task, context, mut outcome)?,
+            "openai-decisions" => ask_decisions(task, context, mut outcome)?,
+            "llama-cpp-classify" => ask_llama(task, context, mut outcome)?,
+            other => fail trouble("no support for the API $other"),
+        }
+    }
+    finished(move outcome, ended, ("answers", object([])))
+}
+
+/// Makes images of the `input` blocks of `context`. `aspect_ratio` and `size` are as the provider calls them, or empty.
+pub fn generate_images(task: Task, context: std.json.Value, aspect_ratio: str, size: str) -> Outcome needs { http.Client, std.tasks.Tasks } {
+    let outcome = Outcome { fields: [] }
+    let ended = try {
+        match task.model.api {
+            "openrouter-images" => make_images(task, context, aspect_ratio, size, mut outcome)?,
+            "openrouter-chat-images" => chat_images(task, context, aspect_ratio, size, mut outcome)?,
+            other => fail trouble("no support for the API $other"),
+        }
+    }
+    finished(move outcome, ended, ("output", list([])))
+}
+
+/// A provider that had been paid before it failed is not forgotten: the usage stays.
+priv fn finished(move outcome: Outcome, ended: Result<(), pi_blood.ai.provider.Failure>, nothing: (str, std.json.Value)) -> Outcome {
+    if ended is .Err(failure) { Outcome { fields: [nothing.clone()], stop: failure.stop, error: failure.error.clone(), id: outcome.id.clone(), usage: outcome.usage.clone() } } else { outcome }
+}
+
+/// Posts `body` below the model's address and reads the JSON of the answer, asking again up to `retries` times.
+fn post(task: Task, path: str, body: std.json.Value, extra: Vec<(str, str)>, retries: u64) -> std.json.Value
+    needs { http.Client, std.tasks.Tasks } fails { pi_blood.ai.provider.Failure }
+{
+    let url = task.model.base_url.clone()
+    while url.ends_with("/") { url = url[..url.len() - 1].clone() }
+    if path.starts_with("^") { url = without_version(url) }
+    let headers = pi_blood.ai.identity.headers(task.model)
+    if !task.api_key.is_empty() { headers.push(("authorization", "Bearer ${task.api_key}")) }
+    for more in [pi_blood.ai.identity.session_headers(task.model, task.session_id), task.model.headers.clone(), extra.clone()] { headers.append_cloned(more) }
+    let request = pi_blood.ai.provider.Request { model: task.model.clone(), api_key: task.api_key.clone(), messages: [] }
+    let wait_ms: i64 = 500
+    let left = retries
+    loop {
+        let asked = try pi_blood.ai.provider.fetch(request, http.ClientRequest.post("$url/${path.replace("^", "")}").with_json_body(body.encode()), headers)
+        let passes = match asked {
+            .Ok((status, _)) => status is 408 | 409 | 429 || status >= 500,
+            .Err(failure) => failure.retryable,
+        }
+        if passes && left > 0 {
+            left -= 1
+            std.tasks.sleep(std.time.millis(wait_ms)) catch { std.tasks.Cancelled { .. } => fail pi_blood.ai.provider.Failure { stop: .Aborted, error: "cancelled" } }
+            wait_ms *= 2
+            continue
+        }
+        let (status, text) = asked?
+        if status != 200 {
+            let said = error_text(std.json.Value.parse(text) ?? .Null)
+            if said.is_empty() && !text.trim().starts_with("<") { said = text.trim()[..text.trim().floor_char_boundary(400)].clone() }
+            fail trouble("${task.model.provider} returned HTTP $status${if said.is_empty() { "" } else { ": $said" }}")
+        }
+        return std.json.Value.parse(text) catch { std.json.Bad { .. } => fail trouble("${task.model.provider} did not answer with JSON") }
+    }
+}
+
+/// llama.cpp has some endpoints beside its `/v1`.
+priv fn without_version(url: str) -> str { if url.ends_with("/v1") { url[..url.len() - 3].clone() } else { url.clone() } }
+
+/// What an answer says went wrong: `error`, its `message`, or the messages in `errors`.
+fn error_text(answer: std.json.Value) -> str {
+    let error = member(answer, "error")
+    if error.as_str() is .Some(text) { return text }
+    if member(error, "message").as_str() is .Some(text) { return text.trim() }
+    let messages: Vec<str> = []
+    if member(answer, "errors") is .List { items } { for i in 0..items.len() { if member(items[i], "message").as_str() is .Some(text) { messages.push(text) } } }
+    std.text.join(messages, "; ")
+}
+
+/// The tokens in `reported` that a decision took, and what they cost. Nothing if it says nothing.
+fn decision_usage(task: Task, reported: std.json.Value) -> Option<pi_blood.ai.message.Usage> {
+    if member(reported, "input_tokens").is_null() && member(reported, "output_tokens").is_null() { return .None }
+    let all = tokens(reported, "input_tokens")
+    let details = member(reported, "input_tokens_details")
+    let cache_read = std.num.min(tokens(details, "cached_tokens"), all)
+    let cache_write = std.num.min(tokens(details, "cache_write_tokens"), all - cache_read)
+    let usage = pi_blood.ai.message.Usage { input: all - cache_read - cache_write, output: tokens(reported, "output_tokens"), cache_read, cache_write }
+    usage.cost = task.model.cost(usage)
+    if pi_blood.ai.provider.is_open_router(task.model) { pi_blood.ai.provider.read_billed(mut usage, std.json.Cursor.new(reported.encode())) }
+    .Some(usage)
+}
+
+fn tokens(value: std.json.Value, key: str) -> u64 {
+    let count = member(value, key).as_f64() ?? 0.0
+    if count > 0.0 { count.to_u64() } else { 0 }
+}
+
+/// Whether the model takes images.
+fn sees_images(task: Task) -> bool {
+    if member(task.entry, "input") is .List { items } { for i in 0..items.len() { if items[i].as_str() == .Some("image") { return true } } }
+    false
+}
+
+/// `value` of `key`, or `Null`.
+fn member(value: std.json.Value, key: str) -> std.json.Value { if value.get_view(key) is .Some(found) { found.to_owned() } else { .Null } }
+
+fn text_of(value: std.json.Value, key: str) -> str { member(value, key).as_str() ?? "" }
+
+fn items_of(value: std.json.Value) -> Vec<std.json.Value> { if value is .List { items } { [items[i].clone() for i in 0..items.len()] } else { [] } }
+
+/// The members of an object.
+fn pairs_of(value: std.json.Value) -> Vec<(str, std.json.Value)> {
+    if value is .Object { keys, values } { [(keys[i].clone(), values[i].clone()) for i in 0..keys.len()] } else { [] }
+}
+
+fn object(fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o = std.json.object()
+    for (key, value) in fields { o.push(key, value) }
+    o.finish()
+}
+
+fn list(move items: Vec<std.json.Value>) -> std.json.Value { .List { items: items.items } }
+
+/// An image block as a `data:` URL.
+fn data_url(image: std.json.Value) -> str { "data:${text_of(image, "mimeType")};base64,${text_of(image, "data")}" }

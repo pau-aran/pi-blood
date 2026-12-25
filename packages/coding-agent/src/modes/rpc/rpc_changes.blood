@@ -1,0 +1,100 @@
+/// The commands that change the model, the level, the session's name or what happens by itself. They
+/// are answered at once, also during a run, which takes the change over when it gets to it.
+namespace pi_blood.coding_agent.rpc
+
+/// The changes that the conversation has yet to take over.
+pub fn State.take_changes(mut s: State) -> Vec<pi_blood.coding_agent.conversation.Change> {
+    std.mem.take(mut s.changes)
+}
+
+/// `.None` for any other command.
+priv fn change(mut s: State, r: Request) -> Option<Step> {
+    let before = s.changes.len()
+    let records: Vec<str> = match r.command {
+        .SetModel { provider, model_id } => set_model(mut s, r, provider, model_id),
+        .CycleModel => cycle_model(mut s, r),
+        .SetThinkingLevel(level) => {
+            let records = use_level(mut s, level)
+            records.push(r.ok(.None))
+            records
+        },
+        .CycleThinkingLevel => cycle_level(mut s, r),
+        .SetSessionName(name) => set_name(mut s, r, name.trim()),
+        .SetAutoCompaction(on) => {
+            s.auto_compaction = on
+            s.changes.push(.AutoCompaction(on))
+            [r.ok(.None)]
+        },
+        .SetAutoRetry(on) => {
+            s.changes.push(.AutoRetry(on))
+            [r.ok(.None)]
+        },
+        _ => return .None,
+    }
+    // A run takes them over by itself.
+    .Some(Step { records, execute: s.changes.len() > before && !s.is_working() })
+}
+
+priv fn set_model(mut s: State, r: Request, provider: str, id: str) -> Vec<str> {
+    let .Some(at) = s.available.find_index({ model => model.provider == provider && model.id == id }) else {
+        return [r.failed("Model not found: $provider/$id")]
+    }
+    let model = s.available[at].clone()
+    let records = use_model(mut s, model, .None)
+    records.push(r.ok(.Some(pi_blood.coding_agent.message_json.model_value(model))))
+    records
+}
+
+priv fn cycle_model(mut s: State, r: Request) -> Vec<str> {
+    let choices = if s.scope.is_empty() {
+        [pi_blood.coding_agent.registry.Choice { model: model.clone(), thinking: .None } for model in s.available]
+    } else { s.scope.clone() }
+    let .Some(next) = pi_blood.coding_agent.conversation.next_choice(choices.view_of(), s.model) else { return [r.ok(.Some(.Null))] }
+    let records = use_model(mut s, next.model, next.thinking)
+    records.push(r.ok(.Some(object([
+        ("model", pi_blood.coding_agent.message_json.model_value(s.model)), ("thinkingLevel", .Str(s.thinking.name())), ("isScoped", .Bool(!s.scope.is_empty())),
+    ]))))
+    records
+}
+
+priv fn use_model(mut s: State, model: pi_blood.ai.provider.Model, asked: Option<pi_blood.ai.message.ThinkingLevel>) -> Vec<str> {
+    s.model = model.clone()
+    s.changes.push(.Model(model.clone()))
+    let usual: Option<pi_blood.ai.message.ThinkingLevel> = if s.settings is .Some(settings) { settings.asked_thinking(model.key()) } else { .None }
+    use_level(mut s, asked ?? usual ?? s.thinking)
+}
+
+priv fn cycle_level(mut s: State, r: Request) -> Vec<str> {
+    if s.model.efforts.is_empty() { return [r.ok(.Some(.Null))] }
+    let at = s.model.efforts.find_index({ effort => effort.level == s.thinking })
+    let next = if at is .Some(found) { (found + 1) % s.model.efforts.len() } else { 0 }
+    let records = use_level(mut s, s.model.efforts[next].level)
+    records.push(r.ok(.Some(object([("level", .Str(s.thinking.name()))]))))
+    records
+}
+
+/// Thinks at `asked`, or at the closest level that the model has.
+priv fn use_level(mut s: State, asked: pi_blood.ai.message.ThinkingLevel) -> Vec<str> {
+    let level = pi_blood.coding_agent.conversation.closest_level(s.model, asked)
+    if level == s.thinking { return [] }
+    s.thinking = level
+    s.changes.push(.Thinking(level))
+    [record("thinking_level_changed", [("level", .Str(level.name()))])]
+}
+
+priv fn set_name(mut s: State, r: Request, name: str) -> Vec<str> {
+    if name.is_empty() { return [r.failed("Session name cannot be empty")] }
+    s.session.name = .Some(name.clone())
+    s.changes.push(.Name(name.clone()))
+    [record("session_info_changed", [("name", .Str(name.clone()))]), r.ok(.None)]
+}
+
+/// The setting that `command` changes for later sessions as well, as in Pi, and its value.
+pub fn Command.setting(command: Command) -> Option<(str, std.json.Value)> {
+    match command {
+        .SetQueueMode { queue, all } => .Some((if queue == .Steer { "steeringMode" } else { "followUpMode" }, .Str(mode_name(all)))),
+        .SetAutoCompaction(on) => .Some(("compaction.enabled", .Bool(on))),
+        .SetAutoRetry(on) => .Some(("retry.enabled", .Bool(on))),
+        _ => .None,
+    }
+}
