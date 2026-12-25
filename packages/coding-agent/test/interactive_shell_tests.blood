@@ -9,44 +9,125 @@ test "only ! with a command after it is a shell command" {
     for text in ["!", "!! ", "ls !", ""] { assert read_shell(text).is_none() }
 }
 
-test "a ! command waits for a running turn" {
-    let screen = open_screen(80, 24)
-    assert send_keys(mut screen, "!ls\r") == [Request.Submit("!ls")]
-    assert !screen.app.contains("\n !ls\n")
-    assert send_keys(mut screen, "!pwd\r") == []
-    assert screen.app.contains("!pwd runs when the turn has ended")
-    end_turn(mut screen)
-    assert next_submission(mut screen.state) == .Submit("!pwd")
-    assert !screen.app.contains("\n !pwd\n")
+priv fn ran(command: str, output: str, exit_code: Option<u64>) -> pi_blood.coding_agent.message_json.BashExecution {
+    pi_blood.coding_agent.message_json.BashExecution {
+        command: command.clone(), output: output.clone(), exit_code, cancelled: false, truncated: false, full_output_path: .None, exclude_from_context: false, timestamp: 0,
+    }
 }
 
-/// `with_conversation` ends before its conversation can be looked at, so this keeps its own.
+test "a ! command stands between rules in its own color" {
+    let screen = open_screen(80, 30)
+    screen.state.themes.setting = "dark"
+    apply_theme(mut screen.state)
+    assert send_keys(mut screen, "!ls\r") == [Request.RunShell("!ls")]
+    let rule = "─".repeat(80)
+    assert screen.app.text().contains("$rule\n $$ ls\n\n ⠋ Running... (escape to cancel)\n$rule\n")
+    assert moves(screen.state)
+    apply_update(mut screen.state, .ShellOutput("a\r\nb"))
+    apply_update(mut screen.state, .ShellOutput("c\n"))
+    wait_for(mut screen, 160)
+    assert screen.app.text().contains(" $$ ls\n\n a\n bc\n\n\n ⠹ Running")
+    // The model can be asked meanwhile, but no second command can start.
+    assert send_keys(mut screen, "!pwd\r") == [] && screen.state.editor.text() == "!pwd"
+    assert screen.app.contains("Warning: A shell command is still running. Press escape to cancel it")
+    apply_update(mut screen.state, .ShellDone(ran("ls", "a\nbc\n", .Some(0))))
+    redraw(mut screen)
+    assert screen.app.text().contains("$rule\n $$ ls\n\n a\n bc\n\n$rule\n") && !moves(screen.state)
+    let rows = screen.state.transcript[0].rows
+    let ink = screen.state.theme.color("bashMode")
+    assert rows[0][0].style.foreground == ink && rows[1][1].style.foreground == ink && rows[1][1].style.bold
+    assert rows[3][1].style.foreground == screen.state.theme.color("muted")
+}
+
+/// A finished command as the screen shows it, without its rules.
+priv fn shell_text(run: pi_blood.coding_agent.message_json.BashExecution, full: bool) -> str {
+    let theme = pi_blood.coding_agent.theme.built_in().current()
+    let rows = entry_rows(shell_entry(run), 60, theme, Display { full_output: full, output_key: "ctrl+o" })
+    std.text.join([std.text.join([piece.text.clone() for piece in row], "").trim_end() for row in rows[1..rows.len() - 1]], "\n")
+}
+
+test "a ! command shows its last rows, how it ended and what was cut" {
+    let counted = "${std.text.join(["$n" for n in 1..31], "\n")}\n"
+    let folded = shell_text(ran("seq 30", counted, .Some(0)), false)
+    assert folded.starts_with(" $$ seq 30\n 12\n 13\n") && folded.ends_with("\n 30\n\n\n ... 11 more lines (ctrl+o to expand)")
+    let opened = shell_text(ran("seq 30", counted, .Some(0)), true)
+    assert opened.starts_with(" $$ seq 30\n\n 1\n 2\n") && opened.ends_with("\n 30\n\n\n (ctrl+o to collapse)")
+    assert shell_text(ran("true", "", .Some(0)), false) == " $$ true"
+    assert shell_text(ran("false", "", .Some(1)), false) == " $$ false\n\n (exit 1)"
+    let cut = pi_blood.coding_agent.message_json.BashExecution { cancelled: true, truncated: true, full_output_path: .Some("/tmp/x"), ..ran("yes", "y", .None) }
+    assert shell_text(cut, false) == " $$ yes\n\n y\n\n (cancelled)\n Output truncated. Full output: /tmp/x"
+}
+
+test "a ! command during a turn stays below it, and Escape is for the turn first" {
+    let screen = open_screen(40, 40)
+    let _ = send_keys(mut screen, "go\r")
+    receive(mut screen, .TextDelta("One"))
+    assert send_keys(mut screen, "!!ls\r") == [Request.RunShell("!!ls")]
+    receive(mut screen, .TextDelta(" and two"))
+    receive(mut screen, assistant_end(.Stop, .None))
+    receive(mut screen, .TextDelta("Three"))
+    let shown = screen.app.text()
+    assert shown.contains(" One and two\n\n Three\n\n") && shown.contains("\n $$ ls\n\n ⠋ Running... (escape to cancel)\n${"─".repeat(40)}\n\n── ⠋ Working ─")
+    assert send_keys(mut screen, "\u{1b}[27u") == [Request.Cancel]
+    end_turn(mut screen)
+    assert screen.state.aside.is_empty() && screen.app.text().contains(" Three\n\n Operation aborted\n\n───")
+    assert send_keys(mut screen, "\u{1b}[27u") == [Request.StopShell]
+    apply_update(mut screen.state, .ShellDone(ran("ls", "", .None)))
+    // Without one, Escape leaves the mode.
+    assert send_keys(mut screen, "!l\u{1b}[27u") == [] && screen.state.editor.is_empty()
+}
+
+test "a long command beside a turn leaves the turn some rows" {
+    let screen = open_screen(40, 16)
+    let _ = send_keys(mut screen, "go\r!ls\r")
+    receive(mut screen, .TextDelta("One"))
+    apply_update(mut screen.state, .ShellOutput("1\n2\n3\n4\n5\n6\n7\n8\n9"))
+    redraw(mut screen)
+    assert screen.state.page == 3 && screen.app.row(1) == " One" && screen.app.row(3) == " 6" && screen.app.contains(" ⠋ Running")
+}
+
+/// Runs `drive` beside the task for shell commands and returns the conversation.
+@inline
+priv fn with_shell(cwd: str, drive: (mut Screen, std.sync.Channel<str>, std.sync.Mutex<std.tasks.CancelSource>, std.sync.Channel<Update>) -> ()) -> pi_blood.coding_agent.conversation.Conversation
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys }
+    fails { pi_blood.coding_agent.conversation.ConversationError, pi_blood.ai.provider.SetupError, std.Malformed }
+{
+    let c = pi_blood.coding_agent.conversation.start_test(cwd)?
+    c.settings.shell.prefix = "GREETING=hello"
+    let place = std.sync.Mutex.new(place_of(c))
+    let shared = std.sync.Mutex.new(move c)
+    let screen = open_screen(80, 30)
+    let exit = std.tasks.CancelSource.new()
+    defer exit.close()
+    let _ = with_worker(exit, { _, _, _ => () }) { _, latest_cancel, updates, wake =>
+        shelling(shared, place, latest_cancel, updates, wake) { lines, stop =>
+            drive(mut screen, lines, stop, updates)
+            0
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move place)
+    std.sync.Mutex.into_inner(move shared)
+}
+
+/// Applies updates until no command runs.
+priv fn await_shell(mut screen: Screen, updates: std.sync.Channel<Update>) {
+    while shell_runs(screen.state) && (try updates.recv()).ok() is .Some(update) { apply_update(mut screen.state, update) }
+    redraw(mut screen)
+}
+
 test "the model hears of ! and not of !!, and the session keeps both" {
-    provide {
-        std.sys.Host, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys,
-        http.Client.Stub(http.ClientStubConfig.empty()), pi_blood.coding_agent.conversation.ScriptedModel([]),
-    } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
         let dir = std.r#test.TempDir.with_prefix("shell")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let cwd = std.sys.Fs.resolve(dir.path())?
-        let c = pi_blood.coding_agent.conversation.start_test(cwd)?
-        c.settings.shell.prefix = "GREETING=hello"
-        let shared = std.sync.Mutex.new(move c)
-        let screen = open_screen(80, 24)
-        let exit = std.tasks.CancelSource.new()
-        defer exit.close()
-        let _ = with_worker(exit, { line, cancel, reporter =>
-            if read_shell(line) is .Some(shell) { run_shell(shared, shell, cancel, reporter) }
-        }) { prompts, latest_cancel, updates, _ =>
+        let done = with_shell(cwd) { mut screen, lines, stop, updates =>
             for line in ["!echo $$GREETING; touch here", "!!echo secret; exit 3"] {
-                for request in send_keys(mut screen, "$line\r") { let _ = perform(request, prompts, latest_cancel) }
-                receive_all(mut screen, updates)
+                for request in send_keys(mut screen, "$line\r") { shell_request(request, lines, stop) }
+                await_shell(mut screen, updates)
             }
-            0
-        }
-        assert screen.app.contains(" ! echo $$GREETING; touch here\n\n hello") && (std.sys.Fs.exists(std.path.join(cwd, "here")) ?? false)
-        assert screen.app.contains(" !! echo secret; exit 3\n\n secret")
-        let done = std.sync.Mutex.into_inner(move shared)
+            assert screen.app.contains(" $$ echo $$GREETING; touch here\n\n hello\n") && screen.app.contains(" $$ echo secret; exit 3\n\n secret\n\n\n (exit 3)\n")
+        }?
+        assert std.sys.Fs.exists(std.path.join(cwd, "here"))?
         assert done.messages().len() == 1 && done.messages()[0] is .User { .. }
         let entries = [entry.value.encode() for entry in done.history().entries if entry.kind == "message"]
         assert entries.len() == 2
@@ -55,16 +136,15 @@ test "the model hears of ! and not of !!, and the session keeps both" {
     }
 }
 
-test "Escape ends a ! command" {
+test "Escape ends a ! command, and a signal is reported" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
-        let exit = std.tasks.CancelSource.new()
-        defer exit.close()
-        let shown = with_conversation(exit, []) { mut screen, prompts, latest_cancel, updates =>
-            for request in send_keys(mut screen, "!sleep 300\r") { let _ = perform(request, prompts, latest_cancel) }
-            receive_until(mut screen, updates, "! sleep 300")
-            for request in send_keys(mut screen, "\u{1b}[27u") { let _ = perform(request, prompts, latest_cancel) }
-            receive_all(mut screen, updates)
+        let _ = with_shell("/") { mut screen, lines, stop, updates =>
+            for keys in ["!echo up; sleep 300\r", "\u{1b}[27u"] { for request in send_keys(mut screen, keys) { shell_request(request, lines, stop) } }
+            await_shell(mut screen, updates)
+            assert screen.app.contains(" (cancelled)\n")
+            for request in send_keys(mut screen, "!kill -9 $$$$\r") { shell_request(request, lines, stop) }
+            await_shell(mut screen, updates)
+            assert screen.app.contains("Error: Command killed by signal 9")
         }?
-        assert shown.contains(" ! sleep 300\n\n Command aborted") && !shown.contains("Operation aborted")
     }
 }
