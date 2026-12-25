@@ -32,6 +32,19 @@ Each provider has its own key. Models are named `<provider>/<id>`; the ids that 
 | `azure` | `AZURE_OPENAI_API_KEY` | |
 | `google-vertex` | `GOOGLE_CLOUD_API_KEY`, or a `gcloud` sign-in | |
 
+These also take any id that they have, as in `openrouter/<vendor>/<model>`. What their models can do and cost is not
+built in; [`models.json`](#models-and-keys) can say it.
+
+| Provider | Key | Provider | Key |
+|---|---|---|---|
+| `openrouter` | `OPENROUTER_API_KEY` | `fireworks` | `FIREWORKS_API_KEY` |
+| `vercel-ai-gateway` | `AI_GATEWAY_API_KEY` | `huggingface` | `HF_TOKEN` |
+| `deepseek` | `DEEPSEEK_API_KEY` | `nvidia` | `NVIDIA_API_KEY` |
+| `xai` | `XAI_API_KEY` | `baseten` | `BASETEN_API_KEY` |
+| `groq` | `GROQ_API_KEY` | `moonshotai` | `MOONSHOT_API_KEY` |
+| `cerebras` | `CEREBRAS_API_KEY` | `zai` | `ZAI_API_KEY` |
+| `together` | `TOGETHER_API_KEY` | `zai-coding-cn` | `ZAI_CODING_CN_API_KEY` |
+
 Azure also needs `AZURE_OPENAI_BASE_URL`, such as `https://<resource>.openai.azure.com`, or
 `AZURE_OPENAI_RESOURCE_NAME`. `AZURE_OPENAI_DEPLOYMENT_NAME_MAP=<id>=<deployment>,...` is for deployments that
 are not named after their model, and `AZURE_OPENAI_API_VERSION` replaces the API version `v1`.

@@ -67,6 +67,8 @@ milestone is done when every documented item in its pages has a test or is liste
   `auth print-bearer-token`, `--no-browser`, `ANTHROPIC_OAUTH_TOKEN`, Anthropic's workload identity federation and Radius.
 - `models.json`: image and decision models and their overrides, which only `codemode` can call; `oauth`; `inputLimits`, as
   images are not resized; `promptCache`, as caches are not kept warm; and `cost.imageOutput`.
+- Providers without a module of their own: Ant Ling, GitHub Copilot, Moonshot China, OpenCode, TypeSafe, Kimi, Meta, MiniMax, Qwen
+  and Xiaomi. `models.json` can add those that speak a known API. OpenRouter's list of the models that a key may use is not fetched.
 - Models: `rank` and `label`, which only extensions set, and catalog updates from pi.dev (`pi update --models`): the
   list of built-in models is part of the program, and other ids of a provider work without being on it.
 - Environment: `PI_OFFLINE`, `PI_SKIP_VERSION_CHECK`, `PI_SELF_UPDATE_COMMAND`, `PI_PACKAGE_DIR` and `PI_RADIUS_GATEWAY` are
