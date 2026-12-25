@@ -1,0 +1,56 @@
+/// A conversation that keeps nothing on disk, with a system prompt, a model and a tool of the program's own.
+namespace pi_blood.examples.sdk.own_tools
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()), pi_blood.coding_agent.mcp.Mcp.None } {
+        let registry = pi_blood.coding_agent.registry.load(pi_blood.coding_agent.conversation.agent_dir(), std.sys.Env.snapshot())
+        let answer = ask(move registry, "anthropic/claude-sonnet-5-6", "How many of part 7 do we have?") catch {
+            pi_blood.coding_agent.conversation.ConversationError { message } => message,
+            pi_blood.ai.provider.SetupError { message } => message,
+        }
+        let _ = try std.sys.Stdio.write_out("$answer\n")
+        0
+    }
+}
+
+/// Tools come from the service `Mcp`, so a layer over it can add some and answer their calls.
+layer WithStock: pi_blood.coding_agent.mcp.Mcp needs { pi_blood.coding_agent.mcp.Mcp, std.sys.Clock } {
+    fn offer(messages: [pi_blood.ai.message.Message], declared: [str], scripts: bool, cancel: std.tasks.CancelSource) -> pi_blood.coding_agent.mcp.Offer {
+        let offer = pi_blood.coding_agent.mcp.Mcp.offer(messages, declared, scripts, cancel)
+        offer.tools.push(pi_blood.ai.message.ToolSpec {
+            name: "stock", description: "Say how many of a part are in stock.",
+            parameters: r#"{"type":"object","properties":{"part":{"type":"integer"}},"required":["part"]}"#,
+        })
+        offer
+    }
+    fn call(call: pi_blood.ai.message.ToolCall, cancel: std.tasks.CancelSource) -> Option<pi_blood.ai.message.ToolResult> {
+        if call.name != "stock" { return pi_blood.coding_agent.mcp.Mcp.call(call, cancel) }
+        let part = if call.arguments.get_view("part") is .Some(value) { value.as_u64() ?? 0 } else { 0 }
+        .Some(call.text_result("${part * 6} of part $part", false, (std.sys.Clock.wall().ns / 1_000_000).to_u64()))
+    }
+    ..
+}
+
+/// Returns the last reply.
+fn ask(move registry: pi_blood.coding_agent.registry.Registry, model: str, question: str) -> str
+    needs { http.Client, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    fails { pi_blood.coding_agent.conversation.ConversationError, pi_blood.ai.provider.SetupError }
+{
+    // No directory has settings in it, so these are the defaults.
+    let settings = pi_blood.coding_agent.settings.load_settings("/nowhere", "/nowhere", "/nowhere", .Some(false))
+    let options = pi_blood.coding_agent.conversation.StartOptions {
+        // None of the built-in tools.
+        tools: pi_blood.coding_agent.tool_selection.Selection { no_builtin_tools: true },
+        no_context_files: true, no_skills: true, no_prompt_templates: true,
+        system_prompt: .Some("You run a warehouse. Answer in one sentence."), thinking: .Some(.Low),
+    }
+    let conversation = pi_blood.coding_agent.conversation.start(.Some(model.clone()), "/", .Unsaved, move settings, move registry, options)?
+    let cancel = std.tasks.CancelSource.new()
+    defer cancel.close()
+    let prompts: Vec<str> = [question.clone()]
+    let _ = provide { WithStock } { conversation.run(cancel, { => std.mem.take(mut prompts) }) { _ => () }? }
+    let messages = conversation.messages()
+    let text = ""
+    if messages[messages.len() - 1] is .Assistant(reply) { for block in reply.content { if block is .Text { text: part, .. } { text.push(part) } } }
+    text
+}

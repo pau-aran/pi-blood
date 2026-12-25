@@ -1,0 +1,67 @@
+/// The examples, with a model that always gives the next answer of a list.
+namespace pi_blood.examples.sdk.testing
+
+pub layer Scripted(replies: Vec<str>): http.Client needs { http.Client, http.ClientStubCtrl } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let body = std.bytes.of_str(replies.get_cloned(http.ClientStubCtrl.request_count()) ?? "")
+        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 200, body }))
+        http.Client.open(req)?
+    }
+    ..
+}
+
+/// What Anthropic streams for one block.
+pub fn reply(block: str, delta: str, stop: str) -> str {
+    let events: Vec<(str, str)> = [
+        ("content_block_start", "\"index\":0,\"content_block\":$block"), ("content_block_delta", "\"index\":0,\"delta\":$delta"), ("content_block_stop", "\"index\":0"),
+        ("message_delta", "\"delta\":{\"stop_reason\":\"$stop\"},\"usage\":{\"output_tokens\":3}"), ("message_stop", "\"done\":true"),
+    ]
+    std.text.join(["event: $name\ndata: {\"type\":\"$name\",$data}\n\n" for (name, data) in events], "")
+}
+
+pub fn says(text: str) -> str { reply(r#"{"type":"text","text":""}"#, "{\"type\":\"text_delta\",\"text\":${std.json.encode(text)}}", "end_turn") }
+
+/// The body of request number `at`.
+pub fn sent(at: u64) -> str needs { http.ClientStubCtrl } {
+    let requests = http.ClientStubCtrl.requests()
+    if at < requests.len() && requests[at].body is .Json(data) { std.text.from_utf8_lossy(data) } else { "" }
+}
+
+namespace pi_blood.examples.sdk.minimal
+
+test "the smallest program prints the answer and saves the session" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), pi_blood.examples.sdk.testing.Scripted([pi_blood.examples.sdk.testing.says("a.txt")]), pi_blood.coding_agent.mcp.Mcp.None } {
+        let dir = std.r#test.TempDir.with_prefix("sdk")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let env = std.sys.EnvMap.from([("HOME", dir.path().clone()), ("ANTHROPIC_API_KEY", "k")])?
+        let shown = ""
+        provide { std.sys.Env.Fixed(env) } { ask(dir.path(), "What is here?") { text => shown.push(text) }? }
+        assert shown == "a.txt"
+        let sessions = std.sys.Fs.list(pi_blood.coding_agent.session.dir_for("${dir.path()}/.pi/agent", dir.path()))?
+        assert sessions.len() == 1
+    }
+}
+
+namespace pi_blood.examples.sdk.own_tools
+
+test "a program gives the model a tool of its own" {
+    let call = pi_blood.examples.sdk.testing.reply(r#"{"type":"tool_use","id":"c1","name":"stock","input":{}}"#, r#"{"type":"input_json_delta","partial_json":"{\"part\":7}"}"#, "tool_use")
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), pi_blood.examples.sdk.testing.Scripted([call, pi_blood.examples.sdk.testing.says("We have 42.")]), pi_blood.coding_agent.mcp.Mcp.None } {
+        let registry = pi_blood.coding_agent.registry.load("/nowhere", std.sys.EnvMap.from([("ANTHROPIC_API_KEY", "k")])?)
+        assert ask(move registry, "anthropic/claude-sonnet-5-6", "How many?")? == "We have 42."
+        let first = pi_blood.examples.sdk.testing.sent(0)
+        assert first.contains("You run a warehouse.") && first.contains(r#""name":"stock""#) && !first.contains(r#""name":"bash""#)
+        assert pi_blood.examples.sdk.testing.sent(1).contains("42 of part 7")
+    }
+}
+
+namespace pi_blood.examples.sdk.one_reply
+
+test "a program can use the models alone" {
+    let answer = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Red\"}],\"role\":\"model\"},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":1}}\n\n"
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), pi_blood.examples.sdk.testing.Scripted([answer.clone()]) } {
+        let shown = ""
+        let reply = provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("GEMINI_API_KEY", "k")])?) } { ask("google/gemini-4-argon", "Name a color.") { text => shown.push(text) }? }
+        assert shown == "Red" && reply.stop is .Stop && reply.usage.output == 1
+    }
+}

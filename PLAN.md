@@ -59,7 +59,7 @@ milestone is done when every documented item in its pages has a test or is liste
 12. **Prompts, JSON and RPC modes.** Prompt templates, `@file`, system prompt files, `--mode json`,
     the remaining RPC commands.
 13. **MCP.** Servers over stdio and HTTP, `mcp.json`, exposure, OAuth, `pi_blood mcp`.
-14. **Extensions, packages and codemode.** All three are in Blood where Pi has TypeScript and JavaScript: packages from git and
+14. **Extensions, packages, codemode and the SDK.** All are in Blood where Pi has TypeScript and JavaScript: packages from git and
     local paths, and `codemode` scripts that are compiled when they run.
 
 ### Left out of milestone 8
@@ -153,6 +153,8 @@ milestone is done when every documented item in its pages has a test or is liste
 - **Codemode.** Scripts are Blood, so those that Pi's documents show do not run. They start slower, as they are compiled, and
   none run without the `blood` toolchain. The functions have Blood's names, so a call to a model shows as
   `models.generate_images` where Pi has `models.generateImages`.
+
+- **SDK.** The public functions of the packages, in Blood ([docs/sdk.md](docs/sdk.md)). There is no JavaScript client.
 
 ## Verified on 2026-12-24 with Blood 0.0.22
 

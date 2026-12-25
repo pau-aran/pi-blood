@@ -477,6 +477,8 @@ Programs that `pi_blood` starts see `AI_AGENT=pi` and `PI_CODING_AGENT=true`. Co
 Needs Clang 16+ and Blood; `workspace.blood` pins the version. Run the commands from the repository
 root, where the tests look for their data.
 
+To use the packages in a program of your own, see [the SDK page](docs/sdk.md) and `examples/sdk`.
+
 The layout follows Pi's. Each package has its sources in `src/` and its tests in `test/`.
 
 | Package | Holds | Uses |
