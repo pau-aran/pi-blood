@@ -32,17 +32,24 @@ Each provider has its own key. Models are named `<provider>/<id>`; the ids that 
 Blood's TLS is unaudited, so use a separate key with a low spending limit.
 
 The model can use `read`, `bash`, `edit` and `write` in the current directory, without asking first.
+`grep`, `find` and `ls` are off until a tool option turns them on; they skip what `.gitignore` names.
 
 In a terminal, `pi_blood` opens the interactive view and asks the prompt, if there is one, at once.
 
 | Key | Action |
 |---|---|
 | Enter | Send the prompt; while a turn runs, it stays in the editor |
-| Shift-Enter, Alt-Enter | New line |
+| Shift-Enter, Ctrl-J | New line |
+| Up, Down | Move, and past the first or last line go through the prompts sent before |
 | Escape | Cancel the turn and kill the running command |
-| Ctrl-C | The same; twice in a row exits |
+| Ctrl-C | Clear the editor, or cancel if it is empty; twice in a row exits |
 | Ctrl-D | Exit when the editor is empty |
-| Page Up, Page Down, mouse wheel | Scroll |
+| Page Up, Page Down, mouse wheel | Scroll; Ctrl-Home and Ctrl-End go to the ends, Ctrl-Up and Ctrl-Down to a prompt |
+
+The keys, their action names and `keybindings.json` in the agent directory follow
+[Pi's keybindings](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/keybindings.md),
+with the editor's word, delete, yank and undo keys. A value replaces the default, and an empty list turns
+the action off. Mistakes in the file are reported at startup.
 
 With `-p`, the reply streams to stdout; tool calls and errors go to stderr. Ctrl-C aborts the turn
 and kills the running command. In both modes SIGTERM, SIGHUP and closing the terminal do that too,
@@ -90,6 +97,10 @@ happens, print mode on stderr.
 | `-n`, `--name <name>` | Name the session |
 | `--no-session` | Do not save the session |
 | `--export <file> [output]` | Write a session file as one HTML page and exit; the default is `pi-session-<file>.html` |
+| `-t`, `--tools <list>` | Only these tools, separated by commas; `*` matches any characters. `+name` and `-name` change the default set instead |
+| `-xt`, `--exclude-tools <list>` | Turn these tools off; `*` works here too |
+| `-nbt`, `--no-builtin-tools` | Start from no built-in tools; `--tools` can add some |
+| `-nt`, `--no-tools` | No tools, except those `--tools` names |
 | `-a`, `--approve` | Trust project settings and skills for this run |
 | `--no-approve` | Skip protected project settings and skills for this run |
 

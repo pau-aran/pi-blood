@@ -1,0 +1,67 @@
+namespace pi_blood.coding_agent.find_tool
+
+priv fn call(dir: str, arguments: str) -> str needs { std.sys.Fs } fails { std.json.Bad } {
+    let value = std.json.Value.parse(arguments)?
+    try { run(dir, value)? } catch {
+        pi_blood.coding_agent.file_tools.ToolError { message } => "ERR $message",
+    }
+}
+
+test "find matches leaf and path globs, includes dotfiles and respects .gitignore" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("find")?
+        defer std.r#test.TempDir.close(move dir)?
+        std.sys.Fs.make_dir_all(dir.join("src/sub")?)?
+        std.sys.Fs.make_dir_all(dir.join("ignored_dir")?)?
+        std.sys.Fs.make_dir_all(dir.join(".hidden")?)?
+        std.sys.Fs.make_dir_all(dir.join(".git")?)?
+        std.sys.write_text(dir.join(".gitignore")?, "ignored.txt\nignored_dir/\n")?
+        std.sys.write_text(dir.join("ignored.txt")?, "skip")?
+        std.sys.write_text(dir.join("ignored_dir/a.ts")?, "skip")?
+        std.sys.write_text(dir.join(".git/HEAD")?, "ref")?
+        std.sys.write_text(dir.join(".dot")?, "dot")?
+        std.sys.write_text(dir.join(".hidden/h.ts")?, "hidden")?
+        std.sys.write_text(dir.join("src/a.ts")?, "a")?
+        std.sys.write_text(dir.join("src/sub/b.ts")?, "b")?
+        std.sys.write_text(dir.join("readme.md")?, "hi")?
+
+        assert call(dir.path(), r#"{"pattern":"*.ts"}"#)? == ".hidden/h.ts\nsrc/a.ts\nsrc/sub/b.ts"
+        assert call(dir.path(), r#"{"pattern":"src/**/*.ts"}"#)? == "src/a.ts\nsrc/sub/b.ts"
+        assert call(dir.path(), r#"{"pattern":"*.ts","path":"src"}"#)? == "a.ts\nsub/b.ts"
+        let all = call(dir.path(), r#"{"pattern":"*"}"#)?
+        assert all.contains(".dot") && all.contains("src/") && all.contains("src/sub/")
+        assert !all.contains("ignored.txt") && !all.contains("ignored_dir") && !all.contains(".git/")
+    }
+}
+
+test "find handles empty matches, limits, 50KB cap and bad arguments" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("find")?
+        defer std.r#test.TempDir.close(move dir)?
+        std.sys.write_text(dir.join("a.txt")?, "")?
+        std.sys.write_text(dir.join("b.txt")?, "")?
+        std.sys.write_text(dir.join("c.txt")?, "")?
+        assert call(dir.path(), r#"{"pattern":"*.nope"}"#)? == "No files found matching pattern"
+        assert call(dir.path(), r#"{"pattern":"*.txt","limit":2}"#)?
+            == "a.txt\nb.txt\n\n[2 results limit reached. Use limit=4 for more, or refine pattern]"
+        assert call(dir.path(), r#"{"pattern":"*","path":"missing"}"#)?.starts_with("ERR Path not found: ")
+        assert call(dir.path(), r#"{"pattern":"*","path":"a.txt"}"#)?.starts_with("ERR Not a directory: ")
+        assert call(dir.path(), "{}")? == "ERR pattern must be a non-empty string."
+        assert call(dir.path(), r#"{"pattern":"*","limit":0}"#)? == "ERR limit must be a positive integer."
+
+        let big = std.r#test.TempDir.with_prefix("find-big")?
+        defer std.r#test.TempDir.close(move big)?
+        let pad = ""
+        for _ in 0..200 { pad.push("x") }
+        for i in 0..300 {
+            std.sys.write_text(big.join("f_${i}_$pad.txt")?, "")?
+        }
+        let out = call(big.path(), r#"{"pattern":"*.txt"}"#)?
+        assert out.contains("[50KB limit reached.")
+    }
+}
+
+test "find spec is valid JSON Schema requiring pattern" {
+    let schema = std.json.Value.parse(spec().parameters)?
+    assert schema.get("required")?.encode() == r#"["pattern"]"#
+}
