@@ -118,6 +118,7 @@ A line that starts with `/` is a command:
 | `/export [path]` | Write the session as HTML, or as JSONL when the path ends in `.jsonl` |
 | `/copy` | Copy the last reply |
 | `/reload` | Read settings, `keybindings.json`, `models.json`, themes, skills, prompt templates, context files and MCP servers again |
+| `/mcp [server]` | Show the MCP servers and change how they are used |
 | `/trust` | Decide whether to trust the project from the next run on |
 | `/hotkeys` | Show the keyboard shortcuts |
 | `/quit` | Exit |
@@ -171,6 +172,7 @@ and answers any other with an error:
 - `get_state`, `get_messages`, `get_last_assistant_text`, `get_session_stats`
 - `new_session`, `switch_session`, `fork`, `clone`, `set_session_name`
 - `get_fork_messages`, `get_entries`, `get_tree`, `export_html`
+- `get_commands`, for the prompt templates and skills
 - `bash`, `abort_bash`
 
 An `abort` lets queued messages go on; send `clear_queue` first to keep them back. Messages can have
@@ -223,7 +225,13 @@ The model sees tools with `"exposure": "direct"` at once and finds all others wi
 because there is no codemode here. `--exclude-tools` and entries of `--tools` that start with `mcp__` choose among
 MCP tools too. A `--tools` list without such entries has to name `tool_search` for the model to find them. What a server logs goes to
 `~/.pi/agent/mcp.log`. A session that goes on in another directory gets the servers of that project in place of the
-earlier ones. Not supported yet: `/mcp`.
+earlier ones.
+
+`/mcp` lists the servers of a session, those that need you first; choose one to see its tools, reconnect it, sign in or
+out, change its exposure, or enable and disable it. Each choice is also a command, such as `/mcp login sentry`,
+`/mcp expose docs direct` or `/mcp disable docs --project`, and is saved in the file that defines the server.
+With `--project` it goes to the project's `.pi/mcp.json`, and later choices for that server too.
+`pi_blood -p /mcp` prints the list.
 
 A server over HTTP that wants a sign-in needs nothing in `mcp.json`. `login` opens its page in the browser and
 waits for the answer on this machine; if the browser runs elsewhere, paste the address it ends at. Tokens are

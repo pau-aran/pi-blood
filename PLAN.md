@@ -104,6 +104,7 @@ milestone is done when every documented item in its pages has a test or is liste
 
 - **Client ID Metadata Documents.** Pi identifies itself with a document on pi.dev. That document is Pi's and
   names Pi; we have not published one, so we register instead.
+- **`/mcp` over RPC and `--mode json`.** Pi's documents name no record for what it prints there.
 
 ## Verified on 2026-12-24 with Blood 0.0.22
 

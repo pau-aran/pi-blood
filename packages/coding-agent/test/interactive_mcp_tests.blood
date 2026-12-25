@@ -1,0 +1,67 @@
+namespace pi_blood.coding_agent.interactive
+
+/// Runs `/mcp` with `argument` and shows on `screen` what comes of it.
+priv fn show_mcp(mut screen: Screen, conversation: std.sync.Mutex<pi_blood.coding_agent.conversation.Conversation>, argument: str)
+    needs { pi_blood.coding_agent.mcp.Mcp, std.os.Libc, std.sys.Process, terminal.TermWakeCtlSys, terminal.TermWakeSys }
+{
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let updates = std.sync.Channel.new<Update>(16)
+    defer std.sync.Channel.release(move updates)
+    let queue = std.sync.Mutex.new(Queue {})
+    defer { let _ = std.sync.Mutex.into_inner(move queue) }
+    let cancel = std.tasks.CancelSource.new()
+    defer cancel.close()
+    {
+        let reporter = Reporter { updates: updates.sink(), waker: wake.waker() }
+        defer close_reporter(move reporter)
+        run_mcp_command(conversation, queue, argument, cancel, reporter)
+    }
+    while updates.try_recv() is .Ok(update) { apply_update(mut screen.state, update) }
+    redraw(mut screen)
+}
+
+test "/mcp lists the servers, and choosing one offers what can be done with it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("mcp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("mcp.json")?
+        std.sys.write_text(file, r#"{"mcpServers":{"off":{"command":"x","enabled":false},"web":{"url":"https://x.test/mcp","exposure":"direct"}}}"#)?
+        let servers = pi_blood.coding_agent.mcp.open_servers(pi_blood.coding_agent.mcp.load_config(dir.path(), dir.path(), false), dir.path(), dir.path())
+        defer pi_blood.coding_agent.mcp.close(move servers)
+        let conversation = std.sync.Mutex.new(pi_blood.coding_agent.conversation.start_with(dir.path(), dir.path())?)
+        defer { let _ = std.sync.Mutex.into_inner(move conversation) }
+        let screen = open_screen(80, 24)
+        provide { pi_blood.coding_agent.mcp.Mcp.Connected(servers) } {
+            show_mcp(mut screen, conversation, "")
+            assert screen.app.contains("MCP servers  1 of 2") && screen.app.contains("▸ off  codemode, user, disabled") && screen.app.contains("web  direct, user, connecting")
+            // Nothing here can become the default, so the key for that does nothing.
+            assert send_keys(mut screen, "\u{13}") == []
+            assert send_keys(mut screen, "off\r") == [Request.Submit("/mcp off")]
+            screen.state.running = false
+            show_mcp(mut screen, conversation, "off")
+            assert screen.app.contains("off: disabled (codemode, user)") && screen.app.contains("▸ Enable") && screen.app.contains("Exposure: codemode ✓")
+            assert !screen.app.contains("Reconnect") && !screen.app.contains("in this project")
+            assert send_keys(mut screen, "hidden\r") == [Request.Submit("/mcp expose off hidden")]
+            screen.state.running = false
+            show_mcp(mut screen, conversation, "expose off hidden")
+            assert screen.app.contains("The tools of MCP server \"off\" are now hidden") && std.sys.Fs.read_text(file)?.contains("\"exposure\": \"hidden\"")
+            show_mcp(mut screen, conversation, "nope")
+            assert screen.app.contains("There is no MCP server \"nope\"")
+        }
+    }
+}
+
+test "an address typed during a sign-in goes there, and other prompts stay queued" {
+    provide { std.sys.Host, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let updates = std.sync.Channel.new<Update>(4)
+        defer std.sync.Channel.release(move updates)
+        let reporter = Reporter { updates: updates.sink(), waker: wake.waker() }
+        defer close_reporter(move reporter)
+        let queue = std.sync.Mutex.new(Queue { steering: ["later", "http://127.0.0.1:1/callback?code=x"] })
+        assert take_address(queue, reporter) == "http://127.0.0.1:1/callback?code=x" && take_address(queue, reporter) == ""
+        assert std.sync.Mutex.into_inner(move queue).steering == ["later"]
+    }
+}
