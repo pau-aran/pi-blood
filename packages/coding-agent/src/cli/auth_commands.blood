@@ -1,0 +1,146 @@
+/// `pi_blood auth`: keeps keys and tells which are there, without a session.
+namespace pi_blood.coding_agent.auth_commands
+
+/// Saves an API key for a provider in auth.json. It is read from the terminal and not shown.
+@derive(cli.Command)
+pub struct Login {
+    @cli.Command(help: "Ask for an API key, which is the only way there is")
+    api_key: bool,
+    @cli.Command(positional: true, help: "Provider, such as anthropic")
+    provider: str,
+}
+
+/// Removes the key or sign-in of a provider from auth.json.
+@derive(cli.Command)
+pub struct Logout {
+    @cli.Command(positional: true, help: "Provider, such as anthropic")
+    provider: str,
+}
+
+/// Prints ready, not_ready or invalid, and exits with 0, 1 or 2.
+@derive(cli.Command)
+pub struct Check {
+    @cli.Command(value_name: "NAME", help: "Provider to check")
+    provider: Option<str>,
+    @cli.Command(value_name: "PATTERN", help: "Check the provider of this model")
+    model: Option<str>,
+    @cli.Command(help: "Print JSON")
+    json: bool,
+    @cli.Command(help: "Also print the key")
+    credentials: bool,
+    @cli.Command(help: "Accepted for Pi's sake: there are no sign-ins to refresh")
+    no_refresh: bool,
+}
+
+/// Prints the API key that requests would use.
+@derive(cli.Command)
+pub struct PrintKey {
+    @cli.Command(value_name: "NAME", help: "Provider of the key")
+    provider: Option<str>,
+    @cli.Command(value_name: "PATTERN", help: "Use the provider of this model")
+    model: Option<str>,
+}
+
+priv struct Refused { reason: str }
+
+priv const VERSION: str = "0.1.0"
+priv const MAX_KEY_BYTES: u64 = 65536
+priv const USAGE: str = "Usage:
+  pi_blood auth login <provider> [--api-key]
+  pi_blood auth logout <provider>
+  pi_blood auth check --provider <provider> | --model <model> [--json] [--credentials]
+  pi_blood auth print-api-key --provider <provider> | --model <model>"
+
+/// Runs `words`, what follows `pi_blood auth`, and returns the exit status.
+pub fn run(words: Vec<str>, agent_dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty } {
+    try {
+        if words.is_empty() || words[0] is "--help" | "-h" {
+            std.sys.Stdio.write_out("$USAGE\n")?
+            return 0
+        }
+        let rest = words.slice(1, words.len())
+        match words[0] {
+            "login" => login(cli.parse_versioned<Login>("pi_blood auth login", VERSION, rest)?.provider, agent_dir)?,
+            "logout" => logout(cli.parse_versioned<Logout>("pi_blood auth logout", VERSION, rest)?.provider, agent_dir)?,
+            "check" => return check(cli.parse_versioned<Check>("pi_blood auth check", VERSION, rest)?, agent_dir)?,
+            "print-api-key" => {
+                let args = cli.parse_versioned<PrintKey>("pi_blood auth print-api-key", VERSION, rest)?
+                let registry = pi_blood.coding_agent.registry.load(agent_dir, std.sys.Env.snapshot())
+                std.sys.Stdio.write_out("${registry.key(provider_of(registry, args.provider, args.model)?)?}\n")?
+            },
+            "print-bearer-token" => fail Refused { reason: "Sign-ins are not supported, so there are no bearer tokens" },
+            other => fail Refused { reason: "Unknown command \"$other\"\n$USAGE" },
+        }
+        0
+    } catch {
+        Refused { reason } => complain(reason),
+        pi_blood.ai.provider.SetupError { message } => complain(message),
+        pi_blood.coding_agent.settings.InvalidSetting { message } => complain(message),
+        std.sys.IoError { kind, path } => complain("$path: ${kind.message()}"),
+        usage => cli.report(usage),
+    }
+}
+
+priv fn complain(reason: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("pi_blood: $reason")
+    1
+}
+
+/// The provider that the flags name. A model without a provider in front can decide it too.
+priv fn provider_of(registry: pi_blood.coding_agent.registry.Registry, provider: Option<str>, model: Option<str>) -> str fails { Refused, pi_blood.ai.provider.SetupError } {
+    if model is .Some(pattern) { return registry.choose(pattern, provider)?.model.provider }
+    let .Some(name) = provider else { fail Refused { reason: "Give --provider <provider> or --model <model>" } }
+    if !registry.knows(name) { fail Refused { reason: "Unknown provider \"$name\"" } }
+    name.clone()
+}
+
+priv fn login(provider: str, agent_dir: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty }
+    fails { Refused, pi_blood.coding_agent.settings.InvalidSetting, std.sys.IoError }
+{
+    if !pi_blood.coding_agent.registry.load(agent_dir, std.sys.Env.snapshot()).knows(provider) { fail Refused { reason: "Unknown provider \"$provider\"" } }
+    if !std.sys.Stdio.is_tty(0) { fail Refused { reason: "auth login needs a terminal; without one, set the provider's variable or write auth.json" } }
+    let typed = std.sys.Tty.prompt_no_echo("API key for $provider: ", MAX_KEY_BYTES)?
+    save_key(provider, (try typed.to_str()).ok() ?? "", agent_dir)?
+}
+
+priv fn save_key(provider: str, typed: str, agent_dir: str)
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { Refused, pi_blood.coding_agent.settings.InvalidSetting, std.sys.IoError }
+{
+    let key = typed.trim()
+    if key.is_empty() { fail Refused { reason: "No key was given, so nothing has changed" } }
+    let path = pi_blood.coding_agent.registry.save_key(agent_dir, provider, key)?
+    std.sys.Stdio.write_out("Saved the key for $provider in $path\n")?
+}
+
+priv fn logout(provider: str, agent_dir: str)
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { pi_blood.coding_agent.settings.InvalidSetting, std.sys.IoError }
+{
+    let removed = pi_blood.coding_agent.registry.remove_credential(agent_dir, provider)?
+    std.sys.Stdio.write_out(if removed { "Removed the credentials of $provider\n" } else { "There is nothing stored for $provider\n" })?
+}
+
+priv fn check(args: Check, agent_dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let registry = pi_blood.coding_agent.registry.load(agent_dir, std.sys.Env.snapshot())
+    let provider = args.provider.clone() ?? ""
+    let (state, status, detail): (str, u8, str) = try {
+        provider = provider_of(registry, args.provider, args.model)?
+        if registry.has_credential(provider) { ("ready", 0, registry.key(provider)?) } else { ("not_ready", 1, "There is no key for $provider") }
+    } catch {
+        Refused { reason } => ("invalid", 2, reason),
+        pi_blood.ai.provider.SetupError { message } => ("invalid", 2, message),
+    }
+    if args.json {
+        let o = std.json.object()
+        o.push("status", .Str(state.clone()))
+        if !provider.is_empty() { o.push("provider", .Str(provider)) }
+        if status != 0 { o.push("reason", .Str(detail)) } else if args.credentials { o.push("credential", .Str(detail)) }
+        std.sys.Stdio.write_out("${o.finish().encode()}\n")?
+        return status
+    }
+    std.sys.Stdio.write_out("$state\n")?
+    if status != 0 { std.sys.Stdio.eprintln("pi_blood: $detail") } else if args.credentials { std.sys.Stdio.write_out("$detail\n")? }
+    status
+}
