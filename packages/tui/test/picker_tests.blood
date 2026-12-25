@@ -1,18 +1,14 @@
 namespace pi_blood.tui
 
-priv fn fruit(keeps_order: bool = false) -> Picker {
+priv fn fruit(size: u64 = 10) -> Picker {
     new_picker("Fruit", [
         PickerItem { text: "apple", detail: "red" }, PickerItem { text: "banana", detail: "yellow", current: true },
-        PickerItem { text: "cherry", detail: "red" }, PickerItem { text: "pine\napple" },
-    ], keeps_order)
+        PickerItem { text: "cherry", detail: "red" }, PickerItem { text: "pineapple" },
+    ], size)
 }
 
-priv fn drawn(mut p: Picker, columns: u16, rows: u64) -> str {
-    let app = tui.TestApp.new(columns, picker_height(rows).to_u16())
-    let _ = app.draw { mut v: tui.View<()> =>
-        v.col(tui.Box.fill()) { mut v => draw_picker(mut v, mut p, rows, "Enter chooses", PickerStyles {}) }
-    }
-    app.text()
+priv fn plain(rows: Vec<Vec<StyledText>>) -> Vec<str> {
+    [std.text.join([part.text.clone() for part in row], "") for row in rows]
 }
 
 test "a picker starts on the current item and wraps around" {
@@ -24,6 +20,9 @@ test "a picker starts on the current item and wraps around" {
     p.step(true)
     assert p.selected() == .Some(0)
     p.step(false)
+    assert p.selected() == .Some(3)
+    p.stops = true
+    p.step(true)
     assert p.selected() == .Some(3)
 }
 
@@ -44,16 +43,33 @@ test "typing narrows a picker down to what has every word" {
     assert p.selected().is_none()
 }
 
-test "the best match comes first unless the order matters" {
-    let items: Vec<PickerItem> = [PickerItem { text: "a long name with g p t in it" }, PickerItem { text: "gpt" }]
-    let p = new_picker("", items)
-    p.query.set_text("gpt")
+test "a new query selects the best match, or keeps what was selected" {
+    let p = fruit()
+    p.query.set_text("e")
     p.search()
-    assert p.shown == [1, 0]
-    let tree = new_picker("", items, true)
-    tree.query.set_text("gpt")
-    tree.search()
-    assert tree.shown == [0, 1]
+    assert p.position() == 0
+    p.step(true)
+    let selected = p.selected()
+    // Without a change nothing moves.
+    p.search()
+    assert p.selected() == selected
+    let kept = Picker { after_search: .Keep, ..fruit() }
+    kept.query.set_text("a")
+    kept.search()
+    assert kept.selected() == .Some(1)
+    kept.query.set_text("red")
+    kept.search()
+    assert kept.selected() == .Some(0)
+}
+
+test "what is searched can differ from what is shown" {
+    let p = new_picker("", [PickerItem { text: "one", search: "first" }, PickerItem { text: "two" }])
+    p.query.set_text("first")
+    p.search()
+    assert p.shown == [0]
+    p.query.set_text("one")
+    p.search()
+    assert p.shown.is_empty()
 }
 
 test "new items leave the selection near where it was" {
@@ -65,20 +81,43 @@ test "new items leave the selection near where it was" {
     assert p.selected() == .Some(0)
 }
 
-test "a picker shows a window of its items" {
-    let p = fruit()
-    assert drawn(mut p, 30, 2) == " Fruit  2 of 4\n › ▏\n   apple  red\n ▸ banana ✓  yellow\n Enter chooses"
-    p.turn_page(true)
-    assert drawn(mut p, 30, 2).contains("   cherry  red\n ▸ pine apple\n")
+test "a list shows a window of its items around the selected one" {
+    let p = fruit(2)
+    let styles = ListStyles { empty: "none" }
+    assert plain(list_rows(p, 60, 12, 32, styles)) == ["  apple       red", "→ banana      yellow", "  (2/4)"]
     p.turn_page(true)
     assert p.selected() == .Some(3)
+    assert plain(list_rows(p, 60, 12, 32, styles)) == ["  cherry      red", "→ pineapple", "  (4/4)"]
     p.turn_page(false)
     assert p.selected() == .Some(1)
+    p.query.set_text("zzz")
+    p.search()
+    assert plain(list_rows(p, 60, 12, 32, styles)) == ["  none"]
 }
 
-test "a long item is cut to one row" {
-    let p = new_picker("T", [PickerItem { text: "word ".repeat(20), lead: "├ " }])
-    let rows = drawn(mut p, 20, 1).lines()
-    assert rows.len() == 4
-    assert rows[2].starts_with(" ▸ ├ word") && rows[2].ends_with("…")
+test "long labels and details are cut, and a narrow list has no details" {
+    let p = new_picker("", [PickerItem { text: "label ".repeat(10), detail: "word\nword ".repeat(20) }])
+    let row = plain(list_rows(p, 50, 12, 20, ListStyles {}))[0].clone()
+    assert row.starts_with("→ label label label   word word") && std.text.str_width(row) == 48
+    assert plain(list_rows(p, 30, 12, 20, ListStyles {})) == ["→ label label label label la"]
+}
+
+test "the cursor stays on screen in a long input" {
+    let input = tui.TextInputState.single_line()
+    assert plain([input_row(input, 12, tui.Style {})]) == [">  "]
+    let _ = input.insert("0123456789abcdef")
+    assert plain([input_row(input, 12, tui.Style {})]) == ["> 789abcdef "]
+    move_caret(mut input, 8)
+    assert plain([input_row(input, 12, tui.Style {})]) == ["> 3456789abc"]
+    assert input_row(input, 12, tui.Style {})[2].text == "8" && input_row(input, 12, tui.Style {})[2].style.reverse
+    move_caret(mut input, 0)
+    assert plain([input_row(input, 12, tui.Style {})]) == ["> 0123456789"]
+}
+
+test "parts wrap between words and keep their styles" {
+    let bold = tui.Style { bold: true }
+    let rows = wrap_parts([StyledText { text: "one two ", style: bold }, StyledText { text: "three four", style: tui.Style {} }], 10)
+    assert plain(rows) == ["one two", "three four"]
+    assert rows[0][0].style.bold && !rows[1][0].style.bold
+    assert wrap_parts([], 10).len() == 1
 }

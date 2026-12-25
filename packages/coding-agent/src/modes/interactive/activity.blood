@@ -1,0 +1,153 @@
+/// What the rule above the editor says while the program is at work: a turning sign and what it does.
+namespace pi_blood.coding_agent.interactive
+
+priv const TURNS: [str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+priv const TURN_NS: u64 = 80_000_000
+priv const NS_PER_SECOND: u64 = 1_000_000_000
+
+/// Commands that are over at once have none.
+@derive(Copy, Eq)
+priv enum Activity {
+    None,
+    /// The model has its turn.
+    Working,
+    Compacting { why: Option<pi_blood.coding_agent.conversation.CompactionReason> },
+    Summarizing,
+}
+
+/// The sign's turn and the words, each with its color.
+priv struct ActivityLine { priv sign: str, priv sign_color: tui.Color, priv text: str, priv text_color: tui.Color }
+
+priv fn begin(mut s: ViewState, activity: Activity) {
+    s.activity = activity
+    s.activity_since = .None
+    s.retry = .None
+}
+
+/// Shows how long it takes until the model is asked again, and then what goes on.
+priv fn begin_retry(mut s: ViewState, wait: pi_blood.ai.retry.Wait) {
+    s.retries = wait.attempt
+    s.retry = .Some(wait.clone())
+    s.activity_since = .None
+}
+
+priv fn turn_of_sign(ns: u64) -> str { TURNS[ns / TURN_NS % TURNS.len].clone() }
+
+/// ` (escape to cancel)`, or nothing when no key does that.
+priv fn cancel_hint(s: ViewState) -> str { in_brackets(key_hint(s.keys, "app.interrupt"), "to cancel") }
+
+priv fn activity_line(s: ViewState) -> Option<ActivityLine> {
+    let since = s.now_ns - (s.activity_since ?? s.now_ns)
+    let sign = turn_of_sign(since)
+    let border = editor_border(s)
+    let hint = cancel_hint(s)
+    let muted = s.theme.color("muted")
+    if s.retry is .Some(wait) && since < wait.delay_ms * 1_000_000 {
+        let left = (wait.delay_ms + 999) / 1000 - since / NS_PER_SECOND
+        let text = "Retrying (${wait.attempt}/${wait.max_attempts}) in ${left}s...$hint"
+        return .Some(ActivityLine { sign, sign_color: s.theme.color("warning"), text, text_color: muted })
+    }
+    let (sign_color, text, text_color) = match s.activity {
+        .None => return .None,
+        .Working => (border, "Working", border),
+        .Compacting(.None) => (border, "Compacting context...$hint", border),
+        .Compacting(.Some(.Threshold)) => (border, "Auto-compacting...$hint", border),
+        .Compacting(.Some(.Overflow)) => (border, "The context is too long for the model, auto-compacting...$hint", border),
+        .Summarizing => (s.theme.color("accent"), "Summarizing branch...$hint", muted),
+    }
+    .Some(ActivityLine { sign, sign_color, text, text_color })
+}
+
+/// Whether something on screen changes with time alone.
+priv fn moves(s: ViewState) -> bool {
+    s.activity != .None || s.transcript.any({ entry => entry.kind == .ToolRunning && entry.started_ns.is_some() })
+}
+
+/// Runs `body` beside a task that asks for a new frame at each turn of the sign.
+@inline
+priv fn ticking(watched: std.sync.Mutex<Watched>, updates: std.sync.Channel<Update>, wake: terminal.WakeChannel, body: () -> i32) -> i32
+    needs { std.tasks.Tasks, terminal.TermWakeSys }
+{
+    let waker = wake.waker()
+    scope {
+        let ticker = fork {
+            let reporter = Reporter { updates: updates.sink(), waker }
+            defer close_reporter(move reporter)
+            while (try std.tasks.sleep(std.time.nanos(TURN_NS))).is_ok() {
+                if watched.with({ w => w.moves }) { send_update(reporter, .Tick) }
+            }
+        }
+        defer std.tasks.Task.cancel(move ticker)
+        body()
+    }
+}
+
+/// What a command answers: a line is a status, more than that stays.
+priv fn show_answer(mut s: ViewState, text: str) {
+    if text.contains("\n") { s.transcript.push(Entry { kind: .Notice, text: text.clone() }) } else { say(mut s, text) }
+}
+
+priv fn show_warning(mut s: ViewState, text: str) { s.transcript.push(Entry { kind: .Warning, text: "Warning: $text" }) }
+
+priv fn show_error(mut s: ViewState, text: str) { s.transcript.push(Entry { kind: .Error, text: "Error: $text" }) }
+
+/// Shows that the user has cancelled the turn, unless its last reply did.
+priv fn show_cancelled(mut s: ViewState) {
+    if s.shown_aborted { return }
+    match s.activity {
+        .Working => s.transcript.push(Entry { kind: .Error, text: "Operation aborted" }),
+        .Compacting(.None) => show_error(mut s, "Compaction cancelled"),
+        .Summarizing => say(mut s, "Branch summarization cancelled"),
+        .None | .Compacting(.Some(_)) => (),
+    }
+}
+
+/// The model's reply has been cut off by the user.
+priv fn show_aborted(mut s: ViewState) {
+    let plural = if s.retries > 1 { "s" } else { "" }
+    let text = if s.retries > 0 { "Aborted after ${s.retries} retry attempt$plural" } else { "Operation aborted" }
+    s.transcript.push(Entry { kind: .Error, text })
+    s.shown_aborted = true
+}
+
+priv fn show_retry_failed(mut s: ViewState, attempts: u64, error: str) {
+    s.retries = 0
+    s.retry = .None
+    if s.shown_aborted { return }
+    s.shown_aborted = s.cancelling
+    let why = if s.cancelling { "Retry cancelled" } else { error.clone() }
+    show_error(mut s, "Retry failed after $attempts attempts: $why")
+}
+
+/// Why the context was not compacted by itself.
+priv fn show_not_compacted(mut s: ViewState, reason: str) {
+    if s.cancelling {
+        say(mut s, "Auto-compaction cancelled")
+        s.shown_aborted = true
+    } else {
+        s.transcript.push(Entry { kind: .Error, text: "Could not compact the context: $reason" })
+    }
+}
+
+/// What the view shows of `progress` besides the model's own events.
+priv fn report_progress(progress: pi_blood.coding_agent.conversation.Progress, reporter: Reporter) needs { terminal.TermWakeSys } {
+    match progress {
+        .CompactionStart(why) => send_update(reporter, .Began(.Compacting(.Some(why)))),
+        .CompactionEnd { outcome, .. } => {
+            match outcome {
+                .Ok(_) => if progress.compaction_notice() is .Some(text) { send_update(reporter, .Notice(text)) },
+                .Err(reason) => send_update(reporter, .NotCompacted(reason.clone())),
+            }
+            send_update(reporter, .Began(.Working))
+        },
+        .RetryWait(wait) => send_update(reporter, .RetryWait(wait.clone())),
+        .RetryEnd { attempt, error: .Some(error) } => send_update(reporter, .RetryFailed { attempts: attempt, error: error.clone() }),
+        .RetryEnd { .. } => send_update(reporter, .Began(.Working)),
+        .SummaryRetry(.Wait(wait)) => {
+            send_update(reporter, .TurnFailed(wait.error.clone()))
+            send_update(reporter, .RetryWait(wait.clone()))
+        },
+        .Problem(message) => send_update(reporter, .Warning(message.clone())),
+        .Agent(_) | .User(_) | .SummaryRetry(_) => (),
+    }
+}
