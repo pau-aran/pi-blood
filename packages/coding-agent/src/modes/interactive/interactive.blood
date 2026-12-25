@@ -10,6 +10,15 @@ priv const TWICE_WITHIN_MS: u64 = 500
 priv enum Update {
     Agent { event: pi_blood.ai.message.Event },
     Notice { text: str },
+    /// What a command has done, which the next one's answer replaces if it is one line.
+    Answer { text: str },
+    Warning { text: str },
+    /// Time has passed, which something on screen shows.
+    Tick,
+    Began { activity: Activity },
+    RetryWait { wait: pi_blood.ai.retry.Wait },
+    RetryFailed { attempts: u64, error: str },
+    NotCompacted { reason: str },
     /// The turn broke off for a reason other than the model or a tool. `TurnDone` still follows.
     TurnFailed { reason: str },
     TurnDone,
@@ -94,6 +103,14 @@ priv struct ViewState {
     priv said: Option<u64> = .None,
     priv running: bool = false,
     priv cancelling: bool = false,
+    priv activity: Activity = .None,
+    /// The first frame that showed it.
+    priv activity_since: Option<u64> = .None,
+    /// The wait that puts the activity off, and how many there have been in a row.
+    priv retry: Option<pi_blood.ai.retry.Wait> = .None,
+    priv retries: u64 = 0,
+    /// Whether the transcript says already that the user has cancelled the turn.
+    priv shown_aborted: bool = false,
     /// When the last event came, and when a key last cleared the editor.
     priv now_ms: u64 = 0,
     priv cleared_at: Option<u64> = .None,
@@ -126,6 +143,8 @@ priv struct ViewState {
     /// Commands and prompts to run when the turn has ended.
     priv after_turn: Vec<str> = [],
     priv last_reply: str = "",
+    /// Where in `transcript` the text goes that the model is writing.
+    priv streaming: Option<u64> = .None,
     /// The first transcript row on screen, or none to follow the end.
     priv top: Option<u64> = .None,
     /// Rows above the last full screen, and rows on one screen, as last drawn.
@@ -180,22 +199,33 @@ priv fn show_reply(mut s: ViewState, reply: pi_blood.ai.message.Assistant) {
 }
 
 priv fn show_warnings(mut s: ViewState, warnings: Vec<str>) {
-    for warning in warnings { s.transcript.push(Entry { kind: .Warning, text: "Warning: $warning" }) }
+    for warning in warnings { show_warning(mut s, warning) }
 }
 
 priv fn apply_update(mut s: ViewState, move update: Update) {
     match move update {
         .Agent(event) => apply_event(mut s, event),
-        .Notice(text) => say(mut s, text),
+        .Notice(text) => s.transcript.push(Entry { kind: .Notice, text }),
+        .Answer(text) => show_answer(mut s, text),
+        .Warning(text) => show_warning(mut s, text),
+        .Tick => (),
+        .Began(activity) => begin(mut s, activity),
+        .RetryWait(wait) => begin_retry(mut s, wait),
+        .RetryFailed { attempts, error } => show_retry_failed(mut s, attempts, error),
+        .NotCompacted(reason) => show_not_compacted(mut s, reason),
         .TurnFailed(reason) => {
-            s.transcript.push(Entry { kind: .Error, text: reason })
-            if std.mem.replace(mut s.exit_on_close, false) { s.transcript.push(Entry { kind: .Notice, text: "This session is not saved" }) }
+            show_error(mut s, reason)
+            if std.mem.replace(mut s.exit_on_close, false) { show_warning(mut s, "This session is not saved") }
         },
         .TurnDone => {
             s.queued = []
-            if s.cancelling { s.transcript.push(Entry { kind: .Notice, text: "Cancelled" }) }
+            if s.cancelling { show_cancelled(mut s) }
+            begin(mut s, .None)
+            s.streaming = .None
             s.running = false
             s.cancelling = false
+            s.shown_aborted = false
+            s.retries = 0
         },
         .Status(status) => s.status = status,
         .Gauge(gauge) => s.status.gauge = gauge,
@@ -225,6 +255,7 @@ priv fn apply_update(mut s: ViewState, move update: Update) {
             set_resources(mut s, resources)
             s.exit_on_close = false
             s.transcript = []
+            s.streaming = .None
             s.said = .None
             s.last_reply = ""
             s.top = .None
@@ -256,16 +287,19 @@ priv fn apply_event(mut s: ViewState, event: pi_blood.ai.message.Event) {
 
 priv fn append_text(mut s: ViewState, kind: EntryKind, text: str) {
     if text.is_empty() { return }
-    let n = s.transcript.len()
-    if n == 0 || s.transcript[n - 1].kind != kind {
-        s.transcript.push(Entry { kind, text: text.clone() })
-        return
+    if s.streaming is .Some(at) {
+        if s.transcript[at].kind == kind {
+            s.transcript[at].text.push(text)
+            s.transcript[at].wrapped_at = 0
+            return
+        }
     }
-    s.transcript[n - 1].text.push(text)
-    s.transcript[n - 1].wrapped_at = 0
+    s.streaming = .Some(s.transcript.len())
+    s.transcript.push(Entry { kind, text: text.clone() })
 }
 
 priv fn finish_assistant(mut s: ViewState, message: pi_blood.ai.message.Assistant) {
+    s.streaming = .None
     s.status.usage.add(message.usage)
     s.status.cache_hit = pi_blood.coding_agent.conversation.cache_hit(message.usage)
     let text = ""
@@ -274,18 +308,21 @@ priv fn finish_assistant(mut s: ViewState, message: pi_blood.ai.message.Assistan
     }
     if !text.is_empty() { s.last_reply = text }
     if message.stop == .Error {
-        let text = message.error.clone() ?? "The request failed"
-        s.transcript.push(Entry { kind: .Error, text })
+        show_error(mut s, message.error.clone() ?? "The request failed")
+    } else if message.stop == .Aborted {
+        show_aborted(mut s)
+    } else {
+        s.retries = 0
     }
     if message.stop == .Length {
-        s.transcript.push(Entry { kind: .Notice, text: "The reply was cut off at the output limit" })
+        s.transcript.push(Entry { kind: .Error, text: "The reply was cut off at the output limit" })
     }
 }
 
 priv fn Entry.is_about(e: Entry, id: str) -> bool { e.call is .Some(call) && call.id == id }
 
 priv fn start_tool(mut s: ViewState, call: pi_blood.ai.message.ToolCall) {
-    s.transcript.push(Entry { kind: .ToolRunning, text: "", call: .Some(call.clone()), started_ns: .Some(s.now_ns) })
+    s.transcript.push(Entry { kind: .ToolRunning, text: "", call: .Some(call.clone()) })
 }
 
 priv fn update_tool(mut s: ViewState, id: str, partial: pi_blood.ai.message.ToolResult) {
@@ -434,6 +471,7 @@ priv fn submit_text(mut s: ViewState, delivery: Delivery) -> Request {
 priv fn start_prompt(mut s: ViewState, prompt: str) -> Request {
     s.transcript.push(Entry { kind: .User, text: prompt.clone() })
     s.running = true
+    begin(mut s, .Working)
     s.top = .None
     .Submit(prompt.clone())
 }
@@ -487,6 +525,7 @@ priv fn scroll_to_prompt(mut s: ViewState, below: bool) {
 
 priv fn draw_view(mut s: ViewState, mut v: tui.View<Update>) {
     s.now_ns = v.now()
+    if s.activity_since.is_none() { s.activity_since = .Some(s.now_ns) }
     let theme = s.theme.widgets(v.color_depth())
     v.with_theme(theme) { mut v => draw_screen(mut s, mut v) }
 }
@@ -520,9 +559,9 @@ priv fn draw_screen(mut s: ViewState, mut v: tui.View<Update>) {
         if s.dialog.is_some() {
             for row in panel { draw_header_row(row, mut v) }
         } else {
-            draw_rule(s, activity(s), mut v)
+            draw_rule(s, activity_line(s), mut v)
             tui.text_input_themed(mut v, "editor", mut s.editor, "", tui.TextInputOptions { height: .fixed(editor_rows.to_u16()) })
-            draw_rule(s, "", mut v)
+            draw_rule(s, .None, mut v)
         }
         draw_rows(menu, mut v)
         for row in footer_rows(s, v.width().to_u64()) { draw_header_row(row, mut v) }
@@ -552,6 +591,7 @@ priv fn wrap_transcript(mut s: ViewState, width: u64) -> u64 {
     let cell = s.pictures.cell
     let now = s.now_ns
     for entry in mut s.transcript {
+        if entry.kind == .ToolRunning && entry.started_ns.is_none() { entry.started_ns = .Some(now) }
         if entry.kind == .ToolRunning && entry.started_ns is .Some(start) && (now - start) / 1_000_000_000 != entry.second {
             entry.second = (now - start) / 1_000_000_000
             entry.wrapped_at = 0

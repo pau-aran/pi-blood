@@ -183,9 +183,11 @@ below with the reason. `quietStartup` set to `true` hides all but those, and `"h
 keys without the lists. A settings or key file that cannot be read, a theme that does not exist and a project
 that is not trusted are told of in the conversation. Prompts and tool results sit on tinted panels. A command is
 shown as `$ command` with how long it took; a file that was read shows only its path until full output is
-on. Replies, prompts and thoughts are laid out as Markdown, with framed tables, and a code block keeps its
-fences and is colored by the rules of the language it names; a language without rules has one color. The editor is between two rules in the color of the thinking level, and the upper one says when a
-turn runs. Below, one row shows the directory and the next the tokens sent (`↑`), received (`↓`), read
+on, and an edit shows its diff. Replies, prompts and thoughts are laid out as Markdown,
+with framed tables, and a code block keeps its fences and is colored by the rules of the language it names; a language
+without rules has one color. The editor is
+between two rules in the color of the thinking level. While the model works, waits to retry or compacts, a sign
+turns on the upper one beside what goes on. Below, one row shows the directory and the next the tokens sent (`↑`), received (`↓`), read
 from the cache (`R`) and written to it (`W`), the cost, and how full the context is, with the model and
 its thinking level on the right.
 
