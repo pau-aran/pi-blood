@@ -180,8 +180,9 @@ version and the first keys, then the context files, skills, prompt templates and
 The key for full tool output also lists every key there. `quietStartup` set to `true` hides the header,
 and `"header"` keeps it without the lists. Prompts and tool results sit on tinted panels. A command is
 shown as `$ command` with how long it took; a file that was read shows only its path until full output is
-on. A fenced code block keeps its fences and is colored when it names a language. The editor is between two rules in the color of the thinking level, and the upper one says when a
-turn runs. Below, one row shows the directory and the next the tokens sent (`↑`), received (`↓`), read
+on, and an edit shows its diff. A fenced code block keeps its fences and is colored when it names a language. The editor is
+between two rules in the color of the thinking level. While the model works, waits to retry or compacts, a sign
+turns on the upper one beside what goes on. Below, one row shows the directory and the next the tokens sent (`↑`), received (`↓`), read
 from the cache (`R`) and written to it (`W`), the cost, and how full the context is, with the model and
 its thinking level on the right.
 

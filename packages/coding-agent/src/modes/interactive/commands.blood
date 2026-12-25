@@ -107,7 +107,7 @@ priv fn submit_command(mut s: ViewState, typed: Typed, delivery: Delivery) -> Re
     let is_builtin = has_command(builtin_commands(), typed.name)
     if !is_builtin && !has_command(s.commands, typed.name) {
         // The text stays in the editor: it may be a prompt after all.
-        s.transcript.push(Entry { kind: .Error, text: pi_blood.tui.printable("Unknown command: /${typed.name}") })
+        show_error(mut s, pi_blood.tui.printable("Unknown command: /${typed.name}"))
         return .None
     }
     if !is_builtin { return submit_text(mut s, delivery) }
@@ -145,7 +145,7 @@ priv fn take_line(mut s: ViewState) -> str {
 priv fn run_or_wait(mut s: ViewState, text: str) -> Request {
     if s.running {
         s.after_turn.push(text.clone())
-        s.transcript.push(Entry { kind: .Notice, text: pi_blood.tui.printable("$text runs when the turn has ended") })
+        show_status_line(mut s, pi_blood.tui.printable("$text runs when the turn has ended"))
         return .None
     }
     s.running = true
@@ -154,10 +154,10 @@ priv fn run_or_wait(mut s: ViewState, text: str) -> Request {
 
 priv fn copy_reply(mut s: ViewState) -> Request {
     if s.last_reply.is_empty() {
-        s.transcript.push(Entry { kind: .Notice, text: "There is no reply to copy yet" })
+        show_error(mut s, "There is no reply to copy yet")
         return .None
     }
-    s.transcript.push(Entry { kind: .Notice, text: "Copied the last reply" })
+    show_status_line(mut s, "Copied the last reply")
     .Copy(s.last_reply.clone())
 }
 
@@ -187,7 +187,7 @@ priv fn run_submission(
         pending_trust.with { mut pending => pi_blood.coding_agent.trust.handle_command(mut pending, agent, c.cwd(), text) }
     }
     if trust is .Some(answer) {
-        send_update(reporter, .Notice(answer))
+        send_update(reporter, .Answer(answer))
     } else if pi_blood.coding_agent.mcp.read_command(text) is .Some(argument) {
         run_mcp_command(conversation, queue, argument, cancel, reporter)
     } else if read_builtin(text) is .Some(typed) {
@@ -211,9 +211,12 @@ priv fn run_command(
 {
     try {
         let notice = conversation.with { mut c => execute_command(mut c, typed, cancel, reporter)? }
-        if !notice.is_empty() { send_update(reporter, .Notice(notice)) }
+        if !notice.is_empty() { send_update(reporter, if typed.name == "name" { .Notice(notice) } else { .Answer(notice) }) }
     } catch {
-        pi_blood.coding_agent.conversation.ConversationError { message } => send_update(reporter, .TurnFailed(message)),
+        pi_blood.coding_agent.conversation.ConversationError { message } => {
+            // What the view says of a cancelled one is enough.
+            if !cancel.is_cancelled() || !(typed.name == "compact" || typed.name == "tree") { send_update(reporter, .TurnFailed(message)) }
+        },
         pi_blood.ai.provider.SetupError { message } => send_update(reporter, .TurnFailed(message)),
         pi_blood.coding_agent.session.BadSession { path, reason } => send_update(reporter, .TurnFailed("$path: $reason")),
         std.sys.IoError { kind, path } => send_update(reporter, .TurnFailed("$path: ${kind.message()}")),
@@ -261,9 +264,9 @@ priv fn execute_command(
         "fork" => run_fork_command(mut c, argument, reporter)?,
         "name" => name_session(mut c, argument.replace("\n", " "))?,
         "compact" => {
-            send_update(reporter, .Notice("Compacting the context"))
+            send_update(reporter, .Began(.Compacting(.None)))
             let done = c.compact(if argument.is_empty() { .None } else { .Some(argument.clone()) }, cancel) { progress =>
-                if progress.compaction_notice() is .Some(text) { send_update(reporter, .Notice(text)) }
+                report_progress(progress, reporter)
             }?
             "Replaced older messages with a summary; the context was ${done.tokens_before} tokens"
         },
