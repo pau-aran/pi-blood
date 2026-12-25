@@ -49,37 +49,54 @@ test "an unreadable context file becomes a warning" {
     }
 }
 
-test "the system prompt carries tools, instructions, the skill index, date and cwd" {
-    let tools = [pi_blood.ai.message.ToolSpec { name: "read", description: "Read a file.", parameters: "{}" }]
-    let files = [ContextFile { path: "/w/AGENTS.md", text: "Be brief.\n" }]
-    let skills = [
-        pi_blood.coding_agent.skills.Skill { name: "pdf", description: "Reads\nPDFs.", path: "/s/pdf/SKILL.md", disable_model_invocation: false },
-        pi_blood.coding_agent.skills.Skill { name: "secret", description: "Manual.", path: "/s/secret/SKILL.md", disable_model_invocation: true },
-    ]
-    let prompt = system_prompt(tools, files, skills, "2026-12-24", "/w")
-    assert prompt.contains("- read: Read a file.")
-    assert prompt.contains("## /w/AGENTS.md\n\nBe brief.")
-    assert prompt.contains("- pdf: Reads PDFs. (/s/pdf/SKILL.md)")
-    assert !prompt.contains("secret")
-    assert prompt.ends_with("Date: 2026-12-24\nWorking directory: /w\n")
+priv fn tool(name: str) -> pi_blood.ai.message.ToolSpec {
+    pi_blood.ai.message.ToolSpec { name: name.clone(), description: "Do $name. In detail.", parameters: "{}" }
 }
 
-test "the system prompt omits empty sections" {
-    let hidden = [pi_blood.coding_agent.skills.Skill { name: "secret", description: "Manual.", path: "/s/SKILL.md", disable_model_invocation: true }]
-    let prompt = system_prompt([], [], hidden, "2026-12-24", "/w")
-    assert !prompt.contains("# Tools")
-    assert !prompt.contains("# Project instructions")
-    assert !prompt.contains("# Skills")
+priv fn skill(name: str, is_manual: bool) -> pi_blood.coding_agent.skills.Skill {
+    pi_blood.coding_agent.skills.Skill { name: name.clone(), description: "Reads\nPDFs.", path: "/s/$name/SKILL.md", disable_model_invocation: is_manual }
 }
 
-test "custom replaces preamble and tools while keeping context, skills, append, date and cwd" {
-    let tools = [pi_blood.ai.message.ToolSpec { name: "read", description: "Read a file.", parameters: "{}" }]
-    let files = [ContextFile { path: "/w/AGENTS.md", text: "Be brief.\n" }]
-    let skills = [pi_blood.coding_agent.skills.Skill { name: "pdf", description: "Reads PDFs.", path: "/s/pdf/SKILL.md", disable_model_invocation: false }]
-    let prompt = system_prompt(tools, files, skills, "2026-12-24", "/w", .Some("Custom role."), .Some("Extra rule."))
-    assert prompt.starts_with("Custom role.\n\n# Project instructions")
-    assert !prompt.contains("# Tools") && !prompt.contains("pi-blood")
-    assert prompt.contains("## /w/AGENTS.md\n\nBe brief.")
-    assert prompt.contains("- pdf: Reads PDFs.")
-    assert prompt.contains("Extra rule.\n\nDate: 2026-12-24\nWorking directory: /w\n")
+priv fn demo() -> pi_blood.ai.provider.Model { pi_blood.ai.provider.Model { provider: "demo", id: "d1", name: "Demo One", api: "openai-completions", base_url: "" } }
+
+priv fn shown(parts: PromptParts, tools: Vec<pi_blood.ai.message.ToolSpec>) -> Map<str, str> {
+    let found: Map<str, str> = Map.new()
+    for part in parts.sections(tools, demo(), "/w") { found.insert(part.name.clone(), part.text.clone()) }
+    found
+}
+
+test "the system prompt has Pi's sections in Pi's order" {
+    let parts = PromptParts {
+        files: [ContextFile { path: "/w/AGENTS.md", text: "Be brief.\n" }],
+        skills: [skill("pdf", false), skill("secret", true)],
+        append: .Some("Extra rule."),
+    }
+    let sections = parts.sections([tool("read")], demo(), "/w")
+    assert [part.name.clone() for part in sections] == ["preamble", "tools", "rules", "addendum", "project_context", "skills", "model", "cwd"]
+    assert sections[1].text == "<tools>\n- read: Do read.\n</tools>"
+    assert sections[3].text == "<addendum>\nExtra rule.\n</addendum>"
+    assert sections[4].text.contains("<file path=\"/w/AGENTS.md\">\nBe brief.\n\n</file>")
+    assert sections[5].text.contains("- pdf: Reads PDFs. (/s/pdf/SKILL.md)") && !sections[5].text.contains("secret")
+    assert sections[6].text.contains("Demo One") && sections[6].text.contains("demo/d1")
+    assert sections[7].text == "<cwd>\n/w\n</cwd>"
+    assert prompt_text(sections).starts_with("${sections[0].text}\n\n<tools>")
+}
+
+test "sections without content are left out" {
+    let found = shown(PromptParts { skills: [skill("secret", true)] }, [])
+    assert found.lookup("tools") == .Some("<tools>\n(none)\n</tools>")
+    assert found.lookup("project_context").is_none() && found.lookup("skills").is_none() && found.lookup("addendum").is_none()
+}
+
+test "skills are listed only for a model that can read them" {
+    let parts = PromptParts { skills: [skill("pdf", false)] }
+    assert shown(parts, [tool("grep")]).lookup("skills").is_none()
+    assert (shown(parts, [tool("bash")]).lookup("skills") ?? "").contains("with bash")
+}
+
+test "a custom prompt replaces preamble, tools and rules" {
+    let parts = PromptParts { files: [ContextFile { path: "/w/AGENTS.md", text: "Be brief." }], custom: .Some("Custom role.") }
+    let sections = parts.sections([tool("read")], demo(), "/w")
+    assert [part.name.clone() for part in sections] == ["preamble", "project_context", "model", "cwd"]
+    assert sections[0].text == "Custom role."
 }

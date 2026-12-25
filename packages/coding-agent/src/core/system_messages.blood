@@ -1,0 +1,154 @@
+/// The system prompt and tools as a session remembers them: `system` messages, each of which holds what
+/// changed since the one before (Pi's docs/message-types.md, "SystemMessage").
+namespace pi_blood.coding_agent.system_messages
+
+/// What the model has been told, after every `system` message so far.
+@derive(Default)
+pub struct Told {
+    /// Text outside the sections, which only other programs write.
+    pub content: Vec<str>,
+    pub sections: Vec<pi_blood.coding_agent.context.Section>,
+    /// Objects with a `name`, a `description` and `parameters`.
+    pub tools: Vec<std.json.Value>,
+    pub is_first: bool,
+}
+
+/// Adds up the `system` messages among `messages`, oldest first.
+pub fn told(messages: [std.json.Value]) -> Told {
+    let told = Told { is_first: true, ..Told.default() }
+    for message in messages {
+        if text_at(message, "role") != .Some("system") { continue }
+        told.is_first = false
+        let text = content_text(message)
+        if !text.is_empty() { told.content.push(text) }
+        if message.get_view("sections") is .Some(sections) && sections is .Object { keys, values } {
+            for i in 0..keys.len() { set_section(mut told, keys[i], values[i].as_str()) }
+        }
+        for name in names_in(message, "toolsRemoved") { told.tools.retain { tool => name_of(tool) != name } }
+        if message.get_view("toolsAdded") is .Some(added) {
+            for i in 0..added.len() {
+                let .Some(tool) = added.at_view(i) else { continue }
+                let same = told.tools.find_index({ old => name_of(old) == name_of(tool) })
+                if same is .Some(at) { told.tools[at] = tool.to_owned() } else { told.tools.push(tool.to_owned()) }
+            }
+        }
+    }
+    told
+}
+
+/// The names of the tools, in the order they were added.
+pub fn Told.tool_names(told: Told) -> Vec<str> { [name_of(tool) for tool in told.tools] }
+
+/// The message that brings the model from `told` to `sections` and `tools`, if anything differs.
+pub fn Told.update(told: Told, sections: [pi_blood.coding_agent.context.Section], tools: [pi_blood.ai.message.ToolSpec], timestamp: u64) -> Option<std.json.Value> {
+    let patch = std.json.object()
+    for part in sections {
+        if !told.sections.any({ old => old == part }) { patch.push(part.name, .Str(part.text.clone())) }
+    }
+    for old in told.sections {
+        if !sections.any({ part => part.name == old.name }) { patch.push(old.name, .Null) }
+    }
+    let wanted = [declaration(tool) for tool in tools]
+    let added = [tool.clone() for tool in wanted if !told.tools.any({ old => same_tool(old, tool) })]
+    let removed: Vec<std.json.Value> = []
+    for old in told.tools {
+        if wanted.any({ tool => same_tool(old, tool) }) { continue }
+        let gone = std.json.object()
+        gone.push("name", .Str(name_of(old)))
+        removed.push(gone.finish())
+    }
+    if patch.keys.len() == 0 && added.is_empty() && removed.is_empty() { return .None }
+    let message = start_message("")
+    if patch.keys.len() > 0 { message.push("sections", patch.finish()) }
+    message.push("timestamp", std.json.Value.from_u64(timestamp))
+    if !added.is_empty() { message.push("toolsAdded", .List { items: added.items }) }
+    if !removed.is_empty() { message.push("toolsRemoved", .List { items: removed.items }) }
+    .Some(message.finish())
+}
+
+/// One message that says all of it, for a compaction that leaves the others behind.
+pub fn Told.whole(told: Told, timestamp: std.json.Value) -> Option<std.json.Value> {
+    if told.is_first { return .None }
+    let message = start_message(std.text.join(told.content, "\n\n"))
+    if !told.sections.is_empty() {
+        let all = std.json.object()
+        for part in told.sections { all.push(part.name, .Str(part.text.clone())) }
+        message.push("sections", all.finish())
+    }
+    if !told.tools.is_empty() {
+        let tools = told.tools.clone()
+        message.push("toolsAdded", .List { items: tools.items })
+    }
+    message.push("timestamp", timestamp)
+    .Some(message.finish())
+}
+
+priv fn start_message(content: str) -> std.json.ObjectBuilder {
+    let message = std.json.object()
+    message.push("role", .Str("system"))
+    message.push("content", .Str(content.clone()))
+    message
+}
+
+priv fn set_section(mut told: Told, name: str, move text: Option<str>) {
+    let .Some(value) = text else {
+        told.sections.retain { part => part.name != name }
+        return
+    }
+    if told.sections.find_index({ part => part.name == name }) is .Some(at) {
+        told.sections[at].text = value
+    } else {
+        told.sections.push(pi_blood.coding_agent.context.Section { name: name.clone(), text: value })
+    }
+}
+
+priv fn declaration(tool: pi_blood.ai.message.ToolSpec) -> std.json.Value {
+    let o = std.json.object()
+    o.push("name", .Str(tool.name.clone()))
+    o.push("description", .Str(tool.description.clone()))
+    o.push("parameters", (try std.json.Value.parse(tool.parameters)).ok() ?? .Null)
+    o.finish()
+}
+
+priv fn same_tool(a: std.json.Value, b: std.json.Value) -> bool { a.encode() == b.encode() }
+
+priv fn names_in(message: std.json.Value, field: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let .Some(tools) = message.get_view(field) else { return names }
+    for i in 0..tools.len() {
+        if tools.at_view(i) is .Some(tool) { names.push(name_of(tool)) }
+    }
+    names
+}
+
+priv fn name_of(tool: std.json.Value) -> str { text_at(tool, "name") ?? "" }
+
+/// Text, or the text of a list of parts.
+priv fn content_text(message: std.json.Value) -> str {
+    let .Some(content) = message.get_view("content") else { return "" }
+    if content.as_str() is .Some(text) { return text }
+    let parts: Vec<str> = []
+    for i in 0..content.len() {
+        if content.at_view(i) is .Some(part) && text_at(part, "text") is .Some(text) { parts.push(text) }
+    }
+    std.text.join(parts, "\n")
+}
+
+priv fn text_at(v: std.json.Value, name: str) -> Option<str> { v.get_view(name)?.as_str() }
+
+pub fn Told.specs(told: Told) -> Vec<pi_blood.ai.message.ToolSpec> {
+    [pi_blood.ai.message.ToolSpec {
+        name: name_of(tool), description: text_at(tool, "description") ?? "",
+        parameters: if tool.get_view("parameters") is .Some(parameters) { parameters.encode() } else { "{}" },
+    } for tool in told.tools]
+}
+
+/// About four characters per token, as for other messages.
+pub fn estimate_tokens(message: std.json.Value) -> u64 {
+    let units = pi_blood.coding_agent.compaction.text_units(content_text(message))
+    if message.get_view("sections") is .Some(sections) && sections is .Object { values, .. } {
+        for i in 0..values.len() { units += pi_blood.coding_agent.compaction.text_units(values[i].as_str() ?? "") }
+    }
+    if message.get_view("toolsAdded") is .Some(tools) { units += pi_blood.coding_agent.compaction.text_units(tools.encode()) }
+    (units + 3) / 4
+}
