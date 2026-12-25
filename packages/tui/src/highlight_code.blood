@@ -1,0 +1,371 @@
+/// Reads the languages that are written with words, brackets and quotes.
+namespace pi_blood.tui
+
+/// Marks the code of `text` from `from` up to `end`, over what is marked there already.
+priv fn read_code(text: str, mut tokens: Vec<Token>, from: u64, end: u64, g: Grammar) {
+    let at = from
+    // The last byte before `at` that is no space or comment, and the word that it ends, if any.
+    let last: u8 = 0
+    let last_word = ""
+    if from == 0 && has_at(text, 0, "#!") && g.family is .Script | .TypedScript {
+        at = line_end(text, 0, end)
+        paint(mut tokens, 0, at, .Meta)
+    }
+    while at < end {
+        let c = text.byte(at)
+        if c is ' ' | '\t' | '\n' | '\r' {
+            at += 1
+            continue
+        }
+        let next = comment_end(text, at, end, g.family)
+        if next > at {
+            paint(mut tokens, at, next, .Comment)
+            if g.family is .Script | .TypedScript && has_at(text, at, "/**") { read_doc(text, mut tokens, at, next) }
+            at = next
+            continue
+        }
+        next = notice_end(text, at, end, g.family)
+        if next > at {
+            paint(mut tokens, at, next, .Meta)
+            // Only Python colors what a decorator is given.
+            if g.family == .Python && text.byte(next - 1) == ')' { read_group(text, mut tokens, past(text, at, next, "(") - 1, next, g, false) }
+            at = next
+            last = ';'
+            continue
+        }
+        next = string_end(text, at, end, g.family)
+        if next > at {
+            let is_notice = g.family is .Script | .TypedScript && last is 0 | ';' | '{' | '}' && next == at + 12 && has_at(text, at + 1, "use strict")
+            paint(mut tokens, at, next, if is_notice { .Meta } else { .Quoted })
+            read_holes(text, mut tokens, at, next, g, last_word)
+            at = next
+            last = '"'
+            last_word = ""
+            continue
+        }
+        if g.family is .Script | .TypedScript {
+            next = script_mark(text, mut tokens, at, end, g, last, last_word)
+            if next > at {
+                at = next
+                last = text.byte(at - 1)
+                last_word = ""
+                continue
+            }
+        }
+        next = number_end(text, at, end, g.family)
+        if next > at {
+            paint(mut tokens, at, next, .Number)
+            // Letters right after a number do not start a word.
+            at = skip_word(text, next, end)
+            last = '0'
+            last_word = ""
+            continue
+        }
+        if !(is_word(c) || (c == '$' && g.family is .Script | .TypedScript)) {
+            last = c
+            last_word = ""
+            at += 1
+            continue
+        }
+        let word_end = at + 1
+        while word_end < end && (is_word(text.byte(word_end)) || (text.byte(word_end) == '$' && g.family is .Script | .TypedScript)) { word_end += 1 }
+        let word = text[at..word_end].clone()
+        next = read_header(text, mut tokens, at, word_end, end, g, last, last_word)
+        if next > at {
+            at = next
+            // A brace that opens a class or an interface is not one that opens an object.
+            last = ';'
+            last_word = ""
+            continue
+        }
+        // C leaves `struct` alone among parameters.
+        let is_left = g.family is .C | .Cpp && tokens[at] == .Variable && word == "struct"
+        let token = if is_left { Token.Plain } else { word_token(text, at, word_end, end, g, last) }
+        if token != .Plain {
+            let is_macro = g.family == .Rust && token == .Kind && word_end < end && text.byte(word_end) == '!'
+            paint(mut tokens, at, if is_macro { word_end + 1 } else { word_end }, token)
+        }
+        at = word_end
+        last = 'a'
+        last_word = word
+    }
+}
+
+/// What a word is by itself.
+priv fn word_token(text: str, at: u64, word_end: u64, end: u64, g: Grammar, last: u8) -> Token {
+    let word = text[at..word_end].clone()
+    if last == '.' && g.family is .Script | .TypedScript | .Java { return .Plain }
+    // `self::x` names a place, and `'static` how long something lives.
+    if g.family == .Rust && (last == '\'' || (has_at(text, word_end, "::") && !is_listed(g.kinds, word))) { return .Plain }
+    let is_call = byte_at(text, skip_blank(text, word_end, end)) == '('
+    if g.family == .Cpp && word is "struct" | "class" { return .Plain }
+    if is_listed(g.keywords, word) { return .Keyword }
+    if is_listed(g.literals, word) { return .Number }
+    if g.family == .Rust && byte_at(text, word_end) == '!' { return if is_listed(g.kinds, "$word!") { .Kind } else { .Plain } }
+    if g.family == .Cpp && is_call && !word.starts_with("_") && !(word.starts_with("if") || word.starts_with("for") || word.starts_with("while")) { return .Kind }
+    if g.family is .C | .Cpp && word.ends_with("_t") && lowered(word) == word { return .Keyword }
+    if is_listed(g.kinds, word) { .Kind } else { .Plain }
+}
+
+/// Whether three dots stand before `at`, which is not how a member is named.
+priv fn follows_dots(text: str, at: u64) -> bool {
+    let i = at
+    while i > 0 && text.byte(i - 1) is ' ' | '\n' { i -= 1 }
+    i >= 3 && has_at(text, i - 3, "...")
+}
+
+priv fn comment_end(text: str, at: u64, end: u64, family: Family) -> u64 {
+    if family == .Python { return if text.byte(at) == '#' { line_end(text, at, end) } else { at } }
+    if has_at(text, at, "//") { return line_end(text, at, end) }
+    if !has_at(text, at, "/*") { return at }
+    if family != .Rust { return past(text, at + 2, end, "*/") }
+    let depth: u64 = 1
+    let i = at + 2
+    while i < end && depth > 0 {
+        if has_at(text, i, "/*") {
+            depth += 1
+            i += 2
+        } else if has_at(text, i, "*/") {
+            depth -= 1
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    std.num.min(i, end)
+}
+
+/// Names and types in a comment such as `/** @param {string} name */`.
+priv fn read_doc(text: str, mut tokens: Vec<Token>, from: u64, end: u64) {
+    let at = from
+    while at < end {
+        if text.byte(at) != '@' {
+            at += 1
+            continue
+        }
+        at = skip_word(text, at + 1, end)
+        while at < end && text.byte(at) == ' ' { at += 1 }
+        if byte_at(text, at) == '{' {
+            let close = past(text, at, line_end(text, at, end), "}")
+            paint(mut tokens, at, close, .Kind)
+            at = close
+            while at < end && text.byte(at) == ' ' { at += 1 }
+        }
+        let name = skip_word(text, at, end)
+        // A name is one if nothing or a dash follows it.
+        if byte_at(text, name) == '\n' || has_at(text, name, " - ") || has_at(text, name, "-") { paint(mut tokens, at, name, .Variable) }
+        at = std.num.max(name, at)
+    }
+}
+
+/// The end of a decorator, an annotation, an attribute or a line for the preprocessor.
+priv fn notice_end(text: str, at: u64, end: u64, family: Family) -> u64 {
+    let c = text.byte(at)
+    match family {
+        .Python => {
+            let is_first = is_first_on_line(text, at)
+            if is_first && (has_at(text, at, ">>> ") || has_at(text, at, "... ")) { return at + 3 }
+            if c != '@' || !is_first { return at }
+            let i = at + 1
+            while i < end && (is_word(text.byte(i)) || text.byte(i) == '.') { i += 1 }
+            if byte_at(text, i) == '(' { closing_end(text, i, end) ?? i } else { i }
+        },
+        .Java => {
+            if c != '@' { return at }
+            let name = skip_word(text, at + 1, end)
+            if name == at + 1 { return at }
+            if byte_at(text, name) == '(' { closing_end(text, name, end) ?? name } else { name }
+        },
+        .TypedScript => if c == '@' { skip_word(text, at + 1, end) } else { at },
+        .Rust => {
+            let open = if has_at(text, at, "#![") { at + 2 } else { at + 1 }
+            if c == '#' && byte_at(text, open) == '[' { closing_end(text, open, end) ?? at } else { at }
+        },
+        .C | .Cpp => {
+            if c != '#' || !is_first_on_line(text, at) { return at }
+            let i = at
+            while i < end && text.byte(i) != '\n' && !has_at(text, i, "//") && !has_at(text, i, "/*") { i += if text.byte(i) == '\\' { 2 } else { 1 } }
+            std.num.min(i, end)
+        },
+        _ => at,
+    }
+}
+
+priv fn is_first_on_line(text: str, at: u64) -> bool {
+    let i = at
+    while i > 0 && text.byte(i - 1) is ' ' | '\t' { i -= 1 }
+    i == 0 || text.byte(i - 1) == '\n'
+}
+
+/// The end of the quoted text at `at`, with the letters that may stand before its first mark.
+priv fn string_end(text: str, at: u64, end: u64, family: Family) -> u64 {
+    let open = at
+    if is_word(text.byte(at)) {
+        while open < end && open < at + 3 && is_word(text.byte(open)) { open += 1 }
+        let before = text[at..open].clone()
+        let c = byte_at(text, open)
+        let is_prefix = match family {
+            .Python => c is '"' | '\'' && lowered(before) is "r" | "u" | "b" | "f" | "rb" | "br" | "rf" | "fr",
+            .C | .Cpp => (c == '"' && before is "L" | "u" | "U" | "u8" | "R" | "LR" | "uR" | "UR" | "u8R") || (c == '\'' && before is "L" | "u" | "U" | "u8"),
+            .Rust => (c is '"' | '\'' && before == "b") || (c is '"' | '#' && before is "r" | "br"),
+            _ => false,
+        }
+        if !is_prefix { return at }
+        if family is .C | .Cpp && before.ends_with("R") {
+            let paren = past(text, open, end, "(")
+            if text.byte(paren - 1) != '(' { return paren }
+            let mark = text[open + 1..paren - 1].clone()
+            return past(text, paren, end, ")$mark\"")
+        }
+        if family == .Rust && before.ends_with("r") {
+            let n = run_of(text, open, '#')
+            return if byte_at(text, open + n) == '"' { past(text, open + n + 1, end, "\"${"#".repeat(n)}") } else { at }
+        }
+    }
+    let c = text.byte(open)
+    if family == .Rust && c == '\'' {
+        // `'a'` is a character, `'a` a lifetime.
+        if byte_at(text, open + 1) == '\\' { return past(text, open + 3, end, "'") }
+        let close = if open + 1 < end { std.text.cluster_at(text, open + 1).end } else { end }
+        return if byte_at(text, close) == '\'' { close + 1 } else { at }
+    }
+    if c == '`' && family is .Script | .TypedScript | .Go { return if family == .Go { past(text, open + 1, end, "`") } else { template_end(text, open, end) } }
+    if !(c is '"' | '\'') || (family == .Rust && c == '\'') { return at }
+    let mark = if c == '"' { "\"" } else { "'" }
+    let triple = mark.repeat(3)
+    if (family == .Python || (family == .Java && c == '"')) && has_at(text, open, triple) { return quote_end(text, open, end, triple) }
+    if family == .Python && lowered(text[at..open].clone()).contains("f") { return formatted_end(text, open, end, c) }
+    // Only in some languages may a quote go on below its line.
+    quote_end(text, open, if family is .Script | .TypedScript | .Go | .Java { line_end(text, open, end) } else { end }, mark)
+}
+
+/// The end of an f-string, whose holes may hold its own mark.
+priv fn formatted_end(text: str, at: u64, end: u64, mark: u8) -> u64 {
+    let i = at + 1
+    while i < end && text.byte(i) != mark {
+        i = if text.byte(i) == '\\' || has_at(text, i, "{{") { i + 2 } else if text.byte(i) == '{' { hole_end(text, i, line_end(text, i, end)) } else { i + 1 }
+    }
+    std.num.min(i + 1, end)
+}
+
+/// The end of a template, whose holes may hold templates too.
+priv fn template_end(text: str, at: u64, end: u64) -> u64 {
+    let i = at + 1
+    while i < end {
+        if text.byte(i) == '\\' {
+            i += 2
+        } else if has_at(text, i, "$${") {
+            i = hole_end(text, i + 1, end)
+        } else if text.byte(i) == '`' {
+            return i + 1
+        } else {
+            i += 1
+        }
+    }
+    end
+}
+
+/// The byte after the `}` of the hole that opens at `at`.
+priv fn hole_end(text: str, at: u64, end: u64) -> u64 {
+    let depth: u64 = 0
+    let i = at
+    while i < end {
+        let c = text.byte(i)
+        if c == '`' {
+            i = template_end(text, i, end)
+            continue
+        }
+        if c == '{' { depth += 1 }
+        if c == '}' {
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        }
+        i += 1
+    }
+    end
+}
+
+/// The code in the holes of a template or an f-string.
+priv fn read_holes(text: str, mut tokens: Vec<Token>, from: u64, end: u64, g: Grammar, last_word: str) {
+    if g.family == .Python {
+        let open = skip_word(text, from, end)
+        if !lowered(text[from..open].clone()).contains("f") { return }
+        let i = open
+        while i < end {
+            if has_at(text, i, "{{") {
+                i += 2
+            } else if text.byte(i) == '{' {
+                let close = hole_end(text, i, end)
+                paint(mut tokens, i, close, .Plain)
+                read_code(text, mut tokens, i + 1, close - 1, g)
+                i = close
+            } else {
+                i += 1
+            }
+        }
+        return
+    }
+    if !(g.family is .Script | .TypedScript) || text.byte(from) != '`' { return }
+    if last_word is "html" | "css" && end > from + 1 {
+        // Another language in a template.
+        paint(mut tokens, from, end, .Plain)
+        if last_word == "html" { read_markup(text, mut tokens, from + 1, end - 1) } else { read_css(text, mut tokens, from + 1, end - 1, false) }
+    }
+    let i = from + 1
+    while i < end {
+        if text.byte(i) == '\\' {
+            i += 2
+        } else if has_at(text, i, "$${") {
+            let close = hole_end(text, i + 1, end)
+            paint(mut tokens, i, close, .Plain)
+            read_code(text, mut tokens, i + 2, close - 1, g)
+            i = close
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn is_hex_letter(c: u8) -> bool { (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+
+priv fn skip_digits(text: str, at: u64, end: u64, with_marks: bool) -> u64 {
+    let i = at
+    while i < end && (is_decimal(text.byte(i)) || (with_marks && text.byte(i) == '_')) { i += 1 }
+    i
+}
+
+/// The end of the number at `at`, by what each language allows in one.
+priv fn number_end(text: str, from: u64, end: u64, family: Family) -> u64 {
+    let at = from
+    let is_strict = family is .Python | .Script | .TypedScript | .Java
+    let has_marks = is_strict || family == .Rust
+    if family is .C | .Cpp | .Go && text.byte(at) == '-' { at += 1 }
+    let first = byte_at(text, at)
+    let starts_with_dot = first == '.' && is_decimal(byte_at(text, at + 1)) && family != .Rust
+    if at >= end || !(is_decimal(first) || starts_with_dot) { return from }
+    let base = if first == '0' { byte_at(text, at + 1) } else { 0 }
+    let i = at
+    if base is 'x' | 'X' || (base is 'b' | 'B' && family != .Go) || (base is 'o' | 'O' && family is .Python | .Script | .TypedScript | .Rust) {
+        i = at + 2
+        while i < end && ((is_decimal(text.byte(i)) || (base is 'x' | 'X' && is_hex_letter(text.byte(i)))) || (has_marks && text.byte(i) == '_')) { i += 1 }
+    } else {
+        i = skip_digits(text, at, end, has_marks)
+        if byte_at(text, i) == '.' && i < end && (family != .Rust || is_decimal(byte_at(text, i + 1))) { i = skip_digits(text, i + 1, end, has_marks) }
+        while family == .Cpp && byte_at(text, i) == '\'' && is_decimal(byte_at(text, i + 1)) { i = skip_digits(text, i + 1, end, false) }
+        if byte_at(text, i) is 'e' | 'E' {
+            let power = if byte_at(text, i + 1) is '+' | '-' { i + 2 } else { i + 1 }
+            if is_decimal(byte_at(text, power)) { i = skip_digits(text, power, end, false) }
+        }
+    }
+    let suffix = text[i..skip_word(text, i, end)].clone()
+    let is_whole = match family {
+        .Python => suffix is "j" | "J" | "l" | "L",
+        .Script | .TypedScript => suffix == "n",
+        .Java => suffix is "l" | "L" | "f" | "F" | "d" | "D",
+        .Go => suffix == "i",
+        .Rust => suffix is "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "f32" | "f64",
+        .C | .Cpp => base != 'x' && lowered(suffix) is "f" | "l" | "u" | "ul" | "ll" | "ull" | "lu",
+    }
+    if is_whole { return i + suffix.len() }
+    if is_strict && !suffix.is_empty() { from } else { i }
+}

@@ -4,56 +4,69 @@ namespace pi_blood.coding_agent.interactive
 priv fn complete(mut screen: Screen, keys: str, files: Vec<str>) -> Vec<Request> {
     let others: Vec<Request> = []
     for request in send_keys(mut screen, keys) {
-        if request is .ListFiles(listing) { receive_files(mut screen.state, listing, files) } else { others.push(request.clone()) }
+        if request is .ListFiles(listing) { let _ = receive_files(mut screen.state, listing, files) } else { others.push(request.clone()) }
     }
     redraw(mut screen)
     others
 }
 
-priv fn labels(screen: Screen) -> Vec<str> { [choice.label.clone() for choice in screen.state.completion.choices] }
+priv fn labels(screen: Screen) -> Vec<str> {
+    if screen.state.completion.menu is .Some(menu) { [item.text.clone() for item in menu.picker.items] } else { [] }
+}
+
+priv fn selected(screen: Screen) -> str {
+    if screen.state.completion.menu is .Some(menu) && menu.picker.selected() is .Some(at) { menu.picker.items[at].text.clone() } else { "" }
+}
 
 test "typing / lists the commands and narrows them down" {
     let screen = open_screen(80, 24)
     assert send_keys(mut screen, "/") == []
-    assert screen.app.contains("→ /model [provider/model]") && screen.app.contains("Choose the model")
-    assert screen.app.contains("  1 of ${builtin_commands().len()}")
+    assert screen.app.contains("\n→ settings       Change settings\n  model          <provider/model> — Choose the model\n")
+    assert screen.app.contains("\n  (1/${builtin_commands().len()})\n")
     let _ = send_keys(mut screen, "ex")
-    assert labels(screen)[0] == "/export [path]"
+    assert labels(screen)[0] == "export"
     let _ = send_keys(mut screen, "zz")
     assert labels(screen).is_empty() && !screen.app.contains("→")
     let _ = send_keys(mut screen, "\u{7f}\u{7f}\t")
     assert screen.state.editor.text() == "/export " && labels(screen).is_empty()
 }
 
-test "Enter sends the chosen command, or waits for what it needs" {
+test "Enter completes a command and sends it" {
     let screen = open_screen(80, 24)
     assert send_keys(mut screen, "/sess\r") == [Request.Submit("/session")]
     end_turn(mut screen)
-    assert send_keys(mut screen, "/impo\r") == [] && screen.state.editor.text() == "/import "
-    assert send_keys(mut screen, "\u{15}/import\r") == [Request.Submit("/import")]
+    assert send_keys(mut screen, "/impo\r") == [Request.Submit("/import")]
 }
 
-test "an exact name goes before longer ones, and resources are listed too" {
+test "what is not a command is a prompt" {
+    let screen = open_screen(80, 24)
+    assert send_keys(mut screen, "/zzz it\r") == [Request.Submit("/zzz it")]
+}
+
+test "an exact name goes before longer ones, and skills go by their own name first" {
     let screen = open_screen(80, 24)
     screen.state.commands = [
-        CommandInfo { name: "newest", description: "" }, CommandInfo { name: "skill:renew", description: "Renews\nthings" },
+        CommandInfo { name: "newest", description: "" }, CommandInfo { name: "skill:renew", argument: "<x>", description: "[p] Renews\nthings" },
     ]
     let _ = send_keys(mut screen, "/new")
-    assert labels(screen) == ["/new", "/newest", "/skill:renew"]
-    assert screen.app.contains("Renews things")
+    assert labels(screen) == ["new", "newest", "skill:renew"]
+    assert screen.app.contains("skill:renew  <x> — [p] Renews things")
     assert send_keys(mut screen, "\u{1b}[B\u{1b}[B\r") == [Request.Submit("/skill:renew")]
+    end_turn(mut screen)
+    let _ = send_keys(mut screen, "/skill:")
+    assert labels(screen) == ["skill:renew"]
 }
 
 test "the arrows go round, and Escape closes the list and nothing else" {
     let screen = open_screen(80, 24)
     let _ = send_keys(mut screen, "wait\r/")
-    let count = labels(screen).len()
+    let commands = labels(screen)
     let _ = send_keys(mut screen, "\u{1b}[A")
-    assert screen.state.completion.selected == count - 1 && screen.app.contains("  $count of $count")
+    assert selected(screen) == commands[commands.len() - 1] && screen.app.contains("  (${commands.len()}/${commands.len()})")
     let _ = send_keys(mut screen, "\u{1b}[B")
-    assert screen.state.completion.selected == 0
+    assert selected(screen) == commands[0]
     let _ = send_keys(mut screen, "\u{1b}[6~\u{1b}[6~\u{1b}[5~")
-    assert screen.state.completion.selected == 5
+    assert selected(screen) == commands[5]
     assert send_keys(mut screen, "\u{1b}[27u") == []
     assert labels(screen).is_empty() && screen.state.editor.text() == "/" && !screen.state.cancelling
 }
@@ -68,40 +81,93 @@ test "/ is a command only at the start, and a path is not one" {
     }
 }
 
-test "@ finds files, and goes on inside a chosen directory" {
+test "the arguments of /model and /thinking are completed, and Enter does not send them yet" {
     let screen = open_screen(80, 24)
-    let files: Vec<str> = ["README.md", "docs/", "docs/tree.md", "src/", "src/core/", "src/core/tools.blood", "src/main.blood"]
+    screen.state.status.offers = Offers {
+        models: [Offered { label: "one", detail: "a", value: "a/one", search: "one a" }, Offered { label: "two", detail: "b", value: "b/two", search: "two b" }],
+        levels: ["low", "high"],
+    }
+    let _ = send_keys(mut screen, "/model ")
+    assert screen.app.contains("\n→ one                             a\n  two                             b\n")
+    let _ = send_keys(mut screen, "tw")
+    assert labels(screen) == ["two"]
+    assert send_keys(mut screen, "\r") == [] && screen.state.editor.text() == "/model b/two"
+    assert send_keys(mut screen, "\r") == [Request.Submit("/model b/two")]
+    end_turn(mut screen)
+    let _ = send_keys(mut screen, "/thinking h")
+    assert labels(screen) == ["high"]
+    let _ = send_keys(mut screen, "\u{15}/copy x")
+    assert labels(screen).is_empty()
+}
+
+const FILES: [str; 8] = ["README.md", "docs/", "docs/my notes.md", "docs/tree.md", "src/", "src/core/", "src/core/tools.blood", "src/main.blood"]
+
+test "@ finds files, and the @ goes when one is chosen" {
+    let screen = open_screen(80, 24)
+    let files = [file.clone() for file in FILES]
     assert send_keys(mut screen, "see @") == [Request.ListFiles(Listing { dir: "", deep: true })]
     let _ = complete(mut screen, "\u{15}see @", files)
-    assert labels(screen) == ["README.md", "docs/", "src/"]
-    let _ = complete(mut screen, "tools", files)
-    assert labels(screen) == ["src/core/tools.blood"]
-    let _ = complete(mut screen, "\u{1b}[27u\u{15}see @src", files)
-    assert labels(screen)[0] == "src/"
-    let _ = complete(mut screen, "\r", files)
-    assert screen.state.editor.text() == "see src/" && labels(screen) == ["src/core/", "src/main.blood"]
-    let _ = complete(mut screen, "mn", files)
-    assert labels(screen) == ["src/main.blood"]
+    assert labels(screen)[..4] == ["src/", "docs/", "README.md", "core/"]
+    assert screen.app.contains("\n  core/                           src/core\n")
+    let _ = complete(mut screen, "ma", files)
+    assert labels(screen) == ["main.blood"]
     assert complete(mut screen, "\t", files) == []
-    assert screen.state.editor.text() == "see src/main.blood" && labels(screen).is_empty()
-    assert complete(mut screen, " please\r", files) == [Request.Submit("see src/main.blood please")]
+    assert screen.state.editor.text() == "see src/main.blood " && labels(screen).is_empty()
+    assert complete(mut screen, "please\r", files) == [Request.Submit("see src/main.blood please")]
+}
+
+test "a search goes on inside a chosen directory" {
+    let screen = open_screen(80, 24)
+    let files = [file.clone() for file in FILES]
+    let _ = complete(mut screen, "see (@sr", files)
+    assert complete(mut screen, "\r", files) == []
+    assert screen.state.editor.text() == "see (src/" && labels(screen).is_empty()
+    assert send_keys(mut screen, "t") == [Request.ListFiles(Listing { dir: "src/", deep: true })]
+    let _ = receive_files(mut screen.state, Listing { dir: "src/", deep: true }, ["core/", "core/tools.blood", "main.blood"])
+    assert labels(screen) == ["tools.blood"]
+    let _ = send_keys(mut screen, "\t")
+    assert screen.state.editor.text() == "see (src/core/tools.blood "
+    // A directory that is not there leaves a search for the path as a whole.
+    let _ = send_keys(mut screen, "@e/tool")
+    assert receive_files(mut screen.state, Listing { dir: "e/", deep: true }, []) == .ListFiles(Listing { dir: "", deep: true })
+    let _ = receive_files(mut screen.state, Listing { dir: "", deep: true }, files)
+    assert labels(screen) == ["tools.blood"]
+}
+
+test "a path with a space gets quotes, and more can be typed in them" {
+    let screen = open_screen(80, 24)
+    let _ = complete(mut screen, "@notes\t", ["docs/", "docs/my notes.md"])
+    assert screen.state.editor.text() == "\"docs/my notes.md\" "
+    let _ = complete(mut screen, "\u{15}my\t", ["my files/", "other"])
+    assert screen.state.editor.text() == "\"my files/\"" && screen.state.editor.caret() == 10
+    let _ = complete(mut screen, "a\t", ["a b", "c"])
+    assert screen.state.editor.text() == "\"my files/a b\""
 }
 
 test "Tab completes the path before the cursor" {
     let screen = open_screen(80, 24)
     assert send_keys(mut screen, "x ~/no\t") == [Request.ListFiles(Listing { dir: "~/", deep: false })]
-    let home: Vec<str> = [".notes", "news/", "notes/", "notes.md"]
+    let home: Vec<str> = [".notes", "news/", "Notes.md", "notes/", "a"]
     let _ = complete(mut screen, "\u{15}x ~/no\t", home)
-    assert labels(screen) == ["notes/", "notes.md"]
+    assert labels(screen) == ["notes/", "Notes.md"]
+    assert screen.app.contains("\n→ notes/\n  Notes.md\n")
+    assert send_keys(mut screen, "\t") == [] && screen.state.editor.text() == "x ~/notes/"
     assert send_keys(mut screen, "\t") == [Request.ListFiles(Listing { dir: "~/notes/", deep: false })]
-    assert screen.state.editor.text() == "x ~/notes/"
     // The only match goes in at once.
     let _ = complete(mut screen, "\u{15}~/ne\t", home)
     assert screen.state.editor.text() == "~/news/" && labels(screen).is_empty()
-    let _ = complete(mut screen, "\u{15}~/.\t", home)
-    assert screen.state.editor.text() == "~/.notes"
-    let _ = complete(mut screen, "\u{15}none\t", home)
+    let _ = complete(mut screen, "\u{15}\t", home)
+    assert labels(screen) == ["news/", "notes/", ".notes", "a", "Notes.md"]
+    let _ = complete(mut screen, "\u{1b}[27u\u{15}none\t", home)
     assert labels(screen).is_empty() && screen.state.editor.text() == "none"
+}
+
+priv fn place(line: str) -> (u64, str) { if context_in(line, 0, true) is .Some(x) { (x.start, x.typed.clone()) } else { (99u64, "") } }
+
+test "where a completion starts" {
+    assert place("see `src/ma") == (5, "src/ma") && place("app/[slug]/pa") == (0, "app/[slug]/pa")
+    assert place("--dir=src") == (6, "src") && place("say \"a b") == (4, "a b") && place("见，src") == (6, "src")
+    assert context_in("a@b", 0, false).is_none() && context_in("x (@b", 0, false) is .Some(_)
 }
 
 test "listing files" {

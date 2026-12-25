@@ -39,7 +39,7 @@ priv linear struct Job { request: pi_blood.coding_agent.rpc.Request, cancel: std
 
 /// Serves until stdin ends, or until SIGINT, SIGTERM or SIGHUP. Either way everything that still
 /// runs is cancelled and its processes are killed first. A signal abandons unread output and
-/// exits with its usual status. Further signals never bypass command cleanup.
+/// exits with its usual status. A second one does not wait for the tasks to end.
 /// Call this before starting any task, as `Signals` asks.
 pub fn run(move conversation: pi_blood.coding_agent.conversation.Conversation)
     needs {
@@ -49,7 +49,7 @@ pub fn run(move conversation: pi_blood.coding_agent.conversation.Conversation)
     fails { std.sys.IoError }
 {
     std.sys.Process.ignore_sigpipe()
-    for warning in conversation.warnings { std.sys.Stdio.eprintln(warning) }
+    for warning in conversation.script_warnings { std.sys.Stdio.eprintln(warning) }
     let signals = pi_blood.coding_agent.bash_tool.watch_signals()?
     defer std.sys.Signals.close(move signals)?
     let state = std.sync.Mutex.new(pi_blood.coding_agent.rpc.state_of(conversation))
@@ -113,15 +113,16 @@ priv fn wait_for_end(
     cancels: std.sync.Mutex<Cancels>,
     output: std.tasks.CancelSource,
 )
-    needs { pi_blood.coding_agent.mcp.Mcp, std.sys.Process, std.sys.Signals }
+    needs { pi_blood.coding_agent.mcp.Mcp, std.sys.Fs, std.sys.Process, std.sys.Signals }
 {
     let first: Option<std.sys.Signal> = .None
     while !running_tasks.try_wait() {
         let received = std.sys.Signals.wait(signals, .Some(50_000_000)) ?? .None
         if first is .Some(signal) && (state.try_with { s => !s.is_busy() } ?? false) {
             pi_blood.coding_agent.mcp.Mcp.stop()
-            std.sys.Process.exit(match signal { .Int => 130, .Hup => 129, _ => 143 })
+            std.sys.Process.exit(pi_blood.coding_agent.ending.status_of(signal))
         }
+        if first.is_some() && received is .Some(signal) { pi_blood.coding_agent.ending.exit_now(signal) }
         if first.is_none() { first = received }
         // Repeat for a request already being accepted when the signal arrived.
         if first.is_some() {
