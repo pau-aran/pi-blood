@@ -1,0 +1,141 @@
+namespace pi_blood.mcp
+
+/// Answers `<method> <url>` with the status and body that `script` holds for it, else with 404.
+priv layer FakeWeb(move script: Vec<(str, u16, str)>): http.Client needs { http.Client, http.ClientStubCtrl } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let reply: http.StubReply = .Ok { status: 404 }
+        for (wanted, status, body) in script {
+            if wanted == "${req.method.name()} ${req.url}" { reply = .Ok { status, body: std.bytes.of_str(body) } }
+        }
+        http.ClientStubCtrl.set_default_reply(.Some(reply))
+        http.Client.open(req)?
+    }
+    ..
+}
+
+priv const RESOURCE: str = r#"{"resource":"https://mcp.test/v1","authorization_servers":["https://auth.test/team/"],"scopes_supported":["read","write"]}"#
+priv const METADATA: str = r#"{"issuer":"https://auth.test/team","authorization_endpoint":"https://auth.test/authorize?x=1","token_endpoint":"https://auth.test/token","registration_endpoint":"https://auth.test/register","code_challenge_methods_supported":["S256"],"authorization_response_iss_parameter_supported":true}"#
+
+priv fn form_sent(req: http.ClientRequest) -> str { if req.body is .Text(text) { text.clone() } else { "" } }
+
+priv fn no_challenge() -> Challenge { parse_challenge("Bearer") }
+
+
+priv fn asked_urls() -> Vec<str> needs { http.ClientStubCtrl } { [req.url.clone() for req in http.ClientStubCtrl.requests()] }
+
+priv fn auth_server(changes: Vec<(str, std.json.Value)> = []) -> AuthServer fails { SignInError } {
+    read_auth_server(with_fields(std.json.Value.parse(METADATA) ?? .Null, changes), std.json.Value.parse(RESOURCE) ?? .Null, "https://mcp.test/v1/mcp")?
+}
+
+test "a challenge is read whether its values are quoted or not" {
+    let c = parse_challenge(r#"Bearer realm="a, \"b\"", error=insufficient_scope, scope="read write",resource_metadata="https://x.test/m?a=b""#)
+    assert c.error == "insufficient_scope" && c.scope == "read write" && c.metadata_url == "https://x.test/m?a=b"
+    let empty = parse_challenge("")
+    assert empty.error.is_empty() && empty.scope.is_empty() && empty.metadata_url.is_empty()
+}
+
+test "the authorization server is found through the server's own metadata" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), FakeWeb([
+        ("GET https://mcp.test/.well-known/oauth-protected-resource", 200, RESOURCE),
+        ("GET https://auth.test/.well-known/openid-configuration/team", 200, METADATA),
+    ]) } {
+        let found = discover_auth_server("https://mcp.test/v1/mcp", no_challenge(), "")?
+        assert found.token_endpoint == "https://auth.test/token" && found.scope == "read write" && found.resource == "https://mcp.test/v1"
+        assert asked_urls() == [
+            "https://mcp.test/.well-known/oauth-protected-resource/v1/mcp", "https://mcp.test/.well-known/oauth-protected-resource",
+            "https://auth.test/.well-known/oauth-authorization-server/team", "https://auth.test/.well-known/openid-configuration/team",
+        ]
+    }
+}
+
+test "a server without metadata is its own authorization server" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), FakeWeb([]) } {
+        let found = discover_auth_server("https://Old.test/mcp", no_challenge(), "")?
+        assert found.authorization_endpoint == "https://old.test/authorize" && found.registration_endpoint == "https://old.test/register"
+        assert found.resource == "https://old.test/mcp"
+    }
+}
+
+test "metadata that names someone else is refused, unless the user chose it" {
+    let other = METADATA.replace("auth.test/team\"", "evil.test\"")
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), FakeWeb([
+        ("GET https://mcp.test/meta", 200, RESOURCE),
+        ("GET https://other.test/meta", 200, RESOURCE),
+        ("GET https://auth.test/.well-known/oauth-authorization-server/team", 200, other.clone()),
+    ]) } {
+        let challenge = Challenge { metadata_url: "https://mcp.test/meta", scope: "", error: "" }
+        let refused = try discover_auth_server("https://mcp.test/v1/mcp", challenge, "")
+        assert refused is .Err(SignInError { message, .. }) && message.contains("calls itself \"https://evil.test\"")
+        let chosen = discover_auth_server("https://mcp.test/v1/mcp", challenge, "https://auth.test/.well-known/oauth-authorization-server/team")?
+        assert chosen.issuer == "https://evil.test"
+        let elsewhere = try discover_auth_server("https://mcp.test/v2", challenge, "")
+        assert elsewhere is .Err(SignInError { message, .. }) && message.contains("about another server")
+    }
+}
+
+test "credentials are only sent encrypted or to this machine" {
+    assert is_safe_url("https://a.test/x") && is_safe_url("http://127.0.0.1:80/") && is_safe_url("http://[::1]/") && is_safe_url("http://localhost")
+    assert !is_safe_url("http://a.test") && !is_safe_url("http://localhost.a.test") && !is_safe_url("ftp://localhost") && !is_safe_url("")
+    assert (try auth_server([("token_endpoint", .Str("http://auth.test/token"))])).is_err()
+    assert (try auth_server([("code_challenge_methods_supported", list([.Str("plain")]))])).is_err()
+}
+
+test "a client registers, and its sign-in page proves the code later" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), FakeWeb([
+        ("POST https://auth.test/register", 201, r#"{"client_id":"c 1"}"#),
+        ("POST https://auth.test/token", 200, r#"{"access_token":"a1","refresh_token":"r1","expires_in":60,"token_type":"Bearer"}"#),
+    ]) } {
+        let server = auth_server()?
+        let client = register_client(server, "tester", "http://127.0.0.1:9/callback", "read")?
+        assert client.id == "c 1" && client.secret.is_empty()
+        let asked = authorize(server, client, "http://127.0.0.1:9/callback", "read write")?
+        assert asked.url.starts_with("https://auth.test/authorize?x=1&response_type=code&client_id=c%201&redirect_uri=http%3A%2F%2F127.0.0.1%3A9%2Fcallback&state=")
+        assert asked.url.ends_with("&code_challenge_method=S256&resource=https%3A%2F%2Fmcp.test%2Fv1&scope=read%20write")
+        assert authorize(server, client, "", "")?.state != asked.state
+        let tokens = redeem_code(server, client, asked, "code/1")?
+        assert tokens.access == "a1" && tokens.refresh == "r1" && tokens.expires_in_s == 60
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].body is .Json(body) && body.contains(r#""redirect_uris":["http://127.0.0.1:9/callback"]"#) && body.contains(r#""token_endpoint_auth_method":"none""#)
+        assert sent[1].headers.get("Content-Type") == .Some("application/x-www-form-urlencoded") && !sent[1].headers.contains("Authorization")
+        let form = form_sent(sent[1])
+        assert std.url.query_param(form, "code")? == "code/1" && std.url.query_param(form, "client_id")? == "c 1"
+        let challenge = std.enc.base64_str(std.crypto.sha256(std.url.query_param(form, "code_verifier")?), .UrlNoPad)
+        assert asked.url.contains("&code_challenge=$challenge&")
+    }
+}
+
+test "a secret goes where the authorization server wants it" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), FakeWeb([("POST https://auth.test/token", 200, r#"{"access_token":"a2"}"#)]) } {
+        let client = ClientId { id: "id", secret: "s:1" }
+        let old = Tokens { access: "a1", refresh: "r1", scope: "read", expires_in_s: 0 }
+        let new = refresh_tokens(auth_server()?, client, old)?
+        assert new.access == "a2" && new.refresh == "r1" && new.scope == "read"
+        let _ = refresh_tokens(auth_server([("token_endpoint_auth_methods_supported", list([.Str("client_secret_post")]))])?, client, old)?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].headers.get("Authorization") == .Some("Basic ${std.enc.base64_str("id:s%3A1", .Standard)}")
+        assert !sent[1].headers.contains("Authorization") && form_sent(sent[1]).ends_with("&client_id=id&client_secret=s%3A1")
+    }
+}
+
+test "the authorization server's refusal is passed on" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), FakeWeb([
+        ("POST https://auth.test/token", 400, r#"{"error":"invalid_grant","error_description":"too old"}"#),
+        ("POST https://auth.test/register", 500, "oops"),
+    ]) } {
+        let client = ClientId { id: "id", secret: "" }
+        let refused = try refresh_tokens(auth_server()?, client, Tokens { access: "", refresh: "r", scope: "", expires_in_s: 0 })
+        assert refused is .Err(SignInError { code: "invalid_grant", message: "The authorization server refused: too old" })
+        assert (try register_client(auth_server()?, "x", "", "")) is .Err(SignInError { message: "The authorization server refused: HTTP 500", .. })
+    }
+}
+
+test "only the answer to this sign-in counts" {
+    let server = auth_server()?
+    let asked = Authorization { url: "", state: "s1", redirect_uri: "", verifier: "" }
+    let issuer = "iss=https%3A%2F%2Fauth.test%2Fteam"
+    assert read_redirect(server, asked, "code=c%2F1&state=s1&$issuer")? == .Some("c/1")
+    assert read_redirect(server, asked, "code=c&state=s2&$issuer")?.is_none() && read_redirect(server, asked, "")?.is_none()
+    assert (try read_redirect(server, asked, "code=c&state=s1")).is_err()
+    assert (try read_redirect(server, asked, "code=c&state=s1&iss=https://evil.test")).is_err()
+    assert (try read_redirect(server, asked, "state=s1&error=access_denied&$issuer")) is .Err(SignInError { code: "access_denied", .. })
+}
