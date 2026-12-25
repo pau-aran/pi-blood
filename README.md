@@ -71,7 +71,7 @@ In a terminal, `pi_blood` opens the interactive view and asks the prompt, if the
 | Ctrl-O | Show tool output in full, or cut to its last lines |
 | Ctrl-T | Show or hide thinking, also in later sessions (`hideThinkingBlock` in the settings) |
 | Ctrl-G | Edit the prompt in the `externalEditor` of the settings, `$VISUAL`, `$EDITOR` or `nano` |
-| Ctrl-V | Paste an image, as the path of a file with it, or text; needs `wl-paste`, `xclip`, `xsel` or `pbpaste` |
+| Ctrl-V | Paste an image or text. An image shows as the path of a file, and is sent with the prompt while that is in it; needs `wl-paste`, `xclip`, `xsel` or `pbpaste` |
 | Ctrl-Z | Suspend; `fg` in the shell goes on. The turn stops meanwhile, but not the commands it runs |
 | Page Up, Page Down, mouse wheel | Scroll; Ctrl-Home and Ctrl-End go to the ends, Ctrl-Up and Ctrl-Down to a prompt |
 
