@@ -167,7 +167,7 @@ A line that starts with `/` is a command:
 | `/thinking [level]` | Set how much the model thinks, or choose from the levels it has |
 | `/new` | Start a new session, cancelling the turn |
 | `/resume` | Continue another session. Tab switches between those of this directory and all; typing searches what was said, with `"phrases"` and `re:patterns`. Ctrl+S orders, Ctrl+N shows only named ones, Ctrl+R renames and Ctrl+D deletes, with the `trash` command if there is one |
-| `/tree` | Go back to an earlier point of the session, on any of its branches |
+| `/tree` | Go back to an earlier point of the session, on any of its branches. Typing searches the entries, the keys on top fold branches, filter the entries, copy one and label it |
 | `/fork` | Start a new session from an earlier prompt |
 | `/scoped-models` | Choose and order the models that Ctrl-P goes through, at once for this session; Ctrl-S saves them as `enabledModels` |
 | `/settings` | Change settings in the settings file of the agent directory. Enter goes through the values, and typing searches |
@@ -180,7 +180,7 @@ A line that starts with `/` is a command:
 | `/copy` | Copy the last reply |
 | `/reload` | Read settings, `keybindings.json`, `models.json`, themes, skills, prompt templates, context files and MCP servers again |
 | `/mcp [server]` | Show the MCP servers and change how they are used |
-| `/trust` | Decide whether to trust the project from the next run on |
+| `/trust` | Show what is decided about the project, and trust it, the folder above or neither from the next run on |
 | `/hotkeys` | Show the keyboard shortcuts |
 | `/quit` | Exit |
 | `/skill:name [text]`, `/template [text]` | Send the skill's or the prompt template's text |
@@ -287,11 +287,10 @@ session storage, shell path and command prefix take effect at startup, and with 
 Invalid JSON is reported.
 
 Project trust uses the nearest saved directory decision in the agent directory's `trust.json`, then
-`defaultProjectTrust`. With `ask`, a project that has something in `.pi` or `.agents/skills` brings up a question before the
-view opens: trust the project, its parent directory, or neither, for good or for this session. Outside the interactive mode
-such a project is not trusted. One without anything to trust is, also with what it gets later: `/reload` then saves the decision. Use
-`/trust` to see what is saved and change it for future runs. Context files and the initial `sessionDir`
-lookup do not require trust. Trust does not sandbox tools.
+`defaultProjectTrust` (`ask`, `always` or `never`). `ask` asks at the start of interactive mode, where an answer can
+also be for that run only, and skips protected resources elsewhere. A project without anything to protect is
+trusted, also with what it gets later: `/reload` then saves the decision. Use `/trust` to save a decision for future
+runs. Context files and the initial `sessionDir` lookup do not require trust. Trust does not sandbox tools.
 
 A request that fails for a reason that may pass, such as an overloaded provider, is sent again up to three
 times, after two, four and eight seconds. The `retry` settings change that, and with `retry.provider.maxRetries`
