@@ -1,7 +1,7 @@
 /// Keys, in Pi's order: the one given for this run, `auth.json`, `models.json`, then the environment.
 namespace pi_blood.coding_agent.registry
 
-/// The API key stored for `provider`, as written. OAuth credentials are passed over.
+/// The API key stored for `provider`, as written.
 priv fn Registry.stored_key(r: Registry, provider: str) -> Option<str> {
     let entry = r.stored.get_view(provider)?
     if text_at(entry, "type")? != "api_key" { return .None }
@@ -9,7 +9,7 @@ priv fn Registry.stored_key(r: Registry, provider: str) -> Option<str> {
 }
 
 /// The key in either file for `provider`, as written.
-priv fn Registry.written_key(r: Registry, provider: str) -> Option<str> {
+fn Registry.written_key(r: Registry, provider: str) -> Option<str> {
     let stored = r.stored_key(provider)
     if stored.is_some() { stored } else { text_at(member(r.config, provider), "apiKey") }
 }
@@ -30,6 +30,8 @@ pub fn Registry.env_of(r: Registry, provider: str) -> std.sys.EnvMap {
 /// Takes `key` for `provider` before any other. It is not saved.
 pub fn Registry.use_key(mut r: Registry, provider: str, key: str) { r.given = .Some((provider.clone(), key.clone())) }
 
+priv fn is_given(r: Registry, provider: str) -> bool { r.given_key(provider).is_some() }
+
 priv fn Registry.given_key(r: Registry, provider: str) -> Option<str> {
     if r.given is .Some((owner, key)) && owner == provider { .Some(key.clone()) } else { .None }
 }
@@ -41,15 +43,13 @@ pub fn Registry.knows(r: Registry, provider: str) -> bool {
 
 /// Whether something is written for `provider`, even if it does not resolve.
 pub fn Registry.has_credential(r: Registry, provider: str) -> bool {
-    r.written_key(provider).is_some() || r.has_key(provider)
+    token_of(r, provider).is_some() || r.written_key(provider).is_some() || r.has_key(provider)
 }
 
-/// The token that Anthropic takes as bearer authentication, if there is no key.
+/// The token that Anthropic takes as bearer authentication, if nothing is written for it.
 priv fn bearer_token(r: Registry, provider: str) -> Option<str> {
-    if provider != "anthropic" || r.given_key(provider).is_some() || r.written_key(provider).is_some() { return .None }
-    provide { std.sys.Env.Fixed(r.env_of(provider)) } {
-        if std.sys.Env.var_non_empty("ANTHROPIC_API_KEY").is_some() { .None } else { std.sys.Env.var_non_empty("ANTHROPIC_AUTH_TOKEN") }
-    }
+    if provider != "anthropic" || r.given_key(provider).is_some() || r.written_key(provider).is_some() || token_of(r, provider).is_some() { return .None }
+    provide { std.sys.Env.Fixed(r.env_of(provider)) } { std.sys.Env.var_non_empty("ANTHROPIC_AUTH_TOKEN") }
 }
 
 /// Whether there is a key for `provider` to try. Commands are not run to find out.
@@ -57,15 +57,40 @@ pub fn Registry.has_key(r: Registry, provider: str) -> bool {
     if r.keyless.contains(provider) { return true }
     let needs_more = provide { std.sys.Env.Fixed(r.env_of(provider)) } { pi_blood.ai.provider.missing_variable(provider).is_some() }
     if needs_more { return false }
-    if r.given_key(provider).is_some() { return true }
+    if r.given_key(provider).is_some() || token_of(r, provider).is_some() { return true }
     if r.written_key(provider) is .Some(key) { return is_command(key) || (try interpolate(key, r.env_of(provider))).is_ok() }
     (try r.environment_key(provider)).is_ok()
+}
+
+/// What there is for a provider already.
+@derive(Eq)
+pub enum Configured {
+    No,
+    /// `auth.json` has a key that comes to nothing.
+    Unresolved,
+    SignIn,
+    /// Where the key is from, or nothing for `auth.json`.
+    Key(str),
+}
+
+/// What requests to `provider` would use. Commands are not run to find out.
+pub fn Registry.configured(r: Registry, provider: str) -> Configured {
+    if is_given(r, provider) { return .Key("runtime") }
+    if token_of(r, provider).is_some() { return .SignIn }
+    if r.stored.get_view(provider).is_some() { return if r.has_key(provider) { .Key("") } else { .Unresolved } }
+    if !r.has_key(provider) { return .No }
+    if r.written_key(provider) is .Some(key) { return .Key(if is_command(key) { "models_json_command" } else { "models_json_key" }) }
+    let env = r.env_of(provider)
+    let variables: Vec<str> = if provider == "anthropic" { ["ANTHROPIC_AUTH_TOKEN"] } else { [] }
+    if pi_blood.ai.provider.find_provider(provider) is .Some(known) { variables.append_cloned(known.variables) }
+    for variable in variables { if env.get(variable) is .Some(value) && !value.is_empty() { return .Key("env: $variable") } }
+    .Key(if provider == "anthropic" { "workload identity federation" } else { "cloud credentials" })
 }
 
 /// Checks that `provider` has a key. A command in `auth.json` runs now, and its output is kept; one in
 /// `models.json` waits for the requests.
 pub fn Registry.unlock(mut r: Registry, provider: str) needs { std.sys.Process } fails { pi_blood.ai.provider.SetupError } {
-    let commanded = r.written_key(provider) is .Some(key) && is_command(key)
+    let commanded = token_of(r, provider).is_none() && r.written_key(provider) is .Some(key) && is_command(key)
     if r.given_key(provider).is_some() || !commanded {
         let _ = r.key(provider)?
     } else if r.stored_key(provider).is_some() {
@@ -73,9 +98,11 @@ pub fn Registry.unlock(mut r: Registry, provider: str) needs { std.sys.Process }
     }
 }
 
+/// The key of `provider`, or the token of a sign-in even if that has expired.
 pub fn Registry.key(r: Registry, provider: str) -> str needs { std.sys.Process } fails { pi_blood.ai.provider.SetupError } {
     if r.keyless.contains(provider) { return "" }
     if r.given_key(provider) is .Some(key) { return key }
+    if token_of(r, provider) is .Some(token) { return token }
     if r.printed.lookup(provider) is .Some(key) { return key }
     let .Some(written) = r.written_key(provider) else { return r.environment_key(provider)? }
     resolve_value(written, r.env_of(provider)) catch {
@@ -86,7 +113,7 @@ pub fn Registry.key(r: Registry, provider: str) -> str needs { std.sys.Process }
     }
 }
 
-priv fn Registry.environment_key(r: Registry, provider: str) -> str fails { pi_blood.ai.provider.SetupError } {
+fn Registry.environment_key(r: Registry, provider: str) -> str fails { pi_blood.ai.provider.SetupError } {
     if pi_blood.ai.provider.find_provider(provider).is_none() {
         fail pi_blood.ai.provider.SetupError { message: "There is no key for $provider; set its apiKey in models.json" }
     }

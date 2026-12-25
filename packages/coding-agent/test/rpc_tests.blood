@@ -56,6 +56,13 @@ test "every supported command decodes" {
     }
 }
 
+test "the result of a tool that failed with an outcome of its own says so" {
+    let result = pi_blood.ai.message.ToolResult { call_id: "c", tool_name: "bash", content: [.Text { text: "no" }], is_error: true, timestamp: 1 }
+    assert result_value(result).encode() == r#"{"content":[{"type":"text","text":"no"}]}"#
+    result.structured = .Some(object([("exit_code", std.json.Value.from_u64(3))]))
+    assert result_value(result).encode() == r#"{"content":[{"type":"text","text":"no"}],"structuredContent":{"exit_code":3},"isError":true}"#
+}
+
 test "a line that is not JSON gets a parse response" {
     let record = refusal("nope")
     assert record.starts_with(r#"{"type":"response","command":"parse","success":false,"error":"Failed to parse command: "#)
@@ -64,7 +71,6 @@ test "a line that is not JSON gets a parse response" {
 
 test "an unsupported command is refused by name" {
     assert refusal(r#"{"id":"x","type":"dance"}"#) == "{\"id\":\"x\",\"type\":\"response\",\"command\":\"dance\",\"success\":false,\"error\":\"Unknown command: dance\"}\n"
-    assert refusal(r#"{"type":"extension_ui_response","id":"u","cancelled":true}"#).contains(r#""success":false,"error":"Unknown command: extension_ui_response""#)
     assert refusal("[1]") == "{\"type\":\"response\",\"success\":false,\"error\":\"Unknown command: undefined\"}\n"
 }
 
@@ -241,7 +247,7 @@ test "steering goes one per turn and a follow-up waits for the agent to stop" {
     assert shape(s.after_run(.Stop).records) == "agent_end agent_settled"
 }
 
-test "queued messages go on after an abort, which is answered once nothing runs" {
+test "queued messages stay behind after an abort, which is answered once nothing runs" {
     let s = idle()
     let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
     let _ = start_turn(mut s, 1)
@@ -250,13 +256,10 @@ test "queued messages go on after an abort, which is answered once nothing runs"
     assert aborting.execute && aborting.records.is_empty()
     let _ = event(mut s, reply([], .Aborted))
     let step = s.after_run(.Aborted)
-    assert step.execute && shape(step.records) == "agent_end"
-    assert start_turn(mut s, 3)[3].contains("later")
-    let _ = event(mut s, reply([], .Stop))
-    let last = s.after_run(.Stop)
-    assert !last.execute && shape(last.records) == "agent_end agent_settled response"
-    assert last.records[1].contains("\"aborted\":false")
-    assert last.records[2] == "{\"id\":\"a\",\"type\":\"response\",\"command\":\"abort\",\"success\":true}\n"
+    assert !step.execute && shape(step.records) == "agent_end agent_settled response"
+    assert step.records[1].contains("\"aborted\":true")
+    assert send(mut s, r#"{"type":"get_state"}"#).records[0].contains(r#""pendingMessageCount":1"#)
+    assert step.records[2] == "{\"id\":\"a\",\"type\":\"response\",\"command\":\"abort\",\"success\":true}\n"
 }
 
 test "an abort with an empty queue settles, and so does leaving the session with a full one" {
@@ -321,8 +324,8 @@ test "state, messages and statistics describe the conversation" {
     let s = idle()
     let state = send(mut s, r#"{"type":"get_state"}"#).records[0]
     assert state.contains(r#""isStreaming":false"#) && state.contains(r#""sessionFile":"/s.jsonl","sessionId":"sid""#)
-    assert state.contains(r#""model":{"type":"chat","id":"m","name":"m","api":"anthropic-messages""#)
-    assert send(mut s, r#"{"type":"get_last_assistant_text"}"#).records[0].contains(r#""data":{"text":null}"#)
+    assert state.contains(r#""model":{"id":"m","name":"m","api":"anthropic-messages","provider":"anthropic","baseUrl":"https://api.anthropic.com","reasoning":false,"input":["text"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":1000,"maxTokens":100,"type":"chat"}"#)
+    assert send(mut s, r#"{"type":"get_last_assistant_text"}"#).records[0].contains("\"success\":true,\"data\":{}}\n")
     let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
     let _ = start_turn(mut s, 1)
     let _ = event(mut s, reply([.Text { text: "hello" }, call_block()], .ToolUse))
@@ -336,13 +339,67 @@ test "state, messages and statistics describe the conversation" {
     assert stats.contains(r#""contextUsage":{"tokens":"#)
 }
 
-test "an empty session name and compaction during a run are refused" {
+test "an empty session name is refused, and an answer for an extension passed over" {
     let s = idle()
     assert send(mut s, r#"{"type":"set_session_name","name":"  "}"#).records[0].contains("Session name cannot be empty")
-    assert send(mut s, r#"{"type":"set_session_name","name":"n"}"#).execute
     assert send(mut s, r#"{"type":"abort"}"#).records[0].contains("\"success\":true")
+    let step = send(mut s, r#"{"type":"extension_ui_response","id":"u","cancelled":true}"#)
+    assert step.records.is_empty() && !step.execute
+}
+
+test "a compaction during a run waits for the end of the run" {
+    let s = idle()
     let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
+    let _ = start_turn(mut s, 1)
+    let step = send(mut s, r#"{"type":"compact"}"#)
+    assert step.records.is_empty() && step.execute && s.interrupts_run()
     assert send(mut s, r#"{"type":"compact"}"#).records[0].contains("\"success\":false")
+    let _ = s.after_run(.Aborted)
+    assert s.is_working() && send(mut s, r#"{"type":"prompt","message":"more"}"#).records[0].contains("\"success\":false")
+    assert s.begin_compaction() == ["{\"type\":\"compaction_start\",\"reason\":\"manual\"}\n"] && !s.interrupts_run()
+}
+
+/// A model that thinks at `levels`.
+priv fn thinker(id: str, levels: Vec<pi_blood.ai.message.ThinkingLevel>) -> pi_blood.ai.provider.Model {
+    pi_blood.ai.provider.Model { efforts: [pi_blood.ai.provider.Effort { level, value: level.name() } for level in levels], ..test_model(id) }
+}
+
+test "the model, level, name and automatic parts change at once, during a run too, which hears of it later" {
+    let s = idle()
+    s.available = [test_model("m"), thinker("t", [.Low, .High])]
+    let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
+    let _ = start_turn(mut s, 1)
+    let step = send(mut s, r#"{"type":"set_model","provider":"anthropic","modelId":"t"}"#)
+    assert !step.execute && shape(step.records) == "thinking_level_changed response" && step.records[1].contains(r#""data":{"id":"t""#)
+    assert send(mut s, r#"{"type":"set_thinking_level","level":"high"}"#).records == [
+        "{\"type\":\"thinking_level_changed\",\"level\":\"high\"}\n", "{\"type\":\"response\",\"command\":\"set_thinking_level\",\"success\":true}\n",
+    ]
+    assert send(mut s, r#"{"type":"cycle_thinking_level"}"#).records[1].contains(r#""data":{"level":"low"}"#)
+    let named = send(mut s, r#"{"type":"set_session_name","name":" work "}"#).records.clone()
+    assert named[0] == "{\"type\":\"session_info_changed\",\"name\":\"work\"}\n" && named[1].contains("\"success\":true")
+    let _ = send(mut s, r#"{"type":"set_auto_compaction","enabled":false}"#)
+    let _ = send(mut s, r#"{"type":"set_auto_retry","enabled":false}"#)
+    let state = send(mut s, r#"{"type":"get_state"}"#).records[0]
+    assert state.contains(r#""id":"t""#) && state.contains(r#""thinkingLevel":"low""#) && state.contains(r#""sessionName":"work","autoCompactionEnabled":false"#)
+    assert send(mut s, r#"{"type":"cycle_model"}"#).records[1].contains(r#""data":{"model":{"id":"m""#)
+    let changes = s.take_changes()
+    assert changes.len() == 9 && changes[0] is .Model { model, .. } && model.id == "t" && changes[4] is .Name { name } && name == "work"
+    assert s.take_changes().is_empty()
+    let _ = s.after_run(.Stop)
+    assert send(mut s, r#"{"type":"set_auto_retry","enabled":true}"#).execute
+    assert send(mut s, r#"{"type":"set_model","provider":"openai","modelId":"t"}"#).records[0].contains("Model not found: openai/t")
+}
+
+test "what is switched is also a setting" {
+    for (line, key, value) in [
+        (r#"{"type":"set_steering_mode","mode":"all"}"#, "steeringMode", r#""all""#),
+        (r#"{"type":"set_follow_up_mode","mode":"one-at-a-time"}"#, "followUpMode", r#""one-at-a-time""#),
+        (r#"{"type":"set_auto_compaction","enabled":false}"#, "compaction.enabled", "false"),
+        (r#"{"type":"set_auto_retry","enabled":true}"#, "retry.enabled", "true"),
+    ] {
+        assert decoded(line)?.command.setting() is .Some((name, kept)) && name == key && kept.encode() == value
+    }
+    assert decoded(r#"{"type":"get_state"}"#)?.command.setting().is_none()
 }
 
 priv fn bash_records(mut s: State, command: str, cancelled: bool) -> Vec<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
@@ -404,10 +461,7 @@ test "the server's part of a command is answered from the new state" {
     let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
     let _ = start_turn(mut s, 1)
     let _ = s.after_run(.Aborted)
-    let named = s.session_named(decoded(r#"{"type":"set_session_name","name":"work"}"#)?)
-    assert named[0] == "{\"type\":\"session_info_changed\",\"name\":\"work\"}\n" && named[1].contains("\"success\":true")
-    let other = pi_blood.ai.provider.Model { provider: "openai", id: "n", api: "openai-responses", base_url: "https://api.openai.com/v1", context_window: 5, max_output: 1 }
-    assert s.model_changed(decoded(r#"{"type":"set_model","provider":"openai","modelId":"n"}"#)?, other, .Off)[0].contains(r#""data":{"type":"chat","id":"n","name":"n","api":"openai-responses","provider":"openai","baseUrl":"https://api.openai.com/v1""#)
+    let _ = send(mut s, r#"{"type":"set_session_name","name":"work"}"#)
     assert s.session_changed(decoded(r#"{"type":"new_session"}"#)?, State.new(test_model("m"), SessionInfo { id: "next", file: .None, name: .None }, []), .None).contains(r#""data":{"cancelled":false}"#)
     assert s.messages.is_empty()
     let state = send(mut s, r#"{"type":"get_state"}"#).records[0]
@@ -424,8 +478,8 @@ test "compaction is announced, answered and replaces the conversation" {
     assert s.handle(request).records == ["{\"type\":\"compaction_start\",\"reason\":\"manual\"}\n"]
     assert send(mut s, r#"{"type":"get_state"}"#).records[0].contains(r#""isCompacting":true"#)
     let records = s.compaction_ended(request, compacted(), false)
-    assert records[0].contains(r#""aborted":false,"willRetry":false,"result":{"summary":"S","firstKeptEntryId":"e1","tokensBefore":900,"estimatedTokensAfter":2,"usage":{"input":100,"output":5,"#)
-    assert records[0].contains(r#""details":{"readFiles":["/a"]}}"#)
+    assert records[0].contains(r#""reason":"manual","result":{"summary":"S","firstKeptEntryId":"e1","tokensBefore":900,"estimatedTokensAfter":2,"usage":{"input":100,"output":5,"#)
+    assert records[0].contains(r#""details":{"readFiles":["/a"]}},"aborted":false,"willRetry":false}"#)
     assert records[1].contains(r#""command":"compact","success":true,"data":{"summary":"S""#)
     assert s.messages.len() == 1
     let _ = s.handle(request)
@@ -452,11 +506,14 @@ test "a compaction inside a run keeps what the run added, and one for overflow r
     let _ = start_turn(mut s, 1)
     assert shape(s.progress(.CompactionStart { reason: .Threshold }, false)) == "compaction_start"
     assert send(mut s, r#"{"type":"prompt","message":"m","streamingBehavior":"steer"}"#).records.len() == 2
-    assert s.progress(.CompactionEnd { reason: .Threshold, outcome: compacted() }, false)[0].contains(r#""reason":"threshold","aborted":false,"willRetry":false,"result""#)
+    let done = s.progress(.CompactionEnd { reason: .Threshold, outcome: compacted() }, false)[0].clone()
+    assert done.contains(r#""reason":"threshold","result""#) && done.ends_with("\"aborted\":false,\"willRetry\":false}\n")
     assert s.messages.len() == 1
     let ended = s.progress(.CompactionStart { reason: .Overflow }, false)
     assert shape(ended) == "agent_end compaction_start" && ended[0].contains(r#""content":[{"type":"text","text":"go"}]"#)
-    assert s.progress(.CompactionEnd { reason: .Overflow, outcome: compacted(true) }, false)[0].contains(r#""reason":"overflow","aborted":false,"willRetry":true"#)
+    assert s.progress(.CompactionEnd { reason: .Overflow, outcome: compacted(true) }, false)[0].ends_with("\"aborted\":false,\"willRetry\":true}\n")
+    let failed = s.progress(.CompactionEnd { reason: .Overflow, outcome: .Err("no") }, false)
+    assert failed == ["{\"type\":\"compaction_end\",\"reason\":\"overflow\",\"aborted\":false,\"willRetry\":false,\"errorMessage\":\"Context overflow recovery failed: no\"}\n"]
     assert shape(start_turn(mut s, 2)).starts_with("agent_start turn_start")
 }
 
@@ -558,15 +615,15 @@ test "clear_queue returns the queued texts and empties the queue" {
         "{\"type\":\"queue_update\",\"steering\":[],\"followUp\":[]}\n",
         "{\"type\":\"response\",\"command\":\"clear_queue\",\"success\":true,\"data\":{\"steering\":[\"left\"],\"followUp\":[\"then\"]}}\n",
     ]
-    assert send(mut s, r#"{"type":"clear_queue"}"#).records.len() == 1
+    assert send(mut s, r#"{"type":"clear_queue"}"#).records.len() == 2
 }
 
 test "a model that does not think has only the level off, and cycling changes nothing" {
     let s = idle()
     assert send(mut s, r#"{"type":"get_available_thinking_levels"}"#).records[0].contains(r#""data":{"levels":["off"]}"#)
-    let cycled = s.model_changed(decoded(r#"{"type":"cycle_thinking_level"}"#)?, test_model("m"), .Off)
-    assert cycled == ["{\"type\":\"response\",\"command\":\"cycle_thinking_level\",\"success\":true,\"data\":null}\n"]
-    assert s.model_changed(decoded(r#"{"type":"cycle_model"}"#)?, test_model("m"), .Off)[0].contains(r#""data":null"#)
+    s.available = [test_model("m")]
+    assert send(mut s, r#"{"type":"cycle_thinking_level"}"#).records == ["{\"type\":\"response\",\"command\":\"cycle_thinking_level\",\"success\":true,\"data\":null}\n"]
+    assert send(mut s, r#"{"type":"cycle_model"}"#).records[0].contains(r#""data":null"#)
 }
 
 priv fn waits(attempt: u64) -> pi_blood.coding_agent.conversation.Progress {
@@ -583,15 +640,27 @@ test "a retry ends the agent run and starts another" {
     records.append_move(s.progress(.Agent(reply([.Text { text: "ok" }], .Stop)), false))
     records.append_move(s.progress(.RetryEnd { attempt: 1, error: .None }, false))
     records.append_move(s.after_run(.Stop).records.clone())
-    assert shape(records) == "agent_start turn_start message_start:user message_end:user message_start:assistant message_end:assistant turn_end agent_end auto_retry_start agent_start turn_start message_start:assistant message_end:assistant turn_end auto_retry_end agent_end agent_settled"
+    assert shape(records) == "agent_start turn_start message_start:user message_end:user message_start:assistant message_end:assistant turn_end agent_end auto_retry_start agent_start turn_start message_start:assistant message_end:assistant auto_retry_end turn_end agent_end agent_settled"
     assert records[7].ends_with("\"willRetry\":true}\n") && records[15].ends_with("\"willRetry\":false}\n")
     assert records[8] == "{\"type\":\"auto_retry_start\",\"attempt\":1,\"maxAttempts\":3,\"delayMs\":2000,\"errorMessage\":\"529 overloaded\"}\n"
-    assert records[14] == "{\"type\":\"auto_retry_end\",\"success\":true,\"attempt\":1}\n"
+    assert records[13] == "{\"type\":\"auto_retry_end\",\"success\":true,\"attempt\":1}\n"
 }
 
 test "a retry given up reports the last error" {
     let s = idle()
+    let _ = s.progress(waits(3), false)
     assert s.progress(.RetryEnd { attempt: 3, error: .Some("529 overloaded") }, false) == ["{\"type\":\"auto_retry_end\",\"success\":false,\"attempt\":3,\"finalError\":\"529 overloaded\"}\n"]
+}
+
+test "a message taken out of the context is an entry, and gone from the messages" {
+    let s = idle()
+    let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
+    let _ = start_turn(mut s, 1)
+    let _ = s.progress(.Agent(reply([], .Error)), false)
+    let before = s.messages.len()
+    let entry = std.json.Value.parse_bytes(std.bytes.of_str(r#"{"type":"context_edit","id":"b","targetId":"a","replacement":null}"#))?
+    assert s.progress(.Omitted([entry.clone()]), false)[1] == "{\"type\":\"entry_appended\",\"entry\":${entry.encode()}}\n"
+    assert s.messages.len() == before - 1
 }
 
 test "retries of a summary name what it is for" {
@@ -614,7 +683,7 @@ test "get_commands lists the prompt templates and the skills" {
             std.sys.write_text("/.pi/agent/prompts/fix.md", "---\ndescription: Fix it\n---\nFix $1")?
             std.sys.write_text("/.pi/agent/skills/tidy/SKILL.md", "---\nname: tidy\ndescription: Tidy up\n---\nTidy.")?
             let s = state_of(pi_blood.coding_agent.conversation.start_test("/w")?)
-            let from = r#""source":"auto","scope":"user","origin":"top-level"}}"#
+            let from = r#""source":"auto","scope":"user","origin":"top-level","baseDir":"/.pi/agent"}}"#
             let answer = send(mut s, r#"{"type":"get_commands"}"#).records[0]
             assert answer.contains("[{\"name\":\"fix\",\"description\":\"Fix it\",\"source\":\"prompt\",\"sourceInfo\":{\"path\":\"/.pi/agent/prompts/fix.md\",$from")
             assert answer.contains("{\"name\":\"skill:tidy\",\"description\":\"Tidy up\",\"source\":\"skill\",\"sourceInfo\":{\"path\":\"/.pi/agent/skills/tidy/SKILL.md\",$from")
@@ -669,7 +738,7 @@ test "get_messages shows summaries and bash output as what they are" {
             assert seen == ["compactionSummary", "user", "branchSummary", "bashExecution", "bashExecution", "user"]
             assert messages.at(0)?.get("summary")? == .Str("Notes") && messages.at(3)?.get("command")? == .Str("hidden=true")
             assert send(mut s, r#"{"type":"get_state"}"#).records[0].contains(r#""messageCount":6"#)
-            assert send(mut s, r#"{"type":"get_session_stats"}"#).records[0].contains(r#""userMessages":2,"#)
+            assert send(mut s, r#"{"type":"get_session_stats"}"#).records[0].contains(r#""userMessages":3,"#)
         }
     }
 }

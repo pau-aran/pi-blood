@@ -1,0 +1,85 @@
+/// JSON Web Tokens signed with RSA and SHA-256, which Google takes from service accounts. Blood's std
+/// has no such signature. The arithmetic here takes a time that depends on the key: that is no help to
+/// anybody who only sees when a request leaves.
+namespace pi_blood.ai.cloud
+
+/// Fails if `pem` is not a whole RSA key that is long enough. It can be PKCS #8 or PKCS #1: a private key as `BEGIN PRIVATE KEY` or `BEGIN RSA PRIVATE KEY`.
+pub fn signed_token(head: std.json.Value, claims: std.json.Value, pem: str) -> str fails { std.Malformed } {
+    let input = "${std.enc.base64_str(head.encode(), .UrlNoPad)}.${std.enc.base64_str(claims.encode(), .UrlNoPad)}"
+    "$input.${std.enc.base64_str(rsa_signature(input, pem)?, .UrlNoPad)}"
+}
+
+/// What stands before a SHA-256 digest in PKCS #1 (RFC 8017, 9.2).
+const DIGEST_INFO: str = "3031300d060960864801650304020105000420"
+
+priv fn rsa_signature(input: str, pem: str) -> Vec<u8> fails { std.Malformed } {
+    let key = rsa_numbers(pem)?
+    let (modulus, p, q) = (key[1].clone(), key[4].clone(), key[5].clone())
+    let size = (modulus.bit_len() + 7) / 8
+    let tail = "$DIGEST_INFO${std.enc.hex_str(std.crypto.sha256(input))}"
+    if size < tail.len() / 2 + 11 { fail std.Malformed { at: 0 } }
+    let padded = "0001${"ff".repeat(size - tail.len() / 2 - 3)}00$tail"
+    let text = std.bigint.BigInt.parse_radix(padded, 16)?
+    // The two primes take a quarter of the time that the modulus would.
+    let first = power(text, key[6], p)?
+    let second = power(text, key[7], q)?
+    let difference = std.bigint.BigInt.sub(first, second)
+    let factor = rest_of(std.bigint.BigInt.mul(rest_of(difference, p)?, key[8]), p)?
+    let signature = std.bigint.BigInt.add(second, std.bigint.BigInt.mul(factor, q))
+    // A wrong signature would give the key away, as would one from a broken file.
+    if power(signature, key[2], modulus)? != text { fail std.Malformed { at: 0 } }
+    let hex = signature.to_str_radix(16)
+    std.enc.hex_decode_vec("${"0".repeat(2 * size - hex.len())}$hex")?
+}
+
+/// The remainder, which is never negative.
+priv fn rest_of(x: std.bigint.BigInt, m: std.bigint.BigInt) -> std.bigint.BigInt fails { std.Malformed } {
+    let rest = x.rem(m) catch { std.DivByZero {} => fail std.Malformed { at: 0 } }
+    if rest.is_neg() { std.bigint.BigInt.add(rest, m) } else { rest }
+}
+
+priv fn power(base: std.bigint.BigInt, exponent: std.bigint.BigInt, m: std.bigint.BigInt) -> std.bigint.BigInt fails { std.Malformed } {
+    let out = std.bigint.BigInt.one()
+    let b = rest_of(base, m)?
+    let digits = exponent.to_str_radix(2)
+    for i in 0..digits.len() {
+        out = rest_of(std.bigint.BigInt.mul(out, out), m)?
+        if digits.byte(i) == '1' { out = rest_of(std.bigint.BigInt.mul(out, b), m)? }
+    }
+    out
+}
+
+/// The nine numbers of an RSAPrivateKey (RFC 8017, A.1.2): the version, the modulus, the two exponents,
+/// the primes, their exponents, and the coefficient.
+priv fn rsa_numbers(pem: str) -> Vec<std.bigint.BigInt> fails { std.Malformed } {
+    let lines = [line.trim().clone() for line in std.text.lines(pem) if !line.contains("-----")]
+    let der = std.enc.base64_decode_vec(std.text.join(lines, ""), .Standard)?
+    let numbers: Vec<std.bigint.BigInt> = []
+    try {
+        let file = tls.DerReader.new(der)
+        let whole = file.expect(der, 0x30)?
+        let inside = file.enter(whole)?
+        let version = inside.expect(der, 0x02)?
+        let next = inside.peek(der)
+        if next == .Some(0x30) {
+            // PKCS #8 has the kind of key first, then the key in a string.
+            let _ = inside.next(der)?
+            let held = inside.expect(der, 0x04)?
+            inside = file.over(held.body)?
+            whole = inside.expect(der, 0x30)?
+            inside = file.enter(whole)?
+            version = inside.expect(der, 0x02)?
+        }
+        numbers.push(number_in(der, version.body)?)
+        for _ in 0..8 { let item = inside.expect(der, 0x02)?; numbers.push(number_in(der, item.body)?) }
+    } catch {
+        tls.BadDer { .. } => fail std.Malformed { at: 0 },
+        _ => ?,
+    }
+    numbers
+}
+
+priv fn number_in(der: [u8], place: std.bytes.Span) -> std.bigint.BigInt fails { std.Malformed } {
+    let from = place.off.to_u64()
+    std.bigint.BigInt.parse_radix(std.enc.hex_str(der[from..from + place.len.to_u64()]), 16)?
+}

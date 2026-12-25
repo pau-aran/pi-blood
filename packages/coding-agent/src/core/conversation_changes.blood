@@ -1,0 +1,81 @@
+/// What can be changed about a conversation while it runs. Whoever asks for a change has it applied
+/// between two messages of the run, so that the session has it in that place and the next request
+/// goes by it.
+namespace pi_blood.coding_agent.conversation
+
+pub enum Change {
+    /// `source` is `set` or `cycle`, for extensions.
+    Model { model: pi_blood.ai.provider.Model, source: str },
+    /// One that the model has.
+    Thinking { level: pi_blood.ai.message.ThinkingLevel },
+    Name { name: str },
+    AutoCompaction { on: bool },
+    AutoRetry { on: bool },
+}
+
+/// Records `change` and goes by it. Nothing may be running.
+pub fn Conversation.change(mut c: Conversation, change: Change)
+    needs { pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { ConversationError }
+{
+    record_change(mut c.session, change)?
+    c.go_by(change)
+}
+
+/// Goes by a change that is recorded, and tells extensions of it.
+fn Conversation.go_by(mut c: Conversation, change: Change) needs { pi_blood.coding_agent.extensions.Extensions, std.sys.Process } {
+    let before = c.chosen()
+    c.follow(change)
+    match change {
+        .Model { source, .. } => c.tell_choice(before, source),
+        .Thinking(_) => c.tell_choice(before),
+        .Name(_) => c.tell_name(),
+        _ => {},
+    }
+}
+
+fn record_change(mut session: pi_blood.coding_agent.session.Session, change: Change)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { ConversationError }
+{
+    match change {
+        .Model { model, .. } => save(mut session, .Model { provider: model.provider.clone(), id: model.id.clone() })?,
+        .Thinking(level) => save(mut session, .Thinking(level))?,
+        .Name(name) => save(mut session, .Name(name.clone()))?,
+        .AutoCompaction(_) | .AutoRetry(_) => {},
+    }
+}
+
+/// Goes by a change that is recorded. A key that cannot be had fails the next request.
+fn Conversation.follow(mut c: Conversation, change: Change) needs { std.sys.Process } {
+    match change {
+        .Model { model, .. } => {
+            if (try c.registry.unlock(model.provider)) is .Err(_) {}
+            if (try budget_for(c.settings, model)) is .Ok(budget) { c.budget = budget }
+            c.model = model.clone()
+        },
+        .Thinking(level) => c.thinking = level,
+        .Name(_) => {},
+        .AutoCompaction(on) => c.auto_compact = on,
+        .AutoRetry(on) => c.auto_retry = on,
+    }
+}
+
+/// Of the levels that `model` has, the closest to `level`.
+pub fn closest_level(model: pi_blood.ai.provider.Model, level: pi_blood.ai.message.ThinkingLevel) -> pi_blood.ai.message.ThinkingLevel {
+    level_of(model, level)
+}
+
+/// What follows `model` among `choices`, or precedes it; `.None` if there is no other.
+pub fn next_choice(choices: [pi_blood.coding_agent.registry.Choice], model: pi_blood.ai.provider.Model, forward: bool = true) -> Option<pi_blood.coding_agent.registry.Choice> {
+    let n = choices.len()
+    let found = choices.find_index { choice => choice.model.key() == model.key() }
+    if n == 0 || (n == 1 && found.is_some()) { return .None }
+    let next = if found is .Some(at) { (if forward { at + 1 } else { at + n - 1 }) % n } else if forward { 0 } else { n - 1 }
+    .Some(choices[next].clone())
+}
+
+/// What `cycle_model` goes through.
+pub fn Conversation.choices(c: Conversation) -> Vec<pi_blood.coding_agent.registry.Choice> {
+    if c.has_scope() { c.scope.clone() } else { [plain(model) for model in c.available_models()] }
+}

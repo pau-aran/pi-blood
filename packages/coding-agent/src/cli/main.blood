@@ -93,34 +93,29 @@ pub fn main() -> u8 {
         let said = everywhere(std.os.args()) catch { Refused { reason } => return complain(reason) }
         let words = said.words.clone()
         let cwd = std.sys.Fs.resolve(".") catch { std.sys.IoError { kind, path } => return complain("$path: ${kind.message()}") }
-        provide { std.sys.Env.Fixed(environment_of(said, pi_blood.coding_agent.child_env.marked(std.sys.Env.snapshot()), cwd)) } {
-            let routes = proxy_routes() catch { pi_blood.coding_agent.settings.InvalidSetting { message } => return complain(message) }
+        provide { std.sys.Env.Fixed(with_proxy(environment_of(said, pi_blood.coding_agent.child_env.marked(std.sys.Env.snapshot()), cwd))) } {
+            let routes = pi_blood.coding_agent.http_proxy.routes_of(std.sys.Env.snapshot(), "") catch { pi_blood.coding_agent.settings.InvalidSetting { message } => return complain(message) }
             let names = std.sync.Shared.new_mutex(pi_blood.coding_agent.http_proxy.no_names())
             defer std.sync.Shared.release_mutex(move names)
             provide {
                 pi_blood.coding_agent.http_proxy.Tunnels(routes, names), pi_blood.coding_agent.http_proxy.ProxiedNames(routes, names), http.Client.Reactor(network),
             } {
-                if !words.is_empty() && words[0] == "mcp" { return run_mcp(words.slice(1, words.len())) }
-                if !words.is_empty() && words[0] == "auth" {
-                    return pi_blood.coding_agent.auth_commands.run(words.slice(1, words.len()), pi_blood.coding_agent.conversation.agent_dir())
-                }
-                if !words.is_empty() && pi_blood.coding_agent.package_commands.is_command(words[0]) { return run_packages(words) }
-                try { run(with_extension_flags(words)?) } catch {
-                    usage => {
-                        let flags = if usage.kind is .Help { .. } { flags_for_help(words, cwd) } else { [] }
-                        answer_usage(move usage, flags)
-                    },
+                provide { pi_blood.coding_agent.http_proxy.Noted(names) } {
+                    if !words.is_empty() && words[0] == "mcp" { return run_mcp(words.slice(1, words.len())) }
+                    if !words.is_empty() && words[0] == "auth" {
+                        return pi_blood.coding_agent.auth_commands.run(words.slice(1, words.len()), pi_blood.coding_agent.conversation.agent_dir())
+                    }
+                    if !words.is_empty() && pi_blood.coding_agent.package_commands.is_command(words[0]) { return run_packages(words) }
+                    try { run(with_extension_flags(words)?) } catch {
+                        usage => {
+                            let flags = if usage.kind is .Help { .. } { flags_for_help(words, cwd) } else { [] }
+                            answer_usage(move usage, flags)
+                        },
+                    }
                 }
             }
         }
     }
-}
-
-/// From the environment and the settings of the agent directory. A file that cannot be read is told of later.
-priv fn proxy_routes() -> pi_blood.coding_agent.http_proxy.Routes needs { std.sys.Env, std.sys.Fs } fails { pi_blood.coding_agent.settings.InvalidSetting } {
-    let settings = pi_blood.coding_agent.settings.read_object(std.path.join(pi_blood.coding_agent.conversation.agent_dir(), "settings.json")) ?? .Null
-    let named = if settings.get_view("httpProxy") is .Some(value) { value.as_str() ?? "" } else { "" }
-    pi_blood.coding_agent.http_proxy.routes_of(std.sys.Env.snapshot(), named)?
 }
 
 priv fn parse_args(words: Vec<str>) -> Args fails { cli.Usage } {
@@ -257,7 +252,7 @@ priv fn given_models(args: Args) -> Option<Vec<str>> {
     .Some([entry.trim() for entry in list.split(",") if !entry.trim().is_empty()])
 }
 
-priv fn start_options(args: Args) -> pi_blood.coding_agent.conversation.StartOptions fails { Refused } {
+priv fn start_options(args: Args) -> pi_blood.coding_agent.conversation.StartOptions needs { std.sys.Stdio } fails { Refused } {
     if args.api_key.is_some() && args.model.is_none() && args.models.is_none() { fail Refused { reason: "--api-key needs --model or --models" } }
     pi_blood.coding_agent.conversation.StartOptions {
         provider: args.provider.clone(), api_key: args.api_key.clone(), thinking: given_level(args), models: given_models(args),
@@ -273,6 +268,7 @@ priv fn start_options(args: Args) -> pi_blood.coding_agent.conversation.StartOpt
         theme_paths: args.theme.clone(),
         no_extensions: args.no_extensions,
         extension_paths: args.extension.clone(),
+        may_lack_key: is_interactive(args),
     }
 }
 
@@ -309,11 +305,9 @@ priv fn run_rpc(args: Args) -> u8
         pi_blood.coding_agent.conversation.ConversationError,
     }
 {
-    if args.print { fail Refused { reason: "--print cannot be used with --mode rpc" } }
     if pi_blood.coding_agent.input_args.has_file_args(args.messages) {
         fail Refused { reason: "@file arguments are not supported in RPC mode" }
     }
-    if !args.messages.is_empty() { fail Refused { reason: "Prompt arguments are not supported in RPC mode" } }
     converse(args, choose_place(args)?) { move conversation, servers, hub =>
         provide { pi_blood.coding_agent.extensions.Extensions.Running(hub), pi_blood.coding_agent.mcp.Mcp.Connected(servers) } { pi_blood.coding_agent.rpc_server.run(move conversation)? }
         0
@@ -485,7 +479,15 @@ priv fn open_conversation(args: Args, move place: Choice, move settings: pi_bloo
     let session_dir = given_session_dir(args, std.sys.Fs.resolve(".")?)
     let Choice { cwd, storage } = place
     let registry = pi_blood.coding_agent.registry.load(pi_blood.coding_agent.conversation.agent_dir(), std.sys.Env.snapshot())
-    let conversation = pi_blood.coding_agent.conversation.start(args.model, cwd, move storage, move settings, move registry, options)?
+    let warnings = registry.warnings.clone()
+    let conversation = pi_blood.coding_agent.conversation.start(args.model, cwd, move storage, move settings, move registry, options) catch {
+        pi_blood.ai.provider.SetupError { message } => {
+            // They may be why there is no model or key.
+            for warning in warnings { std.sys.Stdio.eprintln(warning) }
+            fail pi_blood.ai.provider.SetupError { message }
+        },
+        _ => ?,
+    }
     conversation.session_dir = session_dir
     conversation.approval = approval(args)
     if !name.is_empty() { conversation.set_session_name(name)? }
@@ -550,14 +552,10 @@ priv fn read_piped() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std
     input.to_str()?
 }
 
-/// Piped stdin, `@file` attachments, and message arguments for print mode.
+/// Piped stdin, `@file` attachments, and message arguments for print mode. As in Pi, it is fine if there are none.
 priv fn print_prompts(cwd: str, args: Args) -> Vec<pi_blood.coding_agent.conversation.Input>
     needs { std.sys.Fs, std.sys.Stdio }
-    fails { Refused, pi_blood.coding_agent.input_args.BadInput, std.sys.IoError, std.Malformed }
+    fails { pi_blood.coding_agent.input_args.BadInput, std.sys.IoError, std.Malformed }
 {
-    let prompts = pi_blood.coding_agent.input_args.build_prompts(cwd, read_piped()?, args.messages)?
-    if prompts.is_empty() || (prompts.len() == 1 && prompts[0].text.trim().is_empty()) {
-        fail Refused { reason: "There is no prompt; to type one, use a terminal and leave out -p" }
-    }
-    prompts
+    pi_blood.coding_agent.input_args.build_prompts(cwd, read_piped()?, args.messages)?
 }

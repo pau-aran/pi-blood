@@ -1,0 +1,97 @@
+/// The sign-ins in `auth.json`.
+namespace pi_blood.coding_agent.registry
+
+/// Longest time for a provider to renew a token.
+const RENEWAL_LIMIT_MS: u64 = 15_000
+
+/// The token of the sign-in to `provider`, if that is what `auth.json` has for it.
+priv fn token_of(r: Registry, provider: str) -> Option<str> {
+    let entry = r.stored.get_view(provider)?
+    if pi_blood.ai.oauth.is_sign_in(entry) { text_at(entry, "access") } else { .None }
+}
+
+/// Whether the requests to `provider` go with a sign-in.
+pub fn Registry.is_signed_in(r: Registry, provider: str) -> bool { !is_given(r, provider) && token_of(r, provider).is_some() }
+
+/// The sign-in of `provider` with the user's client.
+pub fn Registry.sign_in_of(r: Registry, provider: str) -> Option<pi_blood.ai.oauth.SignIn> {
+    provide { std.sys.Env.Fixed(r.env_of(provider)) } { pi_blood.ai.oauth.sign_in_of(provider, r.clients) }
+}
+
+/// The key for a request to `provider` now.
+pub fn Registry.fresh_key(r: Registry, provider: str, at_least_ms: u64 = 0) -> str
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    fails { pi_blood.ai.provider.SetupError }
+{
+    if renewed(r, provider, at_least_ms)? is .Some(entry) { text_at(entry, "access") ?? "" } else { r.key(provider)? }
+}
+
+/// The credential of the sign-in to `provider`, renewed if less than `at_least_ms` or five minutes are
+/// left of it. `.None` if there is another key to use. Another program may have been faster, so the file
+/// is read first; the registry keeps what it had.
+priv fn renewed(r: Registry, provider: str, at_least_ms: u64 = 0) -> Option<std.json.Value>
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+    fails { pi_blood.ai.provider.SetupError }
+{
+    if !r.is_signed_in(provider) { return .None }
+    let known = member(r.stored, provider)
+    if !pi_blood.ai.oauth.is_due(known, at_least_ms) { return .Some(known) }
+    let now = stored_entry(r.agent_dir, provider)?
+    if !pi_blood.ai.oauth.is_due(now, at_least_ms) { return .Some(now) }
+    let .Some(sign_in) = r.sign_in_of(provider) else { return .Some(now) }
+    let new = renew_stored(r.agent_dir, sign_in, at_least_ms) catch {
+        pi_blood.ai.provider.SetupError { message } => {
+            // Without a client of our own, a token that Pi has brought is good until its end.
+            if at_least_ms == 0 && sign_in.renewal_needs_client && sign_in.client_id.is_empty() && pi_blood.ai.oauth.expiry_of(now) > wall_ms() { return .Some(now) }
+            fail pi_blood.ai.provider.SetupError { message: "Renewing the sign-in to $provider failed: $message" }
+        },
+    }
+    if at_least_ms > 0 && pi_blood.ai.oauth.is_due(new, at_least_ms) { fail pi_blood.ai.provider.SetupError { message: "The new token for $provider expires too soon" } }
+    .Some(new)
+}
+
+priv fn wall_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+/// What the file has for `provider` now, which has to be a sign-in.
+priv fn stored_entry(agent_dir: str, provider: str) -> std.json.Value needs { std.sys.Fs } fails { pi_blood.ai.provider.SetupError } {
+    let file = pi_blood.coding_agent.settings.read_object(std.path.join(agent_dir, "auth.json")) catch {
+        pi_blood.coding_agent.settings.InvalidSetting { message } => fail pi_blood.ai.provider.SetupError { message },
+    }
+    let entry = member(file, provider)
+    if !pi_blood.ai.oauth.is_sign_in(entry) { fail pi_blood.ai.provider.SetupError { message: "You have signed out of $provider; sign in again with /login" } }
+    entry
+}
+
+/// Renews the credential with the lock on the file, so that only one program does.
+priv fn renew_stored(agent_dir: str, sign_in: pi_blood.ai.oauth.SignIn, at_least_ms: u64) -> std.json.Value
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+    fails { pi_blood.ai.provider.SetupError }
+{
+    let never = std.tasks.CancelSource.new()
+    defer never.close()
+    try {
+        with_auth_lock(agent_dir) {
+            let old = stored_entry(agent_dir, sign_in.provider)?
+            if !pi_blood.ai.oauth.is_due(old, at_least_ms) { old } else {
+                let new = pi_blood.coding_agent.mcp.within(RENEWAL_LIMIT_MS, never) { pi_blood.ai.oauth.renew(sign_in, old)? }
+                let path = std.path.join(agent_dir, "auth.json")
+                write_auth(path, with_entry(pi_blood.coding_agent.settings.read_object(path)?, sign_in.provider, .Some(new.clone())))?
+                new
+            }
+        }?
+    } catch {
+        pi_blood.ai.oauth.SignInError { is_cancelled: true, .. } => fail pi_blood.ai.provider.SetupError { message: "there was no answer in time" },
+        pi_blood.ai.oauth.SignInError { message, .. } => fail pi_blood.ai.provider.SetupError { message },
+        pi_blood.coding_agent.settings.InvalidSetting { message } => fail pi_blood.ai.provider.SetupError { message },
+        std.sys.IoError { kind, path } => fail pi_blood.ai.provider.SetupError { message: "$path: ${kind.message()}" },
+        _ => ?,
+    }
+}
+
+/// Whether the account in `auth.json` has `model`. A sign-in to GitHub Copilot lists its models.
+priv fn is_offered(model: pi_blood.ai.provider.Model, stored: std.json.Value) -> bool {
+    if model.provider != "github-copilot" { return true }
+    let .List { items } = member(member(stored, model.provider), "availableModelIds") else { return true }
+    for i in 0..items.len() { if (items[i].as_str() ?? "") == model.id { return true } }
+    false
+}

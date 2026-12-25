@@ -22,19 +22,19 @@ git diff | ./pi_blood -p "Review this change"
 ```
 
 Each provider has its own key. Models are named `<provider>/<id>`, and `--list-models` shows those that the keys give access to.
-The first provider in this table with a key is the one to start with.
+The first provider in this table with a key is the one to start with. Without any key the interactive mode opens all the same, and `/login` saves one.
 
 | Provider | Key |
 |---|---|
 | `amazon-bedrock` | `AWS_BEARER_TOKEN_BEDROCK`, or AWS credentials |
 | `ant-ling` | `ANT_LING_API_KEY` |
-| `anthropic` | `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` |
+| `anthropic` | `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or `ANTHROPIC_OAUTH_TOKEN`, or a sign-in |
 | `openai` | `OPENAI_API_KEY` |
 | `azure` | `AZURE_OPENAI_API_KEY` |
 | `nvidia` | `NVIDIA_API_KEY` |
 | `deepseek` | `DEEPSEEK_API_KEY` |
 | `google` | `GEMINI_API_KEY` |
-| `google-vertex` | `GOOGLE_CLOUD_API_KEY`, or a `gcloud` sign-in |
+| `google-vertex` | `GOOGLE_CLOUD_API_KEY`, or Google Cloud credentials |
 | `openrouter` | `OPENROUTER_API_KEY` |
 | `vercel-ai-gateway` | `AI_GATEWAY_API_KEY` |
 | `xai` | `XAI_API_KEY` |
@@ -75,13 +75,23 @@ Azure also needs `AZURE_OPENAI_BASE_URL`, such as `https://<resource>.openai.azu
 are not named after their model, and `AZURE_OPENAI_API_VERSION` replaces the API version `v1`.
 
 Without a key, `google-vertex` uses what `gcloud auth application-default login` saved, or the file that
-`GOOGLE_APPLICATION_CREDENTIALS` names, and needs `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION`. Service
-account files do not work.
+`GOOGLE_APPLICATION_CREDENTIALS` names, and needs `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION`. The file can also be of a
+service account, of workload identity federation (with a token from a file, an address or AWS), or of a service account to
+act as. On a machine of Google's, `GCE_METADATA_HOST=metadata.google.internal` takes the machine's own account.
 
-Without a token, `amazon-bedrock` signs with the access keys of `AWS_PROFILE`, of the environment or of the
-default profile, or with the credentials of an EKS or ECS role. The region is `AWS_REGION`, then
-`AWS_DEFAULT_REGION`, then the profile's, then `us-east-1`. `AWS_BEDROCK_FORCE_CACHE=1` caches the prompt of a model
-that is not recognised as Claude, and `AWS_BEDROCK_SKIP_AUTH=1` is for a proxy that signs by itself.
+Without a token, `amazon-bedrock` signs with the profile that `AWS_PROFILE` names, the access keys of the environment, the default
+profile, or the credentials of an EKS or ECS role. A profile can have access keys, a role to assume, a web identity, a
+`credential_process`, or a sign-in of `aws sso login`, which is renewed when it can be. On a machine of EC2,
+`AWS_EC2_METADATA_SERVICE_ENDPOINT=http://169.254.169.254` takes the machine's own role, and so does a profile with
+`credential_source = Ec2InstanceMetadata`. The region is `AWS_REGION`, then `AWS_DEFAULT_REGION`, then the profile's, then `us-east-1`.
+`AWS_BEDROCK_FORCE_CACHE=1` caches the prompt of a model that is not recognised as Claude, and `AWS_BEDROCK_SKIP_AUTH=1` is for a
+proxy that signs by itself.
+
+Without a key, `anthropic` exchanges the token of a workload for one of Anthropic's if `ANTHROPIC_FEDERATION_RULE_ID`,
+`ANTHROPIC_ORGANIZATION_ID` and `ANTHROPIC_IDENTITY_TOKEN_FILE` are set; `ANTHROPIC_SERVICE_ACCOUNT_ID` and `ANTHROPIC_WORKSPACE_ID`
+are optional.
+
+What a cloud lends is used until five minutes before it ends, and then asked for again.
 
 Keys can also be in a file, and other models added: see [Models and keys](#models-and-keys).
 
@@ -152,6 +162,8 @@ A line that starts with `/` is a command:
 | Command | Action |
 |---|---|
 | `/model [provider/model]` | Switch to a model, or choose from those that have a key. Tab goes between all of them and the scoped ones |
+| `/login [provider]` | Sign in with an account or save an API key; what is typed is saved in `auth.json` |
+| `/logout [provider]` | Remove what `/login` saved |
 | `/thinking [level]` | Set how much the model thinks, or choose from the levels it has |
 | `/new` | Start a new session, cancelling the turn |
 | `/resume` | Continue another session. Tab switches between those of this directory and all; typing searches what was said, with `"phrases"` and `re:patterns`. Ctrl+S orders, Ctrl+N shows only named ones, Ctrl+R renames and Ctrl+D deletes, with the `trash` command if there is one |
@@ -217,8 +229,8 @@ that cannot be used is reported at startup and by `/reload`. Saving the file of 
 
 With `-p`, the last reply goes to stdout once every prompt has been answered. If it failed, the reason goes to stderr
 instead and the exit status is 1; it is 0 only when that reply is complete. Of tools, retries and compaction nothing is said. Ctrl-C, SIGTERM and SIGHUP
-abort the turn, kill the running command and exit with 130, 143 or 129; a second one does not wait for the turn to end. Piped stdin
-goes in front of the prompt.
+abort the turn, kill the running command and exit with 130, 143 or 129; a second one does not wait for the turn to end. Piped stdin,
+without the space around it, goes right in front of the first prompt; without any prompt nothing happens.
 
 When the model asks for several tools at once, they run at the same time. Only `edit` and `write` calls for the same
 file, and calls to the same MCP server, wait for each other. The model gets the results in the order it asked.
@@ -251,11 +263,14 @@ and answers any other with an error:
 - `new_session`, `switch_session`, `fork`, `clone`, `set_session_name`
 - `get_fork_messages`, `get_entries`, `get_tree`, `export_html`
 - `get_commands`, for the prompt templates and skills
+- `extension_ui_response`, which is passed over because there are no extensions
 - `bash`, `abort_bash`
 
-An `abort` lets queued messages go on; send `clear_queue` first to keep them back. Messages can have
-`images`. During a run, a new model, thinking level or session name and the two `set_auto` commands take effect
-when it ends, and so do queries for entries when the session is not saved. Closing stdin, or SIGTERM, cancels
+After an `abort`, queued messages stay queued until the next `prompt`; `clear_queue` removes them. Messages can have
+`images`. A new model or thinking level goes for the next request, also during a run; `compact` ends the run first. The
+queue modes and the two `set_auto` commands are kept in `settings.json`, as in Pi. Up to eight `bash` commands run
+beside each other, and `abort_bash` ends them all. Only queries for the entries of a session that is not saved wait for the
+end of a run. Closing stdin, or SIGTERM, cancels
 what is running, kills its processes and exits; a second signal
 only kills the processes and exits.
 
@@ -277,9 +292,12 @@ mode. Use `/trust` to save a decision for future runs. Context files and the ini
 lookup do not require trust. Trust does not sandbox tools.
 
 A request that fails for a reason that may pass, such as an overloaded provider, is sent again up to three
-times, after two, four and eight seconds. The `retry` settings change that.
+times, after two, four and eight seconds. The `retry` settings change that, and with `retry.provider.maxRetries`
+the request itself is opened again first, as soon as the provider's `retry-after` allows. A reply that failed stays
+in the session, but the model does not see it.
 
-When the context is nearly full, a summary replaces its older messages.
+When the context is nearly full, a summary replaces its older messages. That also happens, once, when the
+provider finds a request too long or cuts the reply short, and the model is then asked again.
 
 ## MCP servers
 
@@ -380,7 +398,7 @@ different from Pi. [examples/extensions](examples/extensions) has a tool, comman
 | Option | Meaning |
 |---|---|
 | `-p`, `--print` | Run the prompt and exit; implied when stdin or stdout is redirected |
-| `--mode <mode>` | `text`, the default; `json`: write events as JSON lines; `rpc`: serve JSON commands on stdin, without a prompt |
+| `--mode <mode>` | `text`, the default; `json`: write events as JSON lines; `rpc`: serve JSON commands on stdin; a prompt on the command line is passed over |
 | `--model <id>` | `<provider>/<id>`, an id, or part of one; defaults to the resumed model, then settings, then the usual model of the first provider with a key |
 | `-c`, `--continue` | Continue the newest session of the current directory |
 | `-r`, `--resume` | Choose the session to continue from all saved ones |
@@ -430,7 +448,7 @@ Prompts are cached at the provider. `PI_CACHE_RETENTION=long` keeps Anthropic's 
 minutes, at a higher price.
 
 `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` count, in either case of letters, and `httpProxy` in the settings of the
-agent directory stands in for the first two. The proxy has to be an `http://` one that allows tunnels (`CONNECT`).
+agent directory stands in for the first two, also for the commands that run. The proxy has to be an `http://` one that allows tunnels (`CONNECT`).
 
 ## Models and keys
 
@@ -458,12 +476,34 @@ models that take a number.
 
 A key is written as itself, as `$NAME` or `${NAME}` for a variable, or as `!command` for what a command prints
 within ten seconds; `$$` and `$!` stand for `$` and `!`. The command runs once. An `env` object next to `key` holds
-variables that count for this provider only. Sign-ins that Pi saved there are left alone but not used.
+variables that count for this provider only.
 
-`pi_blood auth login <provider>` asks for a key and saves it there, readable only by you, and `pi_blood auth logout <provider>`
-removes it. `pi_blood auth check --provider <provider>` prints `ready`, `not_ready` or `invalid` and exits with 0, 1 or 2;
-with `--json` it prints Pi's JSON, and with `--credentials` the key. `pi_blood auth print-api-key --provider <provider>` prints the key. Both take `--model` too.
-`ANTHROPIC_AUTH_TOKEN` is sent as a bearer token.
+The file also holds sign-ins, in Pi's format and with Pi's lock: a sign-in from Pi works here and the other way around.
+Tokens are renewed when they are about to expire, and the new ones are written back.
+
+| Command | What it does |
+|---|---|
+| `pi_blood auth login <provider>` | Signs in with an account in the browser, or asks for a key if the provider has no accounts; `--api-key` always asks for a key, and `--no-browser` signs in with a device code or a code to paste |
+| `pi_blood auth logout <provider>` | Removes what is saved |
+| `pi_blood auth check --provider <provider>`, or `status` | Prints `ready`, `not_ready` or `invalid` and exits with 0, 1 or 2; takes `--json`, `--credentials`, which prints the key, and `--no-refresh` |
+| `pi_blood auth print-api-key --provider <provider>` | Prints the key |
+| `pi_blood auth print-bearer-token --provider <provider>` | Prints the token of a sign-in, good for `--min-expiry` (30m) |
+
+The last three take `--model` in place of `--provider`. `ANTHROPIC_AUTH_TOKEN` is sent as a bearer token and goes before
+`ANTHROPIC_OAUTH_TOKEN` and `ANTHROPIC_API_KEY`.
+
+A sign-in takes an OAuth client, and Pi's belong to Pi. `openai` and `openrouter` need none. For the others, register your own
+with the provider and put it in `settings.json`, or in variables such as `PI_OAUTH_XAI_CLIENT_ID`:
+
+```json
+{ "oauth": { "xai": { "clientId": "..." } } }
+```
+
+That works for `anthropic`, `openai-codex`, `github-copilot`, `google-ai-ultra`, `kimi-coding`, `meta` and `xai`. There are also
+`clientSecret`, `scope`, `authorizeUrl`, `tokenUrl`, `deviceUrl` and `redirectUri`. These count in your own settings only, not
+in those of a project. Whether a subscription accepts requests from another client is up to its provider: pi_blood says
+who it is and does not pretend to be another program. A sign-in from Pi works without a client until its token expires;
+those to `openai`, `openrouter`, `meta` and `github-copilot` can be renewed too.
 
 `models.json` in the same directory adds servers that speak a known API, and changes built-in providers:
 

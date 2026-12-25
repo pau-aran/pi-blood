@@ -1,0 +1,191 @@
+/// `/login` and `/logout`. A sign-in runs on the worker, which asks its questions in the view.
+namespace pi_blood.coding_agent.interactive
+
+/// The longest that a sign-in may wait for the user.
+priv const SIGN_IN_LIMIT_MS: u64 = 3_600_000
+
+/// Shows what `/login` with `argument` calls for: a list, or the sign-in to a provider. Behind a line
+/// break is the argument to go back to when the user gives that up.
+priv fn run_login_command(
+    conversation: std.sync.Mutex<pi_blood.coding_agent.conversation.Conversation>,
+    queue: std.sync.Mutex<Queue>,
+    argument: str,
+    cancel: std.tasks.CancelSource,
+    reporter: Reporter,
+)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks, terminal.TermWakeSys }
+{
+    let accounts = conversation.with { mut c =>
+        c.registry.reload(c.store().agent_dir)
+        c.registry.accounts()
+    }
+    let end = argument.find("\n") ?? argument.len()
+    let wanted = argument[..end].trim()
+    let back: Option<str> = if end < argument.len() { .Some(argument[end + 1..].clone()) } else { .None }
+    if wanted.is_empty() {
+        send_update(reporter, .Open(choice_dialog(.Login, "Select authentication method:", [("Sign in with an account", ACCOUNT_WAY), ("Sign in with an API key", KEY_WAY)], .Quietly)))
+        return
+    }
+    for way in [ACCOUNT_WAY, KEY_WAY] {
+        let .Some(id) = after_flag(wanted, way) else { continue }
+        let offered = [account.clone() for account in accounts if account.is_key == (way == KEY_WAY)]
+        if id.is_empty() { send_update(reporter, .Open(provider_dialog(offered, "", .Some(way.clone())))); return }
+        if offered.find_index({ account => account.id == id }) is .Some(at) { sign_in(conversation, queue, offered[at], back, cancel, reporter); return }
+    }
+    let name = std.text.lower(wanted)
+    let found = [account.clone() for account in accounts if std.text.lower(account.id) == name || std.text.lower(account.name) == name]
+    if found.len() == 1 { sign_in(conversation, queue, found[0], .None, cancel, reporter); return }
+    if found.len() == 2 && found[0].id == found[1].id {
+        let label = if pi_blood.ai.oauth.sign_in_for(found[0].id) is .Some(way) && !way.label.is_empty() { way.label.clone() } else { "Sign in with an account" }
+        let choices: Vec<(str, str)> = [(label, "${start_argument(found[0])}\n$wanted"), ("Sign in with an API key", "${start_argument(found[1])}\n$wanted")]
+        send_update(reporter, .Open(choice_dialog(.Login, "Select authentication method for ${found[0].name}:", choices, .Quietly)))
+        return
+    }
+    send_update(reporter, .Open(provider_dialog(accounts, wanted, .Some(wanted.clone()))))
+}
+
+/// The questions of a sign-in, on their way to the view.
+priv layer InView(queue: std.sync.Mutex<Queue>): pi_blood.ai.oauth.Dialog needs { std.sys.Process } {
+    fn show(event: pi_blood.ai.oauth.Event) {
+        if event is .Page { url, .. } { let _ = pi_blood.coding_agent.mcp.open_browser(url) }
+        queue.with { mut q => q.steps.push(event.clone()) }
+    }
+    fn answer() -> Option<str> { queue.with { mut q => (try q.replies.remove(0)).ok() } }
+}
+
+priv fn sign_in(
+    conversation: std.sync.Mutex<pi_blood.coding_agent.conversation.Conversation>,
+    queue: std.sync.Mutex<Queue>,
+    account: pi_blood.coding_agent.registry.Account,
+    back: Option<str>,
+    cancel: std.tasks.CancelSource,
+    reporter: Reporter,
+)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks, terminal.TermWakeSys }
+{
+    let (agent_dir, env, way) = conversation.with { c => (c.store().agent_dir, c.registry.env_of(account.id), c.registry.sign_in_of(account.id)) }
+    let label = if way is .Some(known) && !account.is_key { known.label.clone() } else { "" }
+    let note: Vec<str> = if account.is_key && account.id == "amazon-bedrock" { ["You can also use an AWS profile, IAM keys, or role-based credentials."] } else { [] }
+    queue.with { mut q =>
+        q.replies = []
+        q.steps = []
+    }
+    send_update(reporter, .Open(sign_in_dialog(if label.is_empty() { "Login to ${account.name}" } else { label }, note)))
+    let result = pi_blood.coding_agent.mcp.within(SIGN_IN_LIMIT_MS, cancel) { follow_sign_in(queue, account, way, env, agent_dir, reporter) }
+    send_update(reporter, .SignIn(.None))
+    if cancel.is_cancelled() {
+        if back is .Some(argument) { run_login_command(conversation, queue, argument, cancel, reporter) }
+        return
+    }
+    try {
+        let path = pi_blood.coding_agent.registry.save_credential(agent_dir, account.id, result?)?
+        let done = if account.is_key { "Saved API key for ${account.name}" } else if way is .Some(known) && !known.signed_in.is_empty() { known.signed_in.clone() } else { "Logged in to ${account.name}" }
+        let selected = conversation.with { mut c => c.take_up(account.id)? }
+        send_update(reporter, .Answer("$done.$selected Credentials saved to $path"))
+    } catch {
+        pi_blood.ai.oauth.SignInError { message, .. } => fail_sign_in(account, message, reporter),
+        pi_blood.coding_agent.settings.InvalidSetting { message } => fail_sign_in(account, message, reporter),
+        pi_blood.coding_agent.conversation.ConversationError { message } => fail_sign_in(account, message, reporter),
+        std.sys.IoError { kind, path } => fail_sign_in(account, "$path: ${kind.message()}", reporter),
+    }
+    conversation.with { c => show_status(c, reporter) }
+}
+
+priv fn fail_sign_in(account: pi_blood.coding_agent.registry.Account, message: str, reporter: Reporter) needs { terminal.TermWakeSys } {
+    send_update(reporter, .TurnFailed(if account.is_key { "Failed to save API key for ${account.name}: $message" } else { "Failed to login to ${account.name}: $message" }))
+}
+
+/// Runs a sign-in in a task, and shows what it says: only the worker itself can send to the view.
+priv fn follow_sign_in(
+    queue: std.sync.Mutex<Queue>,
+    account: pi_blood.coding_agent.registry.Account,
+    way: Option<pi_blood.ai.oauth.SignIn>,
+    env: std.sys.EnvMap,
+    agent_dir: str,
+    reporter: Reporter,
+) -> Result<std.json.Value, pi_blood.ai.oauth.SignInError>
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks, terminal.TermWakeSys }
+{
+    let outcome: std.sync.Mutex<Result<std.json.Value, pi_blood.ai.oauth.SignInError>> = std.sync.Mutex.new(.Err(pi_blood.ai.oauth.SignInError { message: "Login cancelled" }))
+    let has_ended = std.sync.Latch.new(1)
+    scope {
+        let asking = fork {
+            put_credential(queue, account, way, env, agent_dir, outcome)
+            has_ended.count_down()
+        }
+        while !has_ended.try_wait() {
+            show_steps(queue, reporter)
+            if (try std.tasks.sleep(std.time.millis(20))).is_err() { break }
+        }
+        std.tasks.Task.join_ok(move asking)
+    }
+    show_steps(queue, reporter)
+    std.sync.Mutex.into_inner(move outcome)
+}
+
+priv fn show_steps(queue: std.sync.Mutex<Queue>, reporter: Reporter) needs { terminal.TermWakeSys } {
+    for step in queue.with({ mut q => std.mem.take(mut q.steps) }) { send_update(reporter, .SignIn(.Some(step.clone()))) }
+}
+
+priv fn put_credential(
+    queue: std.sync.Mutex<Queue>,
+    account: pi_blood.coding_agent.registry.Account,
+    way: Option<pi_blood.ai.oauth.SignIn>,
+    env: std.sys.EnvMap,
+    agent_dir: str,
+    outcome: std.sync.Mutex<Result<std.json.Value, pi_blood.ai.oauth.SignInError>>,
+)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+{
+    let result = try ask_for_credential(queue, account, way, env, agent_dir)
+    outcome.with { mut o => o = result.clone() }
+}
+
+priv fn ask_for_credential(
+    queue: std.sync.Mutex<Queue>,
+    account: pi_blood.coding_agent.registry.Account,
+    way: Option<pi_blood.ai.oauth.SignIn>,
+    env: std.sys.EnvMap,
+    agent_dir: str,
+) -> std.json.Value
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    fails { pi_blood.ai.oauth.SignInError }
+{
+    provide { std.sys.Env.Fixed(env.clone()), InView(queue) } {
+        if way is .Some(known) && !account.is_key {
+            let at = known.methods[0].0
+            if known.methods.len() > 1 {
+                let choices = [("$i", known.methods[i].1.clone()) for i in 0..known.methods.len()]
+                let chosen = pi_blood.ai.oauth.ask(.Choose { message: "Select ${known.name} login method:", choices })?
+                at = known.methods[std.num.parse_u64(chosen) ?? 0].0
+            }
+            let device_id = pi_blood.coding_agent.settings.device_id(agent_dir) catch { _ => fail pi_blood.ai.oauth.SignInError { message: "Cannot write to settings.json" } }
+            pi_blood.ai.oauth.login(known, at, device_id)?
+        } else {
+            pi_blood.ai.oauth.key_login(account.id, account.name)?
+        }
+    }
+}
+
+/// Removes what is saved for a provider, after a choice from what there is.
+priv fn run_logout_command(mut c: pi_blood.coding_agent.conversation.Conversation, argument: str, reporter: Reporter) -> str
+    needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks, terminal.TermWakeSys }
+    fails { pi_blood.coding_agent.conversation.ConversationError, std.sys.IoError }
+{
+    let agent_dir = c.store().agent_dir
+    c.registry.reload(agent_dir)
+    let saved = c.registry.saved_accounts()
+    if saved.is_empty() { return "There are no saved credentials to remove. /logout only removes what /login has saved; environment variables and models.json stay as they are" }
+    let name = std.text.lower(argument.trim())
+    let .Some(at) = saved.find_index({ account => std.text.lower(account.id) == name || std.text.lower(account.name) == name }) else {
+        send_update(reporter, .Open(provider_dialog(saved, argument, .None)))
+        return ""
+    }
+    let account = saved[at].clone()
+    let _ = pi_blood.coding_agent.registry.remove_credential(agent_dir, account.id) catch {
+        pi_blood.coding_agent.settings.InvalidSetting { message } => fail refusal(message),
+        _ => ?,
+    }
+    c.registry.reload(agent_dir)
+    if account.is_key { "Removed stored API key for ${account.name}. Environment variables and models.json are unchanged" } else { "Logged out of ${account.name}" }
+}

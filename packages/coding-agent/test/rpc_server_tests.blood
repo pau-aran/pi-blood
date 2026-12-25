@@ -31,7 +31,9 @@ priv fn serve(dir: str, move storage: pi_blood.coding_agent.conversation.Storage
     fails { std.Malformed, std.sys.IoError, pi_blood.ai.provider.SetupError, pi_blood.coding_agent.conversation.ConversationError }
 {
     provide { pi_blood.coding_agent.extensions.Extensions.None, pi_blood.coding_agent.mcp.Mcp.None, ScriptedClient(script, std.sync.Atomic.new(0u64)), pi_blood.coding_agent.conversation.ScriptedModel(replies) } {
-        run(pi_blood.coding_agent.conversation.start_test(dir, move storage)?)?
+        let c = pi_blood.coding_agent.conversation.start_test(dir, move storage)?
+        c.live_in(dir)
+        run(move c)?
     }
     [ "$line\n" for line in std.sys.Stdio.Capture.stdout_text()?.lines() ]
 }
@@ -77,11 +79,50 @@ test "steer, get_state and bash work while the agent runs" {
                 ("", r#"{"id":"m","type":"set_model","provider":"anthropic","modelId":"claude-haiku-5-5"}"#),
                 (r#""id":"g""#, r#"{"id":"b","type":"bash","command":"touch go"}"#),
                 (r#""id":"m""#, r#"{"id":"g2","type":"get_state"}"#),
+                ("agent_settled", ""),
             ])?
             assert answer(records, "g").contains(r#""isStreaming":true"#) && answer(records, "g").contains(r#""pendingMessageCount":1"#)
             assert answer(records, "b").contains(r#""exitCode":0"#)
             assert asked(1).contains("turn left") && !asked(0).contains("turn left")
             assert answer(records, "g2").contains("claude-haiku-5-5")
+        }
+    }
+}
+
+test "a model, a level and a name given during a run are answered at once, and the next request goes by them" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let dir = std.r#test.TempDir.with_prefix("rpc")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let waiting = r#"{"command":"until [ -e go ]; do sleep 0.02; done"}"#
+            let records = serve(dir.path(), .New(dir.path()), [pi_blood.coding_agent.conversation.calls("bash", waiting), pi_blood.coding_agent.conversation.says("Done")], [
+                ("", r#"{"type":"prompt","message":"start"}"#),
+                ("tool_execution_start", r#"{"id":"m","type":"set_model","provider":"anthropic","modelId":"claude-opus-5"}"#),
+                (r#""id":"m","type":"response""#, r#"{"id":"t","type":"set_thinking_level","level":"high"}"#),
+                (r#""id":"t","type":"response""#, r#"{"id":"n","type":"set_session_name","name":"work"}"#),
+                (r#""id":"n","type":"response""#, r#"{"type":"bash","command":"touch go"}"#),
+                ("agent_settled", r#"{"id":"e","type":"get_entries"}"#),
+            ])?
+            assert asked(1).contains(r#""model":"claude-opus-5""#) && !asked(0).contains(r#""model":"claude-opus-5""#)
+            let kinds: Vec<str> = []
+            let entries = std.json.Value.parse(answer(records, "e"))?.get("data")?.get("entries")?
+            for i in 0..entries.len() { kinds.push(entries.at(i)?.get("type")?.as_str() ?? "") }
+            // Between the call and its result, where they came in.
+            assert std.text.join(kinds, " ").starts_with("model_change thinking_level_change message message message model_change thinking_level_change session_info message message message")
+        }
+    }
+}
+
+test "compact ends the run first" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let records = serve("/", .Unsaved, [pi_blood.coding_agent.conversation.calls("bash", r#"{"command":"sleep 300"}"#)], [
+                ("", r#"{"type":"prompt","message":"go"}"#),
+                ("tool_execution_start", r#"{"id":"c","type":"compact"}"#),
+                (r#""id":"c","type":"response""#, ""),
+            ])?
+            assert pi_blood.coding_agent.rpc.shape(records).ends_with("agent_end agent_settled compaction_start compaction_end response")
+            assert records.contains("{\"type\":\"agent_settled\",\"aborted\":true}\n") && answer(records, "c").contains("There is nothing to compact")
         }
     }
 }
@@ -111,7 +152,7 @@ test "abort, new_session and the end of stdin each kill a running command" {
         provide { std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
             let (records, left) = interrupt(r#"{"id":"x","type":"abort"}"#)?
             assert left == 0
-            assert pi_blood.coding_agent.rpc.shape(records).ends_with("tool_execution_end message_start:toolResult message_end:toolResult turn_end agent_end agent_settled response response")
+            assert pi_blood.coding_agent.rpc.shape(records).ends_with("tool_execution_end message_start:toolResult message_end:toolResult turn_end turn_start message_start:assistant message_end:assistant turn_end agent_end agent_settled response response")
             assert answer(records, "m").contains("Command aborted")
         }
         provide { std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
@@ -206,7 +247,7 @@ priv fn run_and_abort_late(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State
     provide { pi_blood.coding_agent.extensions.Extensions.None, pi_blood.coding_agent.mcp.Mcp.None, LateAbort(cancel) } { run_agent(state, cancels, mut c, cancel) }
 }
 
-test "an abort that comes after the last reply lets the queue go on under a new way to cancel" {
+test "an abort that comes after the last reply leaves the queue and a new way to cancel" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         provide { std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig { default_reply: .Some(pi_blood.coding_agent.conversation.says("Hello")) }) } {
             let conversation = pi_blood.coding_agent.conversation.start_test("/")?
@@ -220,8 +261,7 @@ test "an abort that comes after the last reply lets the queue go on under a new 
             let usable_again = cancels.with { k => !k.work.is_cancelled() }
             let left = std.sync.Mutex.into_inner(move shared)
             close_cancels(std.sync.Mutex.into_inner(move cancels))
-            assert goes_on && usable_again
-            assert pi_blood.coding_agent.rpc.said(left.begin_turn(1)) == ["later"]
+            assert !goes_on && usable_again && left.has_queued()
         }
     }
 }
@@ -291,16 +331,19 @@ test "bash runs without a run, reaches the next prompt, and a bad line ends noth
                 (r#""exitCode":0"#, "nope"),
                 ("", r#"{"id":"u","type":"dance"}"#),
                 ("", r#"{"id":"s","type":"bash","command":"sleep 300"}"#),
-                ("", r#"{"id":"q","type":"bash","command":"echo queued"}"#),
+                ("", r#"{"id":"q","type":"bash","command":"echo beside"}"#),
+                (r#""id":"q","type":"response""#, r#"{"id":"w","type":"bash","command":"sleep 300"}"#),
                 ("", r#"{"id":"a","type":"abort_bash"}"#),
-                (r#""id":"q","type":"response""#, r#"{"type":"prompt","message":"go"}"#),
+                (r#""id":"s","type":"response""#, r#"{"type":"get_state"}"#),
+                (r#""id":"w","type":"response""#, r#"{"type":"prompt","message":"go"}"#),
                 ("agent_settled", ""),
             ])?
             assert records[2].starts_with(r#"{"type":"response","command":"parse","success":false,"error":"Failed to parse command: "#)
             assert answer(records, "u").contains("Unknown command: dance")
             assert answer(records, "a").contains(r#""success":true"#)
             assert answer(records, "s").contains(r#""cancelled":true"#)
-            assert answer(records, "q").contains(r#""output":"queued\n""#)
+            assert answer(records, "w").contains(r#""cancelled":true"#)
+            assert answer(records, "q").contains(r#""output":"beside\n""#)
             assert asked(0).contains(r#"Ran `echo marker`\n```\nmarker\n"#) && asked(0).contains(r#""text":"go""#)
         }
     }
@@ -427,7 +470,7 @@ test "models and thinking levels are listed, set and cycled" {
             assert records.contains("{\"type\":\"thinking_level_changed\",\"level\":\"high\"}\n")
             assert answer(records, "s") == "{\"id\":\"s\",\"type\":\"response\",\"command\":\"set_thinking_level\",\"success\":true}\n"
             assert answer(records, "c").contains(r#""data":{"level":"xhigh"}"#)
-            assert answer(records, "n").contains(r#""data":{"model":{"type":"chat","id":"claude-opus-5-6""#)
+            assert answer(records, "n").contains(r#""data":{"model":{"id":"claude-opus-5-6""#)
             assert answer(records, "n").contains(r#""thinkingLevel":"xhigh","isScoped":false}"#)
             assert answer(records, "b").contains(r#""success":false"#)
             assert answer(records, "g").contains(r#""thinkingLevel":"xhigh""#)
@@ -438,7 +481,9 @@ test "models and thinking levels are listed, set and cycled" {
 test "set_auto_retry turns retries on, and abort_retry ends the wait for one" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         provide { std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
-            let records = serve("/", .Unsaved, [.Ok { status: 503, body: [] }, pi_blood.coding_agent.conversation.says("Hi")], [
+            let home = std.r#test.TempDir.with_prefix("rpc")?
+            defer std.r#test.TempDir.close_quiet(move home)
+            let records = serve(home.path(), .Unsaved, [.Ok { status: 503, body: [] }, pi_blood.coding_agent.conversation.says("Hi")], [
                 ("", r#"{"id":"r","type":"set_auto_retry","enabled":true}"#),
                 ("", r#"{"id":"c","type":"set_auto_compaction","enabled":false}"#),
                 ("", r#"{"type":"prompt","message":"go"}"#),
@@ -450,15 +495,17 @@ test "set_auto_retry turns retries on, and abort_retry ends the wait for one" {
             ])?
             assert answer(records, "r").contains(r#""success":true"#) && answer(records, "c").contains(r#""success":true"#)
             assert answer(records, "a").contains(r#""success":true"#) && answer(records, "again").contains(r#""success":true"#)
-            assert records.contains("{\"type\":\"auto_retry_end\",\"success\":false,\"attempt\":1,\"finalError\":\"anthropic returned HTTP 503\"}\n")
+            assert records.contains("{\"type\":\"auto_retry_end\",\"success\":false,\"attempt\":1,\"finalError\":\"Retry cancelled\"}\n")
             assert records.contains("{\"type\":\"agent_settled\",\"aborted\":false}\n")
             assert answer(records, "g").contains(r#""autoCompactionEnabled":false"#)
+            let settings = std.json.Value.parse(std.sys.Fs.read_text(home.join(".pi/agent/settings.json")?)?)?
+            assert settings.encode() == r#"{"retry":{"enabled":true},"compaction":{"enabled":false}}"#
         }
     }
 }
 
-test "a message queued before an abort is answered after it, and one before the end of stdin is not" {
-    for (last, requests) in [(r#"{"id":"x","type":"abort"}"#, 2u64), ("", 1)] {
+test "a message queued before an abort or the end of stdin is not answered" {
+    for last in [r#"{"id":"x","type":"abort"}"#, ""] {
         provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
             provide { std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
                 let records = serve("/", .Unsaved, [pi_blood.coding_agent.conversation.calls("bash", r#"{"command":"sleep 300"}"#), pi_blood.coding_agent.conversation.says("Later")], [
@@ -467,8 +514,8 @@ test "a message queued before an abort is answered after it, and one before the 
                     (r#""id":"s""#, last.clone()),
                     (r#""id":"x""#, ""),
                 ])?
-                assert http.ClientStubCtrl.request_count() == requests
-                assert records.contains("{\"type\":\"agent_settled\",\"aborted\":${requests == 1}}\n")
+                assert http.ClientStubCtrl.request_count() == 1
+                assert records.contains("{\"type\":\"agent_settled\",\"aborted\":true}\n")
             }
         }
     }

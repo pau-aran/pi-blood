@@ -53,9 +53,9 @@ priv fn Decoder.apply(mut d: Decoder, event: http.SseEvent) fails { std.json.Bad
         "response.function_call_arguments.delta" => d.extend(data, .Call)?,
         "response.function_call_arguments.done" => if d.place(data, .Call)? is .Some(at) { d.b.complete(at, data.field("arguments")?.as_str()?) },
         "response.output_item.done" => d.close_item(data.u64_or("output_index", 0)?, data.field("item")?)?,
-        "response.completed" | "response.incomplete" => d.complete(data.field("response")?)?,
+        "response.completed" | "response.incomplete" | "response.done" => d.complete(data.field("response")?)?,
         "response.failed" => d.fail_with(data.field("response")?)?,
-        "error" => d.stop(.Error, .Some(described(data)?)),
+        "error" => d.stop(.Error, .Some(described(data.opt_field("error")? ?? data)?)),
         _ => {},
     }
 }
@@ -207,6 +207,7 @@ priv fn described(error: std.json.Cursor) -> str fails { std.json.Bad } {
 priv fn request_headers(request: pi_blood.ai.provider.Request) -> Vec<(str, str)> {
     let model = request.model
     if is_azure(model) { return [("api-key", request.api_key.clone())] }
+    if is_codex(model) { return codex_headers(request) }
     let headers: Vec<(str, str)> = []
     if !request.api_key.is_empty() { headers.push(("authorization", "Bearer ${request.api_key}")) }
     if request.session_id.is_empty() || request.cache == .No { return headers }
@@ -231,8 +232,8 @@ pub fn stream(
     let blank = reply.clone()
     let d = Decoder { b: pi_blood.ai.reply_stream.builder(reply), provider: request.model.provider.clone(), tiers: !is_azure(request.model) }
     try {
-        let body = encode_request(request)?
-        pi_blood.ai.provider.exchange_from(request, "/responses", request_headers(request), body) { arrival =>
+        let (path, body) = if is_codex(request.model) { (codex_path(request.model.base_url), encode_codex_request(request)?) } else { ("/responses", encode_request(request)?) }
+        pi_blood.ai.provider.exchange_from(request, path, request_headers(request), body) { arrival =>
             match arrival {
                 .Open => on_event(pi_blood.ai.reply_stream.open(blank))?,
                 .Event(event) => d.push(event),
