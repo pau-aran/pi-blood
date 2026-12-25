@@ -1,0 +1,206 @@
+namespace pi_blood.ai.google
+
+priv fn ask(id: str, messages: Vec<pi_blood.ai.message.Message>) -> pi_blood.ai.provider.Request {
+    let model = pi_blood.ai.provider.Model { provider: "google", id: id.clone(), api: "google-generative-ai", base_url: "https://g/v1beta", max_output: 100, images: true }
+    pi_blood.ai.provider.Request { model, api_key: "test-key", messages: messages.clone() }
+}
+
+/// Streams from a scripted server that answers with `reply`, `chunk_size` bytes at a time (0 for all
+/// at once), and renders the deltas and the reply as text, so a test can compare all of it.
+priv fn stream_stub(move reply: http.StubReply, chunk_size: u64) -> str {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig { chunk_size, default_reply: .Some(reply) }) } {
+        let log = ""
+        let message = stream(ask("m", [])) { event => log.push(show_event(event)) }
+        log.push(show_reply(message))
+        assert http.ClientStubCtrl.open_body_count() == 0
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].url == "https://g/v1beta/models/m:streamGenerateContent?alt=sse"
+        assert sent[0].headers.get("x-goog-api-key") == .Some("test-key")
+        log
+    }
+}
+
+priv fn show_event(event: pi_blood.ai.message.Event) -> str {
+    match event {
+        .TextDelta(text) => "text+ [$text]\n",
+        .ThinkingDelta(text) => if text.is_empty() { "end\n" } else { "thinking+ [$text]\n" },
+        _ => "unexpected event\n",
+    }
+}
+
+priv fn show_reply(reply: pi_blood.ai.message.Assistant) -> str {
+    let out = ""
+    for block in reply.content { out.push(show_block(block, reply.timestamp)) }
+    let u = reply.usage
+    let stop = match reply.stop { .Stop => "stop", .Length => "length", .ToolUse => "tool_use", .Error => "error", .Aborted => "aborted" }
+    out.push("usage ${u.input} ${u.output} ${u.cache_read} ${u.reasoning}\n")
+    out.push("$stop ${reply.error ?? "-"}${if reply.retryable { " again" } else { "" }}\n")
+    out
+}
+
+priv fn show_block(block: pi_blood.ai.message.Block, timestamp: u64) -> str {
+    match block {
+        .Text { text, signature } => "text [$text] $signature\n",
+        .Thinking { text, signature, .. } => "thinking [$text] $signature\n",
+        .Call(call) => "call ${call.id.replace("$timestamp", "T")} ${call.name} ${call.arguments.encode()} ${call.signature}\n",
+    }
+}
+
+/// The rendered reply to one stream of `chunks`.
+priv fn decode(chunks: Vec<str>) -> str {
+    stream_stub(.Ok { status: 200, body: std.bytes.of_str("data: ${std.text.join(chunks, "\n\ndata: ")}\n\n") }, 0)
+}
+
+const TOOL_CALLS_PATH: str = "packages/ai/test/testdata/google/tool_calls.sse"
+
+test "streams thinking, text and tool calls with their signatures" {
+    let sse = provide { std.sys.Host } { std.sys.Fs.read(TOOL_CALLS_PATH)? }
+    let want: Vec<str> = [
+        "thinking+ [Look ]", "thinking+ [first é.]", "end", "text+ [Reading 漢]", "text+ [字 🩸.]", "end", "end", "end",
+        "thinking [Look first é.] ",
+        "text [Reading 漢字 🩸.] dGV4dA==",
+        r#"call fc1 read {"path":"a/é.txt"} Y2FsbA=="#,
+        "call list_T_3 list {} ",
+        "usage 30 21 20 9",
+        "tool_use -\n",
+    ]
+    assert stream_stub(.Ok { status: 200, body: sse }, 0) == std.text.join(want, "\n")
+}
+
+test "a reply split at any byte decodes the same" {
+    let sse = provide { std.sys.Host } { std.sys.Fs.read(TOOL_CALLS_PATH)? }
+    let whole = stream_stub(.Ok { status: 200, body: sse.clone() }, 0)
+    for size in 1..sse.len() {
+        assert stream_stub(.Ok { status: 200, body: sse.clone() }, size) == whole
+    }
+}
+
+const TEXT: str = r#"{"candidates":[{"content":{"parts":[{"text":"Hi"}]}}]}"#
+
+test "finish reasons map to ours and unusable ones are errors" {
+    let cases: Vec<(str, str)> = [
+        (r#""finishReason":"STOP""#, "stop -"),
+        (r#""finishReason":"MAX_TOKENS""#, "length -"),
+        (r#""finishReason":"SAFETY""#, "error google stopped the reply: SAFETY"),
+        (r#""finishReason":"MALFORMED_FUNCTION_CALL","finishMessage":"bad""#, "error google stopped the reply: MALFORMED_FUNCTION_CALL (bad)"),
+        (r#""index":0"#, "error the reply ended before it was complete again"),
+    ]
+    for (fields, want) in cases { assert decode(["{\"candidates\":[{$fields}]}"]) == "usage 0 0 0 0\n$want\n" }
+    assert decode([TEXT]) == "text+ [Hi]\ntext [Hi] \nusage 0 0 0 0\nerror the reply ended before it was complete again\n"
+}
+
+test "failures inside a stream end the reply with their reason" {
+    let cases: Vec<(str, str)> = [
+        (r#"{"error":{"code":503,"message":"Busy","status":"UNAVAILABLE"}}"#, "google error: Busy (UNAVAILABLE) again"),
+        (r#"{"error":{"code":400,"message":"No","status":"INVALID_ARGUMENT"}}"#, "google error: No (INVALID_ARGUMENT)"),
+        (r#"{"promptFeedback":{"blockReason":"SAFETY"}}"#, "google blocked the prompt: SAFETY"),
+        ("{", "google sent a malformed event"),
+    ]
+    for (data, want) in cases {
+        assert decode([TEXT, data.clone(), TEXT]) == "text+ [Hi]\ntext [Hi] \nusage 0 0 0 0\nerror $want\n"
+    }
+}
+
+test "a refused request says why and whether to ask again" {
+    let busy = r#"{"error":{"code":429,"message":"Slow down","status":"RESOURCE_EXHAUSTED"}}"#
+    let day = r#"{"error":{"code":429,"message":"Used up","status":"RESOURCE_EXHAUSTED","details":[{"violations":[{"quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]}]}}"#
+    let key = r#"{"error":{"code":400,"message":"API key not valid","status":"INVALID_ARGUMENT"}}"#
+    let cases: Vec<(u16, str, str)> = [
+        (429, busy, "google error: Slow down (RESOURCE_EXHAUSTED) again"),
+        (429, day, "google error: Used up (RESOURCE_EXHAUSTED)"),
+        (400, key, "google error: API key not valid (INVALID_ARGUMENT)"),
+        (502, "<html>", "google returned HTTP 502 again"),
+    ]
+    for (status, body, want) in cases {
+        assert stream_stub(.Ok { status, body: std.bytes.of_str(body) }, 0) == "usage 0 0 0 0\nerror $want\n"
+    }
+    assert stream_stub(.Err(.Cancelled), 0) == "usage 0 0 0 0\naborted cancelled\n"
+}
+
+/// A turn of `model` with thinking, text and two calls, their results, and an image in the prompt and in a result.
+priv fn history(model: str) -> Vec<pi_blood.ai.message.Message> fails { std.json.Bad } {
+    let image: pi_blood.ai.message.Part = .Image { data: "AAAA", mime_type: "image/png" }
+    let reply = pi_blood.ai.provider.unfinished_reply("google-generative-ai", "google", model, 0)
+    reply.stop = .ToolUse
+    reply.content = [
+        .Thinking { text: "hm", signature: "c2ln", redacted: false },
+        .Text { text: "Ok", signature: "dGV4dA==" },
+        .Call(pi_blood.ai.message.ToolCall { id: "a", name: "read", arguments: std.json.Value.parse(r#"{"path":"x"}"#)?, signature: "Y2FsbA==" }),
+        .Call(pi_blood.ai.message.ToolCall { id: "b", name: "list", arguments: std.json.Value.parse("{}")? }),
+    ]
+    [
+        .User { content: [.Text("Look"), image.clone()], timestamp: 0 },
+        .Assistant(reply),
+        .ToolResult(pi_blood.ai.message.ToolResult { call_id: "a", tool_name: "read", content: [.Text("x.png"), image], is_error: false, timestamp: 0 }),
+        .ToolResult(pi_blood.ai.message.ToolResult { call_id: "b", tool_name: "list", content: [.Text("denied")], is_error: true, timestamp: 0 }),
+        pi_blood.ai.message.user_message("Go on", 0),
+    ]
+}
+
+test "encodes the prompt, history and tools for Gemini 3" {
+    let tools: Vec<pi_blood.ai.message.ToolSpec> = [pi_blood.ai.message.ToolSpec { name: "read", description: "Read", parameters: r#"{"type":"object"}"# }]
+    let want: Vec<str> = [
+        r#"{"contents":[{"role":"user","parts":[{"text":"Look"},{"inlineData":{"mimeType":"image/png","data":"AAAA"}}]},"#,
+        r#"{"role":"model","parts":[{"text":"hm","thought":true,"thoughtSignature":"c2ln"},{"text":"Ok","thoughtSignature":"dGV4dA=="},"#,
+        r#"{"functionCall":{"id":"a","name":"read","args":{"path":"x"}},"thoughtSignature":"Y2FsbA=="},{"functionCall":{"id":"b","name":"list","args":{}}}]},"#,
+        r#"{"role":"user","parts":[{"functionResponse":{"id":"a","name":"read","response":{"output":"x.png\n[image: image/png]"},"parts":[{"inlineData":{"mimeType":"image/png","data":"AAAA"}}]}},"#,
+        r#"{"functionResponse":{"id":"b","name":"list","response":{"error":"denied"}}}]},"#,
+        r#"{"role":"user","parts":[{"text":"Go on"}]}],"#,
+        r#""systemInstruction":{"parts":[{"text":"sys"}]},"#,
+        r#""tools":[{"functionDeclarations":[{"name":"read","description":"Read","parametersJsonSchema":{"type":"object"}}]}],"#,
+        r#""generationConfig":{"maxOutputTokens":100}}"#,
+    ]
+    let model = "gemini-3.5-flash"
+    assert encode_request(pi_blood.ai.provider.Request { system: "sys", tools, ..ask(model, history(model)?) })? == std.text.join(want, "")
+}
+
+test "another model's signatures stay out, and Gemini 3 is told not to look for them" {
+    let body = encode_request(ask("gemini-4-neon", history("gemini-3.5-flash")?))?
+    assert body.contains(r#"{"role":"model","parts":[{"text":"Ok"},{"functionCall":{"id":"a","name":"read","args":{"path":"x"}},"thoughtSignature":"skip_thought_signature_validator"},{"functionCall":{"id":"b","name":"list","args":{}}}]}"#)
+}
+
+test "before Gemini 3 calls have no ids, and images of results come after them" {
+    let body = encode_request(ask("gemini-2.5-pro", history("gemini-3.5-flash")?))?
+    let want: Vec<str> = [
+        r#"{"role":"model","parts":[{"text":"Ok"},{"functionCall":{"name":"read","args":{"path":"x"}}},{"functionCall":{"name":"list","args":{}}}]},"#,
+        r#"{"role":"user","parts":[{"functionResponse":{"name":"read","response":{"output":"x.png\n[image: image/png]"}}},{"functionResponse":{"name":"list","response":{"error":"denied"}}}]},"#,
+        r#"{"role":"user","parts":[{"inlineData":{"mimeType":"image/png","data":"AAAA"}}]},{"role":"user","parts":[{"text":"Go on"}]}]"#,
+    ]
+    assert body.contains(std.text.join(want, ""))
+}
+
+/// The thinking part of a request to the built-in model `name`.
+priv fn thinking_sent(name: str, level: pi_blood.ai.message.ThinkingLevel) -> str fails { pi_blood.ai.provider.SetupError, std.json.Bad, NotFound } {
+    let request = pi_blood.ai.provider.Request { model: pi_blood.ai.provider.select_model(name)?, api_key: "", messages: [], thinking: level }
+    std.json.Value.parse(encode_request(request)?)?.get("generationConfig")?.get("thinkingConfig")?.encode()
+}
+
+test "each model is asked to think in the way it takes" {
+    assert thinking_sent("gemini-4-neon", .XHigh)? == r#"{"includeThoughts":true,"thinkingLevel":"XHIGH"}"#
+    assert thinking_sent("gemini-4-argon", .Max)? == r#"{"includeThoughts":true,"thinkingLevel":"HIGH"}"#
+    assert thinking_sent("gemini-4-argon", .Off)? == r#"{"includeThoughts":true,"thinkingLevel":"LOW"}"#
+    assert thinking_sent("gemini-3.5-flash", .Minimal)? == r#"{"includeThoughts":true,"thinkingLevel":"MINIMAL"}"#
+    assert thinking_sent("google/gemma-4-31b-it", .Medium)? == r#"{"includeThoughts":true,"thinkingLevel":"MINIMAL"}"#
+    assert thinking_sent("gemini-2.5-flash", .Medium)? == r#"{"includeThoughts":true,"thinkingBudget":8192}"#
+    assert thinking_sent("gemini-2.5-flash", .Off)? == r#"{"thinkingBudget":0}"#
+    assert thinking_sent("gemini-2.5-pro", .Off)? == r#"{"includeThoughts":true,"thinkingBudget":1024}"#
+}
+
+test "a model's abilities come from its flags, or else from its id" {
+    let cases: Vec<(str, bool, bool)> = [
+        ("gemini-3-pro", true, true),
+        ("vendor-gemini-4-argon", true, true),
+        ("gemini-3-nano", false, true),
+        ("gemini-flash-latest", true, false),
+        ("gemma-4-31b-it", true, false),
+        ("gemini-2.5-pro", false, false),
+        ("claude-x", false, true),
+        ("gemini-helium", false, false),
+    ]
+    for (id, level, call_id) in cases {
+        let model = ask(id, []).model
+        assert takes_level(model) == level && needs_call_id(model) == call_id
+        model.compat = std.json.Value.parse("{\"thinkingConfig\":\"${if level { "budget" } else { "level" }}\",\"requiresToolCallId\":${!call_id}}")?
+        assert takes_level(model) == !level && needs_call_id(model) == !call_id
+    }
+}
