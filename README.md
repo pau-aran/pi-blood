@@ -159,8 +159,8 @@ and answers any other with an error:
 - `get_fork_messages`, `get_entries`, `get_tree`, `export_html`
 - `bash`, `abort_bash`
 
-An `abort` lets queued messages go on; send `clear_queue` first to keep them back. A prompt with images is
-refused. During a run, a new model, thinking level or session name and the two `set_auto` commands take effect
+An `abort` lets queued messages go on; send `clear_queue` first to keep them back. Messages can have
+`images`. During a run, a new model, thinking level or session name and the two `set_auto` commands take effect
 when it ends, and so do queries for entries when the session is not saved. Closing stdin, or SIGTERM, cancels
 what is running, kills its processes and exits. A second signal exits at once.
 
@@ -289,6 +289,11 @@ models that take a number.
 A key is written as itself, as `$NAME` or `${NAME}` for a variable, or as `!command` for what a command prints
 within ten seconds; `$$` and `$!` stand for `$` and `!`. The command runs once. An `env` object next to `key` holds
 variables that count for this provider only. Sign-ins that Pi saved there are left alone but not used.
+
+`pi_blood auth login <provider>` asks for a key and saves it there, readable only by you, and `pi_blood auth logout <provider>`
+removes it. `pi_blood auth check --provider <provider>` prints `ready`, `not_ready` or `invalid` and exits with 0, 1 or 2;
+with `--json` it prints JSON. `pi_blood auth print-api-key --provider <provider>` prints the key. Both take `--model` too.
+Instead of a key, Anthropic also takes a bearer token in `ANTHROPIC_AUTH_TOKEN`.
 
 `models.json` in the same directory adds servers that speak a known API, and changes built-in providers:
 
