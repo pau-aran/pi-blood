@@ -61,17 +61,23 @@ pub fn run(
     fill_in(mut state, prompts, pick_session)
     let pending_trust = std.sync.Mutex.new(false)
     let queue = std.sync.Mutex.new(Queue {})
+    let place = std.sync.Mutex.new(place_of(conversation))
     let shared = std.sync.Mutex.new(move conversation)
     let exit = std.tasks.CancelSource.new()
     defer exit.close()
     let status = try pi_blood.coding_agent.bash_tool.cancel_on_interrupt(exit) {
         with_worker(exit, { prompt, cancel, reporter =>
             run_submission(shared, pending_trust, queue, prompt, cancel, reporter)
+            let now = shared.with { c => place_of(c) }
+            place.with { mut p => p = now }
         }) {
             prompts, latest_cancel, updates, wake =>
                 let first = if pick_session { run_or_wait(mut state, "/resume") } else { submit_prompt(mut state) }
-                if respond(mut state, first, queue, prompts, latest_cancel) is .Quit { 0 } else {
-                    ticking(watched, updates, wake) { watching(watched, updates, wake) { show_view(mut state, exit, queue, prompts, latest_cancel, updates, wake, watched) } }
+                shelling(shared, place, latest_cancel, updates, wake) { lines, stop =>
+                    shell_request(first, lines, stop)
+                    if respond(mut state, first, queue, prompts, latest_cancel) is .Quit { 0 } else {
+                        ticking(watched, updates, wake) { watching(watched, updates, wake) { show_view(mut state, exit, queue, prompts, latest_cancel, updates, wake, watched, lines, stop) } }
+                    }
                 }
         }
     }
@@ -81,6 +87,7 @@ pub fn run(
     let _ = std.sync.Mutex.into_inner(move pending_trust)
     let _ = std.sync.Mutex.into_inner(move queue)
     let _ = std.sync.Mutex.into_inner(move watched)
+    let _ = std.sync.Mutex.into_inner(move place)
     let _ = std.sync.Mutex.into_inner(move shared)
     status?
 }
@@ -194,6 +201,8 @@ priv fn show_view(
     updates: std.sync.Channel<Update>,
     wake: terminal.WakeChannel,
     watched: std.sync.Mutex<Watched>,
+    lines: std.sync.Channel<str>,
+    stop: std.sync.Mutex<std.tasks.CancelSource>,
 ) -> i32
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys }
 {
@@ -238,6 +247,7 @@ priv fn show_view(
                     suspend()
                     restart_pictures(mut s)
                 }
+                shell_request(request, lines, stop)
                 settle_later(mut s, updates, wake)
                 respond(mut s, request, queue, prompts, latest_cancel)
             },
@@ -269,7 +279,7 @@ priv fn perform(
             let _ = prompts.send(prompt.clone())
         },
         .Cancel => latest_cancel.with { source => source.cancel() },
-        .Queue { .. } | .Dequeue | .ListFiles(_) | .Copy(_) | .Save { .. } | .PasteClipboard | .Suspend | .None => (),
+        .Queue { .. } | .Dequeue | .ListFiles(_) | .Copy(_) | .Save { .. } | .PasteClipboard | .Suspend | .RunShell(_) | .StopShell | .None => (),
     }
     .Redraw
 }
