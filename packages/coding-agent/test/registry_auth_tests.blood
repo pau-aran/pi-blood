@@ -1,0 +1,76 @@
+namespace pi_blood.coding_agent.registry
+
+priv fn env_of(pairs: Vec<(str, str)>) -> std.sys.EnvMap fails { std.Malformed } {
+    let all: Vec<(str, str)> = [("PATH", "/usr/bin:/bin"), ("HOME", "/h")]
+    for pair in pairs { all.push(pair.clone()) }
+    std.sys.EnvMap.from(all)?
+}
+
+/// A registry whose agent directory holds `auth` as its `auth.json`.
+priv fn with_auth(auth: str, pairs: Vec<(str, str)>) -> Registry fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/auth.json", auth)?
+        load("/", env_of(pairs)?)
+    }
+}
+
+priv fn key_of(r: Registry, provider: str) -> str needs { std.sys.Process } {
+    r.key(provider) catch { pi_blood.ai.provider.SetupError { message } => "! $message" }
+}
+
+test "configured values are literals, variables or the output of a command" {
+    provide { std.sys.Host } {
+        let env = env_of([("A", "one"), ("B_2", "two"), ("EMPTY", "")])?
+        for (written, meant) in [
+            ("sk-plain", "sk-plain"), ("$$A", "one"), ("$${A}x", "onex"), ("x-$$A-$$B_2", "x-one-two"), ("$$$$A", "$$A"),
+            ("$$!ls", "!ls"), ("a$$", "a$$"), ("$$1", "$$1"), ("$${A", "$${A"), ("$$EMPTY", ""),
+            ("!echo \" $$A \"", "one"), ("!printf 'a\\n'", "a"),
+        ] { assert resolve_value(written, env)? == meant }
+        for written in ["$$MISSING", "!exit 3", "!true", "!echo out; exit 1"] { assert (try resolve_value(written, env)).is_err() }
+    }
+}
+
+test "a key comes from the flag, then auth.json, then the environment" {
+    provide { std.sys.Host } {
+        let r = with_auth(r#"{"anthropic":{"type":"api_key","key":"stored"},"openai":{"type":"oauth","access":"a","refresh":"r","expires":1}}"#, [
+            ("ANTHROPIC_API_KEY", "from-env"), ("OPENAI_API_KEY", "o"),
+        ])?
+        assert r.warnings.is_empty()
+        assert key_of(r, "anthropic") == "stored" && key_of(r, "openai") == "o"
+        r.runtime_key = .Some("flag")
+        assert key_of(r, "anthropic") == "flag"
+        let empty = with_auth("{}", [])?
+        assert !empty.has_key("anthropic") && key_of(empty, "anthropic").contains("ANTHROPIC_API_KEY is not set")
+    }
+}
+
+test "a stored key can name variables, its own before those of the process" {
+    provide { std.sys.Host } {
+        let auth = r#"{"anthropic":{"type":"api_key","key":"$KEY-$OTHER","env":{"KEY":"mine"}},"openai":{"type":"api_key","env":{"OPENAI_API_KEY":"scoped"}}}"#
+        let r = with_auth(auth, [("KEY", "process"), ("OTHER", "o")])?
+        assert key_of(r, "anthropic") == "mine-o" && r.has_key("anthropic")
+        assert key_of(r, "openai") == "scoped"
+        assert !with_auth(auth, [])?.has_key("anthropic")
+    }
+}
+
+test "a stored command runs once, and a failing one is not hidden by the environment" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let log = dir.join("runs")?
+        let r = with_auth("{\"anthropic\":{\"type\":\"api_key\",\"key\":\"!echo run >> $log; echo key\"},\"openai\":{\"type\":\"api_key\",\"key\":\"!exit 1\"}}", [
+            ("OPENAI_API_KEY", "env"),
+        ])?
+        assert r.has_key("anthropic") && !std.sys.Fs.exists(log)?
+        r.unlock("anthropic")?
+        r.unlock("anthropic")?
+        assert key_of(r, "anthropic") == "key" && std.sys.Fs.read_text(log)? == "run\n"
+        assert key_of(r, "openai") == "! The key stored for openai did not resolve: its command failed"
+    }
+}
+
+test "a broken auth.json is reported and left alone" {
+    let r = with_auth("[", [("ANTHROPIC_API_KEY", "k")])?
+    assert r.warnings.len() == 1 && r.has_key("anthropic")
+}

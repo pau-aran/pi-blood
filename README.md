@@ -21,7 +21,26 @@ export ANTHROPIC_API_KEY=...
 git diff | ./pi_blood -p "Review this change"
 ```
 
-OpenAI models read `OPENAI_API_KEY` instead. Blood's TLS is unaudited, so use a separate key with a low spending limit.
+Each provider has its own key. Models are named `<provider>/<id>`; the ids that start as shown need no provider.
+
+| Provider | Key | Ids |
+|---|---|---|
+| `anthropic` | `ANTHROPIC_API_KEY` | `claude-*` |
+| `openai` | `OPENAI_API_KEY` | `gpt-*` |
+| `google` | `GEMINI_API_KEY` | `gemini-*` |
+
+A key can also be in `auth.json` in the agent directory
+(`~/.pi/agent`), which goes before the environment:
+
+```json
+{ "anthropic": { "type": "api_key", "key": "!pass show anthropic" } }
+```
+
+`key` is the key itself, `$NAME` or `${NAME}` for a variable, or `!command` for what a command prints; `$$` and
+`$!` stand for `$` and `!`. A command runs once, for at most ten seconds. An `env` object next to `key` holds variables that count
+for this provider only. Sign-ins that Pi saved there are left alone but not used.
+
+Blood's TLS is unaudited, so use a separate key with a low spending limit.
 
 The model can use `read`, `bash`, `edit` and `write` in the current directory, without asking first.
 `grep`, `find` and `ls` are off until a tool option turns them on; they skip what `.gitignore` names.
@@ -54,6 +73,14 @@ and kills the running command. In both modes SIGTERM, SIGHUP and closing the ter
 and `pi_blood` then exits with status 1. The exit status is 0 only when the reply is complete. Piped stdin
 goes in front of the prompt.
 
+Several prompts run one after the other. `@path` puts a text file in front of the first one, and `--` ends the options:
+
+```sh
+./pi_blood -p @notes.txt "Summarize this" "Now list the open questions"
+```
+
+With `--mode json`, the session header and then every event come out as JSON lines on stdout, for the same prompts.
+
 With `--mode rpc`, another program drives it: commands go in as JSON lines on stdin, and responses
 and events come out as JSON lines on stdout, in the format of
 [Pi's RPC mode](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/rpc.md).
@@ -67,6 +94,10 @@ It serves `prompt`, `steer`, `follow_up`, `abort`, `new_session`, `compact`, `se
 `abort_bash`. Any other command is answered with an error, and so is a prompt with images. During a run,
 `set_model` and `set_session_name` take effect when it ends. Closing stdin, or SIGTERM, cancels
 what is running, kills its processes and exits. A second signal exits at once.
+
+A prompt that starts with `/name` is replaced by the prompt template `name.md` from `.pi/prompts` in a trusted
+project or `prompts` in the agent directory, with its arguments filled in. `SYSTEM.md` in the same two
+directories replaces the default system prompt, and `APPEND_SYSTEM.md` adds to it.
 
 `AGENTS.md` files and skills are read from the places Pi reads them, and a prompt that starts with
 `/skill:name` loads that skill unless `enableSkillCommands` is false. Pi Blood reads `settings.json`
@@ -85,8 +116,8 @@ happens, print mode on stderr.
 | Option | Meaning |
 |---|---|
 | `-p`, `--print` | Run the prompt and exit; implied when stdin or stdout is redirected |
-| `--mode rpc` | Serve JSON commands on stdin; takes no prompt |
-| `--model <id>` | `claude-*`, `gpt-*`, `anthropic/<id>` or `openai/<id>`; defaults to the resumed model, then settings, then `claude-opus-5-6` |
+| `--mode <mode>` | `text`, the default; `json`: write events as JSON lines; `rpc`: serve JSON commands on stdin, without a prompt |
+| `--model <id>` | `<provider>/<id>`, or an id that starts as in the table above; defaults to the resumed model, then settings, then `claude-opus-5-6` |
 | `-c`, `--continue` | Continue the newest session of the current directory |
 | `--session <path or id>` | Continue a session in the directory it belongs to. The start of an id is enough |
 | `--session-id <id>` | Continue the session of the current directory with this id, or start it |
@@ -100,6 +131,13 @@ happens, print mode on stderr.
 | `-nbt`, `--no-builtin-tools` | Start from no built-in tools; `--tools` can add some |
 | `-nt`, `--no-tools` | No tools, except those `--tools` names |
 | `--use-theme <name>` | Theme of the interactive view for this run, or `light/dark` with the names of two |
+| `--skill <path>` | Also load this skill file or directory. Repeatable |
+| `-ns`, `--no-skills` | Load only the skills of `--skill` |
+| `--prompt-template <path>` | Also load this template file or directory. Repeatable |
+| `-np`, `--no-prompt-templates` | Load only the templates of `--prompt-template` |
+| `-nc`, `--no-context-files` | Do not read `AGENTS.md` files |
+| `--system-prompt <text or file>` | Replace the default system prompt |
+| `--append-system-prompt <text or file>` | Add to the system prompt. Repeatable |
 | `-a`, `--approve` | Trust project settings and skills for this run |
 | `--no-approve` | Skip protected project settings and skills for this run |
 
