@@ -1,0 +1,75 @@
+/// Which models there are, and what it takes to use them: `auth.json` and `models.json`.
+namespace pi_blood.coding_agent.registry
+
+/// Longest wait for a command that prints a key.
+const COMMAND_LIMIT_NS: u64 = 10_000_000_000
+
+/// Why a configured value has no result. It never holds the value itself.
+priv struct Unresolved { reason: str }
+
+priv fn is_command(value: str) -> bool { value.starts_with("!") }
+
+/// A key or header value from a configuration file. `!command` stands for what the command prints,
+/// `$NAME` and `${NAME}` for a variable in `env`, and `$$` and `$!` for `$` and `!`.
+priv fn resolve_value(value: str, env: std.sys.EnvMap) -> str needs { std.sys.Process } fails { Unresolved } {
+    if is_command(value) { command_output(value[1..], env)? } else { interpolate(value, env)? }
+}
+
+priv fn interpolate(value: str, env: std.sys.EnvMap) -> str fails { Unresolved } {
+    let out = ""
+    let at: u64 = 0
+    while at < value.len() {
+        let next = value.find_from("$$", at) ?? value.len()
+        out.push(value[at..next])
+        if next == value.len() { break }
+        let rest = value[next + 1..]
+        if rest.starts_with("$$") || rest.starts_with("!") {
+            out.push(rest[..1])
+            at = next + 2
+            continue
+        }
+        let (name, length) = variable(rest)
+        if name.is_empty() { out.push("$$") } else {
+            let .Some(found) = env.get(name) else { fail Unresolved { reason: "$name is not set" } }
+            out.push(found)
+        }
+        at = next + 1 + length
+    }
+    out
+}
+
+/// The variable that `text`, which follows a `$`, names, and how much of `text` does that.
+/// The name is empty for a `$` that stands alone.
+priv fn variable(text: str) -> (str, u64) {
+    let braced = text.starts_with("{")
+    let start: u64 = if braced { 1 } else { 0 }
+    let end = start
+    while end < text.len() && (std.text.is_ascii_alnum(text.byte(end)) || text.byte(end) == '_') { end += 1 }
+    if end == start || (text.byte(start) >= '0' && text.byte(start) <= '9') { return ("", 0) }
+    if !braced { return (text[start..end].clone(), end) }
+    if end < text.len() && text.byte(end) == '}' { (text[start..end].clone(), end + 1) } else { ("", 0) }
+}
+
+priv fn command_output(script: str, env: std.sys.EnvMap) -> str needs { std.sys.Process } fails { Unresolved } {
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    cmd.env = .Some(environment(env))
+    cmd.timeout_ns = COMMAND_LIMIT_NS
+    let done = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { .. } => fail Unresolved { reason: "its command failed" },
+        std.sys.IoError { kind, .. } => fail Unresolved { reason: "its command did not run: ${kind.message()}" },
+    }
+    let text = done.stdout.trim()
+    if text.is_empty() { fail Unresolved { reason: "its command printed nothing" } }
+    text
+}
+
+/// `env` as a child process takes it.
+priv fn environment(env: std.sys.EnvMap) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in env.entries_bytes() {
+        out.push("${std.text.from_utf8_lossy(entry.key)}=${std.text.from_utf8_lossy(entry.value)}")
+    }
+    out
+}

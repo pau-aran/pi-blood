@@ -30,6 +30,17 @@ Each provider has its own key. Models are named `<provider>/<id>`; the ids that 
 | `google` | `GEMINI_API_KEY` | `gemini-*` |
 | `mistral` | `MISTRAL_API_KEY` | `mistral-*` |
 
+A key can also be in `auth.json` in the agent directory
+(`~/.pi/agent`), which goes before the environment:
+
+```json
+{ "anthropic": { "type": "api_key", "key": "!pass show anthropic" } }
+```
+
+`key` is the key itself, `$NAME` or `${NAME}` for a variable, or `!command` for what a command prints; `$$` and
+`$!` stand for `$` and `!`. A command runs once, for at most ten seconds. An `env` object next to `key` holds variables that count
+for this provider only. Sign-ins that Pi saved there are left alone but not used.
+
 Blood's TLS is unaudited, so use a separate key with a low spending limit.
 
 The model can use `read`, `bash`, `edit` and `write` in the current directory, without asking first.
