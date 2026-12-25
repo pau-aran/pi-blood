@@ -12,13 +12,17 @@ priv enum Update {
     /// The turn broke off for a reason other than the model or a tool. `TurnDone` still follows.
     TurnFailed { reason: str },
     TurnDone,
+    /// The model for the next turn.
+    Model { id: str },
+    /// The conversation goes on in another session, which has these messages.
+    Session { cwd: str, model: str, commands: Vec<CommandInfo>, messages: Vec<pi_blood.ai.message.Message> },
     /// A signal asks the program to end.
     Exit,
 }
 
 /// What a key press asks the caller to do.
 @derive(Eq, Show)
-priv enum Request { None, Submit { prompt: str }, Cancel, Exit }
+priv enum Request { None, Submit { prompt: str }, Copy { text: str }, Cancel, Exit }
 
 @derive(Copy, Eq)
 priv enum EntryKind { User, Thinking, Assistant, ToolRunning, ToolOk, ToolFailed, Error, Notice }
@@ -39,10 +43,18 @@ priv struct ViewState {
     priv editor: tui.TextInputState,
     priv memory: pi_blood.tui.EditMemory,
     priv keys: Keybindings,
+    priv themes: pi_blood.coding_agent.theme.Themes,
+    /// The one of `themes` in use.
+    priv theme: pi_blood.coding_agent.theme.Theme,
     priv transcript: Vec<Entry> = [],
     priv running: bool = false,
     priv cancelling: bool = false,
     priv exit_armed: bool = false,
+    /// What skills add to `builtin_commands`.
+    priv commands: Vec<CommandInfo> = [],
+    /// Commands to run when the turn has ended.
+    priv after_turn: Vec<str> = [],
+    priv last_reply: str = "",
     priv usage: pi_blood.ai.message.Usage = pi_blood.ai.message.Usage {},
     /// The first transcript row on screen, or none to follow the end.
     priv top: Option<u64> = .None,
@@ -52,10 +64,18 @@ priv struct ViewState {
 }
 
 priv fn new_view_state(cwd: str, model: str) -> ViewState {
+    let themes = pi_blood.coding_agent.theme.built_in()
     ViewState {
+        theme: themes.current(), themes,
         cwd: pi_blood.tui.printable(cwd), model: pi_blood.tui.printable(model), editor: tui.TextInputState.multiline(),
         memory: pi_blood.tui.new_edit_memory(), keys: default_keybindings(),
     }
+}
+
+/// Shows everything in the theme that `themes` has chosen.
+priv fn apply_theme(mut s: ViewState) {
+    s.theme = s.themes.current()
+    for entry in mut s.transcript { entry.wrapped_at = 0 }
 }
 
 /// Shows the messages of a resumed session as if they had just arrived.
@@ -98,6 +118,17 @@ priv fn apply_update(mut s: ViewState, move update: Update) {
             s.running = false
             s.cancelling = false
         },
+        .Model(id) => s.model = pi_blood.tui.printable(id),
+        .Session { cwd, model, commands, messages } => {
+            s.cwd = pi_blood.tui.printable(cwd)
+            s.model = pi_blood.tui.printable(model)
+            s.commands = commands
+            s.transcript = []
+            s.usage = pi_blood.ai.message.Usage {}
+            s.last_reply = ""
+            s.top = .None
+            show_history(mut s, messages)
+        },
         .Exit => {},
     }
 }
@@ -125,6 +156,11 @@ priv fn append_text(mut s: ViewState, kind: EntryKind, text: str) {
 
 priv fn finish_assistant(mut s: ViewState, message: pi_blood.ai.message.Assistant) {
     s.usage.add(message.usage)
+    let text = ""
+    for block in message.content {
+        if block is .Text { text: part, .. } { text.push(part) }
+    }
+    if !text.is_empty() { s.last_reply = text }
     if message.stop == .Error {
         let text = message.error.clone() ?? "The request failed"
         s.transcript.push(Entry { kind: .Error, text })
@@ -169,6 +205,11 @@ priv fn handle_input(mut s: ViewState, event: terminal.Event, input: [u8]) -> Re
             let _ = s.editor.paste(text.replace("\r\n", "\n").replace("\r", "\n"))
             .None
         },
+        .Background { light, .. } => {
+            s.themes.light = light
+            apply_theme(mut s)
+            .None
+        },
         .Mouse { kind, .. } if kind == terminal.MOUSE_SCROLL_UP => scroll_up(mut s, WHEEL_ROWS),
         .Mouse { kind, .. } if kind == terminal.MOUSE_SCROLL_DOWN => scroll_down(mut s, WHEEL_ROWS),
         _ => .None,
@@ -194,6 +235,7 @@ priv fn press_key(mut s: ViewState, event: terminal.Event, key: tui.KeyEvent) ->
     }
     if is_key(s.keys, "app.exit", event) && s.editor.is_empty() { return .Exit }
     if is_key(s.keys, "app.interrupt", event) { return cancel_turn(mut s) }
+    if is_key(s.keys, "app.message.copy", event) { return copy_reply(mut s) }
     if scroll_key(mut s, event) { return .None }
     if edit_for(s.keys, event) is .Some(command) {
         pi_blood.tui.edit(mut s.editor, mut s.memory, command)
@@ -213,6 +255,11 @@ priv fn is_text(key: tui.KeyEvent) -> bool {
 }
 
 priv fn submit_prompt(mut s: ViewState) -> Request {
+    if read_command(s.editor.text()) is .Some(typed) { return submit_command(mut s, typed) }
+    submit_text(mut s)
+}
+
+priv fn submit_text(mut s: ViewState) -> Request {
     let prompt = s.editor.text().trim()
     if s.running || prompt.is_empty() { return .None }
     s.editor.clear()
@@ -271,6 +318,11 @@ priv fn scroll_to_prompt(mut s: ViewState, below: bool) {
 }
 
 priv fn draw_view(mut s: ViewState, mut v: tui.View<Update>) {
+    let theme = s.theme.widgets(v.color_depth())
+    v.with_theme(theme) { mut v => draw_screen(mut s, mut v) }
+}
+
+priv fn draw_screen(mut s: ViewState, mut v: tui.View<Update>) {
     let editor_rows = std.num.clamp(s.editor.line_count(), 1, MAX_EDITOR_ROWS)
     s.page = v.height().to_u64().saturating_sub(editor_rows + 3)
     let width = std.num.max(v.width().to_u64(), 3) - 2
@@ -285,18 +337,24 @@ priv fn draw_view(mut s: ViewState, mut v: tui.View<Update>) {
         }
         tui.text_input_themed(
             mut v, "editor", mut s.editor, "Ask for a change, or ask a question",
-            tui.TextInputOptions { border: .Rounded, height: .fixed(editor_rows.to_u16() + 2) },
+            tui.TextInputOptions { border: .Rounded, border_color: editor_border(s), height: .fixed(editor_rows.to_u16() + 2) },
         )
         tui.kit.status_bar(mut v, "footer", s.cwd, footer_status(s))
     }
 }
 
+/// Tells a `!` command from a prompt.
+priv fn editor_border(s: ViewState) -> tui.Color {
+    s.theme.color(if s.editor.text().starts_with("!") { "bashMode" } else { "borderAccent" })
+}
+
 /// Brings every entry's rows up to date and returns how many there are, with a gap after each entry.
 priv fn wrap_transcript(mut s: ViewState, width: u64) -> u64 {
     let total: u64 = 0
+    let theme = s.theme.clone()
     for entry in mut s.transcript {
         if entry.wrapped_at != width {
-            entry.rows = entry_rows(entry, width)
+            entry.rows = entry_rows(entry, width, theme)
             entry.wrapped_at = width
         }
         total += entry.rows.len() + 1
@@ -304,58 +362,61 @@ priv fn wrap_transcript(mut s: ViewState, width: u64) -> u64 {
     total
 }
 
-priv fn entry_rows(entry: Entry, width: u64) -> Vec<Vec<pi_blood.tui.StyledText>> {
+priv fn entry_rows(entry: Entry, width: u64, theme: pi_blood.coding_agent.theme.Theme) -> Vec<Vec<pi_blood.tui.StyledText>> {
     let r = pi_blood.tui.new_rows(width)
     match entry.kind {
-        .User | .Error => pi_blood.tui.push_plain(mut r, entry.text, .{}),
-        .Notice | .Thinking => pi_blood.tui.push_plain(mut r, entry.text, .{ dim: true }),
-        .Assistant => pi_blood.tui.push_markdown(mut r, entry.text),
+        .User => pi_blood.tui.push_plain(mut r, entry.text, theme.style("userMessageText")),
+        .Error => pi_blood.tui.push_plain(mut r, entry.text, theme.style("error")),
+        .Notice => pi_blood.tui.push_plain(mut r, entry.text, theme.style("dim")),
+        .Thinking => pi_blood.tui.push_plain(mut r, entry.text, theme.style("thinkingText")),
+        .Assistant => pi_blood.tui.push_markdown(mut r, entry.text, theme.markdown()),
         .ToolRunning | .ToolOk | .ToolFailed => {
-            push_tool_title(mut r, entry.title)
-            push_tool_result(mut r, entry.text)
+            push_tool_title(mut r, entry.title, theme.style("toolTitle"))
+            push_tool_result(mut r, entry.text, theme.style("toolOutput"))
         },
     }
     r.rows
 }
 
 /// Keeps the last rows, where a command reports how it ended. Long lines are cut, not wrapped.
-priv fn push_tool_result(mut r: pi_blood.tui.StyledRows, text: str) {
+priv fn push_tool_result(mut r: pi_blood.tui.StyledRows, text: str, style: tui.Style) {
     let lines = pi_blood.tui.printable(text).lines()
     let hidden = lines.len().saturating_sub(TOOL_RESULT_ROWS)
-    if hidden > 0 { pi_blood.tui.push_cut(mut r, "… $hidden earlier lines", .{ dim: true }) }
-    for i in hidden..lines.len() { pi_blood.tui.push_cut(mut r, lines[i], .{ dim: true }) }
+    if hidden > 0 { pi_blood.tui.push_cut(mut r, "… $hidden earlier lines", style) }
+    for i in hidden..lines.len() { pi_blood.tui.push_cut(mut r, lines[i], style) }
 }
 
-priv fn push_tool_title(mut r: pi_blood.tui.StyledRows, title: str) {
-    pi_blood.tui.push_cut(mut r, pi_blood.tui.printable(title).replace("\n", " "), .{ bold: true })
+priv fn push_tool_title(mut r: pi_blood.tui.StyledRows, title: str, style: tui.Style) {
+    pi_blood.tui.push_cut(mut r, pi_blood.tui.printable(title).replace("\n", " "), tui.Style { bold: true, ..style })
 }
 
 priv fn draw_transcript(s: ViewState, top: u64, mut v: tui.View<Update>) {
     let at: u64 = 0
     for entry in s.transcript {
         for i in 0..=entry.rows.len() {
-            if at >= top && at < top + s.page { draw_row(entry, i, mut v) }
+            if at >= top && at < top + s.page { draw_row(entry, i, s.theme, mut v) }
             at += 1
         }
     }
 }
 
 /// Draws row `i`, or the gap below the entry when `i` is past its rows.
-priv fn draw_row(entry: Entry, i: u64, mut v: tui.View<Update>) {
-    let theme = v.theme()
-    let (mark, pen) = match entry.kind {
-        .User => ("▌ ", theme.accent),
-        .Error => ("▌ ", theme.danger),
-        .ToolRunning => ("◌ ", theme.quiet),
-        .ToolOk => ("● ", theme.ok),
-        .ToolFailed => ("● ", theme.danger),
-        .Assistant | .Thinking | .Notice => ("  ", theme.quiet),
+priv fn draw_row(entry: Entry, i: u64, theme: pi_blood.coding_agent.theme.Theme, mut v: tui.View<Update>) {
+    let (mark, role, background) = match entry.kind {
+        .User => ("▌ ", "accent", "userMessageBg"),
+        .Error => ("▌ ", "error", ""),
+        .ToolRunning => ("◌ ", "muted", "toolPendingBg"),
+        .ToolOk => ("● ", "success", "toolSuccessBg"),
+        .ToolFailed => ("● ", "error", "toolErrorBg"),
+        .Assistant | .Thinking | .Notice => ("  ", "muted", ""),
     }
     let is_tool = entry.kind is .ToolRunning | .ToolOk | .ToolFailed
-    v.rich(tui.TextOptions { height: .fixed(1) }) { mut v =>
-        if i < entry.rows.len() {
-            v.span(if is_tool && i > 0 { "  " } else { mark }, tui.Style.from_pen(pen))
-            for part in entry.rows[i] { v.span(part.text, part.style) }
+    let is_gap = i >= entry.rows.len()
+    let color = if is_gap { tui.Color {} } else { theme.color(background) }
+    v.rich(tui.TextOptions { width: .Fill, height: .fixed(1), background: color }) { mut v =>
+        if !is_gap {
+            v.span(if is_tool && i > 0 { "  " } else { mark }, tui.Style { background: color, ..theme.style(role) })
+            for part in entry.rows[i] { v.span(part.text, tui.Style { background: color, ..part.style }) }
         }
     }
 }

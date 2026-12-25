@@ -1,0 +1,169 @@
+namespace pi_blood.ai.mistral
+
+priv fn ask(messages: Vec<pi_blood.ai.message.Message>) -> pi_blood.ai.provider.Request {
+    let model = pi_blood.ai.provider.Model { provider: "mistral", id: "m", api: "mistral-conversations", base_url: "https://m", max_output: 100, images: true }
+    pi_blood.ai.provider.Request { model, api_key: "test-key", messages: messages.clone() }
+}
+
+/// Streams from a scripted server that answers with `reply`, `chunk_size` bytes at a time (0 for all
+/// at once), and renders the deltas and the reply as text, so a test can compare all of it.
+priv fn stream_stub(move reply: http.StubReply, chunk_size: u64) -> str {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig { chunk_size, default_reply: .Some(reply) }) } {
+        let log = ""
+        let message = stream(ask([])) { event => log.push(show_event(event)) }
+        log.push(show_reply(message))
+        assert http.ClientStubCtrl.open_body_count() == 0
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].url == "https://m/v1/chat/completions" && sent[0].headers.get("authorization") == .Some("Bearer test-key")
+        log
+    }
+}
+
+priv fn show_event(event: pi_blood.ai.message.Event) -> str {
+    match event {
+        .TextDelta(text) => "text+ [$text]\n",
+        .ThinkingDelta(text) => if text.is_empty() { "end\n" } else { "thinking+ [$text]\n" },
+        _ => "unexpected event\n",
+    }
+}
+
+priv fn show_reply(reply: pi_blood.ai.message.Assistant) -> str {
+    let out = ""
+    for block in reply.content { out.push(show_block(block)) }
+    let u = reply.usage
+    let stop = match reply.stop { .Stop => "stop", .Length => "length", .ToolUse => "tool_use", .Error => "error", .Aborted => "aborted" }
+    out.push("usage ${u.input} ${u.output} ${u.cache_read}\n")
+    out.push("$stop ${reply.error ?? "-"}${if reply.retryable { " again" } else { "" }}\n")
+    out
+}
+
+priv fn show_block(block: pi_blood.ai.message.Block) -> str {
+    match block {
+        .Text { text, .. } => "text [$text]\n",
+        .Thinking { text, signature, .. } => "thinking [$text] $signature\n",
+        .Call(call) => "call ${call.id} ${call.name} ${call.arguments.encode()}\n",
+    }
+}
+
+/// The rendered reply to one stream of `chunks`.
+priv fn decode(chunks: Vec<str>) -> str {
+    stream_stub(.Ok { status: 200, body: std.bytes.of_str("data: ${std.text.join(chunks, "\n\ndata: ")}\n\n") }, 0)
+}
+
+const TOOL_CALLS_PATH: str = "packages/ai/test/testdata/mistral/tool_calls.sse"
+
+test "streams thinking, text and tool calls" {
+    let sse = provide { std.sys.Host } { std.sys.Fs.read(TOOL_CALLS_PATH)? }
+    let want: Vec<str> = [
+        "thinking+ [Look ]", "thinking+ [first é.]", "end", "text+ [Reading ]", "text+ [漢字 🩸.]", "end", "end", "end",
+        "thinking [Look first é.] sig",
+        "text [Reading 漢字 🩸.]",
+        r#"call aB3dE6gH9 read {"path":"é"}"#,
+        "call zZ3dE6gH9 list {}",
+        "usage 30 21 20",
+        "tool_use -\n",
+    ]
+    assert stream_stub(.Ok { status: 200, body: sse }, 0) == std.text.join(want, "\n")
+}
+
+test "a reply split at any byte decodes the same" {
+    let sse = provide { std.sys.Host } { std.sys.Fs.read(TOOL_CALLS_PATH)? }
+    let whole = stream_stub(.Ok { status: 200, body: sse.clone() }, 0)
+    for size in 1..sse.len() {
+        assert stream_stub(.Ok { status: 200, body: sse.clone() }, size) == whole
+    }
+}
+
+const TEXT: str = r#"{"choices":[{"delta":{"content":"Hi"}}]}"#
+const CALL: str = r#"{"choices":[{"delta":{"tool_calls":[{"id":"a","function":{"name":"read","arguments":"{"}}]}}]}"#
+
+priv fn finish(reason: str) -> str { "{\"choices\":[{\"delta\":{},\"finish_reason\":\"$reason\"}]}" }
+
+test "finish reasons map to ours and unusable ones are errors" {
+    let cases: Vec<(str, str)> = [
+        ("stop", "stop -"),
+        ("length", "length -"),
+        ("model_length", "length -"),
+        ("error", "error mistral stopped the reply: error again"),
+        ("odd", "error mistral stopped the reply: odd"),
+    ]
+    for (reason, want) in cases { assert decode([TEXT, finish(reason), "[DONE]"]) == "text+ [Hi]\nend\ntext [Hi]\nusage 0 0 0\n$want\n" }
+    assert decode([TEXT, "[DONE]"]) == "text+ [Hi]\ntext [Hi]\nusage 0 0 0\nerror the reply ended before it was complete again\n"
+}
+
+test "a call is dropped when it is cut short, and an error without its id" {
+    assert decode([CALL, finish("length")]) == "end\nusage 0 0 0\nlength -\n"
+    assert decode([CALL]) == "usage 0 0 0\nerror the reply ended before it was complete again\n"
+    assert decode([CALL.replace("\"id\":\"a\"", "\"id\":\"null\""), finish("tool_calls")]) == "end\nusage 0 0 0\nerror mistral sent an incomplete tool call\n"
+    assert decode([CALL, finish("tool_calls")]) == "end\ncall a read \"{\"\nusage 0 0 0\ntool_use -\n"
+}
+
+test "failures say what went wrong and whether to ask again" {
+    let cases: Vec<(u16, str, str)> = [
+        (200, "data: {\"error\":{\"message\":\"Busy\",\"type\":\"server_error\"}}\n\n", "mistral error: Busy (server_error) again"),
+        (200, "data: {\n\n", "mistral sent a malformed event"),
+        (429, r#"{"object":"error","message":"Rate limit exceeded","type":"rate_limited","code":"1300"}"#, "mistral error: Rate limit exceeded (HTTP 429) again"),
+        (401, r#"{"message":"Unauthorized","request_id":"r"}"#, "mistral error: Unauthorized (HTTP 401)"),
+        (422, r#"{"detail":[{"loc":["body"],"msg":"bad"}]}"#, r#"mistral error: [{"loc":["body"],"msg":"bad"}] (HTTP 422)"#),
+    ]
+    for (status, body, want) in cases {
+        assert stream_stub(.Ok { status, body: std.bytes.of_str(body) }, 0) == "usage 0 0 0\nerror $want\n"
+    }
+    assert stream_stub(.Err(.Cancelled), 0) == "usage 0 0 0\naborted cancelled\n"
+}
+
+test "encodes the prompt, history and tools" {
+    let image: pi_blood.ai.message.Part = .Image { data: "AAAA", mime_type: "image/png" }
+    let reply = pi_blood.ai.provider.unfinished_reply("mistral-conversations", "mistral", "m", 0)
+    reply.stop = .ToolUse
+    reply.content = [
+        .Thinking { text: "hm", signature: "", redacted: false },
+        .Text { text: "Ok" },
+        .Call(pi_blood.ai.message.ToolCall { id: "aB3dE6gH9", name: "read", arguments: std.json.Value.parse(r#"{"path":"x"}"#)? }),
+    ]
+    let foreign = pi_blood.ai.message.Assistant { provider: "other", ..reply.clone() }
+    foreign.content[2] = .Call(pi_blood.ai.message.ToolCall { id: "toolu_1", name: "read", arguments: std.json.Value.parse("{}")? })
+    let history: Vec<pi_blood.ai.message.Message> = [
+        .User { content: [.Text("Look"), image.clone()], timestamp: 0 },
+        .Assistant(reply),
+        .ToolResult(pi_blood.ai.message.ToolResult { call_id: "aB3dE6gH9", tool_name: "read", content: [.Text("x.png"), image], is_error: false, timestamp: 0 }),
+        .Assistant(foreign),
+        .ToolResult(pi_blood.ai.message.ToolResult { call_id: "toolu_1", tool_name: "read", content: [.Text("out")], is_error: false, timestamp: 0 }),
+        pi_blood.ai.message.user_message("Go on", 0),
+    ]
+    let tools: Vec<pi_blood.ai.message.ToolSpec> = [pi_blood.ai.message.ToolSpec { name: "read", description: "Read", parameters: r#"{"type":"object"}"# }]
+    let id = call_id("toolu_1")
+    assert id.len() == 9 && id != call_id("toolu_2")
+    let want: Vec<str> = [
+        r#"{"model":"m","stream":true,"max_tokens":100,"prompt_cache_key":"s1","messages":[{"role":"system","content":"sys"},"#,
+        r#"{"role":"user","content":[{"type":"text","text":"Look"},{"type":"image_url","image_url":"data:image/png;base64,AAAA"}]},"#,
+        r#"{"role":"assistant","content":[{"type":"thinking","thinking":[{"type":"text","text":"hm"}],"closed":true},{"type":"text","text":"Ok"}],"#,
+        r#""tool_calls":[{"id":"aB3dE6gH9","type":"function","function":{"name":"read","arguments":"{\"path\":\"x\"}"}}]},"#,
+        r#"{"role":"tool","content":[{"type":"text","text":"x.png"},{"type":"image_url","image_url":"data:image/png;base64,AAAA"}],"tool_call_id":"aB3dE6gH9","name":"read"},"#,
+        r#"{"role":"assistant","content":"Ok","tool_calls":[{"id":""#, id.clone(), r#"","type":"function","function":{"name":"read","arguments":"{}"}}]},"#,
+        r#"{"role":"tool","content":"out","tool_call_id":""#, id, r#"","name":"read"},"#,
+        r#"{"role":"assistant","content":"OK"},{"role":"user","content":"Go on"}],"#,
+        r#""tools":[{"type":"function","function":{"name":"read","description":"Read","parameters":{"type":"object"}}}]}"#,
+    ]
+    assert encode_request(pi_blood.ai.provider.Request { system: "sys", tools, session_id: "s1", ..ask(history) })? == std.text.join(want, "")
+}
+
+/// The limit and the effort in a request to the built-in model `name`.
+priv fn sent(name: str, level: pi_blood.ai.message.ThinkingLevel) -> str fails { pi_blood.ai.provider.SetupError, std.json.Bad } {
+    let request = pi_blood.ai.provider.Request { model: pi_blood.ai.provider.select_model(name)?, api_key: "", messages: [], thinking: level }
+    let body = std.json.Value.parse(encode_request(request)?)?
+    let out: Vec<str> = []
+    for key in ["max_tokens", "reasoning_effort"] {
+        out.push(if body.get_view(key) is .Some(value) { value.encode() } else { "-" })
+    }
+    std.text.join(out, " ")
+}
+
+test "each model gets an effort it has, and a limit only if the prompt fits beside it" {
+    assert sent("mistral-large-4", .Medium)? == "262144 \"medium\""
+    assert sent("mistral-large-4", .Off)? == "262144 \"low\""
+    assert sent("mistral-5-flash", .Max)? == "256000 \"max\""
+    assert sent("mistral-medium-latest", .Off)? == "- \"none\""
+    assert sent("mistral-medium-latest", .Low)? == "- \"high\""
+    assert sent("mistral/codestral-latest", .High)? == "4096 -"
+}

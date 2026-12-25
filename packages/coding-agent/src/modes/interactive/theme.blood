@@ -1,0 +1,237 @@
+/// Themes: reading them, finding them, and the one in use.
+namespace pi_blood.coding_agent.theme
+
+priv const REQUIRED: [str; 51] = [
+    "accent", "border", "borderAccent", "borderMuted", "success", "error",
+    "warning", "muted", "dim", "text", "thinkingText", "selectedBg",
+    "userMessageBg", "userMessageText", "customMessageBg", "customMessageText", "customMessageLabel", "toolPendingBg",
+    "toolSuccessBg", "toolErrorBg", "toolTitle", "toolOutput", "mdHeading", "mdLink",
+    "mdLinkUrl", "mdCode", "mdCodeBlock", "mdCodeBlockBorder", "mdQuote", "mdQuoteBorder",
+    "mdHr", "mdListBullet", "toolDiffAdded", "toolDiffRemoved", "toolDiffContext", "syntaxComment",
+    "syntaxKeyword", "syntaxFunction", "syntaxVariable", "syntaxString", "syntaxNumber", "syntaxType",
+    "syntaxOperator", "syntaxPunctuation", "thinkingOff", "thinkingMinimal", "thinkingLow", "thinkingMedium",
+    "thinkingHigh", "thinkingXhigh", "bashMode",
+]
+
+/// Colors a theme may leave out, and what they are then.
+priv const OPTIONAL: [(str, str); 5] = [
+    ("scrollbarTrack", "muted"), ("scrollbarThumb", "text"), ("searchMatchBg", "selectedBg"), ("searchMatchText", "text"),
+    ("thinkingMax", "thinkingXhigh"),
+]
+
+/// What `system` shows faintly, since it has no color between the text's and the background's.
+priv fn is_faint(role: str) -> bool {
+    role is "muted" | "dim" | "border" | "borderMuted" | "thinkingText" | "toolOutput" | "mdLinkUrl"
+        | "mdQuote" | "mdQuoteBorder" | "mdHr" | "toolDiffContext" | "syntaxComment" | "thinkingOff" | "thinkingMinimal"
+}
+
+pub struct Theme {
+    pub name: str,
+    /// Made for a light background.
+    pub light: bool,
+    priv colors: Map<str, tui.Color>,
+}
+
+pub struct BadTheme { pub reason: str }
+
+pub fn parse_theme(text: str) -> Theme fails { BadTheme } {
+    let json = std.json.Value.parse(text) catch { _ => fail BadTheme { reason: "invalid JSON" } }
+    let .Object { keys, .. } = json else { fail BadTheme { reason: "expected a JSON object" } }
+    for i in 0..keys.len() {
+        if !(keys[i] is "$$schema" | "name" | "appearance" | "vars" | "colors" | "export") { fail BadTheme { reason: "unknown property \"${keys[i]}\"" } }
+    }
+    let name = text_at(json, "name") ?? ""
+    if name.trim().is_empty() || name.contains("/") { fail BadTheme { reason: "\"name\" must be a name without \"/\"" } }
+    let vars = member(json, "vars")
+    let given = member(json, "colors")
+    if !given.is_object() { fail BadTheme { reason: "\"colors\" is missing" } }
+    let colors: Map<str, tui.Color> = Map.new()
+    for role in REQUIRED {
+        let .Some(value) = given.get_view(role) else { fail BadTheme { reason: "colors.$role is missing" } }
+        colors.insert(role.clone(), resolve(value, vars, "colors.$role")?)
+    }
+    for (role, instead) in OPTIONAL {
+        let color = if given.get_view(role) is .Some(value) { resolve(value, vars, "colors.$role")? } else { colors.get_cloned(instead) ?? tui.Color {} }
+        colors.insert(role.clone(), color)
+    }
+    check_members(given, "colors", { role => colors.contains(role) })?
+    let page = member(json, "export")
+    check_members(page, "export", { role => role is "pageBg" | "cardBg" | "infoBg" })?
+    if page is .Object { keys: roles, values } {
+        for i in 0..roles.len() { let _ = resolve(values[i], vars, "export.${roles[i]}")? }
+    }
+    let light = match text_at(json, "appearance") {
+        .Some("light") => true,
+        .Some("dark") => false,
+        .Some(other) => fail BadTheme { reason: "\"appearance\" is \"$other\", not \"dark\" or \"light\"" },
+        .None => suits_light(colors),
+    }
+    Theme { name, light, colors }
+}
+
+priv fn check_members(object: std.json.Value, place: str, known: str -> bool) fails { BadTheme } {
+    let .Object { keys, .. } = object else { return }
+    for i in 0..keys.len() {
+        if !known(keys[i]) { fail BadTheme { reason: "unknown color $place.${keys[i]}" } }
+    }
+}
+
+priv fn member(json: std.json.Value, key: str) -> std.json.Value { (try json.get(key)).ok() ?? .Null }
+
+priv fn text_at(json: std.json.Value, key: str) -> Option<str> { json.get_view(key)?.as_str() }
+
+/// Follows references to `vars`. More steps than there are variables means a circle.
+priv fn resolve(value: std.json.Value, vars: std.json.Value, place: str) -> tui.Color fails { BadTheme } {
+    let current = value.clone()
+    for _ in 0..=vars.len() {
+        if current.as_f64() is .Some(index) {
+            if index < 0.0 || index > 255.0 || index.to_u8().to_f64() != index { fail BadTheme { reason: "$place is not a palette index from 0 to 255" } }
+            return palette_color(index.to_u8())
+        }
+        let .Some(text) = current.as_str() else { fail BadTheme { reason: "$place is not a color" } }
+        if text.is_empty() { return tui.Color {} }
+        if pi_blood.tui.parse_color(text) is .Some(color) { return color }
+        let .Some(next) = vars.get_view(text) else { fail BadTheme { reason: "$place: \"$text\" is neither a color nor in \"vars\"" } }
+        current = next.to_owned()
+    }
+    fail BadTheme { reason: "$place refers to itself" }
+}
+
+/// The first 16 are the terminal's own.
+priv fn palette_color(index: u8) -> tui.Color { if index < 16 { tui.Color.ansi(index) } else { tui.Color.palette(index) } }
+
+/// Whether the text is darker than the messages' background, as far as they say.
+priv fn suits_light(colors: Map<str, tui.Color>) -> bool {
+    let text = brightness(colors.get_cloned("text") ?? tui.Color {})
+    let panel = brightness(colors.get_cloned("userMessageBg") ?? tui.Color {})
+    if text is .Some(t) && panel is .Some(p) { return t < p }
+    if text is .Some(t) { return t < 128 }
+    if panel is .Some(p) { return p >= 128 }
+    false
+}
+
+/// From 0 to 255; `.None` for a color that is the terminal's to choose.
+priv fn brightness(color: tui.Color) -> Option<u32> {
+    let .Rgb { r, g, b } = color.to_term() else { return .None }
+    .Some((r.to_u32() * 299 + g.to_u32() * 587 + b.to_u32() * 114) / 1000)
+}
+
+pub fn Theme.color(t: Theme, role: str) -> tui.Color { t.colors.get_cloned(role) ?? tui.Color {} }
+
+/// Text in the color `role`.
+pub fn Theme.style(t: Theme, role: str) -> tui.Style {
+    let color = t.color(role)
+    tui.Style { foreground: color, dim: color.is_default() && t.name == "system" && is_faint(role) }
+}
+
+pub fn Theme.markdown(t: Theme) -> pi_blood.tui.MarkdownColors {
+    pi_blood.tui.MarkdownColors {
+        text: t.color("text"), heading: t.color("mdHeading"), link: t.color("mdLink"), link_url: t.color("mdLinkUrl"),
+        code: t.color("mdCode"), code_block: t.color("mdCodeBlock"), quote: t.color("mdQuote"), quote_border: t.color("mdQuoteBorder"),
+        rule: t.color("mdHr"), list_bullet: t.color("mdListBullet"),
+    }
+}
+
+/// The colors for `tui`'s own widgets. The background stays the terminal's.
+pub fn Theme.widgets(t: Theme, depth: terminal.ColorDepth) -> tui.Theme {
+    let pen = t.style("text")
+    tui.Theme {
+        raised: t.color("userMessageBg"), overlay: t.color("customMessageBg"), selected: t.color("selectedBg"),
+        text: ink(pen), title: tui.InkPen { attributes: ui.tokens.ATTR_BOLD, ..ink(pen) },
+        quiet: ink(t.style("muted")), faint: ink(t.style("dim")), accent: ink(t.style("accent")), link: ink(t.style("mdLink")),
+        ok: ink(t.style("success")), warn: ink(t.style("warning")), danger: ink(t.style("error")),
+        border: t.color("border"), border_focus: t.color("borderAccent"),
+        depth, mode: if t.light { .Light } else { .Dark },
+    }
+}
+
+priv fn ink(style: tui.Style) -> tui.InkPen { tui.InkPen { foreground: style.foreground, attributes: style.resolved_attributes() } }
+
+/// Every theme that can be chosen, and what is chosen.
+pub struct Themes {
+    pub all: Vec<Theme>,
+    /// A name, or a light and a dark one as `light/dark`.
+    pub setting: str,
+    /// Whether the terminal's background is light.
+    pub light: bool = false,
+}
+
+pub fn built_in() -> Themes {
+    Themes { all: [shipped(SYSTEM), shipped(DARK), shipped(LIGHT)], setting: "system" }
+}
+
+/// A test makes sure that these parse.
+priv fn shipped(text: str) -> Theme {
+    parse_theme(text) catch { BadTheme { .. } => Theme { name: "system", light: false, colors: Map.new() } }
+}
+
+/// Where themes are looked for, apart from the built-in ones. `configured` is the `themes` setting,
+/// resolved; `project` is the project's directory, given only when it is trusted.
+pub struct Places { pub agent: str, pub project: Option<str>, pub configured: Vec<str> }
+
+/// The built-in themes and those in `places`. `setting` is the `theme` setting. What cannot be used is
+/// left out with a warning.
+pub fn load_themes(places: Places, setting: str, mut warnings: Vec<str>) -> Themes needs { std.sys.Fs } {
+    let themes = built_in()
+    let roots: Vec<str> = [std.path.join(places.agent, "themes")]
+    if places.project is .Some(cwd) { roots.push(std.path.join(cwd, ".pi/themes")) }
+    for rule in places.configured {
+        if rule.starts_with("!") || rule.starts_with("-") { continue }
+        roots.push((try std.text.strip_prefix(rule, "+")).ok() ?? rule.clone())
+    }
+    let seen = Set.new<str>()
+    for root in roots {
+        for file in files_in(root) {
+            if !pi_blood.coding_agent.skills.included(file, places.configured) || !seen.insert(file.clone()) { continue }
+            add_theme(mut themes, file, mut warnings)
+        }
+    }
+    if !setting.trim().is_empty() { themes.setting = setting.trim() }
+    for name in themes.setting.split("/") {
+        if themes.find(name).is_none() { warnings.push("There is no theme \"$name\"") }
+    }
+    themes
+}
+
+/// `root` itself if it is a file, and otherwise the JSON files in it.
+priv fn files_in(root: str) -> Vec<str> needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(root)) is .Ok(info) && info.kind is .File { return [root.clone()] }
+    let files = [std.path.join(root, entry.name) for entry in std.sys.Fs.list(root) ?? [] if entry.name.ends_with(".json")]
+    files.sort()
+    files
+}
+
+priv fn add_theme(mut themes: Themes, file: str, mut warnings: Vec<str>) needs { std.sys.Fs } {
+    try {
+        let theme = parse_theme(std.sys.Fs.read_text(file)?)?
+        if theme.name == "system" {
+            warnings.push("$file: the theme name \"system\" is reserved")
+        } else if themes.find(theme.name).is_some() {
+            warnings.push("$file: there is already a theme \"${theme.name}\"")
+        } else {
+            themes.all.push(theme)
+        }
+    } catch {
+        BadTheme { reason } => warnings.push("$file: $reason"),
+        std.sys.IoError { kind, .. } => warnings.push("$file: ${kind.message()}"),
+        std.Malformed { .. } => warnings.push("$file: not UTF-8"),
+    }
+}
+
+pub fn Themes.find(t: Themes, name: str) -> Option<u64> { t.all.find_index({ theme => theme.name == name }) }
+
+/// The theme in use: `system` when what is set does not exist.
+pub fn Themes.current(t: Themes) -> Theme {
+    let names = t.setting.split("/")
+    let name = if names.len() == 2 && !t.light { names[1].clone() } else { names[0].clone() }
+    t.all[t.find(name) ?? 0].clone()
+}
+
+/// What `COLORFGBG` says about the background, such as `15;0` for white on black.
+pub fn background_is_light(colorfgbg: str) -> Option<bool> {
+    let parts = colorfgbg.split(";")
+    if parts.len() < 2 { return .None }
+    let index: Option<u64> = try std.num.parse_u64(parts[parts.len() - 1])
+    let at = index?
+    if at > 15 { .None } else { .Some(at == 7 || at > 8) }
+}

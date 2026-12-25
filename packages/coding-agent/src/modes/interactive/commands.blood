@@ -1,0 +1,299 @@
+/// Slash commands: their names, how they are read, and what those that need the conversation do.
+namespace pi_blood.coding_agent.interactive
+
+/// A command as the menu lists it. `argument` shows what may follow the name.
+priv struct CommandInfo { priv name: str, priv argument: str = "", priv description: str }
+
+/// A line that starts with `/name`.
+priv struct Typed { priv name: str, priv argument: str }
+
+/// The commands of the program itself. `read_command` and this list decide what is one of them.
+priv fn builtin_commands() -> Vec<CommandInfo> {
+    [
+        CommandInfo { name: "model", argument: "<provider/model>", description: "Switch to a model" },
+        CommandInfo { name: "new", description: "Start a new session" },
+        CommandInfo { name: "name", argument: "[name]", description: "Name the session, or show its name" },
+        CommandInfo { name: "session", description: "Show the session's file, size, tokens and cost" },
+        CommandInfo { name: "clone", description: "Go on in a copy of the session" },
+        CommandInfo { name: "compact", argument: "[instructions]", description: "Replace older messages with a summary" },
+        CommandInfo { name: "import", argument: "<path>", description: "Copy a session file here and continue it" },
+        CommandInfo { name: "copy", description: "Copy the last reply" },
+        CommandInfo { name: "export", argument: "[path]", description: "Write the session as HTML, or as JSONL to a .jsonl path" },
+        CommandInfo { name: "trust", description: "Decide whether to trust this project from the next run on" },
+        CommandInfo { name: "hotkeys", description: "Show the keyboard shortcuts" },
+        CommandInfo { name: "quit", description: "Exit" },
+    ]
+}
+
+/// The commands that the prompt templates and skills of `c` add. They are prompts, which the
+/// conversation expands.
+priv fn resource_commands(c: pi_blood.coding_agent.conversation.Conversation) -> Vec<CommandInfo> {
+    let commands: Vec<CommandInfo> = []
+    for template in c.templates {
+        commands.push(CommandInfo { name: template.name.clone(), argument: template.argument_hint.clone() ?? "", description: template.description.clone() })
+    }
+    for skill in c.skills { commands.push(CommandInfo { name: "skill:${skill.name}", description: skill.description.clone() }) }
+    commands
+}
+
+/// `/name argument`, or `.None` for anything else. A path such as `/etc/hosts` is not a command.
+priv fn read_command(text: str) -> Option<Typed> {
+    let rest = (try std.text.strip_prefix(text.trim(), "/")).ok()?
+    let end: u64 = 0
+    while end < rest.len() && !is_space(rest.byte(end)) { end += 1 }
+    let name = rest[0..end]
+    if name.is_empty() || name.contains("/") { return .None }
+    .Some(Typed { name: name.clone(), argument: rest[end..].trim() })
+}
+
+priv fn is_space(byte: u8) -> bool { byte == ' ' || byte == '\n' || byte == '\t' }
+
+priv fn has_command(commands: Vec<CommandInfo>, name: str) -> bool {
+    for command in commands {
+        if command.name == name { return true }
+    }
+    false
+}
+
+/// `text` as one of the program's own commands.
+priv fn read_builtin(text: str) -> Option<Typed> {
+    let typed = read_command(text)?
+    if has_command(builtin_commands(), typed.name) { .Some(typed) } else { .None }
+}
+
+/// The actions that `/hotkeys` lists: those that work in the editor and the transcript.
+priv fn hotkey_actions() -> Vec<str> {
+    [
+        "tui.input.submit", "tui.input.newLine", "app.interrupt", "app.clear", "app.exit", "app.message.copy",
+        "tui.editor.cursorUp", "tui.editor.cursorDown", "tui.editor.historyPrevious", "tui.editor.historyNext",
+        "tui.editor.cursorLeft", "tui.editor.cursorRight", "tui.editor.cursorWordLeft", "tui.editor.cursorWordRight",
+        "tui.editor.cursorLineStart", "tui.editor.cursorLineEnd", "tui.editor.jumpForward", "tui.editor.jumpBackward",
+        "tui.editor.deleteCharBackward", "tui.editor.deleteCharForward", "tui.editor.deleteWordBackward",
+        "tui.editor.deleteWordForward", "tui.editor.deleteToLineStart", "tui.editor.deleteToLineEnd", "tui.editor.yank",
+        "tui.editor.yankPop", "tui.editor.undo", "tui.altScreen.pageUp", "tui.altScreen.pageDown",
+        "tui.altScreen.halfPageUp", "tui.altScreen.halfPageDown", "tui.altScreen.lineUp", "tui.altScreen.lineDown",
+        "tui.altScreen.previousPrompt", "tui.altScreen.nextPrompt", "tui.altScreen.top",
+        "tui.altScreen.bottom",
+    ]
+}
+
+/// The active keys, one action to a line. Actions without a key are left out.
+priv fn hotkeys(keys: Keybindings) -> str {
+    let lines: Vec<(str, str)> = []
+    let listed = hotkey_actions()
+    let width: u64 = 0
+    for (action, _, meaning) in ACTIONS {
+        let label = keys_label(keys, action)
+        if label.is_empty() || !listed.contains(action) { continue }
+        width = std.num.max(width, label.len())
+        lines.push((label, meaning.clone()))
+    }
+    std.text.join(["$label${" ".repeat(width + 2 - label.len())}$meaning" for (label, meaning) in lines], "\n")
+}
+
+/// Handles a submitted command in the view, which passes on those that need the conversation.
+/// During a turn those wait until it has ended; a new or compacted session does not let it finish.
+priv fn submit_command(mut s: ViewState, typed: Typed) -> Request {
+    let is_builtin = has_command(builtin_commands(), typed.name)
+    if !is_builtin && !has_command(s.commands, typed.name) {
+        // The text stays in the editor: it may be a prompt after all.
+        s.transcript.push(Entry { kind: .Error, text: pi_blood.tui.printable("Unknown command: /${typed.name}") })
+        return .None
+    }
+    if !is_builtin { return submit_text(mut s) }
+    let text = s.editor.text().trim()
+    s.editor.clear()
+    s.memory.remember(text)
+    s.top = .None
+    match typed.name {
+        "quit" => .Exit,
+        "copy" => copy_reply(mut s),
+        "hotkeys" => {
+            s.transcript.push(Entry { kind: .Notice, text: hotkeys(s.keys) })
+            .None
+        },
+        name => {
+            if !s.running {
+                s.running = true
+                return .Submit(text)
+            }
+            s.after_turn.push(text)
+            if name == "new" || name == "compact" { return cancel_turn(mut s) }
+            s.transcript.push(Entry { kind: .Notice, text: "/$name runs when the turn has ended" })
+            .None
+        },
+    }
+}
+
+priv fn copy_reply(mut s: ViewState) -> Request {
+    if s.last_reply.is_empty() {
+        s.transcript.push(Entry { kind: .Notice, text: "There is no reply to copy yet" })
+        return .None
+    }
+    s.transcript.push(Entry { kind: .Notice, text: "Copied the last reply" })
+    .Copy(s.last_reply.clone())
+}
+
+/// The next command that waited for the turn to end.
+priv fn next_command(mut s: ViewState) -> Request {
+    if s.running || s.after_turn.is_empty() { return .None }
+    s.running = true
+    .Submit(s.after_turn.remove(0) ?? "")
+}
+
+/// Runs what was submitted on the worker task: an answer to `/trust`, a command or a prompt.
+priv fn run_submission(
+    conversation: std.sync.Mutex<pi_blood.coding_agent.conversation.Conversation>,
+    pending_trust: std.sync.Mutex<bool>,
+    text: str,
+    cancel: std.tasks.CancelSource,
+    reporter: Reporter,
+)
+    needs { http.Client, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks, terminal.TermWakeSys }
+{
+    let trust = conversation.with { c =>
+        let agent = c.store().agent_dir
+        pending_trust.with { mut pending => pi_blood.coding_agent.trust.handle_command(mut pending, agent, c.cwd(), text) }
+    }
+    if trust is .Some(answer) {
+        send_update(reporter, .Notice(answer))
+    } else if read_builtin(text) is .Some(typed) {
+        run_command(conversation, typed, cancel, reporter)
+    } else {
+        run_prompt(conversation, text, cancel, reporter)
+    }
+}
+
+priv fn run_command(
+    conversation: std.sync.Mutex<pi_blood.coding_agent.conversation.Conversation>,
+    typed: Typed,
+    cancel: std.tasks.CancelSource,
+    reporter: Reporter,
+)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks, terminal.TermWakeSys }
+{
+    try {
+        let notice = conversation.with { mut c => execute_command(mut c, typed, cancel, reporter)? }
+        send_update(reporter, .Notice(notice))
+    } catch {
+        pi_blood.coding_agent.conversation.ConversationError { message } => send_update(reporter, .TurnFailed(message)),
+        pi_blood.ai.provider.SetupError { message } => send_update(reporter, .TurnFailed(message)),
+        pi_blood.coding_agent.session.BadSession { path, reason } => send_update(reporter, .TurnFailed("$path: $reason")),
+        std.sys.IoError { kind, path } => send_update(reporter, .TurnFailed("$path: ${kind.message()}")),
+    }
+}
+
+/// Returns what to tell the user.
+priv fn execute_command(
+    mut c: pi_blood.coding_agent.conversation.Conversation,
+    typed: Typed,
+    cancel: std.tasks.CancelSource,
+    reporter: Reporter,
+) -> str
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks, terminal.TermWakeSys }
+    fails {
+        pi_blood.coding_agent.conversation.ConversationError, pi_blood.ai.provider.SetupError, std.sys.IoError,
+        pi_blood.coding_agent.session.BadSession,
+    }
+{
+    let argument = typed.argument
+    match typed.name {
+        "model" => {
+            if argument.is_empty() { fail missing_argument("model <provider/model>") }
+            c.set_model(argument)?
+            send_update(reporter, .Model(c.model().id.clone()))
+            "The model is now ${c.model().provider}/${c.model().id}"
+        },
+        "new" => {
+            c.new_session()?
+            show_session(c, reporter)
+            "Started a new session"
+        },
+        "clone" => {
+            c.clone_session()?
+            show_session(c, reporter)
+            "This is a copy of the session"
+        },
+        "import" => {
+            if argument.is_empty() { fail missing_argument("import <path>") }
+            let path = from_cwd(c, argument)
+            let dir = c.store().dir(pi_blood.coding_agent.session.read(path)?.cwd)
+            c.switch_session(pi_blood.coding_agent.session.import(path, dir)?)?
+            show_session(c, reporter)
+            "Continuing the imported session in ${c.cwd()}"
+        },
+        "name" => name_session(mut c, argument.replace("\n", " "))?,
+        "compact" => {
+            send_update(reporter, .Notice("Compacting the context"))
+            let done = c.compact(if argument.is_empty() { .None } else { .Some(argument.clone()) }, cancel)?
+            "Replaced older messages with a summary; the context was ${done.tokens_before} tokens"
+        },
+        "export" => "Wrote the session to ${export_session(c, argument)?}",
+        "session" => describe_session(c),
+        name => fail pi_blood.coding_agent.conversation.ConversationError { message: "Unknown command: /$name" },
+    }
+}
+
+priv fn missing_argument(usage: str) -> pi_blood.coding_agent.conversation.ConversationError {
+    pi_blood.coding_agent.conversation.ConversationError { message: "Use it as /$usage" }
+}
+
+/// `path` as the user means it: from their home directory or the session's own directory.
+priv fn from_cwd(c: pi_blood.coding_agent.conversation.Conversation, path: str) -> str {
+    let home = provide { std.sys.Env.Fixed(c.env.clone()) } { pi_blood.coding_agent.conversation.home() }
+    pi_blood.coding_agent.settings.resolve_path(home, c.cwd(), path)
+}
+
+/// Shows the session that `c` has moved to instead of what is on screen.
+priv fn show_session(c: pi_blood.coding_agent.conversation.Conversation, reporter: Reporter) needs { terminal.TermWakeSys } {
+    send_update(reporter, .Session {
+        cwd: c.cwd(), model: c.model().id.clone(), commands: resource_commands(c),
+        messages: [message.clone() for message in c.messages()],
+    })
+}
+
+priv fn name_session(mut c: pi_blood.coding_agent.conversation.Conversation, name: str) -> str
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { pi_blood.coding_agent.conversation.ConversationError }
+{
+    if !name.is_empty() {
+        c.set_session_name(name)?
+        return "The session is now named \"$name\""
+    }
+    if c.history().name() is .Some(current) { "The session is named \"$current\"" } else { "The session has no name; give it one with /name <name>" }
+}
+
+/// Returns where the export is.
+priv fn export_session(c: pi_blood.coding_agent.conversation.Conversation, argument: str) -> str
+    needs { std.sys.Clock, std.sys.Fs }
+    fails { std.sys.IoError, pi_blood.coding_agent.session.BadSession }
+{
+    if argument.is_empty() { return pi_blood.coding_agent.session.export_html(c.history(), .None, c.cwd())? }
+    let path = from_cwd(c, argument)
+    if path.ends_with(".jsonl") {
+        pi_blood.coding_agent.session.export_jsonl(c.history(), path)?
+        return path
+    }
+    pi_blood.coding_agent.session.export_html(c.history(), .Some(path))?
+}
+
+priv fn describe_session(c: pi_blood.coding_agent.conversation.Conversation) -> str {
+    let session = c.history()
+    let t = pi_blood.coding_agent.conversation.tally(c.messages())
+    let u = t.usage
+    let lines: Vec<str> = []
+    if session.name() is .Some(name) { lines.push("Name      $name") }
+    lines.push("File      ${session.file() ?? "not saved"}")
+    lines.push("ID        ${session.id}")
+    lines.push("Messages  ${c.messages().len()}: ${t.users} from you, ${t.assistants} replies, ${t.results} tool results")
+    lines.push("Tokens    ${u.total_tokens()}: ${u.input} in, ${u.output} out, ${u.cache_read} read from cache, ${u.cache_write} written to it")
+    lines.push("Cost      ${dollars(u.cost.total)}")
+    std.text.join(lines, "\n")
+}
+
+/// `amount` with four decimals.
+priv fn dollars(amount: f64) -> str {
+    let units = (amount * 10_000.0 + 0.5).to_u64()
+    let decimals = "0000${units % 10_000}"
+    "$$${units / 10_000}.${decimals[decimals.len() - 4..]}"
+}
