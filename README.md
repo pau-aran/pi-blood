@@ -277,6 +277,9 @@ That model is `ollama/qwen2.5-coder:7b`. The fields are those of
 [Pi's reference](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models-configuration.md) for chat models;
 [PLAN.md](PLAN.md) lists what is left out. Keys and headers are written as in `auth.json`, but their commands run for every request.
 
+Programs that `pi_blood` starts see `AI_AGENT=pi` and `PI_CODING_AGENT=true`. Commands of the model's `bash` tool also see
+`PI_SESSION_ID`, `PI_SESSION_FILE` if the session is saved, `PI_PROVIDER`, `PI_MODEL` and `PI_REASONING_LEVEL`.
+
 ## Develop
 
 Needs Clang 16+ and Blood; `workspace.blood` pins the version. Run the commands from the repository
