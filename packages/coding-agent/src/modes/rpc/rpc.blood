@@ -266,14 +266,12 @@ pub struct State {
     priv took_queued: bool,
     /// Responses to `abort`, which wait until nothing runs.
     priv aborts: Vec<str>,
-    priv streaming: Option<Streaming>,
+    /// The `message_start` of the reply under way was written.
+    priv streaming: bool,
     /// Finished `bash` commands waiting to be saved to the conversation once it is free.
     priv pending_bash: Vec<pi_blood.coding_agent.message_json.BashExecution>,
     priv now: u64,
 }
-
-/// The assistant message being streamed: its open block is `kind` (empty when none) at `index`.
-priv struct Streaming { index: u64, kind: str, text: str }
 
 pub fn State.new(move model: pi_blood.ai.provider.Model, move session: SessionInfo, move messages: Vec<pi_blood.ai.message.Message>) -> State {
     State {
@@ -302,7 +300,7 @@ pub fn State.new(move model: pi_blood.ai.provider.Model, move session: SessionIn
         all_follow_up: false,
         took_queued: false,
         aborts: [],
-        streaming: .None,
+        streaming: false,
         pending_bash: [],
         now: 0,
     }
@@ -561,13 +559,11 @@ priv fn add_message(mut s: State, message: pi_blood.ai.message.Message) {
     s.run_messages.push(message.clone())
 }
 
-/// A delta without text ends a content block, as the
-/// providers report it; a block that streamed nothing still takes up a content index.
 priv fn event(mut s: State, event: pi_blood.ai.message.Event) -> Vec<str> {
     let out: Vec<str> = []
     match event {
-        .TextDelta { text } => delta(mut s, mut out, "text", text),
-        .ThinkingDelta { text } => delta(mut s, mut out, "thinking", text),
+        .TextDelta { .. } | .ThinkingDelta { .. } => {},
+        .Step { step, usage } => reply_step(mut s, mut out, step, usage),
         .AssistantEnd { message } => assistant_end(mut s, mut out, message),
         .ToolStart { call } => out.push(record("tool_execution_start", [
             ("toolCallId", .Str(call.id.clone())),
@@ -586,69 +582,50 @@ priv fn event(mut s: State, event: pi_blood.ai.message.Event) -> Vec<str> {
     out
 }
 
-/// Writes `message_start` once per reply, with the empty message still to be filled.
-priv fn start_reply(mut s: State, mut out: Vec<str>) {
-    if s.streaming is .Some(_) { return }
-    s.streaming = .Some(Streaming { index: 0, kind: "", text: "" })
-    let pending = with_member(pi_blood.coding_agent.message_json.to_value(.Assistant { message: pending_reply(s) }), "stopReason", .Str("pending"))
-    out.push(record("message_start", [("message", pending)]))
-}
-
 /// An empty reply from the current model.
 priv fn pending_reply(s: State) -> pi_blood.ai.message.Assistant {
     let empty = pi_blood.ai.provider.unfinished_reply(s.model.api, s.model.provider, s.model.id, s.now)
     pi_blood.ai.message.Assistant { error: .None, ..empty }
 }
 
-priv fn delta(mut s: State, mut out: Vec<str>, kind: str, text: str) {
-    start_reply(mut s, mut out)
-    let .Some(open) = s.streaming else { return }
-    let streaming = Streaming { index: open.index, kind: open.kind.clone(), text: open.text.clone() }
-    let ended = text.is_empty()
-    if ended || !(streaming.kind.is_empty() || streaming.kind == kind) { end_block(mut streaming, mut out) }
-    if !ended { extend_block(mut streaming, mut out, kind, text) }
-    s.streaming = .Some(streaming)
-}
-
-priv fn extend_block(mut streaming: Streaming, mut out: Vec<str>, kind: str, text: str) {
-    if streaming.kind.is_empty() {
-        streaming.kind = kind.clone()
-        out.push(update("${kind}_start", streaming.index, []))
+priv fn reply_step(mut s: State, mut out: Vec<str>, step: pi_blood.ai.message.Step, usage: pi_blood.ai.message.Usage) {
+    match step {
+        .Open { reply } => {
+            s.streaming = true
+            let empty = pi_blood.ai.message.Assistant { thinking: .None, stop: .Stop, error: .None, ..reply.clone() }
+            let value = with_member(pi_blood.coding_agent.message_json.to_value(.Assistant { message: empty }), "stopReason", .Str("pending"))
+            out.push(record("message_start", [("message", value)]))
+        },
+        .Start { at, block } => match block {
+            .Call { call } => out.push(update("toolcall_start", at, usage, [("id", .Str(call.id.clone())), ("toolName", .Str(call.name.clone()))])),
+            _ => out.push(update("${kind_name(block.kind())}_start", at, usage, [])),
+        },
+        .Delta { at, kind, text } => out.push(update("${kind_name(kind)}_delta", at, usage, [("delta", .Str(text.clone()))])),
+        .End { at, block } => {
+            let content = match block {
+                .Text { text, .. } | .Thinking { text, .. } => ("content", std.json.Value.Str(text.clone())),
+                .Call(_) => ("toolCall", pi_blood.coding_agent.message_json.block_value(block)),
+            }
+            out.push(update("${kind_name(block.kind())}_end", at, usage, [content]))
+        },
     }
-    streaming.text.push(text)
-    out.push(update("${kind}_delta", streaming.index, [("delta", .Str(text.clone()))]))
 }
 
-priv fn end_block(mut streaming: Streaming, mut out: Vec<str>) {
-    if !streaming.kind.is_empty() {
-        out.push(update("${streaming.kind}_end", streaming.index, [("content", .Str(streaming.text.clone()))]))
-    }
-    streaming.index += 1
-    streaming.kind = ""
-    streaming.text = ""
+priv fn kind_name(kind: pi_blood.ai.message.BlockKind) -> str {
+    match kind { .Text => "text", .Thinking => "thinking", .Call => "toolcall" }
 }
 
-/// A `message_update`. No usage is known while streaming, so it is zero.
-priv fn update(kind: str, index: u64, move rest: Vec<(str, std.json.Value)>) -> str {
-    let usage = zeros(["input", "output", "cacheRead", "cacheWrite", "totalTokens"])
-    usage.push("cost", zeros(["input", "output", "cacheRead", "cacheWrite", "total"]).finish())
+/// A `message_update`, with what the reply took so far.
+priv fn update(kind: str, index: u64, usage: pi_blood.ai.message.Usage, move rest: Vec<(str, std.json.Value)>) -> str {
     let fields: Vec<(str, std.json.Value)> = [("type", .Str(kind.clone())), ("contentIndex", std.json.Value.from_u64(index))]
     for field in rest { fields.push(field.clone()) }
-    record("message_update", [("usage", usage.finish()), ("assistantMessageEvent", object(move fields))])
+    record("message_update", [("usage", pi_blood.coding_agent.message_json.usage_value(usage)), ("assistantMessageEvent", object(move fields))])
 }
 
 /// A reply that failed before it streamed anything starts and ends as the same message.
 priv fn assistant_end(mut s: State, mut out: Vec<str>, message: pi_blood.ai.message.Assistant) {
-    let value = pi_blood.coding_agent.message_json.to_value(.Assistant { message: message.clone() })
-    if std.mem.replace(mut s.streaming, .None) is .Some(streaming) {
-        let open = Streaming { index: streaming.index, kind: streaming.kind.clone(), text: streaming.text.clone() }
-        end_block(mut open, mut out)
-    } else {
-        out.push(record("message_start", [("message", value.clone())]))
-    }
-    push_call_updates(mut out, message, value)
+    push_reply(mut s, mut out, message)
     s.spent.add(message.usage)
-    out.push(record("message_end", [("message", value)]))
     add_message(mut s, .Assistant { message: message.clone() })
     if tool_call_count(message) == 0 {
         s.turn_open = false
@@ -656,19 +633,15 @@ priv fn assistant_end(mut s: State, mut out: Vec<str>, message: pi_blood.ai.mess
     }
 }
 
-/// Tool calls arrive whole, so each is one start, one delta and one end.
-priv fn push_call_updates(mut out: Vec<str>, message: pi_blood.ai.message.Assistant, value: std.json.Value) {
-    let .Some(content) = value.get_view("content") else { return }
-    for i in 0..message.content.len() {
-        if message.content[i] is .Call(call) && content.at_view(i) is .Some(block) {
-            out.push(update("toolcall_start", i, [("id", .Str(call.id.clone())), ("toolName", .Str(call.name.clone()))]))
-            out.push(update("toolcall_delta", i, [("delta", .Str(call.arguments.encode()))]))
-            out.push(update("toolcall_end", i, [("toolCall", block.to_owned())]))
-        }
-    }
+priv fn push_reply(mut s: State, mut out: Vec<str>, message: pi_blood.ai.message.Assistant) {
+    let value = pi_blood.coding_agent.message_json.to_value(.Assistant { message: message.clone() })
+    if !std.mem.replace(mut s.streaming, false) { out.push(record("message_start", [("message", value.clone())])) }
+    out.push(record("message_end", [("message", value)]))
 }
 
+/// The calls of a reply that are answered: those of one that failed are not.
 priv fn tool_call_count(message: pi_blood.ai.message.Assistant) -> u64 {
+    if message.stop is .Error | .Aborted { return 0 }
     let calls: u64 = 0
     for block in message.content {
         if block is .Call(_) { calls += 1 }
@@ -679,7 +652,10 @@ priv fn tool_call_count(message: pi_blood.ai.message.Assistant) -> u64 {
 priv fn result_value(result: pi_blood.ai.message.ToolResult) -> std.json.Value {
     let value = pi_blood.coding_agent.message_json.to_value(.ToolResult { result: result.clone() })
     let content = value.get_view("content").map({ move found => found.to_owned() }) ?? .Null
-    object([("content", content), ("details", result.details.clone() ?? object([]))])
+    let fields: Vec<(str, std.json.Value)> = [("content", content)]
+    if result.details is .Some(details) { fields.push(("details", details.clone())) }
+    if result.structured is .Some(structured) { fields.push(("structuredContent", structured.clone())) }
+    object(move fields)
 }
 
 priv fn tool_end(result: pi_blood.ai.message.ToolResult) -> str {
@@ -721,17 +697,10 @@ priv fn turn_end_record(move message: std.json.Value, tool_results: [pi_blood.ai
 
 /// Closes an open turn with a synthetic reply that the conversation does not keep.
 priv fn finish_synthetic(mut s: State, mut out: Vec<str>, reply: pi_blood.ai.message.Assistant) {
-    let value = pi_blood.coding_agent.message_json.to_value(.Assistant { message: reply.clone() })
-    if std.mem.replace(mut s.streaming, .None) is .Some(streaming) {
-        let open = Streaming { index: streaming.index, kind: streaming.kind.clone(), text: streaming.text.clone() }
-        end_block(mut open, mut out)
-    } else {
-        out.push(record("message_start", [("message", value.clone())]))
-    }
-    out.push(record("message_end", [("message", value.clone())]))
+    push_reply(mut s, mut out, reply)
     s.run_messages.push(.Assistant { message: reply.clone() })
     s.turn_open = false
-    out.push(turn_end_record(move value, []))
+    out.push(turn_end_record(pi_blood.coding_agent.message_json.to_value(.Assistant { message: reply.clone() }), []))
 }
 
 /// Takes the first of `inputs`, or all of them.
@@ -756,7 +725,7 @@ pub fn State.after_run(mut s: State, how: pi_blood.ai.message.StopReason, leavin
         let reply = pi_blood.ai.message.Assistant { stop: .Aborted, error: .Some("cancelled"), ..pending_reply(s) }
         finish_synthetic(mut s, mut out, reply)
     }
-    s.streaming = .None
+    s.streaming = false
     let goes_on = !leaving && pending_count(s) > 0
     if !goes_on || stop is .Error | .Aborted { end_run(mut s, mut out) }
     if goes_on {
@@ -1076,12 +1045,6 @@ priv fn object(move fields: Vec<(str, std.json.Value)>) -> std.json.Value {
         o.push(name, value)
     }
     o.finish()
-}
-
-priv fn zeros(names: [str]) -> std.json.ObjectBuilder {
-    let o = std.json.object()
-    for name in names { o.push(name, std.json.Value.from_u64(0)) }
-    o
 }
 
 priv fn record(kind: str, move rest: Vec<(str, std.json.Value)>) -> str {

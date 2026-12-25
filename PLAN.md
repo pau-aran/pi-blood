@@ -74,8 +74,7 @@ milestone is done when every documented item in its pages has a test or is liste
 - Environment: `PI_OFFLINE`, `PI_SKIP_VERSION_CHECK`, `PI_SELF_UPDATE_COMMAND`, `PI_PACKAGE_DIR` and `PI_RADIUS_GATEWAY` are
   about services and packages that are not here. `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` and the setting
   `httpProxy` do nothing, as Blood's HTTP client has no proxy support. The clipboard and `trash` programs do not get the markers.
-- The llama.cpp router with its `/llama` command, whose models `models.json` can name one by one, and `/scoped-models`, for which
-  there are `--models` and `enabledModels`.
+- The llama.cpp router with its `/llama` command, whose models `models.json` can name one by one.
 - Virtual models, `refreshModels` and custom streaming, which extensions register.
 - Vertex AI with a service account, workload identity or the metadata server. A service account signs with
   RSA, and Blood has no RSA signing. An API key and a `gcloud` sign-in work.

@@ -1,0 +1,168 @@
+namespace pi_blood.coding_agent.interactive
+
+/// A finished call of `tool`, or one that still runs.
+priv fn tool_entry(tool: str, arguments: str, text: str, kind: EntryKind = .ToolOk, details: str = "") -> Entry fails { std.json.Bad } {
+    let call = pi_blood.ai.message.ToolCall { id: "c", name: tool.clone(), arguments: std.json.Value.parse(arguments)? }
+    let known: Option<std.json.Value> = if details.is_empty() { .None } else { .Some(std.json.Value.parse(details)?) }
+    Entry { kind, text: text.clone(), call: .Some(call), details: known }
+}
+
+priv const FOLDED: str = "ctrl+o"
+
+priv fn folded() -> Display { Display { output_key: FOLDED, home: "/home/me", dir: "/work/demo" } }
+
+priv fn unfolded() -> Display { Display { full_output: true, ..folded() } }
+
+priv fn dark_theme() -> pi_blood.coding_agent.theme.Theme {
+    let themes = pi_blood.coding_agent.theme.built_in()
+    themes.setting = "dark"
+    themes.current()
+}
+
+/// The rows of the panel below its empty first one.
+priv fn panel(entry: Entry, display: Display, width: u64 = 60) -> str {
+    let theme = dark_theme()
+    let rows = [std.text.join([piece.text.clone() for piece in row], "") for row in entry_rows(entry, width, theme, display)]
+    assert rows[0].is_empty()
+    std.text.join(rows.slice(1, rows.len()), "\n")
+}
+
+/// The first role, by the order below, whose color `piece` has on the panel.
+priv fn role_of(entry: Entry, display: Display, piece: str) -> str {
+    let theme = dark_theme()
+    for row in entry_rows(entry, 100, theme, display) {
+        for part in row {
+            if part.text.trim() != piece && !part.text.starts_with(piece) { continue }
+            for role in ["accent", "toolDiffAdded", "toolDiffRemoved", "error", "warning", "muted", "dim", "syntaxNumber", "toolTitle", "toolDiffContext"] {
+                if part.style.foreground == theme.color(role) { return role.clone() }
+            }
+        }
+    }
+    ""
+}
+
+priv fn line_list(from: u64, to: u64) -> str { std.text.join(["line $i" for i in from..=to], "\n") }
+
+test "read says which lines, and shows them only when asked or when it failed" {
+    let part = tool_entry("read", r#"{"path":"/home/me/a.txt","offset":3,"limit":2}"#, "three\nfour\n")?
+    assert panel(part, folded()) == "read ~/a.txt:3-4"
+    assert panel(part, unfolded()) == "read ~/a.txt:3-4\n\nthree\nfour"
+    assert role_of(part, folded(), "~/a.txt") == "accent" && role_of(part, folded(), ":3-4") == "warning"
+    assert panel(tool_entry("read", r#"{"path":"b","offset":9}"#, "")?, folded()) == "read b:9"
+    assert panel(tool_entry("read", r#"{"path":"b","limit":5}"#, "")?, folded()) == "read b:1-5"
+    assert panel(tool_entry("read", "{}", "", .ToolRunning)?, folded()) == "read ..."
+    let failed = tool_entry("read", r#"{"path":"b"}"#, line_list(1, 12), .ToolFailed)?
+    assert panel(failed, folded()) == "read b\n\n${line_list(1, 10)}\n... (2 more lines, ctrl+o to expand)"
+    let cut = r#"{"truncation":{"truncated":true,"truncatedBy":"lines","totalLines":3000,"outputLines":2000,"maxLines":2000,"maxBytes":51200}}"#
+    let long = tool_entry("read", r#"{"path":"b"}"#, "x", .ToolOk, cut)?
+    assert panel(long, unfolded()) == "read b\n\nx\n[Truncated: showing 2000 of 3000 lines (2000 line limit)]" && role_of(long, unfolded(), "[Trunc") == "warning"
+    let wide = r#"{"truncation":{"truncated":true,"truncatedBy":"bytes","outputLines":7,"maxBytes":51200}}"#
+    assert panel(tool_entry("read", r#"{"path":"b"}"#, "x", .ToolOk, wide)?, unfolded()).ends_with("x\n[Truncated: 7 lines shown (50.0KB limit)]")
+}
+
+test "read names an instruction file or a skill for what it is" {
+    assert panel(tool_entry("read", r#"{"path":"docs/AGENTS.md"}"#, "x")?, folded()) == "read resource docs/AGENTS.md (ctrl+o to expand)"
+    let skill = tool_entry("read", r#"{"path":"/s/commit/SKILL.md","limit":3}"#, "x")?
+    assert panel(skill, folded()) == "[skill] commit:1-3 (ctrl+o to expand)"
+    assert panel(skill, unfolded()) == "read /s/commit/SKILL.md:1-3\n\nx"
+}
+
+test "read tells of an image that the terminal or the model cannot see" {
+    let entry = tool_entry("read", r#"{"path":"a.png"}"#, "Image a.png", .ToolOk, r#"{"imageUnsupportedByModel":"tiny"}"#)?
+    entry.image_notes = ["[Image: [image/png] 1x1]"]
+    let warning = "[tiny does not support images; it saw a placeholder instead]"
+    assert panel(entry, folded(), 70) == "read a.png\n\n$warning"
+    assert panel(entry, unfolded(), 70) == "read a.png\n\nImage a.png\n[Image: [image/png] 1x1]\n\n$warning"
+}
+
+test "a command shows its last rows as they wrap, how it was cut and how long it took" {
+    let entry = tool_entry("bash", r#"{"command":"seq 9\necho","timeout":5}"#, line_list(1, 9))?
+    entry.took = .Some(1234)
+    assert panel(entry, folded()) == "$$ seq 9\necho (timeout 5s)\n\n... (4 earlier lines, ctrl+o to expand)\n${line_list(5, 9)}\n\nTook 1.2s"
+    assert panel(entry, unfolded()) == "$$ seq 9\necho (timeout 5s)\n\n${line_list(1, 9)}\n\nTook 1.2s"
+    assert role_of(entry, folded(), "Took") == "muted" && role_of(entry, folded(), "ctrl+o") == "dim"
+    assert panel(tool_entry("bash", r#"{"command":"x"}"#, "${"word ".repeat(30)}end")?, folded(), 20).starts_with("$$ x\n\n... (3 earlier li...\nword word")
+    let cut = r#"{"truncation":{"truncated":true,"truncatedBy":"lines","totalLines":5000,"outputLines":2000},"fullOutputPath":"/tmp/x"}"#
+    let long = tool_entry("bash", r#"{"command":"x"}"#, "end\n\n\n[Truncated to the last 2000 of 5000 lines. Full output: /tmp/x]", .ToolOk, cut)?
+    assert panel(long, folded(), 90) == "$$ x\n\nend\n\n[Full output: /tmp/x. Truncated: showing 2000 of 5000 lines]"
+    assert panel(tool_entry("bash", "{}", "no command", .ToolFailed)?, folded()) == "$$ ...\n\nno command"
+}
+
+test "durations are written as Pi writes them" {
+    assert [duration(ms) for ms in [0u64, 49, 1250, 59_900, 90_000, 7_384_000]] == ["0.0s", "0.0s", "1.3s", "59.9s", "1m 30s", "2h 3m 4s"]
+}
+
+test "the clock of a running command goes on" {
+    let screen = open_screen(60, 20)
+    let _ = send_keys(mut screen, "go\r")
+    receive(mut screen, bash_call("sleep 9")?)
+    assert screen.app.contains(" $$ sleep 9\n\n Elapsed 0.0s\n")
+    for _ in 0..25 { screen.app.tick(100_000_000) }
+    redraw(mut screen)
+    assert screen.app.contains(" $$ sleep 9\n\n Elapsed 2.5s\n")
+}
+
+test "an edit shows its diff in color, with the changed words of a line in reverse" {
+    let diff = "    ...\\n  8 same\\n- 9 return\\ttext[:-1]\\n+ 9 return\\ttext\\n 10 end\\n-11 a\\n-12 b\\n+11 c"
+    let entry = tool_entry("edit", r#"{"path":"a.py","edits":[]}"#, "Replaced 1 block(s)", .ToolOk, "{\"diff\":\"$diff\"}")?
+    assert panel(entry, folded()) == "edit a.py\n\n    ...\n  8 same\n- 9 return   text[:-1]\n+ 9 return   text\n 10 end\n-11 a\n-12 b\n+11 c"
+    assert role_of(entry, folded(), "- 9") == "toolDiffRemoved" && role_of(entry, folded(), "+ 9") == "toolDiffAdded" && role_of(entry, folded(), "  8") == "dim"
+    let marked: Vec<str> = []
+    for row in entry_rows(entry, 60, dark_theme(), folded()) {
+        for part in row { if part.style.reverse { marked.push(part.text.clone()) } }
+    }
+    assert marked == ["[:-1]"]
+    let failed = tool_entry("edit", r#"{"path":"a.py"}"#, "not found", .ToolFailed)?
+    assert panel(failed, folded()) == "edit a.py\n\nnot found" && role_of(failed, folded(), "not found") == "toolDiffRemoved"
+}
+
+priv fn marked(old: str, new: str) -> str {
+    let gone = std.text.join([old[from..to].clone() for (from, to) in changed_ranges(old, new, true)], "|")
+    let come = std.text.join([new[from..to].clone() for (from, to) in changed_ranges(old, new, false)], "|")
+    "$gone > $come"
+}
+
+test "the changed words of a line" {
+    assert marked("line 60 of it", "line sixty of it") == "60 > sixty"
+    assert marked("a b c", "a c") == "b  > "
+    assert marked("f(x)", "f(x, y)") == " > , y"
+    assert marked("one two", "three four") == "one two > three four"
+}
+
+test "write shows the start of the file, in the colors of its language" {
+    let content = std.text.join(["x = $i" for i in 1..=12], "\\n")
+    let entry = tool_entry("write", "{\"path\":\"a.py\",\"content\":\"$content\\n\\n\"}", "Wrote it")?
+    assert panel(entry, folded()).starts_with("write a.py\n\nx = 1\nx = 2\n") && panel(entry, folded()).ends_with("\nx = 10\n... (2 more lines, 12 total, ctrl+o to expand)")
+    assert panel(entry, unfolded()).ends_with("\nx = 12") && role_of(entry, folded(), "10") == "warning"
+    // A text of several lines keeps its color on each.
+    let long = tool_entry("write", r#"{"path":"a.py","content":"x = \"\"\"one\ntwo\"\"\""}"#, "Wrote it")?
+    assert role_of(long, folded(), "two") == "toolDiffAdded"
+    let failed = tool_entry("write", r#"{"path":"a","content":""}"#, "denied", .ToolFailed)?
+    assert panel(failed, folded()) == "write a\n\ndenied" && role_of(failed, folded(), "denied") == "toolDiffRemoved"
+    assert panel(tool_entry("write", r#"{"path":"a","content":1}"#, "", .ToolFailed)?, folded()) == "write a\n\n[invalid content arg - expected string]"
+}
+
+test "searches and listings say what they look for, and which limits they met" {
+    let grep = tool_entry("grep", r#"{"pattern":"a b","path":"/home/me/x","glob":"*.ts","limit":3}"#, line_list(1, 17), .ToolOk, r#"{"matchLimitReached":3,"truncation":{"maxBytes":51200},"linesTruncated":true}"#)?
+    assert panel(grep, folded()) == "grep /a b/ in ~/x (*.ts) limit 3\n\n${line_list(1, 15)}\n... (2 more lines, ctrl+o to expand)\n[Truncated: 3 matches limit, 50.0KB limit, some lines\ntruncated]"
+    assert role_of(grep, folded(), "/a b/") == "accent"
+    assert panel(tool_entry("grep", r#"{"pattern":"x"}"#, "")?, folded()) == "grep /x/ in ."
+    let find = tool_entry("find", r#"{"pattern":"*.ts","limit":2}"#, "a\nb\n", .ToolOk, r#"{"resultLimitReached":2}"#)?
+    assert panel(find, folded()) == "find *.ts in . (limit 2)\n\na\nb\n[Truncated: 2 results limit]"
+    let ls = tool_entry("ls", r#"{"limit":2}"#, line_list(1, 21), .ToolOk, r#"{"entryLimitReached":2}"#)?
+    assert panel(ls, folded()) == "ls . (limit 2)\n\n${line_list(1, 20)}\n... (1 more lines, ctrl+o to expand)\n[Truncated: 2 entries limit]"
+    assert panel(tool_entry("ls", r#"{"path":"src"}"#, "No", .ToolFailed)?, folded()) == "ls src\n\nNo"
+}
+
+test "a tool of an MCP server shows its server, its arguments and the start of its result" {
+    let entry = tool_entry("mcp__docs__find_page", r#"{"query":"tea","tags":["a","b"]}"#, line_list(1, 7))?
+    assert panel(entry, folded()) == "docs/find_page query=\"tea\" tags=[\"a\",\"b\"]\n\n${line_list(1, 5)}\n... (2 more lines, ctrl+o to expand)"
+    assert panel(entry, unfolded()) == "docs/find_page\n  query: tea\n  tags: [\n      \"a\",\n      \"b\"\n    ]\n\n${line_list(1, 7)}"
+    let long = tool_entry("tool_search", "{\"text\":\"${"é".repeat(90)}\"}", "")?
+    assert panel(long, folded(), 200).ends_with("é...") && role_of(long, folded(), " text=") == "muted"
+}
+
+test "a call to a tool that is not there is shown as it was sent" {
+    let entry = tool_entry("nonesuch", r#"{"x":1}"#, "Unknown tool: nonesuch", .ToolFailed)?
+    assert panel(entry, folded()) == "nonesuch\n\n{\n  \"x\": 1\n}\nUnknown tool: nonesuch"
+}

@@ -9,6 +9,8 @@ pub enum Order {
     Queued { key: str },
     /// One such call makes all calls of the reply run one after another.
     Sequential,
+    /// The call cannot run, and `reason` tells the model why.
+    Refused { reason: str },
 }
 
 /// What a call that runs in a task of its own tells the loop. `at` is the call's place in its batch.
@@ -25,11 +27,11 @@ priv enum Step { Update { event: pi_blood.ai.message.Event }, Ended { at: u64, r
 /// The calls of a reply run at the same time, each `execute` in a task of its own, unless `order` says
 /// otherwise. `order` is asked about all of them before the first one runs. `ToolStart`s come in the
 /// order of the calls, `ToolUpdate`s and `ToolEnd`s as they happen, and once all have ended,
-/// `ToolMessage`s in the order of the calls. `emit` is only ever called by the task that called `run`.
+/// `ToolMessage`s in the order of the calls. A call that cannot run ends at once. `emit` is only ever called by the task that called `run`.
 ///
-/// Calls in an `Error` or `Aborted` reply are dropped, since they may be cut short. So every call
-/// has a result, and a provider may skip such a reply without orphaning one. Calls in a `Length`
-/// reply are answered with an error instead of run, and the model goes on.
+/// Calls in an `Error` or `Aborted` reply get no results, since they may be cut short: a provider has
+/// to skip such a reply. Calls in a `Length` reply are answered with an error instead of run, one after
+/// another, and the model goes on.
 pub fn run(
     mut messages: Vec<pi_blood.ai.message.Message>,
     cancel: std.tasks.CancelSource,
@@ -41,15 +43,12 @@ pub fn run(
     while !cancel.is_cancelled() {
         let reply = model(messages, emit)
         let stop = reply.stop
-        if stop is .Error | .Aborted {
-            reply.content.retain { block => !(block is .Call(_)) }
-        }
-        let calls = tool_calls(reply)
+        let calls = if stop is .Error | .Aborted { [] } else { tool_calls(reply) }
         messages.push(.Assistant(reply.clone()))
         emit(.AssistantEnd(move reply))
         if calls.is_empty() { return stop }
         let orders = [order(call) for call in calls]
-        let size = if orders.any({ o => o is .Sequential }) { 1 } else { calls.len() }
+        let size = if stop is .Length || orders.any({ o => o is .Sequential }) { 1 } else { calls.len() }
         let from: u64 = 0
         while from < calls.len() {
             for result in run_batch(calls[from..from + size], orders[from..from + size], stop, cancel, execute, emit) {
@@ -72,9 +71,9 @@ priv fn run_batch(
     emit: pi_blood.ai.message.Event -> (),
 ) -> Vec<pi_blood.ai.message.ToolResult> needs { std.sys.Clock, std.tasks.Tasks } {
     let results: Vec<Option<pi_blood.ai.message.ToolResult>> = []
-    for call in calls {
-        emit(.ToolStart(call.clone()))
-        let refused = why_not_run(call, stop, cancel)
+    for at in 0..calls.len() {
+        emit(.ToolStart(calls[at].clone()))
+        let refused = why_not_run(calls[at], orders[at], stop, cancel)
         if refused is .Some(result) { emit(.ToolEnd(result.clone())) }
         results.push(refused)
     }
@@ -170,9 +169,11 @@ priv fn queues_of(orders: [Order], results: Vec<Option<pi_blood.ai.message.ToolR
     queues
 }
 
-priv fn why_not_run(call: pi_blood.ai.message.ToolCall, stop: pi_blood.ai.message.StopReason, cancel: std.tasks.CancelSource) -> Option<pi_blood.ai.message.ToolResult> needs { std.sys.Clock } {
+priv fn why_not_run(call: pi_blood.ai.message.ToolCall, order: Order, stop: pi_blood.ai.message.StopReason, cancel: std.tasks.CancelSource) -> Option<pi_blood.ai.message.ToolResult> needs { std.sys.Clock } {
     if cancel.is_cancelled() { return .Some(refusal(call, CANCELLED)) }
     if stop is .Length { return .Some(refusal(call, "Not run: the reply hit the output limit, so this call may be incomplete")) }
+    if !call.problem.is_empty() { return .Some(refusal(call, call.problem)) }
+    if order is .Refused { reason } { return .Some(refusal(call, reason)) }
     if !call.arguments.is_object() { return .Some(refusal(call, "Tool arguments must be a JSON object")) }
     .None
 }
@@ -186,6 +187,7 @@ priv fn timed(
     if cancel.is_cancelled() { return refusal(call, CANCELLED) }
     let started = std.sys.Clock.now()
     let .Some(result) = execute(call, emit) else { return refusal(call, "Unknown tool: ${call.name}") }
+    if result.is_error && result.details.is_none() && result.structured.is_none() { result.details = .Some(std.json.object().finish()) }
     result.duration_ms = .Some((std.sys.Clock.now() - started) / 1_000_000)
     result
 }
@@ -199,5 +201,6 @@ priv fn tool_calls(reply: pi_blood.ai.message.Assistant) -> Vec<pi_blood.ai.mess
 }
 
 priv fn refusal(call: pi_blood.ai.message.ToolCall, reason: str) -> pi_blood.ai.message.ToolResult needs { std.sys.Clock } {
-    call.text_result(reason, true, (std.sys.Clock.wall().ns / 1_000_000).to_u64())
+    let now = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+    pi_blood.ai.message.ToolResult { details: .Some(std.json.object().finish()), ..call.text_result(reason, true, now) }
 }

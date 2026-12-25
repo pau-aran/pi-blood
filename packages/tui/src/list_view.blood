@@ -1,0 +1,137 @@
+/// The rows of a list, laid out as Pi lays out its lists, and of the line that narrows it.
+namespace pi_blood.tui
+
+/// The columns between a label and what is said about it, and the least room worth saying it in.
+priv const COLUMN_GAP: u64 = 2
+priv const LEAST_DETAIL: u64 = 10
+priv const NARROW: u64 = 40
+
+pub struct ListStyles {
+    pub text: tui.Style = tui.Style {},
+    /// The whole row of the selected item.
+    pub selected: tui.Style = tui.Style { bold: true },
+    /// Details, and the count below a list that does not fit.
+    pub faint: tui.Style = tui.Style { dim: true },
+    /// What to say of an empty list.
+    pub empty: str = "",
+}
+
+/// The items on screen as a column of labels, at least `least` and at most `most` columns wide, and one
+/// of details.
+pub fn list_rows(p: Picker, width: u64, least: u64, most: u64, styles: ListStyles) -> Vec<Vec<StyledText>> {
+    if p.shown.is_empty() { return [[StyledText { text: "  ${styles.empty}", style: styles.faint }]] }
+    let widest: u64 = 0
+    for i in p.shown { widest = std.num.max(widest, std.text.str_width(p.items[i].text) + COLUMN_GAP) }
+    let column = std.num.clamp(widest, least, most)
+    let rows: Vec<Vec<StyledText>> = []
+    let (start, end) = p.window()
+    for at in start..end { rows.push(item_row(p.items[p.shown[at]], at == p.at, width, column, styles)) }
+    if count_row(p, styles.faint) is .Some(row) { rows.push(row) }
+    rows
+}
+
+/// Where the selection is in a list that does not fit, as `(3/20)`.
+pub fn count_row(p: Picker, style: tui.Style) -> Option<Vec<StyledText>> {
+    if p.shown.len() <= p.size { return .None }
+    .Some([StyledText { text: "  (${p.at + 1}/${p.shown.len()})", style }])
+}
+
+priv fn item_row(item: PickerItem, is_selected: bool, width: u64, column: u64, styles: ListStyles) -> Vec<StyledText> {
+    let marker = if is_selected { "→ " } else { "  " }
+    let style = if is_selected { styles.selected } else { styles.text }
+    let text = one_line(item.text)
+    let detail = one_line(item.detail).trim()
+    if !detail.is_empty() && width > NARROW {
+        let wide = std.num.min(column, width.saturating_sub(6))
+        let label = cut(text, wide.saturating_sub(COLUMN_GAP))
+        let gap = " ".repeat(std.num.max(wide.saturating_sub(std.text.str_width(label)), 1))
+        let room = width.saturating_sub(4 + std.text.str_width(label) + gap.len())
+        if room > LEAST_DETAIL {
+            return [
+                StyledText { text: "$marker$label", style },
+                StyledText { text: "$gap${cut(detail, room)}", style: if is_selected { styles.selected } else { styles.faint } },
+            ]
+        }
+    }
+    [StyledText { text: "$marker${cut(text, width.saturating_sub(4))}", style }]
+}
+
+pub fn one_line(text: str) -> str { printable(text).replace("\r", " ").replace("\n", " ") }
+
+/// As much of the start of `text` as fits in `columns`.
+pub fn cut(text: str, columns: u64) -> str {
+    if std.text.str_width(text) <= columns { return text.clone() }
+    text[..byte_at_column(text, columns)].clone()
+}
+
+/// Where the last character ends that is before `column` as a whole.
+priv fn byte_at_column(text: str, column: u64) -> u64 {
+    let at: u64 = 0
+    let used: u64 = 0
+    while at < text.len() {
+        let next = std.text.next_grapheme(text, at)
+        used += std.text.str_width(text[at..next])
+        if used > column { return at }
+        at = next
+    }
+    at
+}
+
+/// What is typed behind `prompt`, with the cursor as a block. A long text moves so that the cursor stays
+/// on screen.
+pub fn input_row(input: tui.TextInputState, width: u64, style: tui.Style, prompt: str = "> ") -> Vec<StyledText> {
+    let room = width.saturating_sub(std.text.str_width(prompt))
+    let row: Vec<StyledText> = [StyledText { text: prompt.clone(), style }]
+    if room == 0 { return row }
+    let text = one_line(input.text())
+    let caret = std.num.min(input.caret(), text.len())
+    let total = std.text.str_width(text)
+    let start: u64 = 0
+    if total >= room {
+        let shown = if caret == text.len() { room - 1 } else { room }
+        let column = std.text.str_width(text[..caret])
+        let first = if column < shown / 2 { 0 } else if column + shown / 2 > total { total.saturating_sub(shown) } else { column - shown / 2 }
+        start = std.num.min(byte_at_column(text, first), caret)
+        let end = start + cut(text[start..].clone(), shown).len()
+        text = text[..end].clone()
+    }
+    row.push(StyledText { text: text[start..caret].clone(), style })
+    if caret < text.len() {
+        let next = std.text.next_grapheme(text, caret)
+        row.push(StyledText { text: text[caret..next].clone(), style: tui.Style { reverse: true, ..style } })
+        row.push(StyledText { text: text[next..].clone(), style })
+    } else {
+        row.push(StyledText { text: " ", style: tui.Style { reverse: true, ..style } })
+    }
+    row
+}
+
+/// `parts` one after the other, broken into rows between words.
+pub fn wrap_parts(parts: Vec<StyledText>, width: u64) -> Vec<Vec<StyledText>> {
+    let text = std.text.join([part.text.clone() for part in parts], "")
+    let rows: Vec<Vec<StyledText>> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let line = ui.tokens.wrap_break(text, at, text.len(), std.num.max(width, 1))
+        rows.push(between(parts, at, line.end))
+        at = line.next
+    }
+    if rows.is_empty() { rows.push([]) }
+    rows
+}
+
+/// The bytes `from` to `to` of `parts` taken together.
+priv fn between(parts: Vec<StyledText>, from: u64, to: u64) -> Vec<StyledText> {
+    let row: Vec<StyledText> = []
+    let start: u64 = 0
+    for part in parts {
+        let end = start + part.text.len()
+        if end > from && start < to {
+            let first = std.num.max(from, start) - start
+            let last = std.num.min(to, end) - start
+            row.push(StyledText { text: part.text[first..last].clone(), style: part.style })
+        }
+        start = end
+    }
+    row
+}
