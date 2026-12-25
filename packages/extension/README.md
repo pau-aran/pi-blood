@@ -40,6 +40,7 @@ It gets everything as an `Event` and answers with a `Reply`. What it has to reme
 | `.pi/extensions/`, laid out the same | when the project is trusted |
 | paths in the setting `extensions` | always, or when the project is trusted |
 | `--extension PATH`, `-e PATH` | always, even with `--no-extensions` |
+| [packages](../../README.md#packages) | as their settings say |
 
 - A single file starts with `namespace name` and has `name.main`.
 - A directory with `index.blood` is the same, with more files beside it.
@@ -55,6 +56,8 @@ is built again when one of them changes. Without extensions the toolchain is not
 
 Each extension runs as a process of its own for as long as the session does. It handles one event at a
 time, in the order of loading, and `pi_blood` waits for the answer. One that crashes is reported and left out.
+
+`/reload` stops them all, builds what has changed and starts them again.
 
 ## Protocol
 
@@ -88,9 +91,36 @@ Besides Pi's lifecycle events, whose fields and results are those of Pi's `exten
 | `command` | `name`, `args` | |
 | `shortcut` | `key` | |
 | `complete` | `name`, `prefix` | `items`, each with `value`, `label` and `description` |
+| `route` | `model`, `thinkingLevel`, `reason`, `messages`, `previous`, `failed`, `state` | `model` (`provider/id`), `thinkingLevel`, `state` |
+| `stream` | `model`, `systemPrompt`, `messages`, `tools`, `thinkingLevel` | `stopReason`, `usage`, `errorMessage`, after calls of `streamEvent` |
+| `render_call` | `toolName`, `toolCallId`, `args`, `expanded` | `lines`, or nothing for the usual look |
+| `render_result` | `toolName`, `toolCallId`, `content`, `details`, `isError`, `expanded` | `lines` |
+| `render_message`, `render_entry` | `message` or `entry`, `expanded` | `lines` |
+| `timer` | `name` | Comes from this package, not over the protocol |
 
-`tool_call` changes the arguments of a call with a `value` that has `input`.
+Where a TypeScript handler changes its event in place, the `value` has the new field: `input` for `tool_call`, and `headers`
+for `before_provider_headers`. `user_bash` is answered with another `command`, or with the `result`.
+
+A line in `lines` is a text, or a list of parts with `text` and maybe `color`, `background` and `bold`. Colors are the names of
+the theme, such as `accent`.
 
 Methods have the names of Pi's functions, with `ui.` or `session.` in front where Pi has `ctx.ui` and
 `ctx.sessionManager`. Each function in `src/register.blood`, `src/ui.blood` and `src/session.blood` is one
 method; look there for the `params`.
+
+## What is different from Pi
+
+- **Lines in place of components.** The screen belongs to `pi_blood`, and an extension only sends it lines. There are widgets, a
+  header, a footer, lines in place of the editor that get every key (`Pi.custom`), and drawings of tools, messages and
+  entries. There are no overlays, no editor of one's own, no focus, no mouse and no images, and an extension does not learn how wide the screen is:
+  lines are wrapped.
+- **No Markdown transformers.**
+- **No pending namespaces.** Tools can be registered at any time, but a script does not wait for them.
+- `add_autocomplete_provider` completes words that start with a text. It cannot replace the completion of commands and paths.
+- An extension handles one event at a time, so a tool cannot call a tool of its own extension, and `Pi.exec` and dialogs keep its other events waiting.
+- Partial results of a tool are shown as text, also if the extension draws the result.
+- `prepareLoadout` and `directCallError` are not asked for. Only the built-in `codemode` changes how tools are declared.
+- The hooks of requests, such as `before_provider_request`, do not see providers that an extension streams itself.
+- `cache_warming_decision` never comes, as caches are not kept warm.
+- A `project_trust` handler runs before there is a screen, so `hasUI` is false in it.
+- `/login` for a provider of an extension takes a key; `oauth` in its configuration has no effect.

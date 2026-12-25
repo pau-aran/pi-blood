@@ -357,6 +357,24 @@ What is different from Pi:
   prompt templates and themes of the same package work.
 - `update` never updates pi_blood itself or its list of models.
 
+## Extensions
+
+An extension is a Blood program that adds tools, commands, keys, flags, providers, virtual models and MCP servers, reacts to what happens in a
+session, and talks to the user. It is what an extension in TypeScript is to Pi, with the same events and functions:
+
+```sh
+mkdir -p ~/.pi/agent/extensions
+cp examples/extensions/hello.blood ~/.pi/agent/extensions/
+./pi_blood                       # or, for one run: ./pi_blood -e examples/extensions/hello.blood
+```
+
+The first start builds it, which needs the [`blood` toolchain](https://github.com/anomalyco/blood) on `PATH`; without extensions the toolchain
+is not needed. An extension runs with your rights and can do what you can, so read one before you use it.
+`/reload` builds and starts extensions again, and `--no-extensions` leaves them out. They work in interactive, print, JSON and RPC mode.
+
+[packages/extension/README.md](packages/extension/README.md) describes the API, where extensions are looked for, the protocol, and what is
+different from Pi. [examples/extensions](examples/extensions) has a tool, commands, hooks, a provider, a virtual model, widgets, dialogs and drawings.
+
 ## Options
 
 | Option | Meaning |
