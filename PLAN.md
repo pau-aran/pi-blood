@@ -65,12 +65,16 @@ milestone is done when every documented item in its pages has a test or is liste
 
 - `auth.json`: OAuth credentials are passed over until the decision on subscription sign-in. With them go
   `auth print-bearer-token`, `--no-browser`, `ANTHROPIC_OAUTH_TOKEN`, Anthropic's workload identity federation and Radius.
-- `models.json`: image and decision models and their overrides, which only `codemode` can call; `oauth`; `inputLimits`, as
-  images are not resized; `promptCache`, as caches are not kept warm; and `cost.imageOutput`.
+- `models.json`: image and decision models and their overrides, which only `codemode` can call; `oauth`; `inputLimits`;
+  `promptCache`, as caches are not kept warm; and `cost.imageOutput`.
+- Providers without a module of their own: Ant Ling, GitHub Copilot, Moonshot China, OpenCode, TypeSafe, Kimi, Meta, MiniMax, Qwen
+  and Xiaomi. `models.json` can add those that speak a known API. OpenRouter's list of the models that a key may use is not fetched.
 - Models: `rank` and `label`, which only extensions set, and catalog updates from pi.dev (`pi update --models`): the
   list of built-in models is part of the program, and other ids of a provider work without being on it.
 - Environment: `PI_OFFLINE`, `PI_SKIP_VERSION_CHECK`, `PI_SELF_UPDATE_COMMAND`, `PI_PACKAGE_DIR` and `PI_RADIUS_GATEWAY` are
   about services and packages that are not here. The clipboard and `trash` programs do not get the markers.
+- The llama.cpp router with its `/llama` command, whose models `models.json` can name one by one, and `/scoped-models`, for which
+  there are `--models` and `enabledModels`.
 - Virtual models, `refreshModels` and custom streaming, which extensions register.
 - Vertex AI with a service account, workload identity or the metadata server. A service account signs with
   RSA, and Blood has no RSA signing. An API key and a `gcloud` sign-in work.
