@@ -344,7 +344,7 @@ test "a bash result is streamed, answered and added to the context" {
         let records = bash_records(mut s, "echo hi", false)
         assert records[0] == "{\"type\":\"bash_execution_update\",\"id\":\"b1\",\"delta\":\"hi\\n\"}\n"
         assert records[1] == "{\"id\":\"b1\",\"type\":\"response\",\"command\":\"bash\",\"success\":true,\"data\":{\"output\":\"hi\\n\",\"exitCode\":0,\"cancelled\":false,\"truncated\":false}}\n"
-        assert send(mut s, r#"{"type":"get_messages"}"#).records[0].contains(r#""content":"Ran `echo hi`\n```\nhi\n\n```""#)
+        assert send(mut s, r#"{"type":"get_messages"}"#).records[0].contains(r#"{"role":"bashExecution","command":"echo hi","output":"hi\n","exitCode":0,"cancelled":false,"truncated":false,"timestamp":"#)
     }
 }
 
@@ -391,7 +391,7 @@ test "the server's part of a command is answered from the new state" {
 }
 
 priv fn compacted() -> Result<pi_blood.coding_agent.conversation.Compacted, str> {
-    .Ok(pi_blood.coding_agent.conversation.Compacted { summary: "S", first_kept_entry_id: "e1", tokens_before: 900, details: object([("readFiles", strings(["/a"]))]), usage: pi_blood.ai.message.Usage { input: 100, output: 5 }, messages: [pi_blood.ai.message.user_message("summary.", 1)] })
+    .Ok(pi_blood.coding_agent.conversation.Compacted { summary: "S", first_kept_entry_id: "e1", tokens_before: 900, details: object([("readFiles", strings(["/a"]))]), usage: pi_blood.ai.message.Usage { input: 100, output: 5 }, messages: [pi_blood.ai.message.user_message("summary.", 1)], others: [] })
 }
 
 test "compaction is announced, answered and replaces the conversation" {
@@ -470,11 +470,7 @@ test "bash output during a run waits to be saved after it, without records of it
     assert send(mut s, r#"{"type":"get_messages"}"#).records[0].contains("early")
     let pending = s.take_pending_bash()
     assert pending.len() == 1 && pending[0].output == "early"
-    let added: Vec<pi_blood.ai.message.Message> = []
-    for execution in pending {
-        if execution.to_message() is .Some(message) { added.push(message) }
-    }
-    s.bash_added(added)
+    s.bash_added(pending)
     assert s.messages.len() == 6
     let _ = send(mut s, r#"{"type":"prompt","message":"next"}"#)
     assert shape(start_turn(mut s, 3)) == "agent_start turn_start message_start:user message_end:user"
@@ -496,12 +492,12 @@ test "a prompt that could not be saved does not hide the message after it" {
     assert shape(start_turn(mut s, 2)).ends_with("message_start:user message_end:user")
 }
 
-test "an excluded bash command stays pending for saving but out of get_messages and messageCount" {
+test "an excluded bash command stays pending for saving, and get_messages says that it is excluded" {
     let s = idle()
     let _ = send(mut s, r#"{"type":"bash","command":"ls","excludeFromContext":true}"#)
     bash_ended(mut s, "secret", true)
-    assert send(mut s, r#"{"type":"get_messages"}"#).records[0].contains(r#""messages":[]"#)
-    assert send(mut s, r#"{"type":"get_state"}"#).records[0].contains(r#""messageCount":0"#)
+    assert send(mut s, r#"{"type":"get_messages"}"#).records[0].contains(r#""output":"secret","exitCode":0,"cancelled":false,"truncated":false,"excludeFromContext":true"#)
+    assert send(mut s, r#"{"type":"get_state"}"#).records[0].contains(r#""messageCount":1"#)
     let pending = s.take_pending_bash()
     assert pending.len() == 1 && pending[0].exclude_from_context && pending[0].to_message() is .None
 }
@@ -661,4 +657,36 @@ test "statistics count what a compaction removed and took, and do not guess the 
     assert send(mut s, r#"{"type":"get_session_stats"}"#).records[0].contains(r#""contextUsage":{"tokens":10,"contextWindow":1000,"percent":1"#)
     s.model.context_window = 0
     assert !send(mut s, r#"{"type":"get_session_stats"}"#).records[0].contains("contextUsage")
+}
+
+test "get_messages shows summaries and bash output as what they are" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let session = pi_blood.coding_agent.session.create("/s", "/w")?
+            let _ = session.append_message(pi_blood.ai.message.user_message("old", 1))?
+            let kept = session.append_message(pi_blood.ai.message.user_message("kept", 2))?
+            let _ = session.append_compaction("Notes", kept, 900)?
+            let _ = session.append_branch_summary("0", "Detour", object([]), object([]))?
+            for exclude in [true, false] {
+                let run = pi_blood.coding_agent.message_json.BashExecution {
+                    command: "hidden=$exclude", output: "", exit_code: .Some(0), cancelled: false, truncated: false, full_output_path: .None,
+                    exclude_from_context: exclude, timestamp: 3,
+                }
+                let _ = session.append_message_value(pi_blood.coding_agent.message_json.bash_execution_value(run))?
+            }
+            let _ = session.append_message(pi_blood.ai.message.user_message("last", 4))?
+            let s = state_of(pi_blood.coding_agent.conversation.start_test("/w", .Resume(session))?)
+            let messages = std.json.Value.parse(send(mut s, r#"{"type":"get_messages"}"#).records[0])?.get("data")?.get("messages")?
+            let seen: Vec<str> = []
+            for i in 0..messages.len() {
+                let message = messages.at(i)?
+                seen.push(message.get("role")?.as_str() ?? "")
+                assert message.get_view("timestamp").is_some() && message.get_view("parentId").is_none()
+            }
+            assert seen == ["compactionSummary", "user", "branchSummary", "bashExecution", "bashExecution", "user"]
+            assert messages.at(0)?.get("summary")? == .Str("Notes") && messages.at(3)?.get("command")? == .Str("hidden=true")
+            assert send(mut s, r#"{"type":"get_state"}"#).records[0].contains(r#""messageCount":6"#)
+            assert send(mut s, r#"{"type":"get_session_stats"}"#).records[0].contains(r#""userMessages":2,"#)
+        }
+    }
 }

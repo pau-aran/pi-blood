@@ -234,6 +234,8 @@ pub struct State {
     priv commands: std.json.Value,
     priv session: SessionInfo,
     priv messages: Vec<pi_blood.ai.message.Message>,
+    /// What `get_messages` shows in place of some of them, or between them.
+    priv others: Vec<pi_blood.coding_agent.session.OtherMessage>,
     /// What the whole session took so far.
     priv spent: pi_blood.ai.message.Usage,
     /// `messages` starts with a summary.
@@ -281,6 +283,7 @@ pub fn State.new(move model: pi_blood.ai.provider.Model, move session: SessionIn
         commands: object([("commands", strings([]))]),
         session,
         messages,
+        others: [],
         spent: pi_blood.ai.message.Usage {},
         compacted: false,
         running: false,
@@ -313,6 +316,7 @@ pub fn state_of(c: pi_blood.coding_agent.conversation.Conversation) -> State {
     state.thinking = c.thinking()
     state.available = c.available_models()
     state.commands = commands_value(c)
+    state.others = history.other_messages() ?? []
     state.spent = history.usage()
     state.compacted = history.last_compaction().is_some()
     state.auto_compaction = c.auto_compact
@@ -375,7 +379,7 @@ priv fn query(s: State, command: Command) -> Option<std.json.Value> {
         .GetAvailableModels => .Some(object([("models", .List { items: [model_value(model) for model in s.available].items })])),
         .GetAvailableThinkingLevels => .Some(object([("levels", strings(level_names(s.model)))])),
         .GetCommands => .Some(s.commands.clone()),
-        .GetMessages => .Some(object([("messages", messages_value(all_messages(s)))])),
+        .GetMessages => .Some(object([("messages", .List { items: transcript(s).items })])),
         .GetLastAssistantText => .Some(object([("text", last_assistant_text(s.messages.view_of()))])),
         .GetSessionStats => .Some(stats_data(s)),
         _ => .None,
@@ -387,11 +391,19 @@ priv fn level_names(model: pi_blood.ai.provider.Model) -> Vec<str> {
 }
 
 /// The conversation with any `bash` output waiting to join it.
-priv fn all_messages(s: State) -> Vec<pi_blood.ai.message.Message> {
-    let all = s.messages.clone()
-    for execution in s.pending_bash {
-        if execution.to_message() is .Some(message) { all.push(message) }
+priv fn transcript(s: State) -> Vec<std.json.Value> {
+    let all: Vec<std.json.Value> = []
+    let next: u64 = 0
+    for i in 0..=s.messages.len() {
+        let shown = i == s.messages.len()
+        while next < s.others.len() && s.others[next].at == i {
+            all.push(s.others[next].value.clone())
+            shown = shown || s.others[next].in_context
+            next += 1
+        }
+        if !shown { all.push(pi_blood.coding_agent.message_json.to_value(s.messages[i])) }
     }
+    for execution in s.pending_bash { all.push(pi_blood.coding_agent.message_json.bash_execution_value(execution)) }
     all
 }
 
@@ -865,6 +877,7 @@ priv fn compaction_end(mut s: State, reason: str, outcome: Result<pi_blood.codin
     match outcome {
         .Ok(done) => {
             s.messages = done.messages.clone()
+            s.others = done.others.clone()
             s.spent.add(done.usage)
             s.compacted = true
             fields.push(("result", compaction_result(done)))
@@ -916,9 +929,15 @@ pub fn State.take_pending_bash(mut s: State) -> Vec<pi_blood.coding_agent.messag
     std.mem.take(mut s.pending_bash)
 }
 
-/// Records context messages added to the conversation from saved `bash` executions.
-pub fn State.bash_added(mut s: State, messages: Vec<pi_blood.ai.message.Message>) {
-    for message in messages { s.messages.push(message.clone()) }
+/// Records `bash` executions that the conversation has saved.
+pub fn State.bash_added(mut s: State, executions: Vec<pi_blood.coding_agent.message_json.BashExecution>) {
+    for execution in executions {
+        let message = execution.to_message()
+        s.others.push(pi_blood.coding_agent.session.OtherMessage {
+            at: s.messages.len(), value: pi_blood.coding_agent.message_json.bash_execution_value(execution), in_context: message.is_some(),
+        })
+        if message is .Some(added) { s.messages.push(added) }
+    }
 }
 
 priv fn bash_data(outcome: pi_blood.coding_agent.bash_tool.Outcome) -> std.json.Value {
@@ -944,7 +963,7 @@ priv fn state_data(s: State) -> std.json.Value {
     fields.push(("sessionId", .Str(s.session.id.clone())))
     if s.session.name is .Some(name) { fields.push(("sessionName", .Str(name.clone()))) }
     fields.push(("autoCompactionEnabled", .Bool(s.auto_compaction)))
-    fields.push(("messageCount", std.json.Value.from_u64(all_messages(s).len())))
+    fields.push(("messageCount", std.json.Value.from_u64(transcript(s).len())))
     fields.push(("pendingMessageCount", std.json.Value.from_u64(pending_count(s))))
     object(move fields)
 }
@@ -999,8 +1018,9 @@ priv fn reply_text(message: pi_blood.ai.message.Assistant) -> str {
 }
 
 priv fn stats_data(s: State) -> std.json.Value {
-    let messages = all_messages(s)
-    let t = pi_blood.coding_agent.conversation.tally(messages)
+    let t = pi_blood.coding_agent.conversation.tally(s.messages)
+    // The model reads these as user messages.
+    for other in s.others { if other.in_context { t.users -= 1 } }
     let u = s.spent
     let tokens = object([
         ("input", std.json.Value.from_u64(u.input)),
@@ -1016,7 +1036,7 @@ priv fn stats_data(s: State) -> std.json.Value {
     fields.push(("assistantMessages", std.json.Value.from_u64(t.assistants)))
     fields.push(("toolCalls", std.json.Value.from_u64(t.calls)))
     fields.push(("toolResults", std.json.Value.from_u64(t.results)))
-    fields.push(("totalMessages", std.json.Value.from_u64(messages.len())))
+    fields.push(("totalMessages", std.json.Value.from_u64(transcript(s).len())))
     fields.push(("tokens", tokens))
     fields.push(("cost", pi_blood.coding_agent.message_json.dollars_value(u.cost.total)))
     if s.model.context_window > 0 { fields.push(("contextUsage", context_usage(s))) }

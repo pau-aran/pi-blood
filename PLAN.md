@@ -113,6 +113,18 @@ milestone is done when every documented item in its pages has a test or is liste
 - **Images.** None inside tmux, screen or Zellij, unless forced: they do not pass them on. iTerm2 cannot show part of an
   image, so one that is partly scrolled off is blank. Only the first frame of an animation is sent to Kitty.
 
+### Left out of milestone 12
+
+- **Extension UI.** The records of Pi's `rpc-extension-ui.md` wait for the decision on extensions. No
+  `extension_ui_request` is sent, and `extension_ui_response` is answered as an unknown command. With extensions go the
+  events `extension_error` and `entry_appended`, the disposition `handled`, `cancelled: true` for a session command, and
+  extension commands in `get_commands`.
+- **Commands during a run.** The model, the thinking level, the session name, `set_auto_compaction`, `set_auto_retry` and
+  the entries of an unsaved session wait until the run ends, because the run holds the conversation.
+- **Images.** `@image` arguments work with `-p` and `--mode json`; interactive mode refuses them.
+- **Streaming.** A tool call arrives whole, as one `toolcall_delta`, and `message_update` has no usage until the reply ends.
+- **Retries.** `retry.provider.maxRetries` and `maxRetryDelayMs`: requests are repeated by the conversation only.
+
 ### Left out of milestone 13
 
 - **Client ID Metadata Documents.** Pi identifies itself with a document on pi.dev. That document is Pi's and
