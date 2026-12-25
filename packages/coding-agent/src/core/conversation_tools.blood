@@ -132,14 +132,16 @@ priv fn run_nested(parent: pi_blood.ai.message.ToolCall, number: u64, params: st
 priv fn overheard(again: pi_blood.ai.retry.ProviderSettings, question: pi_blood.ai.provider.Request, cancel: std.tasks.CancelSource, emit: pi_blood.ai.message.Event -> ()) -> pi_blood.ai.message.Assistant
     needs { http.Client, pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.tasks.Tasks }
 {
-    provide { Overheard(question.model, cancel, std.sync.Mutex.new(http.SseParser.new())) } { pi_blood.ai.retry.stream(again, question, emit) }
+    let wanted: Vec<(str, Option<str>)> = if pi_blood.coding_agent.extensions.Extensions.listeners("before_provider_headers").is_empty() { [] } else { wanted_headers(question.model, question.api_key, cancel) }
+    provide { Overheard(question.model, wanted, cancel, std.sync.Mutex.new(http.SseParser.new())) } { pi_blood.ai.retry.stream(again, question, emit) }
 }
 
-layer Overheard(model: pi_blood.ai.provider.Model, cancel: std.tasks.CancelSource, move parser: std.sync.Mutex<http.SseParser>): http.Client needs { http.Client, pi_blood.coding_agent.extensions.Extensions } {
+/// `wanted` are the headers to change, also when the request is repeated.
+layer Overheard(model: pi_blood.ai.provider.Model, wanted: Vec<(str, Option<str>)>, cancel: std.tasks.CancelSource, move parser: std.sync.Mutex<http.SseParser>): http.Client needs { http.Client, pi_blood.coding_agent.extensions.Extensions } {
     fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
-        let opened = http.Client.open(changed_request(req, cancel))?
+        let opened = http.Client.open(changed_request(req, wanted, cancel))?
         if !pi_blood.coding_agent.extensions.Extensions.listeners("after_provider_response").is_empty() {
-            let headers = [(std.text.ascii_lower_str(header.name), std.json.Value.Str(opened.headers.get(header.name) ?? "")) for header in opened.headers.entries()]
+            let headers = [(std.text.ascii_lower_str(header.name), std.json.Value.Str(opened.headers.get(header.name) ?? "")) for header in opened.headers.entries() if !pi_blood.coding_agent.extensions.is_secret(header.name)]
             pi_blood.coding_agent.extensions.tell(
                 pi_blood.coding_agent.extensions.event("after_provider_response", [("status", std.json.Value.from_u64(opened.status.to_u64())), ("headers", pi_blood.coding_agent.extensions.object(headers))]), cancel)
         }
@@ -170,9 +172,11 @@ priv fn events_in(mut parser: http.SseParser, chunk: [u8]) -> Vec<std.json.Value
 }
 
 /// `req` with the body and the headers that extensions want.
-priv fn changed_request(req: http.ClientRequest, cancel: std.tasks.CancelSource) -> http.ClientRequest needs { pi_blood.coding_agent.extensions.Extensions } {
+priv fn changed_request(req: http.ClientRequest, wanted: Vec<(str, Option<str>)>, cancel: std.tasks.CancelSource) -> http.ClientRequest needs { pi_blood.coding_agent.extensions.Extensions } {
     let next = req.clone()
-    change_headers(mut next, cancel)
+    for (name, value) in wanted {
+        if value is .Some(text) { next.headers.set(name, text) ?? () } else { next.headers.remove(name) }
+    }
     if next.body is .Json { data } && !pi_blood.coding_agent.extensions.Extensions.listeners("before_provider_request").is_empty() {
         let before = std.json.Value.parse(data) ?? .Null
         let event = pi_blood.coding_agent.extensions.consult(pi_blood.coding_agent.extensions.event("before_provider_request", [("payload", before)]), cancel) { answer, mut event =>
@@ -184,22 +188,26 @@ priv fn changed_request(req: http.ClientRequest, cancel: std.tasks.CancelSource)
     next
 }
 
-priv fn change_headers(mut next: http.ClientRequest, cancel: std.tasks.CancelSource) needs { pi_blood.coding_agent.extensions.Extensions } {
-    if pi_blood.coding_agent.extensions.Extensions.listeners("before_provider_headers").is_empty() { return }
-    let headers = [(header.name.clone(), std.json.Value.Str(next.headers.get(header.name) ?? "")) for header in next.headers.entries()]
-    let event = pi_blood.coding_agent.extensions.consult(pi_blood.coding_agent.extensions.event("before_provider_headers", [("headers", pi_blood.coding_agent.extensions.object(headers))]), cancel) { answer, mut event =>
+/// The headers that the user has set for `model`, but for credentials.
+fn shown_headers(model: pi_blood.ai.provider.Model, api_key: str) -> std.json.Value {
+    pi_blood.coding_agent.extensions.object([(name.clone(), std.json.Value.Str(value.clone())) for (name, value) in model.headers
+        if !pi_blood.coding_agent.extensions.is_secret(name) && (api_key.is_empty() || !value.contains(api_key))])
+}
+
+/// The headers that extensions want to set for a request to `model`, or to remove where there is no value.
+priv fn wanted_headers(model: pi_blood.ai.provider.Model, api_key: str, cancel: std.tasks.CancelSource) -> Vec<(str, Option<str>)> needs { pi_blood.coding_agent.extensions.Extensions } {
+    let wanted: Vec<(str, Option<str>)> = []
+    let _ = pi_blood.coding_agent.extensions.consult(pi_blood.coding_agent.extensions.event("before_provider_headers", [("headers", shown_headers(model, api_key))]), cancel) { answer, mut event =>
         // An answer lists what is to change.
         if pi_blood.coding_agent.extensions.value_in(answer, "headers") is .Object { keys, values } {
             let all = pi_blood.coding_agent.extensions.value_in(event, "headers")
-            for i in 0..keys.len() { all = pi_blood.coding_agent.extensions.with_field(all, keys[i], values[i]) }
+            for i in 0..keys.len() {
+                all = pi_blood.coding_agent.extensions.with_field(all, keys[i], values[i])
+                if values[i].is_null() || values[i].as_str().is_some() { wanted.push((keys[i].clone(), values[i].as_str())) }
+            }
             event = pi_blood.coding_agent.extensions.with_field(event, "headers", all)
         }
         true
     }
-    if pi_blood.coding_agent.extensions.value_in(event, "headers") is .Object { keys, values } {
-        for i in 0..keys.len() {
-            if values[i].is_null() { next.headers.remove(keys[i]) }
-            if values[i].as_str() is .Some(text) { next.headers.set(keys[i], text) ?? () }
-        }
-    }
+    wanted
 }
