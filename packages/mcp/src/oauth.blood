@@ -1,0 +1,345 @@
+/// Signing in to a server over HTTP: finding its authorization server, registering, the
+/// authorization code flow with PKCE, and refreshing tokens. Opening the browser, receiving the
+/// redirect and keeping credentials is up to the caller.
+/// https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization
+namespace pi_blood.mcp
+
+/// Why signing in failed. `code` is the authorization server's error code, if it gave one.
+pub struct SignInError { pub code: str, pub message: str }
+
+/// What a server's refusal asks for.
+pub struct Challenge { pub metadata_url: str, pub scope: str, pub error: str }
+
+/// An authorization server and what the MCP server says about itself.
+pub struct AuthServer {
+    pub issuer: str,
+    pub authorization_endpoint: str,
+    pub token_endpoint: str,
+    /// Empty if clients cannot register themselves.
+    pub registration_endpoint: str,
+    /// How clients may prove who they are at the token endpoint. Empty if it does not say.
+    pub auth_methods: Vec<str>,
+    /// Whether every redirect names the issuer.
+    pub sends_issuer: bool,
+    /// The MCP server as tokens are to name it.
+    pub resource: str,
+    /// The scopes that the MCP server advertises, separated by spaces.
+    pub scope: str,
+    /// The documents behind all this, for `read_auth_server`. The second one can be `Null`.
+    pub metadata: std.json.Value,
+    pub resource_metadata: std.json.Value,
+}
+
+/// `secret` is empty for a public client.
+pub struct ClientId { pub id: str, pub secret: str }
+
+/// `expires_in_s` is 0 if the server did not say. `refresh` and `scope` can be empty.
+pub struct Tokens { pub access: str, pub refresh: str, pub scope: str, pub expires_in_s: u64 }
+
+/// A sign-in that waits for the user. `url` is for the browser.
+pub struct Authorization { pub url: str, pub state: str, pub redirect_uri: str, priv verifier: str }
+
+priv fn sign_in_error(message: str) -> SignInError { SignInError { code: "", message: message.clone() } }
+
+/// Reads a `WWW-Authenticate` header. What it does not say is empty.
+pub fn parse_challenge(header: str) -> Challenge {
+    let challenge = Challenge { metadata_url: "", scope: "", error: "" }
+    let at: u64 = 0
+    while at < header.len() {
+        let start = at
+        while at < header.len() && !(header.byte(at) is '=' | ' ' | ',') { at += 1 }
+        let name = header[start..at].clone()
+        if at >= header.len() || header.byte(at) != '=' {
+            at += 1
+            continue
+        }
+        let value = challenge_value(header, mut at)
+        match name {
+            "resource_metadata" => challenge.metadata_url = value,
+            "scope" => challenge.scope = value,
+            "error" => challenge.error = value,
+            _ => {},
+        }
+    }
+    challenge
+}
+
+/// The value after the `=` at `at`, which moves past it.
+priv fn challenge_value(header: str, mut at: u64) -> str {
+    at += 1
+    let quoted = at < header.len() && header.byte(at) == '"'
+    if quoted { at += 1 }
+    let bytes = std.bytes.Bytes.new()
+    while at < header.len() {
+        let b = header.byte(at)
+        if quoted && b == '"' || !quoted && b is ' ' | ',' { break }
+        if quoted && b == '\\' && at + 1 < header.len() { at += 1 }
+        bytes.push_byte(header.byte(at))
+        at += 1
+    }
+    at += 1
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn parse_url(text: str) -> std.url.Url fails { SignInError } {
+    std.url.parse(text) catch { std.Malformed { .. } => fail sign_in_error("$text is not a URL") }
+}
+
+/// Whether `url` stays on this machine or is encrypted. Credentials go nowhere else.
+pub fn is_safe_url(url: str) -> bool {
+    let parsed = std.url.parse(url) catch { std.Malformed { .. } => return false }
+    parsed.scheme == "https" || parsed.scheme == "http" && is_loopback(parsed.host)
+}
+
+pub fn is_loopback(host: str) -> bool { host is "localhost" | "127.0.0.1" | "[::1]" }
+
+/// Finds the authorization server of the MCP server at `server_url`. A `metadata_url` is the
+/// authorization server's own document, which is then trusted as it is.
+pub fn discover_auth_server(server_url: str, challenge: Challenge, metadata_url: str) -> AuthServer needs { http.Client } fails { SignInError } {
+    let server = parse_url(server_url)?
+    let resource = protected_resource(server, challenge.metadata_url)?
+    let named = text_field(resource, "resource")
+    if !named.is_empty() && !covers(named, server) { fail sign_in_error("The server's metadata is about another server: $named") }
+    let found = if !metadata_url.is_empty() {
+        let document = fetch_json(metadata_url)?
+        let .Some(metadata) = document else { fail sign_in_error("There is no authorization server metadata at $metadata_url") }
+        metadata
+    } else {
+        let issuer = first_text(resource.get("authorization_servers") ?? .Null)
+        // Servers of older revisions are their own authorization server.
+        issuer_metadata(if issuer.is_empty() { server.origin() } else { issuer }, !issuer.is_empty())?
+    }
+    read_auth_server(found, resource, server_url)?
+}
+
+/// Whether the resource `named` is the server at `url` or a parent of it.
+priv fn covers(named: str, url: std.url.Url) -> bool {
+    let parent = std.url.parse(named) catch { std.Malformed { .. } => return false }
+    let base = if parent.path.ends_with("/") { parent.path.clone() } else { "${parent.path}/" }
+    parent.origin() == url.origin() && "${url.path}/".starts_with(base)
+}
+
+priv fn first_text(value: std.json.Value) -> str {
+    let texts = texts_of(value)
+    if texts.is_empty() { "" } else { texts[0].clone() }
+}
+
+priv fn texts_of(value: std.json.Value) -> Vec<str> {
+    let texts: Vec<str> = []
+    if value is .List(items) {
+        for i in 0..items.len() {
+            if items[i].as_str() is .Some(text) { texts.push(text) }
+        }
+    }
+    texts
+}
+
+/// What the MCP server says about itself (RFC 9728), or `Null` if it says nothing.
+priv fn protected_resource(server: std.url.Url, announced: str) -> std.json.Value needs { http.Client } fails { SignInError } {
+    if !announced.is_empty() {
+        let document = fetch_json(announced)?
+        return document.unwrap_or(.Null)
+    }
+    for url in well_known(server, "oauth-protected-resource") {
+        if fetch_json(url)? is .Some(document) { return document }
+    }
+    .Null
+}
+
+/// The places of the document `name` for `url`: with its path, then without.
+priv fn well_known(url: std.url.Url, name: str) -> Vec<str> {
+    let root = "${url.origin()}/.well-known/$name"
+    if url.path is "" | "/" { [root] } else { ["$root${trim_slash(url.path)}", root] }
+}
+
+priv fn trim_slash(path: str) -> str { if path.ends_with("/") { path[..path.len() - 1].clone() } else { path.clone() } }
+
+/// The metadata of the authorization server `issuer` (RFC 8414 or OpenID). It has to name that
+/// issuer. Without `is_named`, the server need not have any, and gets the usual addresses.
+priv fn issuer_metadata(issuer: str, is_named: bool) -> std.json.Value needs { http.Client } fails { SignInError } {
+    let url = parse_url(issuer)?
+    let path = trim_slash(url.path)
+    let origin = url.origin()
+    let places: Vec<str> = ["$origin/.well-known/oauth-authorization-server$path", "$origin/.well-known/openid-configuration$path"]
+    if !path.is_empty() { places.push("$origin$path/.well-known/openid-configuration") }
+    for place in places {
+        if fetch_json(place)? is .Some(document) {
+            let named = text_field(document, "issuer")
+            if trim_slash(named) != trim_slash(issuer) { fail sign_in_error("The authorization server $issuer calls itself \"$named\"") }
+            return document
+        }
+    }
+    if is_named { fail sign_in_error("The authorization server $issuer has no metadata") }
+    object([
+        ("issuer", .Str(issuer.clone())), ("authorization_endpoint", .Str("$origin/authorize")),
+        ("token_endpoint", .Str("$origin/token")), ("registration_endpoint", .Str("$origin/register")),
+    ])
+}
+
+/// Reads the authorization server's own `document` and what the MCP server says about itself.
+pub fn read_auth_server(document: std.json.Value, resource: std.json.Value, server_url: str) -> AuthServer fails { SignInError } {
+    let methods = document.get("code_challenge_methods_supported") ?? .Null
+    if !methods.is_null() && !texts_of(methods).contains("S256") { fail sign_in_error("The authorization server does not support PKCE with S256") }
+    let named = text_field(resource, "resource")
+    let sends_issuer = document.get("authorization_response_iss_parameter_supported") ?? .Null
+    let found = AuthServer {
+        issuer: text_field(document, "issuer"),
+        authorization_endpoint: text_field(document, "authorization_endpoint"),
+        token_endpoint: text_field(document, "token_endpoint"),
+        registration_endpoint: text_field(document, "registration_endpoint"),
+        auth_methods: texts_of(document.get("token_endpoint_auth_methods_supported") ?? .Null),
+        sends_issuer: sends_issuer.as_bool() ?? false,
+        resource: if named.is_empty() { parse_url(server_url)?.href() } else { named },
+        scope: std.text.join(texts_of(resource.get("scopes_supported") ?? .Null), " "),
+        metadata: document.clone(),
+        resource_metadata: resource.clone(),
+    }
+    for endpoint in [found.authorization_endpoint.clone(), found.token_endpoint.clone()] {
+        if !is_safe_url(endpoint) { fail sign_in_error("The authorization server has no usable address for signing in: \"$endpoint\"") }
+    }
+    if !found.registration_endpoint.is_empty() && !is_safe_url(found.registration_endpoint) {
+        fail sign_in_error("The authorization server's address for registering is not safe: ${found.registration_endpoint}")
+    }
+    found
+}
+
+priv const OAUTH_TIMEOUT_MS: u64 = 30_000
+
+/// The object at `url`, or `.None` if there is none.
+priv fn fetch_json(url: str) -> Option<std.json.Value> needs { http.Client } fails { SignInError } {
+    if !is_safe_url(url) { fail sign_in_error("$url must use https") }
+    let request = http.ClientRequest.get(url).with_timeout(http.ClientTimeout { total_ms: OAUTH_TIMEOUT_MS, ..http.ClientTimeout.default() })
+    request = request.with_header("Accept", "application/json") catch { _ => fail sign_in_error("Cannot ask $url") }
+    let reply = http.execute_with_redirects(request, http.RedirectConfig {}) catch { e => fail sign_in_error("Cannot reach $url: ${http.ClientError.describe(e)}") }
+    if reply.status >= 500 { fail sign_in_error("$url returned HTTP ${reply.status}") }
+    if !reply.is_ok() { return .None }
+    let document = std.json.Value.parse_bytes(reply.body) ?? .Null
+    if document.is_object() { .Some(document) } else { .None }
+}
+
+/// Registers a public client called `name` (RFC 7591).
+pub fn register_client(server: AuthServer, name: str, redirect_uri: str, scope: str) -> ClientId needs { http.Client } fails { SignInError } {
+    if server.registration_endpoint.is_empty() {
+        fail sign_in_error("The authorization server does not let clients register. Configure oauth.clientId for this server")
+    }
+    let basic = !server.auth_methods.is_empty() && !server.auth_methods.contains("none")
+    let method = if basic { server.auth_methods[0].clone() } else { "none" }
+    let fields: Vec<(str, std.json.Value)> = [
+        ("client_name", .Str(name.clone())), ("redirect_uris", list([.Str(redirect_uri.clone())])),
+        ("grant_types", list([.Str("authorization_code"), .Str("refresh_token")])), ("response_types", list([.Str("code")])),
+        ("token_endpoint_auth_method", .Str(method)), ("application_type", .Str("native")),
+    ]
+    if !scope.is_empty() { fields.push(("scope", .Str(scope.clone()))) }
+    let request = http.ClientRequest.post(server.registration_endpoint).with_json_body(object(fields).encode())
+    let reply = send_to_auth_server(request)?
+    let id = text_field(reply, "client_id")
+    if id.is_empty() { fail sign_in_error("The authorization server registered no client") }
+    ClientId { id, secret: text_field(reply, "client_secret") }
+}
+
+/// Prepares the page on which the user allows access.
+pub fn authorize(server: AuthServer, client: ClientId, redirect_uri: str, scope: str) -> Authorization needs { std.sys.Random } fails { SignInError } {
+    let verifier = random_text()?
+    let state = random_text()?
+    let url = server.authorization_endpoint.clone()
+    let query: Vec<(str, str)> = [
+        ("response_type", "code"), ("client_id", client.id.clone()), ("redirect_uri", redirect_uri.clone()), ("state", state.clone()),
+        ("code_challenge", std.enc.base64_str(std.crypto.sha256(verifier), .UrlNoPad)), ("code_challenge_method", "S256"),
+        ("resource", server.resource.clone()),
+    ]
+    if !scope.is_empty() { query.push(("scope", scope.clone())) }
+    url.push(if url.contains("?") { "&" } else { "?" })
+    url.push(form(query))
+    Authorization { url, state, redirect_uri: redirect_uri.clone(), verifier }
+}
+
+priv fn random_text() -> str needs { std.sys.Random } fails { SignInError } {
+    let bytes = std.sys.Random.bytes(32) catch { _ => fail sign_in_error("There is no source of random numbers") }
+    std.enc.base64_str(bytes, .UrlNoPad)
+}
+
+priv fn form(fields: Vec<(str, str)>) -> str {
+    let out = ""
+    for (name, value) in fields {
+        if !out.is_empty() { out.push("&") }
+        std.url.encode_component(mut out, name)
+        out.push("=")
+        std.url.encode_component(mut out, value)
+    }
+    out
+}
+
+/// The code in the redirect that `query` belongs to, or `.None` if it answers another sign-in.
+pub fn read_redirect(server: AuthServer, asked: Authorization, query: str) -> Option<str> fails { SignInError } {
+    let state = parameter(query, "state")
+    if state != asked.state { return .None }
+    let issuer = parameter(query, "iss")
+    if (server.sends_issuer || !issuer.is_empty()) && issuer != server.issuer {
+        fail sign_in_error("The answer to the sign-in comes from \"$issuer\" instead of ${server.issuer}")
+    }
+    let error = parameter(query, "error")
+    if !error.is_empty() {
+        let details = parameter(query, "error_description")
+        fail SignInError { code: error.clone(), message: "The sign-in was refused: ${if details.is_empty() { error } else { details }}" }
+    }
+    let code = parameter(query, "code")
+    if code.is_empty() { fail sign_in_error("The answer to the sign-in has no code") }
+    .Some(code)
+}
+
+priv fn parameter(query: str, name: str) -> str { std.url.query_param(query, name) ?? "" }
+
+/// Exchanges the code for tokens.
+pub fn redeem_code(server: AuthServer, client: ClientId, asked: Authorization, code: str) -> Tokens needs { http.Client } fails { SignInError } {
+    let fields: Vec<(str, str)> = [
+        ("grant_type", "authorization_code"), ("code", code.clone()), ("redirect_uri", asked.redirect_uri.clone()),
+        ("code_verifier", asked.verifier.clone()), ("resource", server.resource.clone()),
+    ]
+    request_tokens(server, client, fields)?
+}
+
+/// New tokens for `old`. What the server does not repeat stays as it was.
+pub fn refresh_tokens(server: AuthServer, client: ClientId, old: Tokens) -> Tokens needs { http.Client } fails { SignInError } {
+    let fields: Vec<(str, str)> = [("grant_type", "refresh_token"), ("refresh_token", old.refresh.clone()), ("resource", server.resource.clone())]
+    let new = request_tokens(server, client, fields)?
+    if new.refresh.is_empty() { new.refresh = old.refresh.clone() }
+    if new.scope.is_empty() { new.scope = old.scope.clone() }
+    new
+}
+
+priv fn request_tokens(server: AuthServer, client: ClientId, fields: Vec<(str, str)>) -> Tokens needs { http.Client } fails { SignInError } {
+    // Without a list, RFC 8414 says that the server takes the header.
+    let in_header = !client.secret.is_empty() && (server.auth_methods.is_empty() || server.auth_methods.contains("client_secret_basic"))
+    let all = fields.clone()
+    if !in_header {
+        all.push(("client_id", client.id.clone()))
+        if !client.secret.is_empty() { all.push(("client_secret", client.secret.clone())) }
+    }
+    let request = http.ClientRequest.post(server.token_endpoint).with_text_body(form(all))
+    let headers: Vec<(str, str)> = [("Content-Type", "application/x-www-form-urlencoded")]
+    if in_header { headers.push(("Authorization", "Basic ${std.enc.base64_str("${encoded(client.id)}:${encoded(client.secret)}", .Standard)}")) }
+    for (name, value) in headers { request = request.with_header(name, value) catch { _ => fail sign_in_error("Cannot send the client's credentials") } }
+    let reply = send_to_auth_server(request)?
+    let access = text_field(reply, "access_token")
+    if access.is_empty() { fail sign_in_error("The authorization server sent no access token") }
+    let expires = reply.get("expires_in") ?? .Null
+    Tokens { access, refresh: text_field(reply, "refresh_token"), scope: text_field(reply, "scope"), expires_in_s: expires.as_u64() ?? 0 }
+}
+
+priv fn encoded(text: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, text)
+    out
+}
+
+priv fn send_to_auth_server(request: http.ClientRequest) -> std.json.Value needs { http.Client } fails { SignInError } {
+    let asked = request.clone().with_timeout(http.ClientTimeout { total_ms: OAUTH_TIMEOUT_MS, ..http.ClientTimeout.default() })
+    asked = asked.with_header("Accept", "application/json") catch { _ => fail sign_in_error("Cannot ask ${request.url}") }
+    let reply = http.Client.execute(asked) catch { e => fail sign_in_error("Cannot reach ${request.url}: ${http.ClientError.describe(e)}") }
+    let document = std.json.Value.parse_bytes(reply.body) ?? .Null
+    let code = text_field(document, "error")
+    if reply.is_ok() && code.is_empty() { return document }
+    let details = text_field(document, "error_description")
+    let reason = if !details.is_empty() { details } else if !code.is_empty() { code.clone() } else { "HTTP ${reply.status}" }
+    fail SignInError { code, message: "The authorization server refused: $reason" }
+}

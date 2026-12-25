@@ -14,6 +14,16 @@ pub struct Add {
     header: Vec<str>,
     @cli.Command(value_name: "NAME", help: "Send this environment variable as a bearer token")
     bearer_token_env_var: Option<str>,
+    @cli.Command(value_name: "ID", help: "OAuth client that is registered with the server")
+    oauth_client_id: Option<str>,
+    @cli.Command(value_name: "SECRET", help: "Secret of the OAuth client; can be $${NAME} or !command")
+    oauth_client_secret: Option<str>,
+    @cli.Command(value_name: "PORT", help: "Port that the browser returns to after the sign-in")
+    oauth_callback_port: Option<u16>,
+    @cli.Command(value_name: "NAME", help: "Name to register with the server")
+    oauth_client_name: Option<str>,
+    @cli.Command(value_name: "MODE", help: "auto or dcr")
+    oauth_client_registration: Option<str>,
     @cli.Command(value_name: "MODE", help: "codemode, deferred, direct or hidden")
     exposure: Option<str>,
     @cli.Command(value_name: "TEXT", help: "What the server offers, for the model")
@@ -28,6 +38,26 @@ pub struct Add {
 @derive(cli.Command)
 pub struct Remove {
     @cli.Command(short: "l", help: "Change .pi/mcp.json of this project")
+    local: bool,
+    @cli.Command(positional: true, help: "Name of the server")
+    server: str,
+}
+
+/// Signs in to a server with the browser. In a terminal, the address it ends at can be pasted too.
+@derive(cli.Command)
+pub struct Login {
+    @cli.Command(short: "l", help: "Only a server of .pi/mcp.json of this project")
+    local: bool,
+    @cli.Command(value_name: "SECONDS", help: "Give up after this time [default: 300]")
+    timeout: Option<u64>,
+    @cli.Command(positional: true, help: "Name of the server")
+    server: str,
+}
+
+/// Deletes the stored credentials of a server.
+@derive(cli.Command)
+pub struct Logout {
+    @cli.Command(short: "l", help: "Only a server of .pi/mcp.json of this project")
     local: bool,
     @cli.Command(positional: true, help: "Name of the server")
     server: str,
@@ -48,13 +78,18 @@ priv const USAGE: str = "Usage:
   pi_blood mcp add <server> [options] --url <url>
   pi_blood mcp remove <server> [-l]
   pi_blood mcp list [--json]
+  pi_blood mcp login <server> [-l] [--timeout <seconds>]
+  pi_blood mcp logout <server> [-l]
 
 Use pi_blood mcp add --help for the options."
 
 /// Runs `words`, what follows `pi_blood mcp`, and returns the exit status. `trusted` is whether
 /// the project's servers may be read.
 pub fn run(words: Vec<str>, agent_dir: str, cwd: str, trusted: bool) -> u8
-    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+    needs {
+        http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio,
+        std.tasks.Tasks,
+    }
 {
     try {
         if words.is_empty() || words[0] is "--help" | "-h" {
@@ -66,6 +101,8 @@ pub fn run(words: Vec<str>, agent_dir: str, cwd: str, trusted: bool) -> u8
             "add" => add(rest, agent_dir, cwd, trusted)?,
             "remove" => remove(cli.parse_versioned<Remove>("pi_blood mcp remove", "0.1.0", rest)?, agent_dir, cwd)?,
             "list" => return list(cli.parse_versioned<List>("pi_blood mcp list", "0.1.0", rest)?, agent_dir, cwd, trusted)?,
+            "login" => login(cli.parse_versioned<Login>("pi_blood mcp login", "0.1.0", rest)?, agent_dir, cwd, trusted)?,
+            "logout" => logout(cli.parse_versioned<Logout>("pi_blood mcp logout", "0.1.0", rest)?, agent_dir, cwd, trusted)?,
             other => fail Refused { reason: "Unknown command \"$other\"\n$USAGE" },
         }
         0
@@ -111,11 +148,14 @@ priv fn entry_of(args: Add, command: Vec<str>) -> std.json.Value fails { Refused
     if args.url is .Some(url) {
         if !args.env.is_empty() || args.cwd.is_some() { fail Refused { reason: "--env and --cwd are for a command, not for --url" } }
         entry.push("url", .Str(url.clone()))
+        let oauth = oauth_of(args)
+        if !oauth.is_empty() { entry.push("oauth", pi_blood.mcp.object(oauth)) }
         let headers = pairs("--header", args.header)?
         if args.bearer_token_env_var is .Some(name) { headers.push(("Authorization", .Str("Bearer $${$name}"))) }
         if !headers.is_empty() { entry.push("headers", pi_blood.mcp.object(headers)) }
     } else {
         if !args.header.is_empty() || args.bearer_token_env_var.is_some() { fail Refused { reason: "--header and --bearer-token-env-var are for --url, not for a command" } }
+        if !oauth_of(args).is_empty() { fail Refused { reason: "The --oauth options are for --url, not for a command" } }
         entry.push("command", .Str(command[0].clone()))
         let words: Vec<std.json.Value> = [.Str(word.clone()) for word in command.slice(1, command.len())]
         if !words.is_empty() { entry.push("args", pi_blood.mcp.list(words)) }
@@ -125,6 +165,16 @@ priv fn entry_of(args: Add, command: Vec<str>) -> std.json.Value fails { Refused
     if args.exposure is .Some(mode) { entry.push("exposure", .Str(mode.clone())) }
     if args.description is .Some(text) { entry.push("description", .Str(text.clone())) }
     entry.finish()
+}
+
+priv fn oauth_of(args: Add) -> Vec<(str, std.json.Value)> {
+    let fields: Vec<(str, std.json.Value)> = []
+    if args.oauth_client_id is .Some(id) { fields.push(("clientId", .Str(id.clone()))) }
+    if args.oauth_client_secret is .Some(secret) { fields.push(("clientSecret", .Str(secret.clone()))) }
+    if args.oauth_callback_port is .Some(port) { fields.push(("callbackPort", std.json.Value.from_u64(port.to_u64()))) }
+    if args.oauth_client_name is .Some(name) { fields.push(("clientName", .Str(name.clone()))) }
+    if args.oauth_client_registration is .Some(mode) { fields.push(("clientRegistration", .Str(mode.clone()))) }
+    fields
 }
 
 priv fn pairs(option: str, words: Vec<str>) -> Vec<(str, std.json.Value)> fails { Refused } {
@@ -145,6 +195,91 @@ priv fn remove(args: Remove, agent_dir: str, cwd: str)
         fail Refused { reason: "There is no $scope_name MCP server \"${args.server}\" in $path" }
     }
     std.sys.Stdio.write_out("Removed the $scope_name MCP server \"${args.server}\" from $path\n")?
+}
+
+/// The server `name` alone, which `local` wants to be the project's.
+priv fn open_one(name: str, local: bool, agent_dir: str, cwd: str, trusted: bool) -> pi_blood.coding_agent.mcp.Servers
+    needs { std.sys.Env, std.sys.Fs }
+    fails { Refused }
+{
+    let config = pi_blood.coding_agent.mcp.load_config(agent_dir, cwd, trusted)
+    config.servers.retain { server => server.name == name && (!local || server.from_project) }
+    if config.servers.is_empty() {
+        for error in config.errors {
+            if error.contains("\"$name\"") { fail Refused { reason: error.clone() } }
+        }
+        let hint = if trusted { "" } else { ". The servers of this project are ignored until it is trusted" }
+        fail Refused { reason: "There is no ${if local { "project " } else { "" }}MCP server \"$name\"$hint" }
+    }
+    pi_blood.coding_agent.mcp.open_servers(config, cwd, agent_dir)
+}
+
+/// How long the user has to sign in.
+priv const LOGIN_SECONDS: u64 = 300
+
+priv fn login(args: Login, agent_dir: str, cwd: str, trusted: bool)
+    needs {
+        http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio,
+        std.tasks.Tasks,
+    }
+    fails { Refused, std.sys.IoError }
+{
+    let name = args.server.clone()
+    let servers = open_one(name, args.local, agent_dir, cwd, trusted)?
+    defer pi_blood.coding_agent.mcp.close(move servers)
+    let seconds = args.timeout ?? LOGIN_SECONDS
+    let can_paste = std.sys.Stdio.is_tty(0)
+    let typed = std.bytes.Bytes.new()
+    let never = std.tasks.CancelSource.new()
+    defer never.close()
+    let was_needed = try {
+        pi_blood.coding_agent.mcp.within(seconds * 1000, never) {
+            servers.login(name, { url => invite(url, can_paste) }, { => if can_paste { typed_line(mut typed) } else { "" } })?
+        }
+    } catch {
+        pi_blood.mcp.Error.Cancelled => fail Refused { reason: "Nobody signed in within $seconds seconds" },
+        pi_blood.mcp.SignInError { message, .. } => fail Refused { reason: message },
+        error => fail Refused { reason: error.text() },
+    }
+    let state = servers.reports()[0].status.state.clone()
+    std.sys.Stdio.write_out(if was_needed { "Signed in to MCP server \"$name\", which is ${state.describe()}\n" } else { "You are signed in to MCP server \"$name\" already\n" })?
+}
+
+priv fn invite(url: str, can_paste: bool) needs { std.sys.Process, std.sys.Stdio } {
+    let opened = pi_blood.coding_agent.mcp.open_browser(url)
+    std.sys.Stdio.eprintln("${if opened { "Allow access in the browser. If it does not show the page, open this address" } else { "Open this address in a browser" }}:\n\n$url\n")
+    if can_paste { std.sys.Stdio.eprintln("If the browser runs on another machine, paste the address that it ends at here and press Enter.") }
+}
+
+/// The line that the user has typed, or an empty text if there is none yet. `input` keeps the rest.
+priv fn typed_line(mut input: std.bytes.Bytes) -> str needs { std.sys.Poll, std.sys.Stdio } {
+    if is_stdin_ready() ?? false { let _ = std.sys.Stdio.read_in(mut input) ?? 0 }
+    let end = input.view_of().find_byte(0, input.len(), '\n')
+    if end == input.len() { return "" }
+    let line = std.text.from_utf8_lossy(input.view_range(0, end)).trim()
+    input.consume(end + 1)
+    line
+}
+
+priv fn is_stdin_ready() -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.wait(mut poller, mut events, .Some(0))? > 0
+}
+
+priv fn logout(args: Logout, agent_dir: str, cwd: str, trusted: bool)
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+    fails { Refused, std.sys.IoError }
+{
+    let servers = open_one(args.server, args.local, agent_dir, cwd, trusted)?
+    defer pi_blood.coding_agent.mcp.close(move servers)
+    let found = servers.logout(args.server) catch {
+        pi_blood.mcp.SignInError { message, .. } => fail Refused { reason: message },
+        error => fail Refused { reason: error.text() },
+    }
+    std.sys.Stdio.write_out(if found { "Signed out of MCP server \"${args.server}\"\n" } else { "There are no credentials for MCP server \"${args.server}\"\n" })?
 }
 
 priv fn list(args: List, agent_dir: str, cwd: str, trusted: bool) -> u8
