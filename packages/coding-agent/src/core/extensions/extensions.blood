@@ -37,6 +37,8 @@ pub shareable service Extensions {
     fn next_wish(wait_ms: u64) -> Option<Wish>;
     /// The user's answer to a dialog.
     fn answer(id: u64, value: std.json.Value);
+    /// Nobody looks at wishes any more. Dialogs are answered as if they were closed.
+    fn shut_desk();
     /// What went wrong since the last time, as `extension_error` has it.
     fn take_errors() -> Vec<ExtensionError>;
     /// Ends all extensions and starts those of `places`.
@@ -64,6 +66,7 @@ pub layer Extensions.None: Extensions {
     fn has_news() -> bool { false }
     fn next_wish(wait_ms: u64) -> Option<Wish> { .None }
     fn answer(id: u64, value: std.json.Value) {}
+    fn shut_desk() {}
     fn take_errors() -> Vec<ExtensionError> { [] }
     fn restart(places: Places) -> Vec<LoadError> { [] }
     fn stop() {}
@@ -91,6 +94,7 @@ pub layer Extensions.Running(hub: Hub): Extensions needs { std.sys.Clock, std.sy
     fn has_news() -> bool { !hub.actions.with_mutex({ actions => actions.is_empty() }) || !hub.errors.with_mutex({ errors => errors.is_empty() }) }
     fn next_wish(wait_ms: u64) -> Option<Wish> { hub.next_wish(wait_ms) }
     fn answer(id: u64, value: std.json.Value) { hub.answer(id, value) }
+    fn shut_desk() { hub.shut_desk() }
     fn take_errors() -> Vec<ExtensionError> { hub.errors.with_mutex { mut errors => std.mem.take(mut errors) } }
     fn restart(places: Places) -> Vec<LoadError> { hub.restart(places) }
     fn stop() { hub.stop_all() }
@@ -221,6 +225,8 @@ pub fn Hub.take_flags(hub: Hub, given: Vec<str>) fails { BadFlags } {
 
 priv fn Hub.restart(hub: Hub, places: Places) -> Vec<LoadError> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     hub.stop_all()
+    // What the old ones have put on the screen goes with them.
+    hub.desk.with_mutex { mut desk => desk.wishes.push(Wish { id: 0, path: "", method: "ui.reset", params: .Null }) }
     hub.start(places, false)
 }
 
@@ -521,7 +527,7 @@ priv fn Hub.ask_user(hub: Hub, at: u64, method: str, params: std.json.Value, can
     }
     let started = std.sys.Clock.now()
     if !is_dialog(method) {
-        while hub.desk.with_mutex({ desk => desk.shown < id }) && std.sys.Clock.now() - started < SHOW_LIMIT_NS { std.time.sleep(std.time.millis(1)) }
+        while hub.desk.with_mutex({ desk => desk.shown < id && !desk.is_shut }) && std.sys.Clock.now() - started < SHOW_LIMIT_NS { std.time.sleep(std.time.millis(1)) }
         return .Done(.Null)
     }
     hub.post(event("ui_prompt_start", [("reason", .Str("ui_prompt")), ("kind", .Str(method[3..].clone())), ("title", value_in(params, "title"))]))
@@ -533,7 +539,7 @@ priv fn Hub.ask_user(hub: Hub, at: u64, method: str, params: std.json.Value, can
             break
         }
         let is_late = limit > 0 && std.sys.Clock.now() - started >= limit
-        if is_late || cancel.is_cancelled() {
+        if is_late || cancel.is_cancelled() || hub.desk.with_mutex({ desk => desk.is_shut }) {
             // The mode takes the dialog off the screen.
             hub.desk.with_mutex { mut desk => desk.wishes.push(Wish { id, path: "", method: "ui.close", params: .Null }) }
             if method == "ui.custom" && is_late { answer = .Str("") }

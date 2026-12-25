@@ -45,17 +45,28 @@ priv enum Update {
     /// The settings and files of the user have been read again.
     Preferences { preferences: Preferences },
     /// The conversation goes on in another session, which has these messages.
-    Session { cwd: str, model: str, commands: Vec<CommandInfo>, resources: Resources, messages: Vec<pi_blood.ai.message.Message> },
-    /// A signal asks the program to end.
+    Session { cwd: str, model: str, commands: Vec<CommandInfo>, resources: Resources, messages: Vec<pi_blood.ai.message.Message>, own: Vec<OwnAt> = [], drawings: Vec<(str, bool, Drawing)> = [] },
+    /// What an extension asks of the screen.
+    Wish { wish: pi_blood.coding_agent.extensions.Wish },
+    /// Extensions have something for the conversation.
+    News,
+    /// What an extension completes `prefix` with.
+    Offered { command: str, prefix: str, offered: Vec<Offered> },
+    /// How an extension draws a tool call or its result.
+    Drawn { call_id: str, is_result: bool, drawing: Drawing },
+    Own { own: Own },
+    /// A prompt that an extension has dealt with, so that the model does not get it.
+    Taken { text: str },
+    /// A signal or an extension asks the program to end.
     Exit,
 }
 
 /// What a key press asks the caller to do.
 @derive(Eq, Show)
-priv enum Request { None, Submit { prompt: str }, Queue { text: str, delivery: Delivery }, Dequeue, ListFiles { listing: Listing }, Copy { text: str }, Save { key: str, value: bool }, PasteClipboard, EditOutside, Suspend, Cancel, Exit }
+priv enum Request { None, Submit { prompt: str }, Queue { text: str, delivery: Delivery }, Dequeue, ListFiles { listing: Listing }, Copy { text: str }, Save { key: str, value: bool }, PasteClipboard, EditOutside, Suspend, Aside { aside: Aside }, Cancel, Exit }
 
 @derive(Copy, Eq)
-priv enum EntryKind { User, Skill, Thinking, Assistant, ToolRunning, ToolOk, ToolFailed, Error, Warning, Notice }
+priv enum EntryKind { User, Skill, Thinking, Assistant, ToolRunning, ToolOk, ToolFailed, Error, Warning, Notice, Own }
 
 priv struct Entry {
     priv kind: EntryKind,
@@ -72,8 +83,11 @@ priv struct Entry {
     priv image_notes: Vec<str> = [],
     /// The arguments as far as the model has written them, while it does.
     priv draft: Option<str> = .None,
-    /// The name of a skill.
+    /// The name of a skill, or the type of an extension's message.
     priv title: str = "",
+    /// How an extension draws a tool call, and its result or a message of its own.
+    priv drawn_call: Option<Drawing> = .None,
+    priv drawing: Option<Drawing> = .None,
     /// Whether the prompt has yet to reach the model.
     priv is_expected: bool = false,
     priv rows: Vec<Vec<pi_blood.tui.StyledText>> = [],
@@ -155,6 +169,7 @@ priv struct ViewState {
     /// Commands and prompts to run when the turn has ended.
     priv after_turn: Vec<str> = [],
     priv last_reply: str = "",
+    priv added: Added = Added {},
     /// Where in `transcript` the text goes that the model is writing.
     priv streaming: Option<u64> = .None,
     /// Whether the last block of its kind there is complete.
@@ -185,10 +200,21 @@ priv fn apply_theme(mut s: ViewState) {
     rewrap(mut s)
 }
 
-/// Shows the messages of a resumed session as if they had just arrived.
-priv fn show_history(mut s: ViewState, history: [pi_blood.ai.message.Message]) {
-    for message in history {
-        match message {
+/// Shows the messages of a resumed session as if they had just arrived. `own` are those of extensions, each with
+/// its place among them and whether it stands for the one there.
+priv fn show_history(mut s: ViewState, history: [pi_blood.ai.message.Message], own: Vec<OwnAt> = []) {
+    let next: u64 = 0
+    for i in 0..history.len() {
+        while next < own.len() && own[next].at <= i && !(own[next].stands_for && own[next].at == i) {
+            if own[next].own is .Some(shown) { show_own(mut s, shown) }
+            next += 1
+        }
+        if next < own.len() && own[next].at == i {
+            if own[next].own is .Some(shown) { show_own(mut s, shown) }
+            next += 1
+            continue
+        }
+        match history[i] {
             .User { content, .. } => {
                 let pictures = pictures_in(mut s.pictures, content)
                 s.transcript.append_move(prompt_entries(pi_blood.ai.message.text_of(content), pictures))
@@ -196,6 +222,10 @@ priv fn show_history(mut s: ViewState, history: [pi_blood.ai.message.Message]) {
             .Assistant(reply) => show_reply(mut s, reply),
             .ToolResult(result) => finish_tool(mut s, result),
         }
+    }
+    while next < own.len() {
+        if own[next].own is .Some(shown) { show_own(mut s, shown) }
+        next += 1
     }
     // A session that ended during a call has no result for it.
     for entry in mut s.transcript {
@@ -264,12 +294,21 @@ priv fn apply_update(mut s: ViewState, move update: Update) {
             let _ = s.editor.paste(text)
         },
         .Preferences(preferences) => apply_preferences(mut s, preferences),
-        .Open(dialog) => s.dialog = .Some(dialog),
+        .Open(dialog) => {
+            if asked_wish(s) is .Some(wish) { s.added.waiting.insert(0, wish) ?? () }
+            s.dialog = .Some(dialog)
+        },
+        .Wish(wish) => apply_wish(mut s, wish),
+        .News => s.added.has_news = true,
+        .Offered { command, prefix, offered } => take_offered(mut s, command, prefix, offered),
+        .Drawn { call_id, is_result, drawing } => take_drawing(mut s, call_id, is_result, drawing),
+        .Own(own) => show_own(mut s, own),
+        .Taken(text) => if s.transcript.find_index({ entry => entry.is_expected && entry.text == text }) is .Some(at) { let _ = s.transcript.remove(at) ?? Entry { kind: .User, text: "" } },
         .Delivered(text) => {
             remove_queued(mut s, text)
             expect_prompt(mut s, text)
         },
-        .Session { cwd, model, commands, resources, messages } => {
+        .Session { cwd, model, commands, resources, messages, own, drawings } => {
             s.cwd = pi_blood.tui.printable(cwd)
             s.dir = cwd
             s.status = Status { model: pi_blood.tui.printable(model) }
@@ -281,7 +320,8 @@ priv fn apply_update(mut s: ViewState, move update: Update) {
             s.said = .None
             s.last_reply = ""
             s.top = .None
-            show_history(mut s, messages)
+            show_history(mut s, messages, own)
+            for (call_id, is_result, drawing) in drawings { take_drawing(mut s, call_id, is_result, drawing) }
         },
         .Exit => {},
     }
@@ -395,7 +435,7 @@ priv fn handle_input(mut s: ViewState, event: terminal.Event, input: [u8]) -> Re
             let before = (s.editor.text(), s.editor.caret())
             let key = tui.KeyEvent { code, mods, kind }
             let request = press_key(mut s, event, key)
-            if before == (s.editor.text(), s.editor.caret()) || request is .ListFiles(_) { return request }
+            if before == (s.editor.text(), s.editor.caret()) || request is .ListFiles(_) | .Aside(_) { return request }
             if request != .None {
                 s.completion = Completion {}
                 return request
@@ -442,6 +482,7 @@ priv fn press_key(mut s: ViewState, event: terminal.Event, key: tui.KeyEvent) ->
         s.memory.finish_jump(mut s.editor, if typed { .Some(key.code) } else { .None })
         if typed { return .None }
     }
+    if added_key(mut s, event) is .Some(request) { return request }
     if completion_key(mut s, event) is .Some(request) { return request }
     if is_key(s.keys, "app.clear", event) {
         if s.cleared_at.map({ move before => s.now_ms - before < TWICE_WITHIN_MS }) ?? false { return .Exit }
@@ -582,9 +623,12 @@ priv fn draw_screen(mut s: ViewState, mut v: tui.View<Update>) {
         s.pictures.on_screen = []
     }
     let panel: Vec<Vec<pi_blood.tui.StyledText>> = []
-    if s.dialog is .Some(d) { panel = dialog_panel(d, Page { keys: s.keys.clone(), theme: s.theme.clone(), width: v.width().to_u64(), height }) }
+    if s.dialog is .Some(d) { panel = dialog_panel(d, Page { keys: s.keys.clone(), theme: s.theme.clone(), width: v.width().to_u64(), height, now_ns: s.now_ns }) }
     let below = if s.dialog.is_some() { panel.len() } else { editor_rows + 2 }
-    s.page = height.saturating_sub(below + 2 + waiting.len() + menu.len())
+    let above = widget_rows(s, false, v.width().to_u64())
+    let under = widget_rows(s, true, v.width().to_u64())
+    let footer = whole_footer(s, v.width().to_u64())
+    s.page = height.saturating_sub(below + footer.len() + waiting.len() + menu.len() + above.len() + under.len())
     s.editor.sync_scroll(v.width(), editor_rows.to_u16())
     s.header = header_rows(s, width)
     let total = wrap_transcript(mut s, width)
@@ -596,6 +640,7 @@ priv fn draw_screen(mut s: ViewState, mut v: tui.View<Update>) {
             draw_transcript(mut s, top, mut v)
         }
         draw_rows(waiting, mut v)
+        for row in above { draw_header_row(row, mut v) }
         if s.dialog.is_some() {
             for row in panel { draw_header_row(row, mut v) }
         } else {
@@ -603,8 +648,9 @@ priv fn draw_screen(mut s: ViewState, mut v: tui.View<Update>) {
             tui.text_input_themed(mut v, "editor", mut s.editor, "", tui.TextInputOptions { height: .fixed(editor_rows.to_u16()) })
             draw_rule(s, .None, mut v)
         }
+        for row in under { draw_header_row(row, mut v) }
         for row in menu { draw_header_row(row, mut v) }
-        for row in footer_rows(s, v.width().to_u64()) { draw_header_row(row, mut v) }
+        for row in footer { draw_header_row(row, mut v) }
     }
 }
 
@@ -657,16 +703,17 @@ priv fn entry_rows(entry: Entry, width: u64, theme: pi_blood.coding_agent.theme.
         .Error => pi_blood.tui.push_plain(mut r, entry.text, theme.style("error")),
         .Warning => pi_blood.tui.push_plain(mut r, entry.text, theme.style("warning")),
         .Notice => pi_blood.tui.push_plain(mut r, entry.text, theme.style("dim")),
-        .Thinking if display.hide_thinking => pi_blood.tui.push_cut(mut r, "Thinking...", tui.Style { italic: true, ..theme.style("thinkingText") }),
+        .Thinking if display.hide_thinking => pi_blood.tui.push_cut(mut r, if display.thinking_label.is_empty() { "Thinking..." } else { display.thinking_label }, tui.Style { italic: true, ..theme.style("thinkingText") }),
         .Thinking => pi_blood.tui.push_markdown(mut r, entry.text.trim(), theme.markdown(), .Styled(tui.Style { italic: true, ..theme.style("thinkingText") })),
         .Assistant => pi_blood.tui.push_markdown(mut r, entry.text.trim(), theme.markdown()),
+        .Own => push_own(mut r, entry, width, theme, display),
         .ToolRunning | .ToolOk | .ToolFailed => push_tool(mut r, entry, width, theme, display),
     }
     r.rows
 }
 
 /// A prompt and a tool sit on a tinted panel, which has an empty row above and below its text.
-priv fn is_panel(kind: EntryKind) -> bool { kind is .User | .Skill | .ToolRunning | .ToolOk | .ToolFailed }
+priv fn is_panel(kind: EntryKind) -> bool { kind is .User | .Skill | .Own | .ToolRunning | .ToolOk | .ToolFailed }
 
 priv fn draw_transcript(mut s: ViewState, top: u64, mut v: tui.View<Update>) {
     let at: u64 = 0
@@ -689,7 +736,7 @@ priv fn draw_transcript(mut s: ViewState, top: u64, mut v: tui.View<Update>) {
 priv fn draw_row(entry: Entry, i: u64, theme: pi_blood.coding_agent.theme.Theme, mut v: tui.View<Update>) {
     let background = match entry.kind {
         .User => "userMessageBg",
-        .Skill => "customMessageBg",
+        .Skill | .Own => "customMessageBg",
         .ToolRunning => "toolPendingBg",
         .ToolOk => "toolSuccessBg",
         .ToolFailed => "toolErrorBg",

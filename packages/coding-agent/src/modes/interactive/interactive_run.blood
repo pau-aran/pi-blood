@@ -45,7 +45,8 @@ pub fn run(
     let state = new_view_state(cwd, conversation.model().id)
     // The history leaves out pictures that the terminal cannot show.
     state.pictures.settings = picture_settings(conversation.settings)
-    show_history(mut state, conversation.messages())
+    show_history(mut state, conversation.messages(), own_of(conversation))
+    for (call_id, is_result, drawing) in drawings_of(conversation.messages()) { take_drawing(mut state, call_id, is_result, drawing) }
     state.status = status_of(conversation)
     let watched = std.sync.Mutex.new(Watched {})
     state.branch = branch_at(cwd)
@@ -59,6 +60,8 @@ pub fn run(
     fill_in(mut state, prompts, pick_session)
     let pending_trust = std.sync.Mutex.new(false)
     let queue = std.sync.Mutex.new(Queue {})
+    let asides = std.sync.Channel.unbounded<Aside>()
+    let applied = std.sync.Mutex.new(0u64)
     let shared = std.sync.Mutex.new(move conversation)
     let exit = std.tasks.CancelSource.new()
     defer exit.close()
@@ -67,17 +70,32 @@ pub fn run(
             run_submission(shared, pending_trust, queue, prompt, cancel, reporter)
         }) {
             prompts, latest_cancel, updates, wake =>
-                let first = if pick_session { run_or_wait(mut state, "/resume") } else { submit_prompt(mut state) }
+                let first = if state.added.on { start_with_extensions(mut state, pick_session) } else if pick_session { run_or_wait(mut state, "/resume") } else { submit_prompt(mut state) }
                 if respond(mut state, first, queue, prompts, latest_cancel) is .Quit { 0 } else {
-                    ticking(watched, updates, wake) { watching(watched, updates, wake) { show_view(mut state, exit, queue, prompts, latest_cancel, updates, wake, watched) } }
+                    ticking(watched, updates, wake) { watching(watched, updates, wake) { attending(asides, applied, updates, wake) {
+                        show_view(mut state, exit, queue, prompts, latest_cancel, updates, wake, watched, asides, applied)
+                    } } }
                 }
         }
     }
+    std.sync.Channel.release(move asides)
+    let _ = std.sync.Mutex.into_inner(move applied)
     let _ = std.sync.Mutex.into_inner(move pending_trust)
     let _ = std.sync.Mutex.into_inner(move queue)
     let _ = std.sync.Mutex.into_inner(move watched)
     let _ = std.sync.Mutex.into_inner(move shared)
     status?
+}
+
+/// The extensions' session starts before anything else is done.
+priv fn start_with_extensions(mut s: ViewState, pick_session: bool) -> Request {
+    let text = prompt_text(s).trim()
+    if pick_session { s.after_turn.insert(0, "/resume") ?? () } else if !text.is_empty() {
+        clear_editor(mut s)
+        s.after_turn.insert(0, text) ?? ()
+    }
+    s.running = true
+    .Submit(START)
 }
 
 /// Puts the first of `prompts` in the editor. The others follow when its turn has ended, unless
@@ -89,45 +107,36 @@ priv fn fill_in(mut s: ViewState, prompts: Vec<str>, wait: bool) {
 }
 
 /// The one place where the view runs a turn. It is on the worker task, which can only read what it
-/// captures, so the conversation comes in a `Mutex`.
+/// captures, so the conversation comes in a `Mutex`. Returns how the run ended, if there was one.
 priv fn run_prompts(
     conversation: std.sync.Mutex<pi_blood.coding_agent.conversation.Conversation>,
     queue: std.sync.Mutex<Queue>,
     prompts: Vec<str>,
     cancel: std.tasks.CancelSource,
     reporter: Reporter,
-)
+) -> Option<pi_blood.ai.message.StopReason>
     needs { http.Client, pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks, terminal.TermWakeSys }
 {
     send_update(reporter, .Began(.Working))
+    let ended: Option<pi_blood.ai.message.StopReason> = .None
     try {
         let first = prompts.clone()
         let _ = conversation.with { mut c =>
             let all = together(c.settings).steering
-            let gauge = c.gauge()
-            let system = c.system_tokens()
-            c.run(cancel, { =>
+            let f = following(c)
+            let stop = c.run(cancel, { =>
                 let texts = if first.is_empty() { take_steering(queue, all, reporter) } else { std.mem.take(mut first) }
                 for text in texts { send_pictures(text, reporter) }
                 texts
-            }) { progress =>
-                if progress is .Agent(event) { send_update(reporter, .Agent(event.clone())) }
-                let before = gauge
-                match progress {
-                    .User(message) => gauge.add(message, system),
-                    .Agent(.AssistantEnd(reply)) => gauge.add(.Assistant(reply.clone()), system),
-                    .Agent(.ToolMessage(result)) => gauge.add(.ToolResult(result.clone()), system),
-                    .CompactionEnd { outcome: .Ok(_), .. } => gauge.known = false,
-                    _ => {},
-                }
-                if gauge != before { send_update(reporter, .Gauge(gauge)) }
-                report_progress(progress, reporter)
-            }?
+            }) { progress => follow(mut f, progress, queue, reporter) }?
+            if f.ran { ended = .Some(stop) }
+            if f.moved { show_session(c, reporter) }
         }
     } catch {
         pi_blood.coding_agent.conversation.ConversationError { message } => send_update(reporter, .TurnFailed(message)),
     }
     conversation.with { c => show_status(c, reporter) }
+    ended
 }
 
 /// Runs `view` beside the worker task, then stops the running turn and waits for the worker.
@@ -189,8 +198,10 @@ priv fn show_view(
     updates: std.sync.Channel<Update>,
     wake: terminal.WakeChannel,
     watched: std.sync.Mutex<Watched>,
+    asides: std.sync.Channel<Aside>,
+    applied: std.sync.Mutex<u64>,
 ) -> i32
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys }
+    needs { pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys }
 {
     let config = tui.RunConfig {}
     let caps = terminal.caps_from_env()
@@ -213,7 +224,10 @@ priv fn show_view(
                     return tui.Action.None
                 }
                 let exits = update is .Exit
+                let is_wish = update is .Wish(_)
                 apply_update(mut s, move update)
+                serve_added(mut s)
+                if is_wish { applied.with { mut count => count += 1 } }
                 if exits { tui.Action.Quit } else { respond(mut s, next_submission(mut s), queue, prompts, latest_cancel) }
             },
             { mut s, event, input =>
@@ -223,6 +237,8 @@ priv fn show_view(
                 if request is .Copy(text) { copy_text(text) }
                 if request is .Save { key, value } { save_toggle(mut s, pi_blood.coding_agent.conversation.agent_dir(), key, value) }
                 while request is .ListFiles(listing) { request = receive_files(mut s, listing, list_files(listing, pi_blood.coding_agent.conversation.home(), s.dir)) }
+                serve_added(mut s)
+                if request is .Aside(aside) { let _ = asides.try_send(aside.clone()) }
                 leaves = request is .EditOutside
                 if request is .PasteClipboard { paste_clip(mut s, read_clipboard(paste_tools())) }
                 if request is .Suspend {
@@ -255,7 +271,7 @@ priv fn perform(
             let _ = prompts.send(prompt.clone())
         },
         .Cancel => latest_cancel.with { source => source.cancel() },
-        .Queue { .. } | .Dequeue | .ListFiles(_) | .Copy(_) | .Save { .. } | .PasteClipboard | .Suspend | .None => (),
+        .Queue { .. } | .Dequeue | .ListFiles(_) | .Copy(_) | .Save { .. } | .PasteClipboard | .Suspend | .Aside(_) | .None => (),
     }
     .Redraw
 }

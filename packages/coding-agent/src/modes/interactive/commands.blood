@@ -2,7 +2,15 @@
 namespace pi_blood.coding_agent.interactive
 
 /// A command as the menu lists it. `argument` shows what may follow the name.
-priv struct CommandInfo { priv name: str, priv argument: str = "", priv description: str }
+priv struct CommandInfo {
+    priv name: str,
+    priv argument: str = "",
+    priv description: str,
+    /// The extension that runs it, the name it has there, and whether that completes what follows it.
+    priv at: Option<u64> = .None,
+    priv own_name: str = "",
+    priv completes: bool = false,
+}
 
 /// A line that starts with `/name`.
 priv struct Typed { priv name: str, priv argument: str }
@@ -37,6 +45,13 @@ priv fn builtin_commands() -> Vec<CommandInfo> {
 /// conversation expands.
 priv fn resource_commands(c: pi_blood.coding_agent.conversation.Conversation) -> Vec<CommandInfo> {
     let commands: Vec<CommandInfo> = []
+    for item in c.additions().commands {
+        if has_command(builtin_commands(), item.name) { continue }
+        let tag = match pi_blood.coding_agent.extensions.text_in(item.source_info, "scope") { "user" => "[u] ", "project" => "[p] ", _ => "[t] " }
+        commands.push(CommandInfo {
+            name: item.name.clone(), description: "$tag${one_line(item.command.description)}", at: .Some(item.at), own_name: item.command.name.clone(), completes: item.command.completes,
+        })
+    }
     for template in c.templates {
         commands.push(CommandInfo { name: template.name.clone(), argument: template.argument_hint.clone() ?? "", description: "${scope_tag(template.origin)}${template.description}" })
     }
@@ -111,17 +126,31 @@ priv fn hotkeys(keys: Keybindings) -> str {
 priv fn submit_command(mut s: ViewState, typed: Typed, delivery: Delivery) -> Request {
     let is_builtin = has_command(builtin_commands(), typed.name)
     // As in Pi, what is no command is a prompt.
-    if !is_builtin { return submit_text(mut s, delivery) }
+    if !is_builtin {
+        let own = s.commands.find_index({ command => command.name == typed.name && command.at.is_some() })
+        return if own is .Some(at) { submit_added(mut s, s.commands[at].clone()) } else { submit_text(mut s, delivery) }
+    }
     let text = take_line(mut s)
     match typed.name {
         "quit" => .Exit,
         "copy" => copy_reply(mut s),
         "hotkeys" => {
-            s.transcript.push(Entry { kind: .Notice, text: hotkeys(s.keys) })
+            s.transcript.push(Entry { kind: .Notice, text: "${hotkeys(s.keys)}${added_hotkeys(s)}" })
             .None
         },
         _ => run_builtin(mut s, text),
     }
+}
+
+/// A command of an extension runs at once, during a turn as well.
+priv fn submit_added(mut s: ViewState, command: CommandInfo) -> Request {
+    let text = take_line(mut s)
+    if s.running {
+        let end = text.find(" ") ?? text.len()
+        return .Aside(.Command { at: command.at ?? 0, name: command.own_name.clone(), args: text[std.num.min(end + 1, text.len())..].clone() })
+    }
+    s.running = true
+    .Submit(text)
 }
 
 /// A command of the worker's. A new or a compacted session does not let the turn finish.
@@ -177,11 +206,22 @@ priv fn copy_reply(mut s: ViewState) -> Request {
 
 /// The next command or prompt that waited for the turn to end.
 priv fn next_submission(mut s: ViewState) -> Request {
-    if s.running || s.after_turn.is_empty() { return .None }
+    if s.running { return .None }
+    if s.after_turn.is_empty() {
+        if !std.mem.replace(mut s.added.has_news, false) { return .None }
+        s.running = true
+        return .Submit(NEWS)
+    }
     let text = s.after_turn.remove(0) ?? ""
-    if read_builtin(text).is_none() && read_shell(text).is_none() { return start_prompt(mut s, text) }
+    if read_builtin(text).is_none() && read_shell(text).is_none() && !is_added(s, text) { return start_prompt(mut s, text) }
     s.running = true
     .Submit(text)
+}
+
+/// Whether `text` is a command of an extension.
+priv fn is_added(s: ViewState, text: str) -> bool {
+    let .Some(typed) = read_command(text) else { return false }
+    s.commands.any({ command => command.name == typed.name && command.at.is_some() })
 }
 
 /// Runs what was submitted on the worker task: an answer to `/trust`, a command, a `!` command or
@@ -196,11 +236,13 @@ priv fn run_submission(
 )
     needs { http.Client, pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks, terminal.TermWakeSys }
 {
+    let ended: Option<pi_blood.ai.message.StopReason> = .None
     let trust = conversation.with { c =>
         let agent = c.store().agent_dir
         pending_trust.with { mut pending => pi_blood.coding_agent.trust.handle_command(mut pending, agent, c.cwd(), text) }
     }
-    if trust is .Some(answer) {
+    if run_added(conversation, queue, text, cancel, reporter) {
+    } else if trust is .Some(answer) {
         send_update(reporter, .Answer(answer))
     } else if pi_blood.coding_agent.mcp.read_command(text) is .Some(argument) {
         run_mcp_command(conversation, queue, argument, cancel, reporter)
@@ -209,10 +251,18 @@ priv fn run_submission(
     } else if read_shell(text) is .Some(line) {
         run_shell(conversation, line, cancel, reporter)
     } else {
-        run_prompts(conversation, queue, [text.clone()], cancel, reporter)
+        ended = run_prompts(conversation, queue, [text.clone()], cancel, reporter)
     }
     let how = conversation.with { c => together(c.settings) }
-    while take_next(queue, how, cancel, reporter) is .Some(texts) { run_prompts(conversation, queue, texts, cancel, reporter) }
+    loop {
+        while take_next(queue, how, cancel, reporter) is .Some(texts) {
+            if run_prompts(conversation, queue, texts, cancel, reporter) is .Some(stop) { ended = .Some(stop) }
+        }
+        let again = settle_added(conversation, queue, ended, cancel, reporter)
+        ended = .None
+        // Only what has gone on in the meantime can have left something in the queue.
+        if again.is_none() { break }
+    }
 }
 
 priv fn run_command(
@@ -224,7 +274,12 @@ priv fn run_command(
     needs { http.Client, pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks, terminal.TermWakeSys }
 {
     try {
-        let notice = conversation.with { mut c => execute_command(mut c, typed, cancel, reporter)? }
+        let notice = conversation.with { mut c =>
+            let before = c.chosen()
+            let notice = execute_command(mut c, typed, cancel, reporter)?
+            c.tell_choice(before, if typed.argument.starts_with("--") { "cycle" } else { "set" })
+            notice
+        }
         if !notice.is_empty() { send_update(reporter, .Answer(notice)) }
     } catch {
         pi_blood.coding_agent.conversation.ConversationError { message } => {
@@ -256,12 +311,12 @@ priv fn execute_command(
         "model" => run_model_command(mut c, argument, reporter)?,
         "thinking" => run_thinking_command(mut c, argument, reporter)?,
         "new" => {
-            c.new_session()?
+            if c.go(.New(.None))?.cancelled { return CALLED_OFF }
             show_session(c, reporter)
             "Started a new session"
         },
         "clone" => {
-            c.clone_session()?
+            if c.go(.Clone)?.cancelled { return CALLED_OFF }
             show_session(c, reporter)
             "This is a copy of the session"
         },
@@ -271,7 +326,7 @@ priv fn execute_command(
                 send_update(reporter, .Open(choice_dialog(.Import, "Import a session\nLeave this session and go on in a copy of $argument?", [("Yes", "$YES $argument"), ("No", "")], .Say("Nothing was imported"))))
                 return ""
             }
-            c.import_session(from_cwd(c, unquoted(confirmed)))?
+            if c.go(.Import(from_cwd(c, unquoted(confirmed))))?.cancelled { return CALLED_OFF }
             show_session(c, reporter)
             "Continuing the imported session in ${c.cwd()}"
         },
@@ -291,7 +346,7 @@ priv fn execute_command(
         "export" => "Wrote the session to ${export_session(c, argument)?}",
         "session" => describe_session(c),
         "reload" => {
-            c.reload()?
+            if c.go(.Reload)?.cancelled { return CALLED_OFF }
             pi_blood.coding_agent.mcp.Mcp.reload(c.cwd(), c.settings.trusted)
             send_update(reporter, .Preferences(preferences_now(c)))
             "Read the settings and resources again"
@@ -299,6 +354,9 @@ priv fn execute_command(
         name => fail pi_blood.coding_agent.conversation.ConversationError { message: "Unknown command: /$name" },
     }
 }
+
+/// An extension can keep the user from leaving a session.
+priv const CALLED_OFF: str = "An extension has called it off"
 
 /// The user has agreed to an import.
 priv const YES: str = "--yes"
@@ -323,19 +381,29 @@ priv fn from_cwd(c: pi_blood.coding_agent.conversation.Conversation, path: str) 
 }
 
 /// Shows the session that `c` has moved to instead of what is on screen.
-priv fn show_session(c: pi_blood.coding_agent.conversation.Conversation, reporter: Reporter) needs { terminal.TermWakeSys } {
+priv fn show_session(c: pi_blood.coding_agent.conversation.Conversation, reporter: Reporter) needs { pi_blood.coding_agent.extensions.Extensions, terminal.TermWakeSys } {
     send_update(reporter, .Session {
         cwd: c.cwd(), model: c.model().id.clone(), commands: resource_commands(c), resources: resources_of(c),
-        messages: [message.clone() for message in c.messages()],
+        messages: [message.clone() for message in c.messages()], own: own_of(c), drawings: drawings_of(c.messages()),
     })
 }
 
+/// The messages and entries of extensions in the session that the user sees.
+priv fn own_of(c: pi_blood.coding_agent.conversation.Conversation) -> Vec<OwnAt> needs { pi_blood.coding_agent.extensions.Extensions } {
+    let others = c.history().other_messages() ?? []
+    let found: Vec<OwnAt> = []
+    for other in others {
+        if pi_blood.coding_agent.extensions.text_in(other.value, "role") == "custom" { found.push(OwnAt { at: other.at, stands_for: other.in_context, own: own_message(other.value) }) }
+    }
+    found
+}
+
 priv fn name_session(mut c: pi_blood.coding_agent.conversation.Conversation, name: str) -> str
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+    needs { pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Random }
     fails { pi_blood.coding_agent.conversation.ConversationError }
 {
     if !name.is_empty() {
-        c.set_session_name(name)?
+        c.rename(name)?
         return "The session is now named \"$name\""
     }
     if c.history().name() is .Some(current) { "The session is named \"$current\"" } else { "The session has no name; give it one with /name <name>" }

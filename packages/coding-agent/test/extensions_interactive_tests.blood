@@ -1,0 +1,116 @@
+/// Extensions on the screen: a real conversation with a scripted model, the example extensions, and typed keys.
+namespace pi_blood.coding_agent.interactive
+
+/// Handles `keys` as the running view does.
+priv fn type_all(
+    mut screen: Screen, keys: str, queue: std.sync.Mutex<Queue>, asides: std.sync.Channel<Aside>, prompts: std.sync.Channel<str>, latest_cancel: std.sync.Mutex<std.tasks.CancelSource>,
+) needs { pi_blood.coding_agent.extensions.Extensions } {
+    for request in send_keys(mut screen, keys) {
+        if request is .Aside(aside) { let _ = asides.try_send(aside.clone()) }
+        let _ = respond(mut screen.state, request, queue, prompts, latest_cancel)
+    }
+    serve_added(mut screen.state)
+    redraw(mut screen)
+}
+
+/// Runs the view until it shows `text`. Fails after 20 seconds.
+priv fn show_until(
+    mut screen: Screen, text: str, queue: std.sync.Mutex<Queue>, applied: std.sync.Mutex<u64>, updates: std.sync.Channel<Update>, prompts: std.sync.Channel<str>, latest_cancel: std.sync.Mutex<std.tasks.CancelSource>,
+) needs { pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Stdio, std.test.Asserts } {
+    let started = std.sys.Clock.now()
+    while !screen.app.contains(text) {
+        if std.sys.Clock.now() - started > 20_000_000_000 {
+            std.sys.Stdio.eprintln("The screen never showed \"$text\":\n${screen.app.text()}")
+            assert screen.app.contains(text)
+            return
+        }
+        let received = updates.recv_timeout(50_000_000)
+        let .Ok(update) = received else { continue }
+        let is_wish = update is .Wish(_)
+        apply_update(mut screen.state, update)
+        serve_added(mut screen.state)
+        if is_wish { applied.with { mut count => count += 1 } }
+        let next = next_submission(mut screen.state)
+        let _ = respond(mut screen.state, next, queue, prompts, latest_cancel)
+        redraw(mut screen)
+    }
+}
+
+/// Types the first of each pair and waits until the screen shows the second. Returns the last screen.
+priv fn play(names: Vec<str>, move script: Vec<http.StubReply>, steps: Vec<(str, str)>) -> str
+    needs {
+        std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, std.test.Asserts,
+        terminal.TermWakeCtlSys, terminal.TermWakeSys,
+    }
+    fails { std.Malformed, std.sys.IoError, pi_blood.ai.provider.SetupError, pi_blood.coding_agent.conversation.ConversationError }
+{
+    let hub = pi_blood.coding_agent.extensions.open_examples(names, pi_blood.coding_agent.extensions.Facts { mode: "tui" })?
+    defer pi_blood.coding_agent.extensions.close(move hub)
+    let conversation = pi_blood.coding_agent.conversation.start_test("/")?
+    let screen = open_screen(80, 40)
+    let exit = std.tasks.CancelSource.new()
+    defer exit.close()
+    let asides = std.sync.Channel.unbounded<Aside>()
+    let applied = std.sync.Mutex.new(0u64)
+    let queue = std.sync.Mutex.new(Queue {})
+    let pending_trust = std.sync.Mutex.new(false)
+    scope {
+        let attention = fork { hub.attend() }
+        defer std.tasks.Task.cancel(move attention)
+        provide { http.Client.Stub(http.ClientStubConfig.empty()), pi_blood.coding_agent.conversation.ScriptedModel(script), pi_blood.coding_agent.extensions.Extensions.Running(hub), pi_blood.coding_agent.mcp.Mcp.None } {
+            let shared = std.sync.Mutex.new(move conversation)
+            screen.state.added.on = true
+            let _ = with_worker(exit, { prompt, cancel, reporter => run_submission(shared, pending_trust, queue, prompt, cancel, reporter) }) {
+                prompts, latest_cancel, updates, wake =>
+                    attending(asides, applied, updates, wake) {
+                        let first = start_with_extensions(mut screen.state, false)
+                        let _ = respond(mut screen.state, first, queue, prompts, latest_cancel)
+                        for (keys, shown) in steps {
+                            type_all(mut screen, keys, queue, asides, prompts, latest_cancel)
+                            show_until(mut screen, shown, queue, applied, updates, prompts, latest_cancel)
+                        }
+                        0
+                    }
+            }
+            let _ = std.sync.Mutex.into_inner(move shared)
+        }
+    }
+    std.sync.Channel.release(move asides)
+    let _ = std.sync.Mutex.into_inner(move applied)
+    let _ = std.sync.Mutex.into_inner(move queue)
+    let _ = std.sync.Mutex.into_inner(move pending_trust)
+    screen.app.text()
+}
+
+test "an extension uses the footer, a key, completions, lines of its own and a widget with a timer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        if !pi_blood.coding_agent.extensions.can_build() { return }
+        let _ = play(["panel.blood"], [], [
+            ("", "[Extensions]"), ("", "panel ready"),
+            ("\u{1b}p", "You pressed alt+p"),
+            ("/paint ", ""), ("g", "one of three"), ("\t\r", "Painted green"),
+            ("/paint\r", "> red"), ("\u{1b}[B", "> green"), ("\u{1b}[B", "> blue"), ("\r", "Painted blue"),
+            ("/clock\r", "tick 1"), ("", "tick 3"),
+        ])?
+    }
+}
+
+test "an extension asks with every dialog, and starts a prompt" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        if !pi_blood.coding_agent.extensions.can_build() { return }
+        let shown = play(["panel.blood"], [pi_blood.coding_agent.conversation.says("She is well")], [
+            ("", "[Extensions]"), ("/ask\r", "→ a person"), ("\r", "Its name"), ("Ann\r", "Tell me about Ann"), (" now\r", "Send it?"), ("\r", "She is well"),
+        ])?
+        assert shown.contains(" Tell me about Ann now (a person)")
+    }
+}
+
+test "an extension draws its tool, its message and its entry" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        if !pi_blood.coding_agent.extensions.can_build() { return }
+        let shown = play(["cards.blood"], [pi_blood.coding_agent.conversation.calls("dice", r#"{"sides":6}"#), pi_blood.coding_agent.conversation.says("Done")], [
+            ("", "[Extensions]"), ("/card hi there\r", "| hi there"), ("roll\r", "It fell on 6"), ("", "Done"), ("\u{f}", "the highest there is"),
+        ])?
+        assert shown.contains("- - -") && shown.contains("die with 6 sides")
+    }
+}
