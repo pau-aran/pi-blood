@@ -35,6 +35,7 @@ pub fn run(
     theme: Option<str> = .None,
     pick_session: bool = false,
     verbose: bool = false,
+    tui_mode: Option<str> = .None,
 ) -> i32
     needs {
         Terminal, http.Client, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random,
@@ -53,6 +54,7 @@ pub fn run(
     state.exit_on_close = pick_session
     state.fixed_theme = theme.clone() ?? ""
     state.verbose = verbose
+    state.fixed_mode = tui_mode.clone() ?? ""
     state.open_header = verbose
     state.themes.light = pi_blood.coding_agent.theme.background_is_light(std.sys.Env.var("COLORFGBG") ?? "") ?? false
     apply_preferences(mut state, load_preferences(conversation))
@@ -72,6 +74,9 @@ pub fn run(
                     ticking(watched, updates, wake) { watching(watched, updates, wake) { show_view(mut state, exit, queue, prompts, latest_cancel, updates, wake, watched) } }
                 }
         }
+    }
+    if status is .Ok(0) && shared.with({ c => resume_command(c) }) is .Some(command) {
+        std.sys.Stdio.write_out("\u{1b}[2mTo go on with this session:\u{1b}[22m\n$command\n") ?? ()
     }
     let _ = std.sync.Mutex.into_inner(move pending_trust)
     let _ = std.sync.Mutex.into_inner(move queue)
@@ -192,15 +197,18 @@ priv fn show_view(
 ) -> i32
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys }
 {
-    let config = tui.RunConfig {}
     let caps = terminal.caps_from_env()
     loop {
-        let runtime = tui.Runtime.new<Update>(80, 24, ui.tokens.Theme.Dark, caps, config)
+        let runtime = tui.Runtime.new<Update>(80, 24, ui.tokens.Theme.Dark, caps, run_config(state.regular))
         // What lies behind the view has no color of its own, so that the terminal's shows.
         runtime.set_theme(state.theme.widgets(caps.color))
         let leaves = false
-        let status = tui.run(
-            mut runtime, mut state, config, wake, updates,
+        // Whatever is above the view belongs to something else.
+        state.printed = []
+        state.screen_rows = 0
+        let was_regular = state.regular
+        let status = run_loop(
+            mut runtime, mut state, wake, updates,
             { mut s, mut v =>
                 draw_view(mut s, mut v)
                 write_aside(new_title(mut s))
@@ -234,7 +242,11 @@ priv fn show_view(
             },
         )
         restart_pictures(mut state)
-        if !leaves || status != 0 { return status }
+        if status == 0 && state.regular != was_regular { continue }
+        if !leaves || status != 0 {
+            if status == 0 && !was_regular && state.prints_at_exit { print_view(mut state, caps) }
+            return status
+        }
         edit_prompt(mut state, exit)
         if exit.is_cancelled() { return 0 }
     }

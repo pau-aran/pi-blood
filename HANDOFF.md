@@ -71,7 +71,7 @@ Not yet compared with the real Pi, so assume differences:
 
 From comparing `pi --help` and Pi's `slash-commands.md` with ours, and the lists in `PLAN.md`:
 
-- **Flags Pi has and we lack:** `--tui-mode`, `--extension`, `--no-extensions`.
+- **Flags Pi has and we lack:** `--extension`, `--no-extensions`.
 - **Subcommands:** `pi install`, `remove`, `uninstall`, `update`, `list`, `config`. All are about
   packages and extensions.
 - **Slash commands:** `/login`, `/logout`, `/share`, `/bug`, `/changelog`, `/llama`.
@@ -82,7 +82,7 @@ From comparing `pi --help` and Pi's `slash-commands.md` with ours, and the lists
 - **Providers without a module:** Cloudflare, GitHub Copilot, OpenCode, Kimi, Meta, MiniMax, Qwen,
   Xiaomi, Moonshot China, Ant Ling, TypeSafe, llama.cpp router.
 - **Settings read by nothing:** `terminal.hyperlinks`, `terminal.trueColor`, `httpProxy`,
-  `retry.provider.maxRetries`, `retry.provider.maxRetryDelayMs`, `tuiMode`, cache warming.
+  `retry.provider.maxRetries`, `retry.provider.maxRetryDelayMs`, cache warming.
 - **Interactive:** search in the transcript, copy of a selection, `!` commands beside a running
   turn, theme files reloaded when they change, `/resume` switching between this directory and
   all, `trash` on delete, `@image` arguments in interactive mode.
