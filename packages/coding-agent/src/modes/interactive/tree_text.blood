@@ -1,0 +1,163 @@
+/// What `/tree` says of each entry of a session: a few words in two colors, and what is copied and searched.
+namespace pi_blood.coding_agent.interactive
+
+/// What the filters tell apart.
+@derive(Copy, Eq)
+priv enum NodeKind {
+    User,
+    ToolResult,
+    /// Not part of the conversation, such as a change of model.
+    Setting,
+    /// A reply that only calls tools, which their results show already.
+    Calls,
+    Other,
+}
+
+/// `head` and `body` have the colors of these roles of the theme.
+priv struct NodeText {
+    priv kind: NodeKind = .Other,
+    priv head: str = "",
+    priv head_role: str = "",
+    priv body: str = "",
+    priv body_role: str = "",
+    priv search: str = "",
+    /// Empty when there is nothing to copy.
+    priv copy: str = "",
+}
+
+/// A call to a tool, by its id.
+priv struct KnownCall { priv name: str, priv arguments: std.json.Value }
+
+priv const MOST_SHOWN: u64 = 200
+
+/// `.None` for entries that only count tokens. `calls` collects the calls, which come before their results.
+priv fn node_text(entry: pi_blood.coding_agent.session.Entry, mut calls: Map<str, KnownCall>, home: str) -> Option<NodeText> {
+    let v = entry.value.clone()
+    .Some(match entry.kind {
+        "message" => return .Some(message_text(v.get_view("message")?, mut calls, home)),
+        "custom_message" => {
+            let kind = member(v, "customType")
+            let text = all_text(v, "content")
+            NodeText { head: "[$kind]: ", head_role: "customMessageLabel", body: flat(text), search: "$kind ${start_of(text)}", copy: text }
+        },
+        "compaction" => {
+            let tokens = if v.get_view("tokensBefore") is .Some(n) { n.as_f64() ?? 0.0 } else { 0.0 }
+            NodeText { body: "[compaction: ${(tokens / 1000.0 + 0.5).to_u64()}k tokens]", body_role: "borderAccent", search: "compaction", copy: member(v, "summary") }
+        },
+        "branch_summary" => {
+            let text = member(v, "summary")
+            NodeText { head: "[branch summary]: ", head_role: "warning", body: flat(text), search: "branch summary $text", copy: text }
+        },
+        "usage" => return .None,
+        "model_change" => setting_text("model: ${member(v, "modelId")}", "model ${member(v, "modelId")}"),
+        "thinking_level_change" => setting_text("thinking: ${member(v, "thinkingLevel")}", "thinking ${member(v, "thinkingLevel")}"),
+        "session_info" => {
+            let name = member(v, "name")
+            setting_text("title: ${if name.is_empty() { "empty" } else { name.clone() }}", "title $name")
+        },
+        "label" => {
+            let label = member(v, "label")
+            setting_text("label: ${if label.is_empty() { "(cleared)" } else { label.clone() }}", "label $label")
+        },
+        "custom" => setting_text("custom: ${member(v, "customType")}", "custom ${member(v, "customType")}"),
+        "context_edit" => {
+            let how = if v.get_view("replacement") is .None | .Some(.Null) { "omit" } else { "replace" }
+            setting_text("context $how: ${member(v, "targetId")}", "context edit $how ${member(v, "targetId")}")
+        },
+        _ => NodeText {},
+    })
+}
+
+priv fn setting_text(text: str, search: str) -> NodeText { NodeText { kind: .Setting, body: "[$text]", body_role: "dim", search: search.clone() } }
+
+priv fn message_text(message: std.json.Value, mut calls: Map<str, KnownCall>, home: str) -> NodeText {
+    let text = all_text(message, "content")
+    let role = member(message, "role")
+    let shown = flat(text)
+    let search = "$role ${start_of(text)}"
+    match role {
+        "user" => NodeText { kind: .User, head: "user: ", head_role: "accent", body: shown, search, copy: text },
+        "assistant" => {
+            note_calls(message, mut calls)
+            let said = NodeText { head: "assistant: ", head_role: "success", body: shown, search, copy: text }
+            if !said.body.is_empty() { return said }
+            let stop = member(message, "stopReason")
+            let problem = member(message, "errorMessage")
+            if stop.is_empty() || stop == "stop" || stop == "toolUse" { said.kind = .Calls }
+            said.copy = problem.clone()
+            let (shown, role) = if stop == "aborted" {
+                ("(aborted)", "muted")
+            } else if problem.is_empty() { ("(no content)", "muted") } else { (pi_blood.tui.cut(flat(problem), 80), "error") }
+            said.body = shown
+            said.body_role = role
+            said
+        },
+        "toolResult" => {
+            let body = if calls.get_cloned(member(message, "toolCallId")) is .Some(call) { call_text(call, home) } else { "[${member(message, "toolName")}]" }
+            NodeText { kind: .ToolResult, body, body_role: "muted", search, copy: text }
+        },
+        "bashExecution" => {
+            let command = member(message, "command")
+            NodeText { body: "[bash]: ${flat(command)}", body_role: "dim", search: "$role $command", copy: command }
+        },
+        other => NodeText { body: "[$other]", body_role: "dim", search, copy: text },
+    }
+}
+
+priv fn note_calls(message: std.json.Value, mut calls: Map<str, KnownCall>) {
+    let .Some(content) = message.get_view("content") else { return }
+    for i in 0..content.len() {
+        let .Some(block) = content.at_view(i) else { continue }
+        if member(block, "type") != "toolCall" { continue }
+        let arguments = if block.get_view("arguments") is .Some(given) { given.to_owned() } else { std.json.Value.Null }
+        calls.insert(member(block, "id"), KnownCall { name: member(block, "name"), arguments })
+    }
+}
+
+/// A call as `[read: path]`.
+priv fn call_text(call: KnownCall, home: str) -> str {
+    let a = call.arguments.clone()
+    let given = member(a, "path")
+    let path = from_home(if given.is_empty() { member(a, "file_path") } else { given.clone() }, home)
+    let place = if given.is_empty() { "." } else { path.clone() }
+    let about = match call.name {
+        "read" => "$path${line_range(a)}",
+        "write" | "edit" => path,
+        "bash" => cut_short(flat(member(a, "command")), 50),
+        "grep" => "/${member(a, "pattern")}/ in $place",
+        "find" => "${member(a, "pattern")} in $place",
+        "ls" => place,
+        _ => cut_short(std.json.encode(a), 40),
+    }
+    "[${call.name}: $about]"
+}
+
+/// The text at `key`, or nothing.
+priv fn member(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(value) { value.as_str() ?? "" } else { "" } }
+
+/// The text at `key`, which can be in parts.
+priv fn all_text(v: std.json.Value, key: str) -> str {
+    let .Some(content) = v.get_view(key) else { return "" }
+    if content.as_str() is .Some(text) { return text }
+    let text = ""
+    for i in 0..content.len() {
+        if content.at_view(i) is .Some(block) && member(block, "type") == "text" { text.push(member(block, "text")) }
+    }
+    text
+}
+
+/// The start of `text` on one line.
+priv fn flat(text: str) -> str { start_of(text).replace("\n", " ").replace("\t", " ").trim() }
+
+priv fn start_of(text: str) -> str { cut_short(text, MOST_SHOWN, "") }
+
+/// At most `most` characters of `text`, with `mark` for the rest.
+priv fn cut_short(text: str, most: u64, mark: str = "...") -> str {
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < text.len() && n < most {
+        at = std.text.next_grapheme(text, at)
+        n += 1
+    }
+    if at == text.len() { text.clone() } else { "${text[..at]}$mark" }
+}

@@ -270,11 +270,9 @@ priv fn run_rpc(args: Args) -> u8
         pi_blood.coding_agent.conversation.ConversationError,
     }
 {
-    if args.print { fail Refused { reason: "--print cannot be used with --mode rpc" } }
     if pi_blood.coding_agent.input_args.has_file_args(args.messages) {
         fail Refused { reason: "@file arguments are not supported in RPC mode" }
     }
-    if !args.messages.is_empty() { fail Refused { reason: "Prompt arguments are not supported in RPC mode" } }
     converse(args, choose_place(args)?) { move conversation, servers =>
         provide { pi_blood.coding_agent.mcp.Mcp.Connected(servers) } { pi_blood.coding_agent.rpc_server.run(move conversation)? }
         0
@@ -343,6 +341,7 @@ priv fn run_interactive(args: Args) -> u8
         if !prompt.images.is_empty() { fail Refused { reason: "Images on the command line need -p or --mode json" } }
     }
     let texts = [prompt.text.clone() for prompt in prompts]
+    place.trusted_once = is_trusted_once(args, place.cwd)?
     let status: i32 = 0
     let _ = converse(args, move place) { move conversation, servers =>
         let cwd = conversation.cwd()
@@ -380,12 +379,21 @@ priv fn open_conversation(args: Args, move place: Choice) -> pi_blood.coding_age
     if args.name.is_some() && name.is_empty() { fail Refused { reason: "--name needs a name" } }
     let options = start_options(args)?
     let session_dir = given_session_dir(args, std.sys.Fs.resolve(".")?)
-    let Choice { cwd, storage } = place
-    let settings = configuration(args, cwd)?
+    let Choice { cwd, storage, trusted_once } = place
+    let settings = configuration(args, cwd, trusted_once)
     let registry = pi_blood.coding_agent.registry.load(pi_blood.coding_agent.conversation.agent_dir(), std.sys.Env.snapshot())
-    let conversation = pi_blood.coding_agent.conversation.start(args.model, cwd, move storage, move settings, move registry, options)?
+    let warnings = registry.warnings.clone()
+    let conversation = pi_blood.coding_agent.conversation.start(args.model, cwd, move storage, move settings, move registry, options) catch {
+        pi_blood.ai.provider.SetupError { message } => {
+            // They may be why there is no model or key.
+            for warning in warnings { std.sys.Stdio.eprintln(warning) }
+            fail pi_blood.ai.provider.SetupError { message }
+        },
+        _ => ?,
+    }
     conversation.session_dir = session_dir
     conversation.approval = approval(args)
+    if trusted_once { conversation.trusted_once = conversation.cwd() }
     if !name.is_empty() { conversation.set_session_name(name)? }
     conversation
 }
@@ -395,25 +403,23 @@ priv fn approval(args: Args) -> Option<bool> {
     if args.approve || args.no_approve { .Some(args.approve) } else { .None }
 }
 
-priv fn configuration(args: Args, cwd: str) -> pi_blood.coding_agent.settings.Settings
-    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused }
+priv fn configuration(args: Args, cwd: str, trusted_once: bool = false) -> pi_blood.coding_agent.settings.Settings needs { std.sys.Env, std.sys.Fs } {
+    let approved = if trusted_once { Option<bool>.Some(true) } else { approval(args) }
+    pi_blood.coding_agent.settings.load_settings(pi_blood.coding_agent.conversation.home(), pi_blood.coding_agent.conversation.agent_dir(), cwd, approved)
+}
+
+/// Asks about the project in `cwd` if it has something of its own and nobody has decided. Returns whether
+/// to trust it for this run; other answers are saved.
+priv fn is_trusted_once(args: Args, cwd: str) -> bool
+    needs { pi_blood.coding_agent.interactive.Terminal, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { Refused, std.sys.IoError }
 {
-    let home = pi_blood.coding_agent.conversation.home()
-    let agent = pi_blood.coding_agent.conversation.agent_dir()
-    let settings = pi_blood.coding_agent.settings.load_settings(home, agent, cwd, approval(args))
-    if !settings.ask || !is_interactive(args) { return settings }
-    if !pi_blood.coding_agent.trust.needs_approval(home, cwd) { return settings }
-    std.sys.Stdio.eprintln(pi_blood.coding_agent.trust.question(cwd))
-    let input = std.bytes.Bytes.new()
-    let _ = std.sys.Stdio.read_in(mut input)?
-    let answer = (try input.to_str()).ok() ?? ""
-    let yes = answer.trim() == "y"
-    if !yes && answer.trim() != "n" { return settings }
-    pi_blood.coding_agent.trust.save_decision(agent, cwd, yes) catch {
+    let settings = configuration(args, cwd)
+    if !settings.ask || !pi_blood.coding_agent.trust.needs_approval(pi_blood.coding_agent.conversation.home(), cwd) { return false }
+    pi_blood.coding_agent.interactive.ask_about_trust(pi_blood.coding_agent.conversation.agent_dir(), cwd, settings) catch {
         pi_blood.coding_agent.settings.InvalidSetting { message } => fail Refused { reason: message },
         _ => ?,
     }
-    pi_blood.coding_agent.settings.load_settings(home, agent, cwd, .Some(yes))
 }
 
 priv fn read_piped() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
@@ -423,14 +429,10 @@ priv fn read_piped() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std
     input.to_str()?
 }
 
-/// Piped stdin, `@file` attachments, and message arguments for print mode.
+/// Piped stdin, `@file` attachments, and message arguments for print mode. As in Pi, it is fine if there are none.
 priv fn print_prompts(cwd: str, args: Args) -> Vec<pi_blood.coding_agent.conversation.Input>
     needs { std.sys.Fs, std.sys.Stdio }
-    fails { Refused, pi_blood.coding_agent.input_args.BadInput, std.sys.IoError, std.Malformed }
+    fails { pi_blood.coding_agent.input_args.BadInput, std.sys.IoError, std.Malformed }
 {
-    let prompts = pi_blood.coding_agent.input_args.build_prompts(cwd, read_piped()?, args.messages)?
-    if prompts.is_empty() || (prompts.len() == 1 && prompts[0].text.trim().is_empty()) {
-        fail Refused { reason: "There is no prompt; to type one, use a terminal and leave out -p" }
-    }
-    prompts
+    pi_blood.coding_agent.input_args.build_prompts(cwd, read_piped()?, args.messages)?
 }

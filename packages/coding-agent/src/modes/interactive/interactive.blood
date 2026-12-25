@@ -17,9 +17,9 @@ priv enum Update {
     ShellDone { run: pi_blood.coding_agent.message_json.BashExecution },
     /// What a command has done, which the next one's answer replaces if it is one line.
     Answer { text: str },
-    /// A new session has begun.
-    Renewed { text: str },
     Warning { text: str },
+    /// Anything else that a command leaves in the transcript.
+    Show { kind: EntryKind, text: str },
     /// Time has passed, which something on screen shows.
     Tick,
     Began { activity: Activity },
@@ -51,6 +51,8 @@ priv enum Update {
     Edit { text: str },
     /// What has become of the file of a session.
     Deleted { path: str, is_trashed: bool, problem: str },
+    /// Text for the editor, unless something is written there.
+    Offer { text: str },
     /// Something to choose from.
     Open { dialog: Dialog },
     /// The settings and files of the user have been read again.
@@ -66,7 +68,7 @@ priv enum Update {
 priv enum Request { None, Submit { prompt: str }, RunShell { line: str }, StopShell, Queue { text: str, delivery: Delivery }, Dequeue, ListFiles { listing: Listing }, Copy { text: str }, Reply { text: str }, Visit { url: str, code: str }, Save { key: str, value: bool }, PasteClipboard, EditOutside, Suspend, Cancel, Exit }
 
 @derive(Copy, Eq)
-priv enum EntryKind { User, Skill, Shell, Kept, Compaction, Branch, Thinking, Assistant, ToolRunning, ToolOk, ToolFailed, Error, Warning, Notice }
+priv enum EntryKind { User, Skill, Shell, Kept, Compaction, Branch, Thinking, Assistant, ToolRunning, ToolOk, ToolFailed, Error, Warning, Notice, Facts, Hotkeys, Begun }
 
 priv struct Entry {
     priv kind: EntryKind,
@@ -83,7 +85,7 @@ priv struct Entry {
     priv image_notes: Vec<str> = [],
     /// The arguments as far as the model has written them, while it does.
     priv draft: Option<str> = .None,
-    /// The name of a skill, or the color of a notice, or a shell command, which can be excluded from the context.
+    /// The name of a skill, or a shell command, which can be excluded from the context.
     priv title: str = "",
     priv excluded: bool = false,
     /// How a shell command ended: each line with the name of its color.
@@ -260,13 +262,12 @@ priv fn apply_update(mut s: ViewState, move update: Update) {
     match move update {
         .Agent(event) => apply_event(mut s, event),
         .Notice(text) => s.transcript.push(Entry { kind: .Notice, text }),
-        // With a row more on either side than other messages have.
-        .Renewed(text) => s.transcript.push(Entry { kind: .Notice, title: "accent", text: "\n$text\n" }),
         .Answer(text) => show_answer(mut s, text),
         .ShellOutput(text) => grow_shell(mut s, text),
         .Compacted(shown) => show_compacted(mut s, shown),
         .ShellDone(run) => finish_shell(mut s, run),
         .Warning(text) => show_warning(mut s, text),
+        .Show { kind, text } => s.transcript.push(Entry { kind, text }),
         .Tick => (),
         .Began(activity) => begin(mut s, activity),
         .RetryWait(wait) => begin_retry(mut s, wait),
@@ -304,9 +305,14 @@ priv fn apply_update(mut s: ViewState, move update: Update) {
             s.editor.clear()
             s.editor.paste(text)
         },
+        .Offer(text) => if s.editor.text().trim().is_empty() { s.editor.set_text(text) },
         .Preferences(preferences) => apply_preferences(mut s, preferences),
         .SignIn(event) => show_sign_in(mut s, event),
-        .Open(dialog) => s.dialog = .Some(if dialog.kind == .Settings && s.pictures.settings.protocol.is_none() { without_images(dialog) } else { dialog }),
+        .Open(dialog) => {
+            let d = if dialog.kind == .Settings && s.pictures.settings.protocol.is_none() { without_images(dialog) } else { dialog }
+            if d.kind == .Tree { d.picker.size = tree_size(s.pictures.screen_rows) }
+            s.dialog = .Some(d)
+        },
         .Deleted { path, is_trashed, problem } => show_deleted(mut s, path, is_trashed, problem),
         .Delivered(text) => {
             remove_queued(mut s, text)
@@ -669,7 +675,12 @@ priv fn arrange(mut s: ViewState, cols: u64, height: u64) -> Lower {
         menu: if s.dialog.is_some() { [] } else { completion_rows(s, cols) }, panel: [], below: 0,
     }
     if s.dialog is .Some(d) { l.panel = dialog_panel(d, Page { keys: s.keys.clone(), theme: s.theme.clone(), width: cols, height }, !s.exit_on_close) }
-    l.below = (if s.dialog.is_some() { l.panel.len() } else { l.editor.rows.len() + 2 }) + 2 + l.waiting.len() + l.menu.len()
+    if s.activity == .Reloading {
+        let p = Page { keys: s.keys.clone(), theme: s.theme.clone(), width: cols, height }
+        reload_panel(mut p)
+        l.panel = p.rows
+    }
+    l.below = (if !l.panel.is_empty() { l.panel.len() } else { l.editor.rows.len() + 2 }) + 2 + l.waiting.len() + l.menu.len()
     // What runs beside the turn leaves the turn some rows.
     let room = height.saturating_sub(l.below)
     l.aside_rows = std.num.min(beside, room.saturating_sub(MIN_PAGE))
@@ -706,7 +717,7 @@ priv fn draw_screen(mut s: ViewState, mut v: tui.View<Update>) {
         let at: u64 = 0
         for entry in s.aside { draw_entry(entry, s.theme, beside - aside_rows, aside_rows, mut at, mut v) }
         draw_rows(waiting, mut v)
-        if s.dialog.is_some() {
+        if !panel.is_empty() {
             for row in panel { draw_header_row(row, mut v) }
         } else {
             draw_editor(mut s, editor, s.page + aside_rows + waiting.len(), mut v)
@@ -774,7 +785,10 @@ priv fn entry_rows(entry: Entry, width: u64, theme: pi_blood.coding_agent.theme.
         .Shell => push_shell(mut r, entry, width, theme, display),
         .Error => pi_blood.tui.push_plain(mut r, entry.text, theme.style("error")),
         .Warning => pi_blood.tui.push_plain(mut r, entry.text, theme.style("warning")),
-        .Notice => pi_blood.tui.push_plain(mut r, entry.text, theme.style(if entry.title.is_empty() { "dim" } else { entry.title })),
+        .Notice => pi_blood.tui.push_plain(mut r, entry.text, theme.style("dim")),
+        .Facts => return fact_rows(entry.text, width, theme),
+        .Hotkeys => return hotkey_rows(entry.text, width, theme),
+        .Begun => return [[], [part(entry.text, theme.style("accent"))], []],
         .Thinking if display.hide_thinking => pi_blood.tui.push_cut(mut r, "Thinking...", tui.Style { italic: true, ..theme.style("thinkingText") }),
         .Thinking => pi_blood.tui.push_markdown(mut r, entry.text.trim(), markdown, .Styled(tui.Style { italic: true, ..theme.style("thinkingText") })),
         .Assistant => pi_blood.tui.push_markdown(mut r, entry.text.trim(), markdown),
@@ -822,7 +836,7 @@ priv fn background_role(kind: EntryKind) -> str {
         .ToolRunning => "toolPendingBg",
         .ToolOk => "toolSuccessBg",
         .ToolFailed => "toolErrorBg",
-        .Assistant | .Thinking | .Notice | .Warning | .Error | .Shell => "",
+        .Assistant | .Thinking | .Notice | .Facts | .Hotkeys | .Begun | .Warning | .Error | .Shell => "",
     }
 }
 
@@ -832,7 +846,7 @@ priv fn draw_row(entry: Entry, i: u64, theme: pi_blood.coding_agent.theme.Theme,
     let color = if is_gap || is_picture_row(entry, i) { tui.Color {} } else { theme.color(background_role(entry.kind)) }
     v.rich(tui.TextOptions { width: .Fill, height: .fixed(1), background: color }) { mut v =>
         if !is_gap {
-            if entry.kind != .Shell { v.span(" ", tui.Style { background: color }) }
+            if entry.kind != .Shell && entry.kind != .Hotkeys { v.span(" ", tui.Style { background: color }) }
             for part in entry.rows[i] { v.span(part.text, tui.Style { background: color, ..part.style }) }
         }
     }
