@@ -5,9 +5,13 @@ pub struct Registry {
     pub runtime_key: Option<str>,
     /// What is wrong with the files, ready to show.
     pub warnings: Vec<str>,
+    /// The models to choose from, with or without a key. Header values are as written in the file.
+    pub models: Vec<pi_blood.ai.provider.Model>,
     priv env: std.sys.EnvMap,
     /// The object in `auth.json`: a credential for each provider.
     priv stored: std.json.Value,
+    /// The `providers` in `models.json`.
+    priv config: std.json.Value,
     /// What the commands in `auth.json` printed, by provider. They run once.
     priv printed: Map<str, str>,
 }
@@ -16,7 +20,14 @@ pub struct Registry {
 pub fn load(agent_dir: str, env: std.sys.EnvMap) -> Registry needs { std.sys.Fs } {
     let warnings: Vec<str> = []
     let stored = read_file(agent_dir, "auth.json", mut warnings)
-    Registry { runtime_key: .None, warnings, env: env.clone(), stored, printed: Map.new() }
+    let config = member(read_file(agent_dir, "models.json", mut warnings), "providers")
+    let models = all_models(config, mut warnings)
+    Registry { runtime_key: .None, warnings, models, env: env.clone(), stored, config, printed: Map.new() }
+}
+
+/// Reads the files again. Commands that printed a key are not run again.
+pub fn Registry.reload(mut r: Registry, agent_dir: str) needs { std.sys.Fs } {
+    r = Registry { runtime_key: r.runtime_key.clone(), printed: r.printed.clone(), ..load(agent_dir, r.env) }
 }
 
 priv fn read_file(agent_dir: str, name: str, mut warnings: Vec<str>) -> std.json.Value needs { std.sys.Fs } {
@@ -26,4 +37,36 @@ priv fn read_file(agent_dir: str, name: str, mut warnings: Vec<str>) -> std.json
             std.json.object().finish()
         },
     }
+}
+
+/// The model named `provider/id` or `id` exactly. Built-in providers also take ids that are not listed.
+pub fn Registry.model(r: Registry, name: str) -> pi_blood.ai.provider.Model fails { pi_blood.ai.provider.SetupError } {
+    let named: Option<pi_blood.ai.provider.Model> = .None
+    for model in r.models {
+        if "${model.provider}/${model.id}" == name { return model.clone() }
+        let better = if named is .Some(other) { !r.has_key(other.provider) && r.has_key(model.provider) } else { true }
+        if model.id == name && better { named = .Some(model.clone()) }
+    }
+    if named is .Some(model) { return model }
+    let model = pi_blood.ai.provider.select_model(name)?
+    let settings = member(r.config, model.provider)
+    customized(model, settings)
+}
+
+/// A model as `provider.stream` takes it, and its key.
+pub struct Ready { pub model: pi_blood.ai.provider.Model, pub api_key: str }
+
+/// Resolves what `models.json` says about the key and headers of `model`. Its commands run every time.
+pub fn Registry.ready(r: Registry, model: pi_blood.ai.provider.Model) -> Ready needs { std.sys.Process } fails { pi_blood.ai.provider.SetupError } {
+    let api_key = r.key(model.provider)?
+    let env = r.env_of(model.provider)
+    let headers: Vec<(str, str)> = []
+    if member(member(r.config, model.provider), "authHeader").as_bool() == .Some(true) { headers.push(("authorization", "Bearer $api_key")) }
+    for (name, written) in model.headers {
+        let value = resolve_value(written, env) catch {
+            Unresolved { reason } => fail pi_blood.ai.provider.SetupError { message: "The $name header of ${model.provider} did not resolve: $reason" },
+        }
+        headers.push((name.clone(), value))
+    }
+    Ready { model: pi_blood.ai.provider.Model { headers, ..model.clone() }, api_key }
 }

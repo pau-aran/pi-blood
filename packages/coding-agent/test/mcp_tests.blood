@@ -1,0 +1,222 @@
+namespace pi_blood.coding_agent.mcp
+
+/// The entry of a scripted server in `mode` that logs what it receives to `log`.
+fn scripted(log: str, mode: str = "", more: str = "") -> str {
+    "{\"command\":\"bash\",\"args\":[\"packages/mcp/test/testdata/server.sh\"],\"env\":{\"MODE\":\"$mode\",\"LOG\":\"$log\"}$more}"
+}
+
+/// Opens the servers in `entries`, which are members of `mcpServers`. They work in the repository.
+priv fn open(entries: str, dir: str) -> Servers needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(std.path.join(dir, "mcp.json"), "{\"mcpServers\":{$entries}}")?
+    let servers = open_servers(load_config(dir, dir, false), std.sys.Fs.resolve(".")?, dir)
+    servers.place.temp_dir = dir.clone()
+    servers
+}
+
+priv fn ask(name: str, arguments: str, cancel: std.tasks.CancelSource) -> str needs { Mcp } fails { std.json.Bad } {
+    let call = pi_blood.ai.message.ToolCall { id: "c1", name: name.clone(), arguments: std.json.Value.parse(arguments)? }
+    let .Some(result) = Mcp.call(call, cancel) else { return "not ours" }
+    "${if result.is_error { "error: " } else { "" }}${pi_blood.ai.message.text_of(result.content)}"
+}
+
+priv fn names(offer: Offer) -> Vec<str> { [tool.name.clone() for tool in offer.tools] }
+
+/// Runs `body` beside the task that connects `servers`, and closes them.
+@inline
+priv fn while_connected(move servers: Servers, body: (Servers, std.tasks.CancelSource) -> () fails E)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    fails E
+{
+    let cancel = std.tasks.CancelSource.new()
+    defer cancel.close()
+    defer close(move servers)
+    scope {
+        let connecting = fork { servers.connect_all() }
+        defer std.tasks.Task.cancel(move connecting)
+        body(servers, cancel)?
+    }
+}
+
+test "direct tools are offered at once, and others once a search has found them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("mcp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let more = r#","exposure":"deferred","toolExposure":{"echo":"direct"},"description":"Talks back""#
+        while_connected(open("\"talk\":${scripted(dir.join("log")?, "", more)}", dir.path())?) { servers, cancel =>
+            provide { Mcp.Connected(servers) } {
+                let first = Mcp.offer([], cancel)
+                assert names(first) == ["tool_search", "mcp__talk__echo"] && first.problems.is_empty()
+                assert first.section.ends_with("\n- talk: Talks back")
+                let found = ask("tool_search", r#"{"query":"second talk"}"#, cancel)?
+                assert found.contains("\n- mcp__talk__second:") && !found.contains("echo")
+                let call = pi_blood.ai.message.ToolCall { id: "c", name: "tool_search", arguments: .Null }
+                assert names(Mcp.offer([.ToolResult(call.text_result(found, false, 0))], cancel)).contains("mcp__talk__second")
+                assert ask("mcp__talk__echo", r#"{"text":"hi"}"#, cancel)? == "done"
+                assert ask("tool_search", "{}", cancel)?.starts_with("error: query must be")
+                assert ask("other", "{}", cancel)? == "not ours"
+            }
+        }
+    }
+}
+
+test "hidden tools cannot be found or called, and a disabled server is not started" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("mcp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let off = dir.join("off")?
+        let entries = "\"a\":${scripted(dir.join("log")?, "", r#","toolExposure":{"echo":"hidden"}"#)},\"b\":${scripted(off, "", r#","enabled":false"#)}"
+        while_connected(open(entries, dir.path())?) { servers, cancel =>
+            provide { Mcp.Connected(servers) } {
+                assert !ask("tool_search", r#"{"query":"echo says second a"}"#, cancel)?.contains("echo")
+                assert ask("mcp__a__echo", "{}", cancel)? == "error: There is no tool mcp__a__echo"
+                assert ask("mcp__b__echo", "{}", cancel)? == "error: MCP server \"b\" disabled"
+                assert !Mcp.offer([], cancel).section.contains("- b")
+            }
+        }
+        assert !std.sys.Fs.exists(off)?
+    }
+}
+
+test "without the automatic search, codemode tools stay out of reach" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("mcp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let servers = open("\"a\":${scripted(dir.join("log")?)}", dir.path())?
+        servers.auto_enable_search = false
+        while_connected(move servers) { servers, cancel =>
+            provide { Mcp.Connected(servers) } {
+                let offer = Mcp.offer([], cancel)
+                assert offer.tools.is_empty() && offer.section.is_empty()
+            }
+        }
+    }
+}
+
+/// Offers until `is_done`, for at most four seconds, and returns the last offer.
+priv fn offer_until(cancel: std.tasks.CancelSource, is_done: Offer -> bool) -> Offer needs { Mcp, std.sys.Clock } {
+    let offer = Mcp.offer([], cancel)
+    for _ in 0..200 {
+        if is_done(offer) { break }
+        std.time.sleep(std.time.millis(20))
+        offer = Mcp.offer([], cancel)
+    }
+    offer
+}
+
+test "a server that fails is reported once and says why when it is called" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("mcp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        while_connected(open("\"bad\":${scripted(dir.join("log")?, "crash")}", dir.path())?) { servers, cancel =>
+            provide { Mcp.Connected(servers) } {
+                let offer = offer_until(cancel, { offer => !offer.problems.is_empty() })
+                assert offer.problems.len() == 1 && offer.problems[0].starts_with("MCP server \"bad\": failed: ") && offer.problems[0].ends_with("no database")
+                assert offer.tools.is_empty() && offer.section.contains("- bad (failed: The server closed the connection)")
+                assert Mcp.offer([], cancel).problems.is_empty()
+                assert ask("mcp__bad__echo", "{}", cancel)?.ends_with("no database")
+            }
+        }
+    }
+}
+
+test "a dropped connection is made again by the next call" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("mcp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        // The server does not list this tool, so that one that ends it can be called.
+        let servers = open("\"a\":${scripted(dir.join("log")?)}", dir.path())?
+        while_connected(move servers) { servers, cancel =>
+            let params = pi_blood.mcp.object([("name", .Str("die"))])
+            wait_for(servers, { _ => true }, 5000, cancel)
+            assert (try request(servers.list[0], "tools/call", params, servers.place, cancel)) is .Err(.Closed(_))
+            assert state_of(servers.list[0]) is .Disconnected(_)
+            provide { Mcp.Connected(servers) } { assert ask("mcp__a__echo", "{}", cancel)? == "done" }
+            assert state_of(servers.list[0]) is .Connected
+        }
+    }
+}
+
+test "announced tools are taken up, and log messages go to a file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("mcp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let log = dir.join("log")?
+        while_connected(open("\"a\":${scripted(log)}", dir.path())?) { servers, cancel =>
+            wait_for(servers, { _ => true }, 5000, cancel)
+            let _ = request(servers.list[0], "tools/call", pi_blood.mcp.object([("name", .Str("announce"))]), servers.place, cancel)?
+            provide { Mcp.Connected(servers) } {
+                let _ = offer_until(cancel, { _ => (std.sys.Fs.read_text(log) ?? "").split("\"tools/list\"").len() > 3 })
+            }
+        }
+        assert std.sys.Fs.read_text(log)?.split("\"tools/list\"").len() == 5
+        assert std.sys.Fs.read_text(dir.join("mcp.log")?)?.ends_with("Z [a] info db: {\"rows\":2}\n")
+    }
+}
+
+test "a full log makes room" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/agent")?
+        std.sys.Fs.write("/agent/mcp.log", std.bytes.Bytes.zeroed(MAX_LOG + 1).into_vec())?
+        append_log("/agent", "new")
+        assert std.sys.Fs.read_text("/agent/mcp.log")?.ends_with("Z new\n") && std.sys.Fs.stat("/agent/mcp.log.1")?.len == MAX_LOG + 1
+    }
+}
+
+test "resources are listed and read" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("mcp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let entries = "\"files\":${scripted(dir.join("a")?, "resources", r#","exposure":"direct""#)},\"none\":${scripted(dir.join("b")?)}"
+        while_connected(open(entries, dir.path())?) { servers, cancel =>
+            provide { Mcp.Connected(servers) } {
+                assert names(Mcp.offer([], cancel)).contains("read_mcp_resource")
+                assert ask("list_mcp_resources", "{}", cancel)? == r#"{"resources":[{"server":"files","uri":"a://1"},{"server":"files","uri":"a://2"}],"errors":[{"server":"none","error":"unknown method"}]}"#
+                assert ask("list_mcp_resources", r#"{"server":"files"}"#, cancel)? == r#"{"server":"files","resources":[{"server":"files","uri":"a://1"}],"nextCursor":"r2"}"#
+                assert ask("list_mcp_resources", r#"{"server":"files","cursor":"r2"}"#, cancel)?.contains("a://2")
+                assert ask("list_mcp_resource_templates", r#"{"server":"files"}"#, cancel)?.contains("a://{id}")
+                assert ask("read_mcp_resource", r#"{"server":"files","uri":"a://1"}"#, cancel)? == "a://1:\ncontents"
+                assert ask("read_mcp_resource", r#"{"server":"x","uri":"a://1"}"#, cancel)? == "error: No MCP server \"x\" with resources. These have some: files, none"
+            }
+        }
+    }
+}
+
+/// A server over HTTP whose only announcement is that its tools have changed. Under `/locked` it
+/// wants a sign-in.
+priv layer Announcer: http.Client needs { http.Client, http.ClientStubCtrl } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let headers = http.ClientHeaders.new()
+        let body = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n"
+        headers.set("Content-Type", if req.method is .Get { "text/event-stream" } else { "application/json" }) ?? ()
+        if req.body is .Json(text) {
+            let id = ((std.json.Value.parse(text) ?? .Null).get("id") ?? .Null).encode()
+            body = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{\"listChanged\":true}},\"tools\":[{\"name\":\"t$id\"}]}}"
+        }
+        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: if req.url.ends_with("/locked") { 401 } else { 200 }, headers, body: std.bytes.of_str(body) }))
+        http.Client.open(req)?
+    }
+    ..
+}
+
+test "tools that a server over HTTP announces are taken up" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), Announcer } {
+        let dir = std.r#test.TempDir.with_prefix("mcp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        while_connected(open(r#""web":{"url":"http://localhost/mcp","exposure":"direct"}"#, dir.path())?) { servers, cancel =>
+            provide { Mcp.Connected(servers) } {
+                // The tool is named after the request that listed it: the first list was number 2.
+                assert !names(offer_until(cancel, { offer => !names(offer).contains("mcp__web__t2") })).contains("mcp__web__t2")
+            }
+        }
+    }
+}
+
+test "a server that wants a sign-in is reported" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), Announcer } {
+        let dir = std.r#test.TempDir.with_prefix("mcp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        while_connected(open(r#""web":{"url":"http://localhost/locked"}"#, dir.path())?) { servers, cancel =>
+            provide { Mcp.Connected(servers) } { assert offer_until(cancel, { offer => !offer.problems.is_empty() }).problems[0].contains("\"web\": needs a sign-in") }
+        }
+    }
+}

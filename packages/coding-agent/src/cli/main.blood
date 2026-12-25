@@ -39,6 +39,8 @@ pub struct Args {
     no_tools: bool,
     @cli.Command(value_name: "LEVEL", help: "How much to think: off, minimal, low, medium, high, xhigh or max")
     thinking: Option<str>,
+    @cli.Command(help: "Do not connect to MCP servers")
+    no_mcp: bool,
     @cli.Command(value_name: "NAME", help: "Theme for this run, or a light and a dark one as light/dark")
     use_theme: Option<str>,
     @cli.Command(value_name: "PATH", help: "Load a skill file or directory (repeatable)")
@@ -63,8 +65,14 @@ pub struct Args {
 priv struct Refused { reason: str }
 
 pub fn main() -> u8 {
-    provide { http.Client.Host, pi_blood.coding_agent.interactive.Terminal } {
-        try { run(parse_args(std.os.args())?) } catch {
+    // An MCP server may run on this machine without TLS. Only the user names such an address.
+    let network = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(network), pi_blood.coding_agent.interactive.Terminal,
+    } {
+        let words = std.os.args()
+        if !words.is_empty() && words[0] == "mcp" { return run_mcp(words.slice(1, words.len())) }
+        try { run(parse_args(words)?) } catch {
             usage => cli.report(usage),
         }
     }
@@ -81,20 +89,31 @@ priv fn parse_args(words: Vec<str>) -> Args fails { cli.Usage } {
     cli.parse_versioned<Args>("pi_blood", "0.1.0", given)?
 }
 
-priv fn selected_tools(args: Args) -> Vec<str> fails { Refused } {
-    let selection = pi_blood.coding_agent.tool_selection.Selection {
+priv fn tool_flags(args: Args) -> pi_blood.coding_agent.tool_selection.Selection {
+    pi_blood.coding_agent.tool_selection.Selection {
         tools: args.tools.clone(),
         exclude_tools: args.exclude_tools.clone(),
         no_builtin_tools: args.no_builtin_tools,
         no_tools: args.no_tools,
     }
+}
+
+priv fn selected_tools(args: Args) -> Vec<str> fails { Refused } {
     pi_blood.coding_agent.tool_selection.resolve(
-        selection,
+        tool_flags(args),
         pi_blood.coding_agent.conversation.builtin_tool_names(),
         pi_blood.coding_agent.conversation.default_tool_names(),
     ) catch {
         pi_blood.coding_agent.tool_selection.BadSelection { message } => fail Refused { reason: message },
     }
+}
+
+/// Nobody is asked about trust here: a saved decision or `defaultProjectTrust` has to grant it.
+priv fn run_mcp(words: Vec<str>) -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let cwd = std.sys.Fs.resolve(".") catch { std.sys.IoError { kind, path } => return complain("$path: ${kind.message()}") }
+    let agent_dir = pi_blood.coding_agent.conversation.agent_dir()
+    let settings = pi_blood.coding_agent.settings.load_settings(pi_blood.coding_agent.conversation.home(), agent_dir, cwd, .None)
+    pi_blood.coding_agent.mcp_commands.run(words, agent_dir, cwd, settings.trusted)
 }
 
 priv fn run(args: Args) -> u8
@@ -119,8 +138,9 @@ priv fn run(args: Args) -> u8
         if is_interactive(args) { return run_interactive(args)? }
         let place = choose_place(args)?
         let prompts = print_prompts(place.cwd, args)?
-        let conversation = open_conversation(args, move place)?
-        pi_blood.coding_agent.print_mode.run(mut conversation, prompts)?
+        converse(args, move place) { move conversation, servers =>
+            provide { pi_blood.coding_agent.mcp.Mcp.Connected(servers) } { pi_blood.coding_agent.print_mode.run(mut conversation, prompts)? }
+        }?
     } catch {
         Refused { reason } => complain(reason),
         pi_blood.coding_agent.input_args.BadInput { reason } => complain(reason),
@@ -169,8 +189,9 @@ priv fn run_json(args: Args) -> u8
 {
     let place = choose_place(args)?
     let prompts = pi_blood.coding_agent.input_args.build_prompts(place.cwd, read_piped()?, args.messages)?
-    let conversation = open_conversation(args, move place)?
-    pi_blood.coding_agent.json_mode.run(mut conversation, prompts)?
+    converse(args, move place) { move conversation, servers =>
+        provide { pi_blood.coding_agent.mcp.Mcp.Connected(servers) } { pi_blood.coding_agent.json_mode.run(mut conversation, prompts)? }
+    }?
 }
 
 priv fn run_rpc(args: Args) -> u8
@@ -188,10 +209,45 @@ priv fn run_rpc(args: Args) -> u8
         fail Refused { reason: "@file arguments are not supported in RPC mode" }
     }
     if !args.messages.is_empty() { fail Refused { reason: "Prompt arguments are not supported in RPC mode" } }
-    let conversation = open_conversation(args, choose_place(args)?)?
+    converse(args, choose_place(args)?) { move conversation, servers =>
+        let cwd = conversation.cwd()
+        provide { pi_blood.coding_agent.mcp.Mcp.Connected(servers) } { pi_blood.coding_agent.rpc_server.run(move conversation, cwd)? }
+        0
+    }?
+}
+
+/// Starts the conversation in `place` and connects its MCP servers while `body` runs. No process of theirs is
+/// left afterwards.
+@inline
+priv fn converse(args: Args, move place: Choice, body: (move pi_blood.coding_agent.conversation.Conversation, pi_blood.coding_agent.mcp.Servers) -> u8 fails E) -> u8
+    needs {
+        http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio,
+        std.tasks.Tasks,
+    }
+    fails {
+        Refused, std.sys.IoError, pi_blood.coding_agent.session.BadSession, pi_blood.ai.provider.SetupError,
+        pi_blood.coding_agent.conversation.ConversationError, E,
+    }
+{
+    let conversation = open_conversation(args, move place)?
     let cwd = conversation.cwd()
-    pi_blood.coding_agent.rpc_server.run(move conversation, cwd)?
-    0
+    let agent_dir = pi_blood.coding_agent.conversation.agent_dir()
+    let config = if args.no_mcp { pi_blood.coding_agent.mcp.Config { servers: [], errors: [], auto_enable_search: false } } else {
+        pi_blood.coding_agent.mcp.load_config(agent_dir, cwd, conversation.settings.trusted)
+    }
+    config.select_tools(tool_flags(args))
+    conversation.warnings.append_cloned(config.errors)
+    // The modes ask to be called before any task starts, because a running thread would take their
+    // signals. This watcher holds signals back from the threads that serve the connections.
+    let signals = pi_blood.coding_agent.bash_tool.watch_signals()?
+    defer std.sys.Signals.close(move signals)?
+    let servers = pi_blood.coding_agent.mcp.open_servers(config, cwd, agent_dir)
+    defer pi_blood.coding_agent.mcp.close(move servers)
+    scope {
+        let connecting = fork { servers.connect_all() }
+        defer std.tasks.Task.cancel(move connecting)
+        body(move conversation, servers)?
+    }
 }
 
 priv fn run_interactive(args: Args) -> u8
@@ -207,9 +263,12 @@ priv fn run_interactive(args: Args) -> u8
     let place = choose_place(args)?
     let prompts = pi_blood.coding_agent.input_args.build_prompts(place.cwd, "", args.messages)?
     let initial = if prompts.is_empty() { "" } else { prompts[0].clone() }
-    let conversation = open_conversation(args, move place)?
-    let cwd = conversation.cwd()
-    let status = pi_blood.coding_agent.interactive.run(move conversation, cwd, initial, args.use_theme)?
+    let status: i32 = 0
+    let _ = converse(args, move place) { move conversation, servers =>
+        let cwd = conversation.cwd()
+        status = provide { pi_blood.coding_agent.mcp.Mcp.Connected(servers) } { pi_blood.coding_agent.interactive.run(move conversation, cwd, initial, args.use_theme)? }
+        0
+    }?
     if status == pi_blood.coding_agent.interactive.ENDED_BY_SIGNAL { return 1 }
     if status != 0 { fail std.os.Errno { code: status } }
     0

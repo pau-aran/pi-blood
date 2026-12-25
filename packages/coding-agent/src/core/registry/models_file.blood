@@ -1,0 +1,176 @@
+/// `models.json`: providers and models of the user's own, and changes to the built-in ones
+/// (Pi's docs/models-configuration.md). Image and decision models are passed over.
+namespace pi_blood.coding_agent.registry
+
+/// Fields whose values are only read, never checked, count as missing when they have the wrong type.
+priv fn member(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(found) { found.to_owned() } else { .Null }
+}
+
+/// The built-in models with the user's changes, then the user's models. `config` is the `providers` object.
+priv fn all_models(config: std.json.Value, mut warnings: Vec<str>) -> Vec<pi_blood.ai.provider.Model> {
+    let models: Vec<pi_blood.ai.provider.Model> = []
+    for provider in pi_blood.ai.provider.providers() {
+        for id in provider.listed {
+            if pi_blood.ai.provider.provider_model(provider.id, id) is .Some(model) { models.push(customized(model, member(config, provider.id))) }
+        }
+    }
+    if config is .Object { keys, values } {
+        for i in 0..keys.len() { add_custom(mut models, keys[i], values[i], mut warnings) }
+    }
+    models
+}
+
+/// A built-in model after the changes in `settings`, its provider's entry.
+priv fn customized(move model: pi_blood.ai.provider.Model, settings: std.json.Value) -> pi_blood.ai.provider.Model {
+    apply_provider(mut model, settings)
+    apply_fields(mut model, member(member(settings, "modelOverrides"), model.id))
+    model
+}
+
+priv fn add_custom(mut models: Vec<pi_blood.ai.provider.Model>, provider: str, settings: std.json.Value, mut warnings: Vec<str>) {
+    let .List { items } = member(settings, "models") else { return }
+    for i in 0..items.len() {
+        match custom_model(provider, settings, items[i]) {
+            .Ok(.Some(model)) => {
+                let same = models.find_index { m => m.provider == model.provider && m.id == model.id }
+                if same is .Some(at) { models[at] = model } else { models.push(model) }
+            },
+            .Ok(.None) => {},
+            .Err(reason) => warnings.push("models.json: skipped a model of $provider: $reason"),
+        }
+    }
+}
+
+/// The chat model that `entry` describes. `.None` for another type of model.
+priv fn custom_model(provider: str, settings: std.json.Value, entry: std.json.Value) -> Result<Option<pi_blood.ai.provider.Model>, str> {
+    if (text_at(entry, "type") ?? "chat") != "chat" { return .Ok(.None) }
+    let .Some(id) = text_at(entry, "id") else { return .Err("it has no id") }
+    // A provider that is built in lends its API and address.
+    let model = pi_blood.ai.provider.Model { provider: provider.clone(), id: id.clone(), api: "", base_url: "" }
+    if pi_blood.ai.provider.provider_model(provider, id) is .Some(known) {
+        model.api = known.api.clone()
+        model.base_url = known.base_url.clone()
+    }
+    model.api = text_at(entry, "api") ?? text_at(settings, "api") ?? model.api
+    if model.api.is_empty() { return .Err("$id has no api") }
+    if is_other_api(model.api) { return .Err("${model.api} is not an API for chat models") }
+    apply_provider(mut model, settings)
+    apply_address(mut model, entry)
+    if model.base_url.is_empty() { return .Err("$id has no baseUrl") }
+    apply_fields(mut model, entry)
+    .Ok(.Some(model))
+}
+
+/// Pi's APIs for decision and image models.
+priv fn is_other_api(api: str) -> bool {
+    api is "typesafe-system-one" | "cloudflare-workers-ai-system-one" | "openai-decisions" | "llama-cpp-classify" | "pi-decision"
+        | "openrouter-images" | "openrouter-chat-images" | "pi-image"
+}
+
+priv fn apply_provider(mut model: pi_blood.ai.provider.Model, settings: std.json.Value) {
+    apply_address(mut model, settings)
+    add_headers(mut model, settings)
+    model.compat = pi_blood.ai.provider.merged(model.compat, member(settings, "compat"))
+}
+
+priv fn apply_address(mut model: pi_blood.ai.provider.Model, settings: std.json.Value) {
+    let .Some(url) = text_at(settings, "baseUrl") else { return }
+    while url.ends_with("/") { url = url[..url.len() - 1].clone() }
+    // The version is part of the path here, and people write it either way.
+    if model.api == "anthropic-messages" && url.ends_with("/v1") { url = url[..url.len() - 3].clone() }
+    model.base_url = url
+}
+
+/// The values are still as written; `Registry.ready` resolves them.
+priv fn add_headers(mut model: pi_blood.ai.provider.Model, settings: std.json.Value) {
+    let .Object { keys, values } = member(settings, "headers") else { return }
+    for i in 0..keys.len() {
+        if values[i].as_str() is .Some(value) { model.headers.push((keys[i].clone(), value)) }
+    }
+}
+
+/// Changes what `fields` has, and merges the fields that are objects themselves.
+priv fn apply_fields(mut model: pi_blood.ai.provider.Model, fields: std.json.Value) {
+    if text_at(fields, "name") is .Some(name) { model.name = name }
+    if member(fields, "input") is .List { items } {
+        model.images = false
+        for i in 0..items.len() { model.images = model.images || items[i].as_str() == .Some("image") }
+    }
+    if count_at(fields, "contextWindow") is .Some(tokens) { model.context_window = tokens }
+    if count_at(fields, "maxTokens") is .Some(tokens) { model.max_output = tokens }
+    apply_efforts(mut model, fields)
+    let cost = member(fields, "cost")
+    model.rates = rates_from(cost, model.rates)
+    if member(cost, "tiers") is .List { items } { model.rate_tiers = tiers_from(items.view_of()) }
+    model.sampling = pi_blood.ai.provider.merged(model.sampling, member(fields, "samplingParams"))
+    let by_level = member(fields, "samplingParamsByThinkingLevel")
+    for level in pi_blood.ai.message.THINKING_LEVELS {
+        let name = level.name()
+        if by_level.get_view(name) is .Some(params) {
+            let all = std.json.object()
+            all.push(name, pi_blood.ai.provider.merged(member(model.sampling_by_level, name), params))
+            model.sampling_by_level = pi_blood.ai.provider.merged(model.sampling_by_level, all.finish())
+        }
+    }
+    add_headers(mut model, fields)
+    model.compat = pi_blood.ai.provider.merged(model.compat, member(fields, "compat"))
+}
+
+priv fn count_at(v: std.json.Value, key: str) -> Option<u64> {
+    let n = member(v, key).as_f64()?
+    if n < 1.0 || n > 9007199254740991.0 { .None } else { .Some(n.to_u64()) }
+}
+
+priv fn rates_from(cost: std.json.Value, rates: pi_blood.ai.provider.Rates) -> pi_blood.ai.provider.Rates {
+    pi_blood.ai.provider.Rates {
+        input: member(cost, "input").as_f64() ?? rates.input,
+        output: member(cost, "output").as_f64() ?? rates.output,
+        cache_read: member(cost, "cacheRead").as_f64() ?? rates.cache_read,
+        cache_write: member(cost, "cacheWrite").as_f64() ?? rates.cache_write,
+    }
+}
+
+priv fn tiers_from(items: [std.json.Value]) -> Vec<pi_blood.ai.provider.RateTier> {
+    let tiers: Vec<pi_blood.ai.provider.RateTier> = []
+    for item in items {
+        let .Some(input_above) = count_at(item, "inputTokensAbove") else { continue }
+        tiers.push(pi_blood.ai.provider.RateTier { input_above, rates: rates_from(item, .{}) })
+    }
+    tiers.sort_by { a, b => a.input_above.cmp(b.input_above) }
+    tiers
+}
+
+/// `reasoning` turns thinking on with the levels of the API, or off. `thinkingLevelMap` then renames,
+/// adds and, with null, removes levels.
+priv fn apply_efforts(mut model: pi_blood.ai.provider.Model, fields: std.json.Value) {
+    match member(fields, "reasoning").as_bool() {
+        .Some(true) => if model.efforts.is_empty() { model.efforts = usual_efforts(model.api) },
+        .Some(false) => { model.efforts = [] },
+        .None => {},
+    }
+    let map = member(fields, "thinkingLevelMap")
+    if model.efforts.is_empty() || !map.is_object() { return }
+    let efforts: Vec<pi_blood.ai.provider.Effort> = []
+    for level in pi_blood.ai.message.THINKING_LEVELS {
+        if map.get_view(level.name()) is .Some(value) {
+            if value.as_str() is .Some(text) { efforts.push(pi_blood.ai.provider.Effort { level, value: text }) }
+            continue
+        }
+        for effort in model.efforts { if effort.level == level { efforts.push(effort.clone()) } }
+    }
+    model.efforts = efforts
+}
+
+/// The levels up to high, by the names that each API has for them.
+priv fn usual_efforts(api: str) -> Vec<pi_blood.ai.provider.Effort> {
+    let off = if api is "openai-responses" | "azure-openai-responses" { "none" } else { "" }
+    let minimal = if api == "anthropic-messages" { "low" } else { "minimal" }
+    [
+        pi_blood.ai.provider.Effort { level: .Off, value: off },
+        pi_blood.ai.provider.Effort { level: .Minimal, value: minimal },
+        pi_blood.ai.provider.Effort { level: .Low, value: "low" },
+        pi_blood.ai.provider.Effort { level: .Medium, value: "medium" },
+        pi_blood.ai.provider.Effort { level: .High, value: "high" },
+    ]
+}

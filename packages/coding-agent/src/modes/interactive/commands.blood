@@ -67,6 +67,7 @@ priv fn hotkey_actions() -> Vec<str> {
     [
         "tui.input.submit", "tui.input.newLine", "app.interrupt", "app.clear", "app.exit", "app.message.copy",
         "app.model.select", "app.model.cycleForward", "app.model.cycleBackward", "app.thinking.cycle",
+        "app.message.followUp", "app.message.dequeue",
         "tui.editor.cursorUp", "tui.editor.cursorDown", "tui.editor.historyPrevious", "tui.editor.historyNext",
         "tui.editor.cursorLeft", "tui.editor.cursorRight", "tui.editor.cursorWordLeft", "tui.editor.cursorWordRight",
         "tui.editor.cursorLineStart", "tui.editor.cursorLineEnd", "tui.editor.jumpForward", "tui.editor.jumpBackward",
@@ -94,14 +95,15 @@ priv fn hotkeys(keys: Keybindings) -> str {
 }
 
 /// Handles a submitted command in the view, which passes on those that need the conversation.
-priv fn submit_command(mut s: ViewState, typed: Typed) -> Request {
+/// During a turn those wait until it has ended; a new or compacted session does not let it finish.
+priv fn submit_command(mut s: ViewState, typed: Typed, delivery: Delivery) -> Request {
     let is_builtin = has_command(builtin_commands(), typed.name)
     if !is_builtin && !has_command(s.commands, typed.name) {
         // The text stays in the editor: it may be a prompt after all.
         s.transcript.push(Entry { kind: .Error, text: pi_blood.tui.printable("Unknown command: /${typed.name}") })
         return .None
     }
-    if !is_builtin { return submit_text(mut s) }
+    if !is_builtin { return submit_text(mut s, delivery) }
     let text = s.editor.text().trim()
     s.editor.clear()
     s.memory.remember(text)
@@ -140,22 +142,26 @@ priv fn copy_reply(mut s: ViewState) -> Request {
     .Copy(s.last_reply.clone())
 }
 
-/// The next command that waited for the turn to end.
-priv fn next_command(mut s: ViewState) -> Request {
+/// The next command or prompt that waited for the turn to end.
+priv fn next_submission(mut s: ViewState) -> Request {
     if s.running || s.after_turn.is_empty() { return .None }
+    let text = s.after_turn.remove(0) ?? ""
+    if read_builtin(text).is_none() { return start_prompt(mut s, text) }
     s.running = true
-    .Submit(s.after_turn.remove(0) ?? "")
+    .Submit(text)
 }
 
-/// Runs what was submitted on the worker task: an answer to `/trust`, a command or a prompt.
+/// Runs what was submitted on the worker task: an answer to `/trust`, a command or a prompt. Then
+/// runs what has been queued meanwhile.
 priv fn run_submission(
     conversation: std.sync.Mutex<pi_blood.coding_agent.conversation.Conversation>,
     pending_trust: std.sync.Mutex<bool>,
+    queue: std.sync.Mutex<Queue>,
     text: str,
     cancel: std.tasks.CancelSource,
     reporter: Reporter,
 )
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks, terminal.TermWakeSys }
+    needs { http.Client, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks, terminal.TermWakeSys }
 {
     let trust = conversation.with { c =>
         let agent = c.store().agent_dir
@@ -166,8 +172,10 @@ priv fn run_submission(
     } else if read_builtin(text) is .Some(typed) {
         run_command(conversation, typed, cancel, reporter)
     } else {
-        run_prompt(conversation, text, cancel, reporter)
+        run_prompts(conversation, queue, [text.clone()], cancel, reporter)
     }
+    let how = conversation.with { c => together(c.settings) }
+    while take_next(queue, how, cancel, reporter) is .Some(texts) { run_prompts(conversation, queue, texts, cancel, reporter) }
 }
 
 priv fn run_command(

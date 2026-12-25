@@ -1,0 +1,298 @@
+/// What a conversation needs of MCP: the tools to declare, a part of the system prompt, and calls.
+namespace pi_blood.coding_agent.mcp
+
+/// `section` belongs in the system prompt. `problems` are for the user, each of them once.
+pub struct Offer { pub tools: Vec<pi_blood.ai.message.ToolSpec>, pub section: str, pub problems: Vec<str> }
+
+pub shareable service Mcp {
+    /// What the next request to the model may use, given the conversation so far. The first time,
+    /// it waits a while for servers whose tools have to be in that request.
+    fn offer(messages: [pi_blood.ai.message.Message], cancel: std.tasks.CancelSource) -> Offer;
+    /// `.None` if the tool is not one of ours.
+    fn call(call: pi_blood.ai.message.ToolCall, cancel: std.tasks.CancelSource) -> Option<pi_blood.ai.message.ToolResult>;
+    /// Ends all connections before the program exits without unwinding.
+    fn stop();
+}
+
+/// No servers at all.
+pub layer Mcp.None: Mcp {
+    fn offer(messages: [pi_blood.ai.message.Message], cancel: std.tasks.CancelSource) -> Offer { Offer { tools: [], section: "", problems: [] } }
+    fn call(call: pi_blood.ai.message.ToolCall, cancel: std.tasks.CancelSource) -> Option<pi_blood.ai.message.ToolResult> { .None }
+    fn stop() {}
+}
+
+/// `servers` are being connected by a task that runs `connect_all`.
+pub layer Mcp.Connected(servers: Servers): Mcp
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+{
+    fn offer(messages: [pi_blood.ai.message.Message], cancel: std.tasks.CancelSource) -> Offer { make_offer(servers, messages, cancel) }
+    fn call(call: pi_blood.ai.message.ToolCall, cancel: std.tasks.CancelSource) -> Option<pi_blood.ai.message.ToolResult> { answer_call(servers, call, cancel) }
+    fn stop() { servers.stop() }
+}
+
+priv const DIRECT_WAIT_MS: u64 = 10_000
+priv const CALL_WAIT_MS: u64 = 60_000
+
+priv fn state_of(server: Server) -> State { server.status.with { status => status.state.clone() } }
+
+/// Only the first prompt waits for a server.
+priv fn is_first_wait(server: Server) -> bool {
+    !(server.status.with { mut status => std.mem.replace(mut status.was_awaited, true) })
+}
+
+/// Waits until the servers that `wanted` picks are connected or have failed.
+priv fn wait_for(servers: Servers, wanted: Server -> bool, limit_ms: u64, cancel: std.tasks.CancelSource) needs { std.sys.Clock, std.tasks.Tasks } {
+    let end = std.sys.Clock.now() + limit_ms * 1_000_000
+    for i in 0..servers.list.len() {
+        if !wanted(servers.list[i]) { continue }
+        while state_of(servers.list[i]) is .Connecting && std.sys.Clock.now() < end && !cancel.is_cancelled() {
+            std.tasks.sleep(std.time.millis(20)) ?? return
+        }
+    }
+}
+
+priv fn make_offer(servers: Servers, messages: [pi_blood.ai.message.Message], cancel: std.tasks.CancelSource) -> Offer
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+{
+    wait_for(servers, { server => may_expose(server.config, .Direct) && is_first_wait(server) }, DIRECT_WAIT_MS, cancel)
+    for i in 0..servers.list.len() { refresh(servers.list[i], servers.place, cancel) }
+    let loaded = loaded_tools(messages)
+    let tools: Vec<pi_blood.ai.message.ToolSpec> = []
+    if needs_search(servers) { tools.push(search_spec()) }
+    for tool in reachable_tools(servers) {
+        if tool.exposure == .Direct || loaded.contains(tool.name) { tools.push(spec_of(tool)) }
+    }
+    let problems: Vec<str> = []
+    for i in 0..servers.list.len() { problems.append_move(servers.list[i].status.with { mut status => std.mem.take(mut status.problems) }) }
+    Offer { tools, section: prompt_section(servers), problems }
+}
+
+/// All tools that the model may call, declared or not, with the resource tools at the end.
+priv fn reachable_tools(servers: Servers) -> Vec<McpTool> {
+    let tools: Vec<McpTool> = []
+    for i in 0..servers.list.len() {
+        for tool in (servers.list[i].status.with { status => status.tools.clone() }) {
+            if tool.exposure != .Hidden && refused_parameter(tool).is_none() { tools.push(tool.clone()) }
+        }
+    }
+    if resource_exposure(servers) is .Some(exposure) { tools.append_move(resource_tools(exposure)) }
+    let kept: Vec<McpTool> = []
+    for tool in tools {
+        let access = servers.selection.mcp_access(tool.name)
+        if access == .Removed { continue }
+        let exposure: Exposure = if access == .Searched { .Deferred } else { tool.exposure }
+        kept.push(McpTool { exposure, ..tool.clone() })
+    }
+    kept
+}
+
+/// The widest exposure among the servers with resources.
+priv fn resource_exposure(servers: Servers) -> Option<Exposure> {
+    let widest: Option<Exposure> = .None
+    for i in 0..servers.list.len() {
+        if !offers_resources(servers.list[i]) { continue }
+        let exposure = servers.list[i].config.exposure
+        if widest.is_none() || exposure == .Direct { widest = .Some(exposure) }
+    }
+    widest
+}
+
+priv fn offers_resources(server: Server) -> bool {
+    server.config.exposure != .Hidden && server.status.with { status => status.has_resources }
+}
+
+/// Whether some server has, or may still have, tools that have to be searched for.
+priv fn needs_search(servers: Servers) -> bool {
+    for i in 0..servers.list.len() {
+        if is_searched(servers, servers.list[i].config) && state_of(servers.list[i]) is .Connecting | .Connected | .Disconnected(_) { return true }
+    }
+    false
+}
+
+priv fn is_searched(servers: Servers, config: ServerConfig) -> bool {
+    if servers.selection.mcp_access("tool_search") == .Removed { return false }
+    servers.selection.is_allowlist() || may_expose(config, .Deferred) || servers.auto_enable_search && may_expose(config, .Codemode)
+}
+
+/// Lists the servers whose tools are not declared.
+priv fn prompt_section(servers: Servers) -> str {
+    let lines: Vec<str> = []
+    for i in 0..servers.list.len() {
+        let server = servers.list[i].config.clone()
+        if server.enabled && is_searched(servers, server) { lines.push(server_line(server, servers.list[i].status)) }
+    }
+    if lines.is_empty() { return "" }
+    "# MCP servers\n\nThese servers have tools that you do not see yet. Find them with tool_search.\n\n${std.text.join(lines, "\n")}"
+}
+
+priv fn server_line(server: ServerConfig, status: Mutex<Status>) -> str {
+    let (state, instructions) = status.with { status => (status.state.clone(), status.instructions.clone()) }
+    let first_line = instructions.trim().lines()
+    let summary = if !server.description.is_empty() { server.description.replace("\n", " ") } else if first_line.is_empty() { "" } else { first_line[0].clone() }
+    let line = "- ${server.name}"
+    if !summary.is_empty() { line.push(": $summary") }
+    if !(state is .Connected) { line.push(" (${state.describe().lines()[0]})") }
+    line
+}
+
+priv fn answer_call(servers: Servers, call: pi_blood.ai.message.ToolCall, cancel: std.tasks.CancelSource) -> Option<pi_blood.ai.message.ToolResult>
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+{
+    if servers.selection.mcp_access(call.name) == .Removed { return .None }
+    let is_error = false
+    let content: Vec<pi_blood.ai.message.Part> = try {
+        match call.name {
+            "tool_search" => [.Text(run_search(servers, call.arguments, cancel)?)],
+            "list_mcp_resources" => [.Text(list_resources(servers, .Resources, call.arguments, cancel)?)],
+            "list_mcp_resource_templates" => [.Text(list_resources(servers, .Templates, call.arguments, cancel)?)],
+            "read_mcp_resource" => read_resource(servers, call.arguments, cancel)?,
+            name => {
+                if !name.starts_with("mcp__") { return .None }
+                let (content, failed) = run_tool(servers, name, call.arguments, cancel)?
+                is_error = failed
+                content
+            },
+        }
+    } catch {
+        error => {
+            is_error = true
+            [.Text(error.text())]
+        },
+    }
+    if content.is_empty() { content.push(.Text("(no output)")) }
+    let timestamp = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+    .Some(pi_blood.ai.message.ToolResult { content, is_error, ..call.text_result("", false, timestamp) })
+}
+
+/// The content, and whether the tool reports an error.
+priv fn run_tool(servers: Servers, name: str, arguments: std.json.Value, cancel: std.tasks.CancelSource) -> (Vec<pi_blood.ai.message.Part>, bool)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    fails { pi_blood.mcp.Error }
+{
+    wait_for(servers, { server => name.starts_with(tool_prefix(server.config.name)) }, CALL_WAIT_MS, cancel)
+    for i in 0..servers.list.len() {
+        if remote_name(servers.list[i], name) is .Some(remote) {
+            let params = pi_blood.mcp.object([("name", .Str(remote)), ("arguments", arguments.clone())])
+            let result = request(servers.list[i], "tools/call", params, servers.place, cancel)?
+            let failed = if result.get_view("isError") is .Some(flag) { flag.as_bool() ?? false } else { false }
+            return (result_content(result, servers.list[i].config.name, servers.place.temp_dir), failed)
+        }
+    }
+    fail pi_blood.mcp.Error.Malformed(why_missing(servers, name))
+}
+
+priv fn remote_name(server: Server, name: str) -> Option<str> {
+    for tool in (server.status.with { status => status.tools.clone() }) {
+        if tool.name == name && tool.exposure != .Hidden { return .Some(tool.remote.clone()) }
+    }
+    .None
+}
+
+priv fn why_missing(servers: Servers, name: str) -> str {
+    for i in 0..servers.list.len() {
+        let state = state_of(servers.list[i])
+        if name.starts_with(tool_prefix(servers.list[i].config.name)) && !(state is .Connected) {
+            return "MCP server \"${servers.list[i].config.name}\" ${state.describe()}"
+        }
+    }
+    "There is no tool $name"
+}
+
+priv fn run_search(servers: Servers, arguments: std.json.Value, cancel: std.tasks.CancelSource) -> str
+    needs { std.sys.Clock, std.tasks.Tasks }
+    fails { pi_blood.mcp.Error }
+{
+    let query = pi_blood.mcp.text_field(arguments, "query")
+    if query.trim().is_empty() { fail pi_blood.mcp.Error.Malformed("query must be a non-empty string") }
+    let limit = if arguments.get_view("limit") is .Some(value) { value.as_u64() ?? DEFAULT_MATCHES } else { DEFAULT_MATCHES }
+    wait_for(servers, { _ => true }, CALL_WAIT_MS, cancel)
+    search_answer(search([tool.clone() for tool in reachable_tools(servers) if tool.exposure != .Direct], query, limit))
+}
+
+@derive(Copy)
+priv enum Listing { Resources, Templates }
+
+/// The method that lists them, and where a page has them.
+priv fn listing_names(listing: Listing) -> (str, str) {
+    match listing { .Resources => ("resources/list", "resources"), .Templates => ("resources/templates/list", "resourceTemplates") }
+}
+
+/// Without a server it goes through every page of
+/// every server, and reports a server that fails next to what the others have.
+priv fn list_resources(servers: Servers, listing: Listing, arguments: std.json.Value, cancel: std.tasks.CancelSource) -> str
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    fails { pi_blood.mcp.Error }
+{
+    let wanted = pi_blood.mcp.text_field(arguments, "server")
+    if !wanted.is_empty() { return list_page(servers, wanted, listing, pi_blood.mcp.text_field(arguments, "cursor"), cancel)?.encode() }
+    wait_for(servers, { _ => true }, CALL_WAIT_MS, cancel)
+    let items: Vec<std.json.Value> = []
+    let errors: Vec<std.json.Value> = []
+    for i in 0..servers.list.len() {
+        if !offers_resources(servers.list[i]) { continue }
+        let listed = try list_all_pages(servers, servers.list[i].config.name, listing, mut items, cancel)
+        if listed is .Err(error) {
+            errors.push(pi_blood.mcp.object([("server", .Str(servers.list[i].config.name.clone())), ("error", .Str(error.text()))]))
+        }
+    }
+    let (_, key) = listing_names(listing)
+    let fields: Vec<(str, std.json.Value)> = [(key, pi_blood.mcp.list(items))]
+    if !errors.is_empty() { fields.push(("errors", pi_blood.mcp.list(errors))) }
+    pi_blood.mcp.object(fields).encode()
+}
+
+priv const MAX_PAGES: u64 = 100
+
+priv fn list_all_pages(servers: Servers, server: str, listing: Listing, mut items: Vec<std.json.Value>, cancel: std.tasks.CancelSource)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    fails { pi_blood.mcp.Error }
+{
+    let (_, key) = listing_names(listing)
+    let cursor = ""
+    for _ in 0..MAX_PAGES {
+        let page = list_page(servers, server, listing, cursor, cancel)?
+        if page.get_view(key) is .Some(.List(found)) {
+            for i in 0..found.len() { items.push(found[i].clone()) }
+        }
+        cursor = pi_blood.mcp.text_field(page, "nextCursor")
+        if cursor.is_empty() { return }
+    }
+}
+
+priv fn list_page(servers: Servers, server: str, listing: Listing, cursor: str, cancel: std.tasks.CancelSource) -> std.json.Value
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    fails { pi_blood.mcp.Error }
+{
+    let (method, key) = listing_names(listing)
+    let params: std.json.Value = if cursor.is_empty() { .Null } else { pi_blood.mcp.object([("cursor", .Str(cursor.clone()))]) }
+    let page = request_resource(servers, server, method, params, cancel)?
+    let fields: Vec<(str, std.json.Value)> = [("server", .Str(server.clone())), (key.clone(), pi_blood.mcp.list(listed_resources(page, key, server)))]
+    let next = pi_blood.mcp.text_field(page, "nextCursor")
+    if !next.is_empty() { fields.push(("nextCursor", .Str(next))) }
+    pi_blood.mcp.object(fields)
+}
+
+priv fn read_resource(servers: Servers, arguments: std.json.Value, cancel: std.tasks.CancelSource) -> Vec<pi_blood.ai.message.Part>
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    fails { pi_blood.mcp.Error }
+{
+    let uri = pi_blood.mcp.text_field(arguments, "uri")
+    if uri.is_empty() { fail pi_blood.mcp.Error.Malformed("uri must be a non-empty string") }
+    let params = pi_blood.mcp.object([("uri", .Str(uri))])
+    read_content(request_resource(servers, pi_blood.mcp.text_field(arguments, "server"), "resources/read", params, cancel)?, servers.place.temp_dir)
+}
+
+/// Asks the server called `name`, which has to have resources.
+priv fn request_resource(servers: Servers, name: str, method: str, params: std.json.Value, cancel: std.tasks.CancelSource) -> std.json.Value
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    fails { pi_blood.mcp.Error }
+{
+    wait_for(servers, { server => server.config.name == name }, CALL_WAIT_MS, cancel)
+    let others: Vec<str> = []
+    for i in 0..servers.list.len() {
+        if !offers_resources(servers.list[i]) { continue }
+        if servers.list[i].config.name == name { return request(servers.list[i], method, params, servers.place, cancel)? }
+        others.push(servers.list[i].config.name.clone())
+    }
+    fail pi_blood.mcp.Error.Malformed("No MCP server \"$name\" with resources. These have some: ${std.text.join(others, ", ")}")
+}

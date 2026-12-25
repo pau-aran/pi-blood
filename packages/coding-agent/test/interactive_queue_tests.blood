@@ -1,0 +1,114 @@
+namespace pi_blood.coding_agent.interactive
+
+test "prompts typed during a turn are queued and shown" {
+    let screen = open_screen(80, 24)
+    assert send_keys(mut screen, "one\u{1b}\r") == [Request.Submit("one")]
+    assert send_keys(mut screen, " \r") == []
+    assert send_keys(mut screen, "\u{15}no, two\r") == [Request.Queue { text: "no, two", delivery: .Steer }]
+    assert send_keys(mut screen, "then\u{1b}[106;5uthree\u{1b}\r") == [Request.Queue { text: "then\nthree", delivery: .FollowUp }]
+    assert screen.app.contains("  Steering: no, two\n  Follow-up: then three\n  Alt+Up puts them back in the editor")
+    assert !screen.app.contains("▌ no, two")
+    apply_update(mut screen.state, .Delivered("no, two"))
+    redraw(mut screen)
+    assert screen.app.contains("▌ no, two") && !screen.app.contains("Steering")
+    end_turn(mut screen)
+    assert !screen.app.contains("Follow-up")
+}
+
+test "a long queue shows how many more there are" {
+    let screen = open_screen(80, 24)
+    let _ = send_keys(mut screen, "one\r")
+    for i in 1..=8 { let _ = send_keys(mut screen, "q$i\r") }
+    assert screen.app.contains("Steering: q5\n  3 more. Alt+Up puts them back")
+}
+
+/// Handles `keys` as the running view does.
+priv fn type_keys(
+    mut screen: Screen,
+    keys: str,
+    queue: std.sync.Mutex<Queue>,
+    prompts: std.sync.Channel<str>,
+    latest_cancel: std.sync.Mutex<std.tasks.CancelSource>,
+) {
+    for request in send_keys(mut screen, keys) { let _ = respond(mut screen.state, request, queue, prompts, latest_cancel) }
+    redraw(mut screen)
+}
+
+/// Receives until the turn has ended.
+priv fn receive_all(mut screen: Screen, updates: std.sync.Channel<Update>) {
+    while screen.state.running && (try updates.recv()).ok() is .Some(update) { apply_update(mut screen.state, update) }
+    redraw(mut screen)
+}
+
+test "Alt-Up and Escape put queued prompts back in the editor" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let exit = std.tasks.CancelSource.new()
+        defer exit.close()
+        let script: Vec<http.StubReply> = [pi_blood.coding_agent.conversation.calls("bash", r#"{"command":"sleep 300"}"#)]
+        let _ = with_queue(exit, script) { mut screen, queue, prompts, latest_cancel, updates =>
+            type_keys(mut screen, "go\r", queue, prompts, latest_cancel)
+            receive_until(mut screen, updates, "bash sleep 300")
+            type_keys(mut screen, "later\u{1b}\rnow\rdraft\u{1b}[1;3A", queue, prompts, latest_cancel)
+            assert screen.state.editor.text() == "now\n\nlater\n\ndraft"
+            assert screen.state.queued.is_empty() && queue.with { q => q.steering.is_empty() && q.follow_up.is_empty() }
+
+            type_keys(mut screen, "\u{3}again\r\u{1b}[27u", queue, prompts, latest_cancel)
+            assert screen.state.editor.text() == "again"
+            // The turn is ending, so this one is for the next.
+            type_keys(mut screen, "\u{3}next\r", queue, prompts, latest_cancel)
+            receive_all(mut screen, updates)
+            assert next_submission(mut screen.state) == .Submit("next")
+            assert screen.app.contains("Cancelled")
+        }?
+    }
+}
+
+test "steering reaches the model between tool rounds, and a follow-up when it has finished" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let dir = std.r#test.TempDir.with_prefix("queue")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let go = dir.join("go")?
+        let exit = std.tasks.CancelSource.new()
+        defer exit.close()
+        let script: Vec<http.StubReply> = [
+            pi_blood.coding_agent.conversation.calls("bash", "{\"command\":\"until [ -e $go ]; do sleep 0.05; done; echo ready\"}"),
+            pi_blood.coding_agent.conversation.says("Changed"), pi_blood.coding_agent.conversation.says("Second"), pi_blood.coding_agent.conversation.says("Third"),
+        ]
+        let shown = with_queue(exit, script) { mut screen, queue, prompts, latest_cancel, updates =>
+            type_keys(mut screen, "start\r", queue, prompts, latest_cancel)
+            receive_until(mut screen, updates, "◌ bash")
+            type_keys(mut screen, "f1\u{1b}\rf2\u{1b}\rs1\r", queue, prompts, latest_cancel)
+            std.sys.write_text(go, "") ?? ()
+            receive_all(mut screen, updates)
+        }?
+        assert shown.contains("  ready\n\n▌ s1\n\n  Changed\n\n▌ f1\n\n  Second\n\n▌ f2\n\n  Third")
+    }
+}
+
+test "a prompt that comes too late for the turn starts the next one" {
+    let screen = open_screen(80, 24)
+    let queue = std.sync.Mutex.new(Queue {})
+    let prompts = std.sync.Channel.new<str>(0)
+    let latest_cancel = std.sync.Mutex.new(std.tasks.CancelSource.new())
+    provide { std.tasks.PoolTasks } {
+        type_keys(mut screen, "one\r", queue, prompts, latest_cancel)
+        queue.with { mut q => q.open = false }
+        type_keys(mut screen, "two\r", queue, prompts, latest_cancel)
+    }
+    assert screen.state.queued.is_empty()
+    end_turn(mut screen)
+    assert next_submission(mut screen.state) == .Submit("two")
+    redraw(mut screen)
+    assert screen.app.contains("▌ two")
+    let _ = std.sync.Mutex.into_inner(move queue)
+    std.sync.Channel.release(move prompts)
+    std.tasks.CancelSource.close(std.sync.Mutex.into_inner(move latest_cancel))
+}
+
+test "steeringMode and followUpMode decide how many go out together" {
+    let texts: Vec<str> = ["a", "b"]
+    assert take_some(mut texts, false) == ["a"] && texts == ["b"]
+    texts.push("c")
+    assert take_some(mut texts, true) == ["b", "c"] && texts.is_empty()
+    assert take_some(mut texts, false).is_empty()
+}

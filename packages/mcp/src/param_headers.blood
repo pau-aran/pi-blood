@@ -1,0 +1,75 @@
+/// Request headers that repeat parts of the message, which protocol 2026-07-28 asks for over HTTP.
+namespace pi_blood.mcp
+
+/// An argument that goes into the header `Mcp-Param-<name>`. `path` leads to it.
+priv struct ParamHeader { name: str, path: Vec<str> }
+
+/// The arguments that `schema` marks with `x-mcp-header`; `.None` if a mark breaks the rules, which
+/// makes the tool unusable.
+priv fn param_headers(schema: std.json.Value) -> Option<Vec<ParamHeader>> {
+    let found: Vec<ParamHeader> = []
+    if !collect_param_headers(schema, [], mut found) { return .None }
+    // A mark anywhere else, such as inside `items` or `anyOf`, is not allowed.
+    if schema.encode().split("\"x-mcp-header\":").len() != found.len() + 1 { return .None }
+    let seen = std.Set.new<str>()
+    for header in found {
+        if !seen.insert(lowercase(header.name)) { return .None }
+    }
+    .Some(found)
+}
+
+priv fn collect_param_headers(schema: std.json.Value, path: Vec<str>, mut found: Vec<ParamHeader>) -> bool {
+    let .Some(.Object { keys, values }) = schema.get_view("properties") else { return true }
+    for i in 0..keys.len() {
+        let here = path.clone()
+        here.push(keys[i].clone())
+        if values[i].get_view("x-mcp-header") is .Some(mark) {
+            let name = mark.as_str() ?? ""
+            if !is_token(name) || !(text_field(values[i], "type") is "string" | "integer" | "boolean") { return false }
+            found.push(ParamHeader { name, path: here.clone() })
+        }
+        if !collect_param_headers(values[i], here, mut found) { return false }
+    }
+    true
+}
+
+/// Whether `name` can be part of a header name.
+priv fn is_token(name: str) -> bool {
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alnum(b) && !"!#$$%&'*+-.^_`|~".contains(name[i..i + 1]) { return false }
+    }
+    !name.is_empty()
+}
+
+priv fn lowercase(text: str) -> str {
+    let bytes = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        bytes.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// The headers of a request besides the protocol version.
+priv fn mirrored_headers(method: str, params: std.json.Value, marked: Vec<ParamHeader>) -> Vec<(str, str)> {
+    let headers: Vec<(str, str)> = [("Mcp-Method", method.clone())]
+    let name = if method == "resources/read" { text_field(params, "uri") } else { text_field(params, "name") }
+    if !name.is_empty() { headers.push(("Mcp-Name", header_value(name))) }
+    for header in marked {
+        let value = params.get("arguments") ?? .Null
+        for key in header.path { value = value.get(key) ?? .Null }
+        if !value.is_null() { headers.push(("Mcp-Param-${header.name}", header_value(value.as_str() ?? value.encode()))) }
+    }
+    headers
+}
+
+/// `value` itself if a header can carry it, otherwise in the protocol's Base64 form.
+priv fn header_value(value: str) -> str {
+    let plain = value == value.trim() && !(value.starts_with("=?base64?") && value.ends_with("?="))
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        plain = plain && (b == '\t' || b >= ' ' && b <= '~')
+    }
+    if plain { value.clone() } else { "=?base64?${std.enc.base64_str(value, .Standard)}?=" }
+}

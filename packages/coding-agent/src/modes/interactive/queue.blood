@@ -1,0 +1,165 @@
+/// Prompts typed while a turn runs. `Enter` steers: the model gets the prompt before its next reply.
+/// A follow-up waits until the model has finished.
+namespace pi_blood.coding_agent.interactive
+
+priv const MAX_QUEUE_ROWS: u64 = 5
+
+@derive(Copy, Eq, Show)
+priv enum Delivery { Steer, FollowUp }
+
+/// Shared by the view, which adds and takes back, and the worker, which delivers.
+priv struct Queue {
+    /// Whether a turn runs that will still look here.
+    priv open: bool = false,
+    priv steering: Vec<str> = [],
+    priv follow_up: Vec<str> = [],
+}
+
+/// The view's copy of a queued prompt, for the screen.
+@derive(Eq)
+priv struct Queued { priv text: str, priv delivery: Delivery }
+
+/// Queues what is in the editor.
+priv fn queue_prompt(mut s: ViewState, delivery: Delivery) -> Request {
+    let text = s.editor.text().trim()
+    if text.is_empty() { return .None }
+    s.editor.clear()
+    s.memory.remember(text)
+    if s.cancelling {
+        s.after_turn.push(text)
+        return .None
+    }
+    s.queued.push(Queued { text: text.clone(), delivery })
+    .Queue { text, delivery }
+}
+
+/// `perform`, for requests that also concern the queue.
+priv fn respond(
+    mut s: ViewState,
+    request: Request,
+    queue: std.sync.Mutex<Queue>,
+    prompts: std.sync.Channel<str>,
+    latest_cancel: std.sync.Mutex<std.tasks.CancelSource>,
+) -> tui.Action {
+    match request {
+        .Submit(_) => queue.with { mut q => q.open = true },
+        .Queue { text, delivery } => {
+            let accepted = queue.with { mut q => q.add(text, delivery) }
+            if !accepted {
+                // The turn has ended, and its `TurnDone` is on the way.
+                remove_queued(mut s, text)
+                s.after_turn.push(text.clone())
+            }
+        },
+        .Dequeue | .Cancel => take_back(mut s, queue.with { mut q => q.take_all() }),
+        _ => (),
+    }
+    perform(request, prompts, latest_cancel)
+}
+
+/// Returns false when no turn will look at the queue again.
+priv fn Queue.add(mut q: Queue, text: str, delivery: Delivery) -> bool {
+    if !q.open { return false }
+    match delivery {
+        .Steer => q.steering.push(text.clone()),
+        .FollowUp => q.follow_up.push(text.clone()),
+    }
+    true
+}
+
+priv fn Queue.take_all(mut q: Queue) -> Vec<str> {
+    let texts = std.mem.take(mut q.steering)
+    texts.append_move(std.mem.take(mut q.follow_up))
+    texts
+}
+
+/// Puts `texts` in the editor, in front of what is there.
+priv fn take_back(mut s: ViewState, texts: Vec<str>) {
+    s.queued = []
+    if texts.is_empty() { return }
+    let parts = texts.clone()
+    if !s.editor.text().trim().is_empty() { parts.push(s.editor.text()) }
+    s.editor.set_text(std.text.join(parts, "\n\n"))
+}
+
+priv fn remove_queued(mut s: ViewState, text: str) {
+    for i in 0..s.queued.len() {
+        if s.queued[i].text == text {
+            let _ = s.queued.remove(i) ?? Queued { text: "", delivery: .Steer }
+            return
+        }
+    }
+}
+
+/// The first `Vec` item, or all of them.
+priv fn take_some(mut texts: Vec<str>, all: bool) -> Vec<str> {
+    if all || texts.is_empty() { return std.mem.take(mut texts) }
+    [texts.remove(0) ?? ""]
+}
+
+/// Which settings say how many prompts go out together.
+@derive(Copy)
+priv struct Together { steering: bool, follow_up: bool }
+
+priv fn together(settings: pi_blood.coding_agent.settings.Settings) -> Together {
+    Together { steering: settings.steering_mode == "all", follow_up: settings.follow_up_mode == "all" }
+}
+
+/// What to steer the running turn with.
+priv fn take_steering(queue: std.sync.Mutex<Queue>, all: bool, reporter: Reporter) -> Vec<str> needs { terminal.TermWakeSys } {
+    let texts = queue.with { mut q => take_some(mut q.steering, all) }
+    report_delivery(texts, reporter)
+    texts
+}
+
+/// What to go on with when the model has finished, or `.None` to end the turn, which closes the queue.
+priv fn take_next(queue: std.sync.Mutex<Queue>, how: Together, cancel: std.tasks.CancelSource, reporter: Reporter) -> Option<Vec<str>>
+    needs { terminal.TermWakeSys }
+{
+    let texts = queue.with { mut q =>
+        // Cancelling gives the queue back to the editor, so anything left is for no one.
+        let next: Vec<str> = if cancel.is_cancelled() {
+            []
+        } else if q.steering.is_empty() {
+            take_some(mut q.follow_up, how.follow_up)
+        } else {
+            take_some(mut q.steering, how.steering)
+        }
+        q.open = !next.is_empty()
+        next
+    }
+    if texts.is_empty() { return .None }
+    report_delivery(texts, reporter)
+    .Some(texts)
+}
+
+priv fn report_delivery(texts: Vec<str>, reporter: Reporter) needs { terminal.TermWakeSys } {
+    for text in texts { send_update(reporter, .Delivered(text.clone())) }
+}
+
+/// The queued prompts, one row each, and how to take them back.
+priv fn queue_rows(s: ViewState, width: u64) -> Vec<Vec<pi_blood.tui.StyledText>> {
+    let r = pi_blood.tui.new_rows(width)
+    if s.queued.is_empty() { return r.rows }
+    let style = s.theme.style("dim")
+    for i in 0..std.num.min(s.queued.len(), MAX_QUEUE_ROWS) {
+        let label = if s.queued[i].delivery == .Steer { "Steering" } else { "Follow-up" }
+        pi_blood.tui.push_cut(mut r, "$label: ${pi_blood.tui.printable(s.queued[i].text).replace("\n", " ")}", style)
+    }
+    let hidden = s.queued.len().saturating_sub(MAX_QUEUE_ROWS)
+    let more = if hidden > 0 { "$hidden more. " } else { "" }
+    let key = key_hint(s.keys, "app.message.dequeue")
+    if !key.is_empty() || hidden > 0 {
+        pi_blood.tui.push_cut(mut r, if key.is_empty() { more } else { "$more$key puts them back in the editor" }, style)
+    }
+    r.rows
+}
+
+priv fn draw_rows(rows: Vec<Vec<pi_blood.tui.StyledText>>, mut v: tui.View<Update>) {
+    for row in rows {
+        v.rich(tui.TextOptions { width: .Fill, height: .fixed(1) }) { mut v =>
+            v.span("  ", tui.Style {})
+            for part in row { v.span(part.text, part.style) }
+        }
+    }
+}

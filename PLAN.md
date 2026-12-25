@@ -10,7 +10,7 @@ Move that pin deliberately; Pi changes daily.
 - Write our own prompts, themes, help text and artwork.
 - If a piece of Pi's source is ever copied, keep its MIT notice next to it.
 - Packages follow Pi's layout: `coding-agent` uses `agent`, which uses `ai`, never the reverse;
-  `tui` stands alone under `coding-agent`. Add a package only with the code that goes in it. Add each
+  `tui` and `mcp` stand alone under `coding-agent`. Add a package only with the code that goes in it. Add each
   dependency in the milestone that uses it.
 
 ## Scope
@@ -60,6 +60,13 @@ milestone is done when every documented item in its pages has a test or is liste
     the remaining RPC commands.
 13. **MCP.** Servers over stdio and HTTP, `mcp.json`, exposure, OAuth, `pi_blood mcp`.
 14. **Extensions, packages and codemode.** Needs the decision below.
+
+### Left out of milestone 8
+
+- `auth.json`: OAuth credentials are passed over until the decision on subscription sign-in.
+- `models.json`: image and decision models and their overrides, which only `codemode` can call; `oauth`; `inputLimits`, as
+  images are not resized; `promptCache`, as caches are not kept warm; and `cost.imageOutput`.
+- Virtual models, `refreshModels` and custom streaming, which extensions register.
 
 ### Left out of milestone 11
 

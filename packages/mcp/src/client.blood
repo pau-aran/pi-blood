@@ -1,0 +1,399 @@
+/// A client of one server: https://modelcontextprotocol.io/specification
+///
+/// It speaks 2025-11-25 and the revisions before it, which start with `initialize`, and the
+/// stateless 2026-07-28, where every request says what it needs.
+namespace pi_blood.mcp
+
+priv const NEWEST_WITH_HANDSHAKE: str = "2025-11-25"
+priv const STATELESS: str = "2026-07-28"
+priv const POLL_NS: u64 = 50_000_000
+/// Bounds what a server can make us do with endless pages or requests for input.
+priv const MAX_ROUNDS: u64 = 1000
+
+/// `env` is the whole environment of the process.
+pub enum Endpoint {
+    Stdio { command: str, args: Vec<str>, env: Vec<(str, str)>, cwd: str },
+    Http { url: str, headers: Vec<(str, str)> },
+}
+
+/// `timeout_ms` is for each request; progress starts it again. `root` is the workspace, which the
+/// server may ask for. With `stateless`, the server is only spoken to in 2026-07-28.
+pub struct Config {
+    pub endpoint: Endpoint,
+    pub root: str,
+    pub client_name: str,
+    pub client_version: str,
+    pub timeout_ms: u64 = 60_000,
+    pub stateless: bool = false,
+}
+
+pub struct Tool { pub name: str, pub description: str, pub schema: std.json.Value }
+
+/// `notices` collects what the server announced, until the owner takes them.
+pub linear struct Client {
+    priv config: Config,
+    /// The server's process, or none over HTTP.
+    priv process: Vec<ServerProcess>,
+    priv http: HttpEndpoint,
+    /// Empty until it is agreed on.
+    priv version: str,
+    priv last_id: u64,
+    /// The id of the request that asks a stateless server on stdio for announcements, or 0.
+    priv listening: u64,
+    priv marked: Map<str, Vec<ParamHeader>>,
+    priv announces_tools: bool,
+    pub has_tools: bool,
+    pub has_resources: bool,
+    pub instructions: str,
+    pub notices: Vec<Notice>,
+}
+
+/// A request that waits for its answer.
+priv struct Call { id: u64, timeout_ms: u64, deadline: Atomic<u64> }
+
+/// Starts or reaches the server and agrees on a protocol version.
+pub fn connect(config: Config, cancel: std.tasks.CancelSource) -> Client
+    needs { http.Client, std.sys.Clock, std.sys.Process, std.tasks.Tasks }
+    fails { Error }
+{
+    let c = Client {
+        config: config.clone(),
+        process: start_process(config.endpoint)?,
+        http: HttpEndpoint { url: "", headers: [], version: "", session: "" },
+        version: "", last_id: 0, listening: 0, marked: Map.new(),
+        announces_tools: false, has_tools: false, has_resources: false, instructions: "", notices: [],
+    }
+    errdefer close(move c)
+    if config.endpoint is .Http { url, headers } {
+        c.http.url = url.clone()
+        c.http.headers = headers.clone()
+    }
+    if config.stateless { c.discover(cancel)? } else { c.negotiate(cancel)? }
+    c
+}
+
+priv fn start_process(endpoint: Endpoint) -> Vec<ServerProcess> needs { std.sys.Process } fails { Error } {
+    let .Stdio { command, args, env, cwd } = endpoint else { return Vec.new_linear<ServerProcess>() }
+    let process = spawn(command, args, env, cwd)?
+    let started = Vec.new_linear<ServerProcess>()
+    started.push_linear(move process)
+    started
+}
+
+/// Stops the server's process, or ends the session over HTTP. Call it outside of a cancelled scope.
+pub fn close(move c: Client) needs { http.Client, std.sys.Process } {
+    // A server need not support this, and ends the session by itself some time.
+    if !c.http.session.is_empty() { let _ = tell(c.http, .Delete, "") }
+    let Client { process, .. } = move c
+    std.Vec.drain_with(move process) { move p => stop(move p) }
+}
+
+/// A server that refuses `initialize` is asked whether it speaks the stateless revision, and a
+/// process that refuses that too, or has exited, gets a second start.
+priv fn Client.negotiate(mut c: Client, cancel: std.tasks.CancelSource)
+    needs { http.Client, std.sys.Clock, std.sys.Process, std.tasks.Tasks }
+    fails { Error }
+{
+    let outcome = try c.initialize(cancel)
+    let .Err(refusal) = outcome else { return }
+    if !(refusal is .Rpc { .. } | .Http { status: 400 | 404 | 405, .. }) { fail refusal }
+    if (try c.discover(cancel)).is_ok() { return }
+    if !c.process.is_empty() {
+        let old = std.mem.replace(mut c.process, start_process(c.config.endpoint)?)
+        std.Vec.drain_with(move old) { move p => stop(move p) }
+        if (try c.discover(cancel)).is_ok() { return }
+    }
+    fail refusal
+}
+
+priv fn Client.initialize(mut c: Client, cancel: std.tasks.CancelSource)
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks }
+    fails { Error }
+{
+    let params = object([("protocolVersion", .Str(NEWEST_WITH_HANDSHAKE)), ("capabilities", capabilities()), ("clientInfo", c.client_info())])
+    let result = c.request("initialize", params, cancel)?
+    let version = text_field(result, "protocolVersion")
+    if !(version is "2025-11-25" | "2025-06-18" | "2025-03-26" | "2024-11-05") { fail Error.Malformed("The server speaks protocol version $version, which is not supported") }
+    c.agree(version, result)
+    c.send(encode_call(.None, "notifications/initialized", .Null))
+}
+
+priv fn Client.discover(mut c: Client, cancel: std.tasks.CancelSource)
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks }
+    fails { Error }
+{
+    c.version = STATELESS.clone()
+    c.http.version = STATELESS.clone()
+    let result = c.request("server/discover", .Null, cancel)?
+    let versions = result.get("supportedVersions") ?? .Null
+    if !versions.encode().contains("\"$STATELESS\"") { fail Error.Malformed("The server does not speak protocol version $STATELESS") }
+    c.agree(STATELESS, result)
+    c.subscribe()
+}
+
+priv fn capabilities() -> std.json.Value { object([("roots", object([]))]) }
+
+priv fn Client.client_info(c: Client) -> std.json.Value {
+    object([("name", .Str(c.config.client_name.clone())), ("version", .Str(c.config.client_version.clone()))])
+}
+
+/// Takes over what the server's first answer says about it.
+priv fn Client.agree(mut c: Client, version: str, result: std.json.Value) {
+    c.version = version.clone()
+    c.http.version = version.clone()
+    c.instructions = text_field(result, "instructions")
+    let offered = result.get("capabilities") ?? .Null
+    c.has_tools = offered.get_view("tools").is_some()
+    c.has_resources = offered.get_view("resources").is_some()
+    let tools = offered.get("tools") ?? .Null
+    c.announces_tools = if tools.get_view("listChanged") is .Some(yes) { yes.as_bool() ?? false } else { false }
+}
+
+/// All tools of the server. Asking again notices what `Notice.ToolsChanged` announced.
+pub fn Client.tools(mut c: Client, cancel: std.tasks.CancelSource) -> Vec<Tool>
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks }
+    fails { Error }
+{
+    let tools: Vec<Tool> = []
+    if !c.has_tools { return tools }
+    let params = std.json.Value.Null
+    for _ in 0..MAX_ROUNDS {
+        let page = c.request("tools/list", params, cancel)?
+        if page.get_view("tools") is .Some(.List(items)) {
+            for i in 0..items.len() { c.add_tool(items[i], mut tools) }
+        }
+        let next = text_field(page, "nextCursor")
+        if next.is_empty() { return tools }
+        params = object([("cursor", .Str(next))])
+    }
+    tools
+}
+
+/// Over HTTP, a stateless server can ask for headers in a way that makes the tool unusable.
+priv fn Client.add_tool(mut c: Client, item: std.json.Value, mut tools: Vec<Tool>) {
+    let name = text_field(item, "name")
+    if name.is_empty() { return }
+    let schema = item.get("inputSchema") ?? object([("type", .Str("object"))])
+    if c.process.is_empty() && c.version == STATELESS {
+        let .Some(marked) = param_headers(schema) else {
+            c.notices.push(.Log { level: "warning", logger: c.config.client_name.clone(), text: "The tool $name is left out: its x-mcp-header marks break the rules" })
+            return
+        }
+        c.marked.insert(name.clone(), marked)
+    }
+    tools.push(Tool { name, description: text_field(item, "description"), schema })
+}
+
+/// Sends a request and waits for its result. A cancelled or late request is called off at the server.
+/// Failures that may pass are tried again: twice, once for resources, and never for a tool call,
+/// which the server may already have run.
+pub fn Client.request(mut c: Client, method: str, params: std.json.Value, cancel: std.tasks.CancelSource) -> std.json.Value
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks }
+    fails { Error }
+{
+    let extra: Vec<(str, std.json.Value)> = []
+    for _ in 0..MAX_ROUNDS {
+        let result = c.request_with_retries(method, with_fields(params, extra), cancel)?
+        if text_field(result, "resultType") != "input_required" { return result }
+        extra = input_responses(result, c.config.root)?
+    }
+    fail Error.Malformed("The server keeps asking for input")
+}
+
+priv fn with_fields(params: std.json.Value, extra: Vec<(str, std.json.Value)>) -> std.json.Value {
+    if extra.is_empty() { return params.clone() }
+    let fields: Vec<(str, std.json.Value)> = []
+    if params is .Object { keys, values } {
+        for i in 0..keys.len() { fields.push((keys[i].clone(), values[i].clone())) }
+    }
+    for (key, value) in extra { fields.push((key.clone(), value.clone())) }
+    object(fields)
+}
+
+priv fn Client.request_with_retries(mut c: Client, method: str, params: std.json.Value, cancel: std.tasks.CancelSource) -> std.json.Value
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks }
+    fails { Error }
+{
+    let left: u64 = if method == "tools/call" { 0 } else if method.starts_with("resources/") { 1 } else { 2 }
+    loop {
+        let error = try { return c.attempt(method, params, cancel)? } catch { e => e }
+        if error is .Http { status: 404, .. } && !c.http.session.is_empty() {
+            // The server has forgotten the session, so it has not looked at the request either.
+            c.http.session = ""
+            c.http.version = ""
+            c.initialize(cancel)?
+            continue
+        }
+        if left == 0 || !may_pass(error) { fail error }
+        left -= 1
+        std.tasks.sleep(std.time.millis(250)) catch { std.tasks.Cancelled {} => fail Error.Cancelled }
+    }
+}
+
+priv fn may_pass(error: Error) -> bool {
+    match error {
+        .Network(_) => true,
+        .Http { status, .. } => is_transient(status),
+        _ => false,
+    }
+}
+
+priv fn Client.attempt(mut c: Client, method: str, params: std.json.Value, cancel: std.tasks.CancelSource) -> std.json.Value
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks }
+    fails { Error }
+{
+    c.last_id += 1
+    let call = Call { id: c.last_id, timeout_ms: c.config.timeout_ms, deadline: Atomic.new(0) }
+    call.extend()
+    let body = encode_call(.Some(call.id), method, c.with_meta(method, params, call.id))
+    let outcome = try { if c.process.is_empty() { c.post(call, body, c.mirrored(method, params), cancel)? } else { c.exchange_lines(call, body, cancel)? } }
+    // A stateless server over HTTP sees that we stopped listening, and `initialize` cannot be called off.
+    let told = !c.version.is_empty() && !(c.process.is_empty() && c.version == STATELESS)
+    if outcome is .Err(.TimedOut(_) | .Cancelled) && told {
+        c.send(encode_call(.None, "notifications/cancelled", object([("requestId", std.json.Value.from_u64(call.id))])))
+    }
+    result_of(outcome?)?
+}
+
+/// Starts the time for an answer again.
+priv fn Call.extend(call: Call) needs { std.sys.Clock } {
+    call.deadline.store(std.sys.Clock.now() + call.timeout_ms * 1_000_000, .Release)
+}
+
+priv fn Call.check(call: Call, cancel: std.tasks.CancelSource) needs { std.sys.Clock } fails { Error } {
+    if cancel.is_cancelled() || std.tasks.scope_cancelled() { fail Error.Cancelled }
+    if std.sys.Clock.now() >= call.deadline.load(.Acquire) { fail Error.TimedOut(call.timeout_ms.to_f64() / 1000.0) }
+}
+
+priv fn Client.with_meta(c: Client, method: str, params: std.json.Value, id: u64) -> std.json.Value {
+    let meta: Vec<(str, std.json.Value)> = []
+    if method == "tools/call" { meta.push(("progressToken", std.json.Value.from_u64(id))) }
+    if c.version == STATELESS {
+        meta.push(("io.modelcontextprotocol/protocolVersion", .Str(STATELESS)))
+        meta.push(("io.modelcontextprotocol/clientInfo", c.client_info()))
+        meta.push(("io.modelcontextprotocol/clientCapabilities", capabilities()))
+        meta.push(("io.modelcontextprotocol/logLevel", .Str("info")))
+    }
+    if meta.is_empty() { params.clone() } else { with_fields(params, [("_meta", object(meta))]) }
+}
+
+priv fn Client.mirrored(c: Client, method: str, params: std.json.Value) -> Vec<(str, str)> {
+    if c.version != STATELESS { return [] }
+    let none: Vec<ParamHeader> = []
+    mirrored_headers(method, params, c.marked.get(text_field(params, "name")) ?? none)
+}
+
+priv fn Client.exchange_lines(mut c: Client, call: Call, body: str, cancel: std.tasks.CancelSource) -> std.json.Value
+    needs { http.Client, std.sys.Clock }
+    fails { Error }
+{
+    write_message(mut c.process[0], body)?
+    loop {
+        call.check(cancel)?
+        if read_message(mut c.process[0], POLL_NS)? is .Some(message) && c.answers(call, message) { return message }
+    }
+}
+
+priv fn Client.post(mut c: Client, call: Call, body: str, extra: Vec<(str, str)>, cancel: std.tasks.CancelSource) -> std.json.Value
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks }
+    fails { Error }
+{
+    let unlimited = http.ClientTimeout { headers_ms: 0, total_ms: 0, idle_ms: 0, ..http.ClientTimeout.default() }
+    let request = new_request(c.http, .Post, extra, body)?.with_timeout(unlimited)
+    let answer: Option<std.json.Value> = .None
+    let outcome = try {
+        while_wanted(call, cancel) {
+            exchange(request) { message =>
+                let found = c.answers(call, message)
+                if found { answer = .Some(message.clone()) }
+                found
+            }?
+        }?
+    }
+    if outcome is .Err(.Cancelled) { call.check(cancel)? }
+    let session = outcome?
+    if !session.is_empty() { c.http.session = session }
+    let .Some(message) = answer else { fail Error.Network("The server ended its answer early") }
+    message
+}
+
+/// Runs `body` until it ends, `cancel` is cancelled or the time for the answer is up. The outer
+/// scope is there because Blood does not let a task borrow the token of the scope that runs it.
+@inline
+priv fn while_wanted(call: Call, cancel: std.tasks.CancelSource, body: () -> str fails E) -> str needs { std.sys.Clock, std.tasks.Tasks } fails { Error, E } {
+    scope {
+        let request = std.tasks.scope_token()
+        scope {
+            let watcher = fork {
+                while (try call.check(cancel)).is_ok() { std.tasks.sleep(std.time.millis(20))? }
+                request.cancel()
+            }
+            defer std.tasks.Task.cancel(move watcher)
+            body()?
+        }
+    }
+}
+
+/// Deals with a message of the server. Returns true if it is the answer to `call`.
+priv fn Client.answers(mut c: Client, call: Call, message: std.json.Value) -> bool needs { http.Client, std.sys.Clock } {
+    let id = if message.get_view("id") is .Some(id) { id.as_u64() ?? 0 } else { 0 }
+    let method = text_field(message, "method")
+    if method.is_empty() {
+        if id == c.listening { c.listening = 0 }
+        return id == call.id
+    }
+    if message.get_view("id").is_some() { c.send(encode_answer(message, c.config.root)) }
+    if method == "notifications/progress" { call.extend() }
+    if notice_of(message) is .Some(notice) { c.notices.push(notice) }
+    false
+}
+
+/// For what gets no answer. A server that is gone is noticed by the next request.
+priv fn Client.send(mut c: Client, message: str) needs { http.Client } {
+    if c.process.is_empty() {
+        let _ = tell(c.http, .Post, message)
+    } else {
+        write_message(mut c.process[0], message) ?? ()
+    }
+}
+
+/// Reads what the server has sent since the last request. Over HTTP that is the `Listener`'s job.
+pub fn Client.poll(mut c: Client) needs { http.Client, std.sys.Clock } fails { Error } {
+    if c.process.is_empty() { return }
+    let nothing = Call { id: 0, timeout_ms: 0, deadline: Atomic.new(0) }
+    while read_message(mut c.process[0], 0)? is .Some(message) { let _ = c.answers(nothing, message) }
+    if c.listening == 0 { c.subscribe() }
+}
+
+/// Asks a stateless server on stdio to announce changes of its tools.
+priv fn Client.subscribe(mut c: Client) needs { http.Client } {
+    if c.version != STATELESS || !c.announces_tools || c.process.is_empty() { return }
+    c.last_id += 1
+    c.listening = c.last_id
+    c.send(c.listen_request(c.last_id))
+}
+
+priv fn Client.listen_request(c: Client, id: u64) -> str {
+    let wanted = object([("notifications", object([("toolsListChanged", .Bool(true))]))])
+    encode_call(.Some(id), "subscriptions/listen", c.with_meta("subscriptions/listen", wanted, id))
+}
+
+/// Receives what a server announces over HTTP, apart from the client and its requests.
+pub struct Listener { priv http: HttpEndpoint, priv body: str }
+
+/// `.None` for a server that announces nothing or needs no listener.
+pub fn Client.listener(mut c: Client) -> Option<Listener> {
+    if !c.process.is_empty() || !c.announces_tools { return .None }
+    c.last_id += 1
+    .Some(Listener { http: c.http.clone(), body: if c.version == STATELESS { c.listen_request(c.last_id) } else { "" } })
+}
+
+/// Follows the server's stream until it ends. Cancel the task scope to stop earlier.
+pub fn Listener.follow(l: Listener, on_notice: Notice -> ()) needs { http.Client } fails { Error } {
+    let (method, extra): (http.Method, Vec<(str, str)>) = if l.body.is_empty() { (.Get, []) } else { (.Post, [("Mcp-Method", "subscriptions/listen")]) }
+    let forever = http.ClientTimeout { total_ms: 0, idle_ms: 0, ..http.ClientTimeout.default() }
+    let _ = exchange(new_request(l.http, method, extra, l.body)?.with_timeout(forever)) { message =>
+        if notice_of(message) is .Some(notice) { on_notice(notice) }
+        false
+    }?
+}

@@ -28,17 +28,9 @@ Each provider has its own key. Models are named `<provider>/<id>`; the ids that 
 | `anthropic` | `ANTHROPIC_API_KEY` | `claude-*` |
 | `openai` | `OPENAI_API_KEY` | `gpt-*` |
 | `google` | `GEMINI_API_KEY` | `gemini-*` |
+| `mistral` | `MISTRAL_API_KEY` | `mistral-*` |
 
-A key can also be in `auth.json` in the agent directory
-(`~/.pi/agent`), which goes before the environment:
-
-```json
-{ "anthropic": { "type": "api_key", "key": "!pass show anthropic" } }
-```
-
-`key` is the key itself, `$NAME` or `${NAME}` for a variable, or `!command` for what a command prints; `$$` and
-`$!` stand for `$` and `!`. A command runs once, for at most ten seconds. An `env` object next to `key` holds variables that count
-for this provider only. Sign-ins that Pi saved there are left alone but not used.
+Keys can also be in a file, and other models added: see [Models and keys](#models-and-keys).
 
 Blood's TLS is unaudited, so use a separate key with a low spending limit.
 
@@ -49,7 +41,9 @@ In a terminal, `pi_blood` opens the interactive view and asks the prompt, if the
 
 | Key | Action |
 |---|---|
-| Enter | Send the prompt; while a turn runs, it stays in the editor |
+| Enter | Send the prompt. While a turn runs, the model gets it before its next reply |
+| Alt-Enter | The same, but while a turn runs the prompt waits until the model has finished |
+| Alt-Up | Put prompts that are still waiting back in the editor; cancelling does that too |
 | Shift-Enter, Ctrl-J | New line |
 | Up, Down | Move, and past the first or last line go through the prompts sent before |
 | Escape | Cancel the turn and kill the running command |
@@ -141,6 +135,29 @@ lookup do not require trust. Trust does not sandbox tools.
 When the context is nearly full, a summary replaces its older messages. Both modes say when that
 happens, print mode on stderr.
 
+## MCP servers
+
+`pi_blood` reads the same `mcp.json` as Pi: `~/.pi/agent/mcp.json`, and `.pi/mcp.json` of a trusted
+project. [Pi's page](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/mcp.md)
+describes the file.
+
+```sh
+./pi_blood mcp add files -- npx -y @modelcontextprotocol/server-filesystem .
+./pi_blood mcp add docs --url https://example.com/mcp --bearer-token-env-var DOCS_TOKEN
+./pi_blood mcp list
+./pi_blood mcp remove docs
+```
+
+`add` and `remove` take `-l` for the project's file. `list` connects to every enabled server and exits
+with 1 if one does not work or an entry is invalid; `--json` is for programs.
+
+The model sees tools with `"exposure": "direct"` at once and finds all others with `tool_search`,
+because there is no codemode here. `--exclude-tools` and entries of `--tools` that start with `mcp__` choose among
+MCP tools too. A `--tools` list without such entries has to name `tool_search` for the model to find them. What a server logs goes to `~/.pi/agent/mcp.log`. Not supported yet:
+signing in with OAuth, `auth`, and `/mcp`.
+
+## Options
+
 | Option | Meaning |
 |---|---|
 | `-p`, `--print` | Run the prompt and exit; implied when stdin or stdout is redirected |
@@ -167,8 +184,9 @@ happens, print mode on stderr.
 | `-nc`, `--no-context-files` | Do not read `AGENTS.md` files |
 | `--system-prompt <text or file>` | Replace the default system prompt |
 | `--append-system-prompt <text or file>` | Add to the system prompt. Repeatable |
-| `-a`, `--approve` | Trust project settings and skills for this run |
-| `--no-approve` | Skip protected project settings and skills for this run |
+| `--no-mcp` | Do not connect to MCP servers |
+| `-a`, `--approve` | Trust the settings, skills, prompts and MCP servers of the project for this run |
+| `--no-approve` | Skip them for this run |
 
 Sessions are saved in Pi's own format and place, `~/.pi/agent/sessions/`, so Pi can continue them
 and the reverse. `PI_CODING_AGENT_DIR` replaces `~/.pi/agent`. Files in Pi's older formats, versions 1
@@ -182,6 +200,38 @@ An exported page holds the whole session, with its other branches folded. Read i
 Prompts are cached at the provider. `PI_CACHE_RETENTION=long` keeps Anthropic's for an hour instead of five
 minutes, at a higher price.
 
+## Models and keys
+
+`auth.json` in the agent directory, `~/.pi/agent`, holds keys that go before those in the environment:
+
+```json
+{ "anthropic": { "type": "api_key", "key": "!pass show anthropic" } }
+```
+
+A key is written as itself, as `$NAME` or `${NAME}` for a variable, or as `!command` for what a command prints
+within ten seconds; `$$` and `$!` stand for `$` and `!`. The command runs once. An `env` object next to `key` holds
+variables that count for this provider only. Sign-ins that Pi saved there are left alone but not used.
+
+`models.json` in the same directory adds servers that speak a known API, and changes built-in providers:
+
+```json
+{
+  "providers": {
+    "ollama": {
+      "baseUrl": "http://localhost:11434/v1",
+      "api": "openai-completions",
+      "apiKey": "ollama",
+      "models": [{ "id": "qwen2.5-coder:7b", "contextWindow": 32768 }]
+    },
+    "anthropic": { "baseUrl": "https://proxy.example.com" }
+  }
+}
+```
+
+That model is `ollama/qwen2.5-coder:7b`. The fields are those of
+[Pi's reference](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models-configuration.md) for chat models;
+[PLAN.md](PLAN.md) lists what is left out. Keys and headers are written as in `auth.json`, but their commands run for every request.
+
 ## Develop
 
 Needs Clang 16+ and Blood; `workspace.blood` pins the version. Run the commands from the repository
@@ -193,8 +243,9 @@ The layout follows Pi's. Each package has its sources in `src/` and its tests in
 |---|---|---|
 | `packages/ai` | Messages, providers and streaming | |
 | `packages/agent` | The agent loop | `ai` |
+| `packages/mcp` | A Model Context Protocol client over stdio and streamable HTTP; knows nothing of the agent | |
 | `packages/tui` | Plain text and Markdown as styled terminal rows; knows nothing of the agent | |
-| `packages/coding-agent` | The program: command line, sessions, context, skills, compaction, tools and modes | `agent`, `ai`, `tui` |
+| `packages/coding-agent` | The program: command line, sessions, context, skills, compaction, tools, MCP servers and modes | `agent`, `ai`, `mcp`, `tui` |
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"

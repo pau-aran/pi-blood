@@ -1,0 +1,211 @@
+namespace pi_blood.mcp
+
+/// Starts the scripted server in `mode`. It logs what it receives to `log`.
+priv fn start_server(mode: str, log: str, timeout_ms: u64 = 5000, stateless: bool = false) -> Client
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks }
+    fails { Error }
+{
+    let env = std.sys.Env.vars()
+    env.push(("MODE", mode.clone()))
+    env.push(("LOG", log.clone()))
+    let config = Config {
+        endpoint: .Stdio { command: "bash", args: ["packages/mcp/test/testdata/server.sh"], env, cwd: "" },
+        root: "/work/my project", client_name: "tester", client_version: "1", timeout_ms, stateless,
+    }
+    let cancel = std.tasks.CancelSource.new()
+    defer cancel.close()
+    connect(config, cancel)?
+}
+
+priv fn call_tool(mut c: Client, name: str) -> str needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let cancel = std.tasks.CancelSource.new()
+    defer cancel.close()
+    c.request("tools/call", object([("name", .Str(name.clone())), ("arguments", object([]))]), cancel)?.encode()
+}
+
+/// Whether the process that the server left running is gone.
+priv fn left_nothing(log: str) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    for line in std.sys.Fs.read_text(log)?.lines() {
+        if !line.starts_with("child ") { continue }
+        let pid = std.num.parse_u64(line["child ".len()..])?
+        for _ in 0..100 {
+            if (try std.sys.Process.kill(pid, 0)).is_err() { break }
+            std.time.sleep(std.time.millis(20))
+        }
+        if (try std.sys.Process.kill(pid, 0)).is_ok() { return false }
+    }
+    true
+}
+
+test "a server is greeted, asked for every page of tools and stopped with its children" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("mcp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let log = dir.join("log")?
+        let c = start_server("", log)?
+        assert c.instructions == "Echoes." && c.has_tools && c.has_resources
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let tools = try c.tools(cancel)
+        close(move c)
+        let found = tools?
+        assert [tool.name.clone() for tool in found] == ["echo", "second"]
+        assert found[0].description == "Says it back" && found[0].schema.encode().contains("text")
+        assert found[1].schema.encode() == r#"{"type":"object"}"#
+        let sent = std.sys.Fs.read_text(log)?.lines()
+        assert sent[1] == r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{"roots":{}},"clientInfo":{"name":"tester","version":"1"}}}"#
+        assert sent[2] == r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+        assert sent[3] == r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#
+        assert sent[4] == r#"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{"cursor":"p2"}}"#
+        assert sent[5] == "stdin closed"
+        assert left_nothing(log)?
+    }
+}
+
+test "a server that ignores the end of its input and SIGTERM is killed with its children" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("mcp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let log = dir.join("log")?
+        close(start_server("stubborn", log)?)
+        assert left_nothing(log)?
+    }
+}
+
+test "requests of the server are answered while a call runs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("mcp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let log = dir.join("log")?
+        let c = start_server("", log)?
+        let answer = try call_tool(mut c, "ask")
+        let second = try call_tool(mut c, "echo")
+        close(move c)
+        assert answer?.contains("done") && second?.contains("done")
+        let sent = std.sys.Fs.read_text(log)?
+        assert sent.contains(r#"{"jsonrpc":"2.0","id":"r1","result":{"roots":[{"uri":"file:///work/my%20project"}]}}"#)
+        assert sent.contains(r#""id":"r2","error":{"code":-32601"#)
+    }
+}
+
+priv fn wait_for_notices(mut c: Client, count: u64) needs { http.Client, std.sys.Clock } {
+    for _ in 0..100 {
+        c.poll() ?? ()
+        if c.notices.len() >= count { return }
+        std.time.sleep(std.time.millis(20))
+    }
+}
+
+test "announcements are kept until they are taken" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("mcp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = start_server("", dir.join("log")?)?
+        let called = try call_tool(mut c, "announce")
+        wait_for_notices(mut c, 2)
+        let notices = std.mem.take(mut c.notices)
+        close(move c)
+        assert called.is_ok() && notices.len() == 2
+        assert notices[0] is .Log { level: "info", logger: "db", text: "{\"rows\":2}" }
+        assert notices[1] is .ToolsChanged
+    }
+}
+
+test "a late answer fails, unless progress shows that the server is at work" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("mcp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let log = dir.join("log")?
+        let c = start_server("", log, 500)?
+        let steps = try call_tool(mut c, "steps")
+        let slow = try call_tool(mut c, "slow")
+        close(move c)
+        assert steps?.contains("done")
+        assert slow is .Err(.TimedOut(_))
+        assert std.sys.Fs.read_text(log)?.contains(r#""method":"notifications/cancelled","params":{"requestId":3}"#)
+    }
+}
+
+test "a cancelled call returns at once and is called off at the server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("mcp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let log = dir.join("log")?
+        let c = start_server("", log, 60_000)?
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        cancel.cancel()
+        let outcome = try c.request("tools/call", object([("name", .Str("slow"))]), cancel)
+        close(move c)
+        assert outcome is .Err(.Cancelled)
+        assert std.sys.Fs.read_text(log)?.contains("notifications/cancelled")
+    }
+}
+
+test "a server that dies says why" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("mcp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let log = dir.join("log")?
+        let c = start_server("", log)?
+        let died = try call_tool(mut c, "die")
+        close(move c)
+        assert died is .Err(.Closed(message)) && message.ends_with("I died")
+        assert problem_of("crash", log) == "The server closed the connection\nserver is up\nno database"
+        assert problem_of("future", log) == "The server speaks protocol version 2099-01-01, which is not supported"
+        assert left_nothing(log)?
+    }
+}
+
+/// Why no connection comes about in `mode`.
+priv fn problem_of(mode: str, log: str) -> str needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
+    try {
+        close(start_server(mode, log)?)
+        "it connected"
+    } catch { e => e.text() }
+}
+
+test "a command that does not exist is a readable failure" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let config = Config { endpoint: .Stdio { command: "no-such-server", args: [], env: [], cwd: "" }, root: "/", client_name: "t", client_version: "1" }
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let text = try {
+            close(connect(config, cancel)?)
+            ""
+        } catch { e => e.text() }
+        assert text.starts_with("Cannot start no-such-server: ")
+    }
+}
+
+test "a server that refuses initialize is spoken to without a handshake" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        for mode in ["stateless", "exits"] {
+            let dir = std.r#test.TempDir.with_prefix("mcp")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let log = dir.join("log")?
+            let c = start_server(mode, log)?
+            let called = try call_tool(mut c, "input")
+            let refused = try call_tool(mut c, "elicit")
+            close(move c)
+            assert called?.contains("done")
+            assert refused is .Err(.Malformed(message)) && message.ends_with("elicitation/create")
+            let sent = std.sys.Fs.read_text(log)?
+            assert sent.contains(r#""method":"subscriptions/listen","params":{"notifications":{"toolsListChanged":true},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28""#)
+            assert sent.contains(r#""inputResponses":{"w":{"roots":[{"uri":"file:///work/my%20project"}]}},"requestState":"s1""#)
+            assert left_nothing(log)?
+        }
+    }
+}
+
+test "the stateless revision can be asked for" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("mcp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let log = dir.join("log")?
+        let c = start_server("", log, 5000, true)?
+        assert c.instructions == "Stateless."
+        close(move c)
+        assert !std.sys.Fs.read_text(log)?.contains("\"initialize\"")
+    }
+}

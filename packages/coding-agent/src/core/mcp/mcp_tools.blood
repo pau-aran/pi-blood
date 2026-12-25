@@ -1,0 +1,84 @@
+/// The tools of MCP servers as the model sees them.
+namespace pi_blood.coding_agent.mcp
+
+/// The longest tool name that providers accept.
+priv const MAX_NAME: u64 = 64
+
+/// `name` is what the model calls and `remote` what the server calls it. `about_server` helps to find it.
+pub struct McpTool {
+    pub name: str,
+    pub remote: str,
+    pub description: str,
+    pub schema: std.json.Value,
+    pub exposure: Exposure,
+    priv about_server: str,
+}
+
+/// The start of the name of every tool of `server`.
+priv fn tool_prefix(server: str) -> str { "mcp__${tool_name_part(server)}__" }
+
+/// Names the server's tools. Names that would be equal or too long all end in a hash instead.
+priv fn name_tools(server: ServerConfig, about_server: str, tools: Vec<pi_blood.mcp.Tool>) -> Vec<McpTool> {
+    let plain = ["${tool_prefix(server.name)}${tool_name_part(tool.name)}" for tool in tools]
+    let named: Vec<McpTool> = []
+    for i in 0..tools.len() {
+        let tool = tools[i].clone()
+        let same = [name.len() for name in plain if name == plain[i]].len()
+        named.push(McpTool {
+            name: if same > 1 || plain[i].len() > MAX_NAME { hashed_name(server.name, tool.name, plain[i]) } else { plain[i].clone() },
+            remote: tool.name.clone(),
+            description: tool.description.clone(),
+            schema: with_properties(tool.schema),
+            exposure: server.exposure_of(tool.name),
+            about_server: about_server.clone(),
+        })
+    }
+    named
+}
+
+/// The same tool gets the same name in Pi, so sessions can move between the two.
+priv fn hashed_name(server: str, tool: str, plain: str) -> str {
+    let hash = std.enc.hex_str(std.crypto.sha256("$server\0$tool"))
+    "${plain[..std.num.min(plain.len(), MAX_NAME - 9)]}_${hash[..8]}"
+}
+
+/// Some providers refuse an object without `properties`.
+priv fn with_properties(schema: std.json.Value) -> std.json.Value {
+    if schema.get_view("properties").is_some() { schema.clone() } else { with_member(schema, "properties", .Some(pi_blood.mcp.object([]))) }
+}
+
+/// A parameter whose name some providers refuse. Declaring the tool would fail every request.
+priv fn refused_parameter(tool: McpTool) -> Option<str> {
+    let .Some(.Object { keys, .. }) = tool.schema.get_view("properties") else { return .None }
+    for i in 0..keys.len() {
+        if !is_parameter_name(keys[i]) { return .Some(keys[i].clone()) }
+    }
+    .None
+}
+
+priv fn is_parameter_name(name: str) -> bool {
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '.' && b != '-' { return false }
+    }
+    !name.is_empty()
+}
+
+priv fn spec_of(tool: McpTool) -> pi_blood.ai.message.ToolSpec {
+    pi_blood.ai.message.ToolSpec { name: tool.name.clone(), description: tool.description.clone(), parameters: tool.schema.encode() }
+}
+
+priv const RESOURCE_TOOLS: [str; 3] = ["list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"]
+priv const LIST_PARAMETERS: str = r#"{"type":"object","properties":{"server":{"type":"string","description":"Name of one MCP server; without it, all servers are listed"},"cursor":{"type":"string","description":"The nextCursor of the previous page, together with its server"}}}"#
+
+priv fn resource_tools(exposure: Exposure) -> Vec<McpTool> {
+    let described: Vec<(str, str, str)> = [
+        (RESOURCE_TOOLS[0], "List the resources of MCP servers, such as files, schemas and documents, as JSON.", LIST_PARAMETERS),
+        (RESOURCE_TOOLS[1], "List the URI templates of MCP servers, for resources that list_mcp_resources does not name.", LIST_PARAMETERS),
+        (RESOURCE_TOOLS[2], "Read one resource of an MCP server.", r#"{"type":"object","properties":{"server":{"type":"string","description":"Name of the MCP server"},"uri":{"type":"string","description":"URI of the resource"}},"required":["server","uri"]}"#),
+    ]
+    [McpTool {
+        name: name.clone(), remote: "", description: description.clone(),
+        schema: std.json.Value.parse(parameters) ?? .Null, exposure, about_server: "",
+    } for (name, description, parameters) in described]
+}

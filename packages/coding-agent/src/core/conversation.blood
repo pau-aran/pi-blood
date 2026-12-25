@@ -63,15 +63,18 @@ pub enum Progress {
     CompactionStart { reason: CompactionReason },
     /// `Err` holds why nothing was compacted. The run goes on, except after an `Overflow`.
     CompactionEnd { reason: CompactionReason, outcome: Result<Compacted, str> },
+    /// Something that the user has to look at. The run goes on.
+    Problem { message: str },
 }
 
-/// What to tell the user about a compaction; `.None` for anything else.
+/// What to tell the user about a compaction or a problem; `.None` for anything else.
 pub fn Progress.compaction_notice(progress: Progress) -> Option<str> {
     match progress {
         .CompactionStart(.Threshold) => .Some("The context is nearly full; compacting it"),
         .CompactionStart(.Overflow) => .Some("The context is too long for the model; compacting it"),
         .CompactionEnd { outcome: .Ok(done), .. } => .Some("Replaced older messages with a summary; the context was ${done.tokens_before} tokens"),
         .CompactionEnd { outcome: .Err(reason), .. } => .Some("Could not compact the context: $reason"),
+        .Problem(message) => .Some(message.clone()),
         .Agent(_) | .User(_) => .None,
     }
 }
@@ -114,7 +117,7 @@ priv fn budget_for(settings: pi_blood.coding_agent.settings.Settings, model: pi_
 }
 
 /// Tools work in `cwd`, an absolute path. Context files, skills and prompt templates are read once,
-/// here. `model_name` is anything `provider.select_model` reads, with an optional `:level` to think at;
+/// here. `model_name` is anything `Registry.model` reads, with an optional `:level` to think at;
 /// without one a resumed session keeps its model. A new session file is created only once the model and its key are known. Unless
 /// `settings.trusted`, project-local resources are skipped with warnings.
 pub fn start(
@@ -138,8 +141,8 @@ pub fn start(
         .Copy { session, .. } => session.thinking(),
         _ => .None,
     }
-    let (given, suffix) = split_level(model_name.clone() ?? "")
-    let model = pi_blood.ai.provider.select_model(if given.is_empty() { recorded.clone() ?? default_model(settings) } else { given })?
+    let (given, suffix) = split_level(registry, model_name.clone() ?? "")
+    let model = registry.model(if given.is_empty() { recorded.clone() ?? default_model(settings) } else { given })?
     let budget = budget_for(settings, model)?
     registry.unlock(model.provider)?
     let (session, messages, summary) = open_storage(move storage, cwd, model, recorded)?
@@ -275,7 +278,7 @@ pub fn Conversation.run(
     incoming: () -> Vec<str>,
     report: Progress -> (),
 ) -> pi_blood.ai.message.StopReason
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    needs { http.Client, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
     fails { ConversationError }
 {
     let recovered = false
@@ -289,7 +292,9 @@ pub fn Conversation.run(
             let message = c.add_user_message(text)?
             report(.User(message))
         }
-        let stop = c.run_round(cancel) { event => report(.Agent(event.clone())) }?
+        let offer = pi_blood.coding_agent.mcp.Mcp.offer(c.messages.view_of(), cancel)
+        for problem in offer.problems { report(.Problem(problem.clone())) }
+        let stop = c.run_round(offer, cancel) { event => report(.Agent(event.clone())) }?
         if c.budget.enabled && stop is .Error && !recovered && overflowed(c) {
             recovered = true
             if !c.auto_compact(.Overflow, cancel, report) { return stop }
@@ -322,10 +327,11 @@ priv fn now_ms() -> u64 needs { std.sys.Clock } {
 /// `agent.run` would ask again by itself, so its second request gets an empty reply that ends it.
 priv fn Conversation.run_round(
     mut c: Conversation,
+    offer: pi_blood.coding_agent.mcp.Offer,
     cancel: std.tasks.CancelSource,
     on_event: pi_blood.ai.message.Event -> (),
 ) -> pi_blood.ai.message.StopReason
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    needs { http.Client, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
     fails { ConversationError }
 {
     let messages = std.mem.take(mut c.messages)
@@ -341,7 +347,9 @@ priv fn Conversation.run_round(
             { history, emit =>
                 if asked { end_of_round() } else {
                     asked = true
-                    ask(c, c.system, history, c.tools.clone(), cancel, emit)
+                    let available = c.tools.clone()
+                    available.append_cloned(offer.tools)
+                    ask(c, if offer.section.is_empty() { c.system.clone() } else { "${c.system}\n${offer.section}\n" }, history, available, cancel, emit)
                 }
             },
             { call => execute(call, c.cwd, c.tools.view_of(), cancel, c.settings.shell) },
@@ -485,7 +493,7 @@ pub fn Conversation.set_model(mut c: Conversation, name: str)
     needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
     fails { pi_blood.ai.provider.SetupError, ConversationError }
 {
-    let model = pi_blood.ai.provider.select_model(name)?
+    let model = c.registry.model(name)?
     let budget = budget_for(c.settings, model)?
     c.registry.unlock(model.provider)?
     save(mut c.session, .Model { provider: model.provider.clone(), id: model.id.clone() })?
@@ -633,9 +641,9 @@ priv fn has_tool(enabled: [pi_blood.ai.message.ToolSpec], name: str) -> bool {
 
 priv fn execute(call: pi_blood.ai.message.ToolCall, cwd: str, enabled: [pi_blood.ai.message.ToolSpec], cancel: std.tasks.CancelSource, shell: pi_blood.coding_agent.settings.Shell)
     -> Option<pi_blood.ai.message.ToolResult>
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
+    needs { pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
 {
-    if !has_tool(enabled, call.name) { return .None }
+    if !has_tool(enabled, call.name) { return pi_blood.coding_agent.mcp.Mcp.call(call, cancel) }
     let outcome = match call.name {
         "bash" => return .Some(pi_blood.coding_agent.bash_tool.run(call, cwd, cancel, shell)),
         "read" => try pi_blood.coding_agent.file_tools.run_read(cwd, call.arguments),
