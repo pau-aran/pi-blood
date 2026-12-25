@@ -63,10 +63,108 @@ test "a colon in a model's id is not a level" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("colon")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        std.sys.write_text(dir.join("models.json")?, r#"{"providers": {"near": {"baseUrl": "http://localhost:1/v1", "api": "openai-completions", "models": [{"id": "qwen:high"}]}}}"#)?
+        std.sys.write_text(dir.join("models.json")?, r#"{"providers": {"near": {"baseUrl": "http://localhost:1/v1", "api": "openai-completions", "apiKey": "k", "models": [{"id": "b:7b"}, {"id": "qwen:high"}]}}}"#)?
         let registry = pi_blood.coding_agent.registry.load(dir.path(), std.sys.Env.snapshot())
-        assert split_level(registry, "a/b:7b") == ("a/b:7b", .None)
-        assert split_level(registry, "a/b:7b:low") == ("a/b:7b", .Some(.Low))
-        assert split_level(registry, "near/qwen:high") == ("near/qwen:high", .None)
+        for (name, id, level) in [("near/b:7b", "b:7b", pi_blood.ai.message.thinking_level("")), ("near/b:7b:low", "b:7b", .Some(.Low)), ("near/qwen:high", "qwen:high", .None)] {
+            let choice = registry.choose(name)?
+            assert choice.model.id == id && choice.thinking == level
+        }
+    }
+}
+
+/// The first model and level with `settings` in `settings.json` and `keys` in the environment, and the warnings.
+priv fn started(settings: str, keys: Vec<(str, str)>, name: Option<str>, options: StartOptions, move storage: Storage = .Unsaved) -> str
+    needs { std.sys.Clock, std.sys.Process, std.sys.Random }
+    fails { std.Malformed, std.sys.IoError }
+{
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from(keys)?) } {
+        std.sys.Fs.make_dir_all("/.pi/agent")?
+        std.sys.write_text("/.pi/agent/settings.json", settings)?
+        try {
+            let c = start(name, "/", move storage, pi_blood.coding_agent.settings.load_settings("/", "/.pi/agent", "/", .Some(false)), pi_blood.coding_agent.registry.load("/.pi/agent", std.sys.Env.snapshot()), options)?
+            let lines: Vec<str> = ["${c.model().provider}/${c.model().id} ${c.thinking().name()}"]
+            lines.append_cloned(c.warnings)
+            std.text.join(lines, "\n")
+        } catch {
+            pi_blood.ai.provider.SetupError { message } | ConversationError { message } => "! $message",
+        }
+    }
+}
+
+test "the first model comes from the flag, the settings, the scope, or whoever has a key" {
+    provide { std.sys.Host } {
+        let all: Vec<(str, str)> = [("ANTHROPIC_API_KEY", "a"), ("OPENAI_API_KEY", "o"), ("GEMINI_API_KEY", "g")]
+        let google: Vec<(str, str)> = [("GEMINI_API_KEY", "g")]
+        let none = StartOptions {}
+        assert started("{}", all, .None, none)? == "anthropic/claude-opus-5-6 medium"
+        assert started("{}", google, .None, none)? == "google/gemini-4-argon medium"
+        assert started("{}", [], .None, none)? == "! ANTHROPIC_API_KEY is not set, and anthropic models need it"
+        assert started(r#"{"defaultProvider":"openai"}"#, all, .None, none)? == "openai/gpt-6.3-astra medium"
+        assert started(r#"{"defaultProvider":"openai"}"#, google, .None, none)? == "! OPENAI_API_KEY is not set, and openai models need it"
+        let scoped = r#"{"defaultModel":"claude-haiku-5-5","enabledModels":["gpt-6-luna:low","haiku:high"]}"#
+        assert started(scoped, all, .None, none)? == "anthropic/claude-haiku-5-5 high"
+        assert started(scoped, all, .None, StartOptions { models: .Some(["luna", "opus-9"]) })? == "openai/gpt-6-luna medium\nNo available model matches \"opus-9\""
+        assert started(scoped, all, .Some("sonnet"), none)? == "anthropic/claude-sonnet-5-6 medium"
+    }
+}
+
+test "the level comes from the flag, the pattern, the session, or the settings, as far as the model has it" {
+    provide { std.sys.Host } {
+        let key: Vec<(str, str)> = [("ANTHROPIC_API_KEY", "a"), ("OPENAI_API_KEY", "o")]
+        let settings = r#"{"defaultThinkingLevel":"low","modelThinkingLevels":{"anthropic/claude-opus-5-6":"xhigh"}}"#
+        let high = StartOptions { thinking: .Some(.High) }
+        assert started(settings, key, .None, StartOptions {})? == "anthropic/claude-opus-5-6 xhigh"
+        assert started(settings, key, .Some("sonnet"), StartOptions {})? == "anthropic/claude-sonnet-5-6 low"
+        assert started(settings, key, .Some("sonnet:max"), high)? == "anthropic/claude-sonnet-5-6 high"
+        assert started(settings, key, .Some("openai/unlisted:max"), StartOptions {})?.starts_with("openai/unlisted ")
+        let session = pi_blood.coding_agent.session.in_memory("/")?
+        let _ = session.append_model_change("anthropic", "claude-haiku-5-5")?
+        let _ = session.append_thinking_change(.Minimal)?
+        assert started(settings, key, .None, StartOptions {}, .Resume(session.clone()))? == "anthropic/claude-haiku-5-5 minimal"
+        assert started(settings, key, .None, high, .Resume(session.clone()))? == "anthropic/claude-haiku-5-5 high"
+    }
+}
+
+test "a key from the command line goes to its provider only" {
+    provide { std.sys.Host } {
+        let options = StartOptions { api_key: .Some("k") }
+        assert started("{}", [], .Some("openai/gpt-6-luna"), options)? == "openai/gpt-6-luna medium"
+        assert started("{}", [], .Some("gpt-6-luna"), options)? == "! Several providers have \"gpt-6-luna\": openai, azure. Choose one with --provider"
+        let c = start_test("/")?
+        c.registry.use_key("anthropic", "k")
+        let switched: Option<()> = try c.set_model("openai/gpt-6-luna")
+        assert switched.is_none() && c.model().provider == "anthropic"
+    }
+}
+
+test "cycling goes through the scope, and levels through those of the model" {
+    provide { std.sys.Host } {
+        let c = start_test("/")?
+        c.scope = c.registry.scope(["opus-5-6", "haiku:low"], mut c.warnings)
+        assert c.cycle_model(true)? && c.model().id == "claude-haiku-5-5" && c.thinking() == .Low
+        assert c.cycle_model(true)? && c.model().id == "claude-opus-5-6" && c.thinking() == .Low
+        assert c.cycle_model(false)? && c.model().id == "claude-haiku-5-5" && c.cycle_model(true)?
+        c.cycle_thinking()?
+        assert c.thinking() == .Medium
+        c.pick_model("sonnet:max")?
+        assert c.model().id == "claude-sonnet-5-6" && c.thinking() == .Max && c.history().thinking() == .Some(.Max)
+        assert c.registry.key("anthropic")? == "test-key"
+        c.scope = [c.scope[0].clone()]
+        assert c.cycle_model(true)? && c.model().id == "claude-opus-5-6" && !c.cycle_model(true)?
+    }
+}
+
+test "commands of the model can read the session, and only those" {
+    let line = "echo \"$$PI_PROVIDER/$$PI_MODEL $$PI_REASONING_LEVEL $${PI_SESSION_FILE-none} $$AI_AGENT $$PI_SESSION_ID\""
+    let call = std.json.object()
+    call.push("command", .Str(line))
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([calls("bash", call.finish().encode()), says("Done")]) } {
+        let c = start_test("/")?
+        c.env = pi_blood.coding_agent.child_env.marked(std.sys.EnvMap.from([("PI_SESSION_FILE", "/stale")])?)
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let _ = c.run_turn("go", cancel) { _ => () }?
+        assert http.ClientStubCtrl.requests()[1].body is .Json(data) && data.contains("anthropic/claude-opus-5-6 medium none pi ${c.history().id}\\n")
+        assert c.env.get("PI_MODEL").is_none() && c.env.get("PI_CODING_AGENT") == .Some("true")
     }
 }

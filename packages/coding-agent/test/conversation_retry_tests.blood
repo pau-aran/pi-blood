@@ -1,0 +1,62 @@
+namespace pi_blood.coding_agent.conversation
+
+const DOWN: http.StubReply = .Ok { status: 503, body: [] }
+
+/// A conversation that asks again up to twice, after a few milliseconds.
+priv fn start_retrying() -> Conversation
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { std.Malformed, pi_blood.ai.provider.SetupError, ConversationError }
+{
+    let c = start_test("/")?
+    c.auto_retry = true
+    c.settings.retry.max_retries = 2
+    c.settings.retry.base_delay_ms = 5
+    c
+}
+
+/// Why a run of the prompt `go` stopped, and what it reported.
+priv fn run_go(mut c: Conversation) -> (pi_blood.ai.message.StopReason, str)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    fails { ConversationError }
+{
+    let cancel = std.tasks.CancelSource.new()
+    defer cancel.close()
+    let prompts: Vec<str> = ["go"]
+    let reports = ""
+    let stop = provide { pi_blood.coding_agent.mcp.Mcp.None } { c.run(cancel, { => std.mem.take(mut prompts) }) { progress => reports.push(describe(progress)) }? }
+    (stop, reports)
+}
+
+test "a failure that passes is asked again, and tool rounds after it go on" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([DOWN, DOWN, calls("read", "{}"), DOWN, says("Done")]) } {
+        let c = start_retrying()?
+        assert run_go(mut c)? == (.Stop, "user reply wait1/2 reply wait2/2 reply tool recovered2 reply wait1/2 reply recovered1 ")
+        assert sent(4)?.contains("tool_result")
+    }
+}
+
+test "retries stop at the limit, for an error that stays, and when they are turned off" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { http.Client.Stub(http.ClientStubConfig { default_reply: .Some(DOWN) }) } {
+            let c = start_retrying()?
+            assert run_go(mut c)? == (.Error, "user reply wait1/2 reply wait2/2 reply gave-up2:anthropic returned HTTP 503 ")
+            c.auto_retry = false
+            assert run_go(mut c)? == (.Error, "user reply ")
+        }
+        provide { http.Client.Stub(http.ClientStubConfig { default_reply: .Some(.Ok { status: 400, body: [] }) }) } {
+            assert run_go(mut start_retrying()?)? == (.Error, "user reply ")
+        }
+    }
+}
+
+test "a summary is asked for again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([says("First"), says("Second"), DOWN, DOWN, says("Notes")]) } {
+        let c = start_retrying()?
+        let _ = run_long_turn(mut c)?
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let reports = ""
+        assert c.compact(.None, cancel) { progress => reports.push(describe(progress)) }?.summary == "Notes"
+        assert reports == "summary-wait summary-again summary-wait summary-again summary-done "
+    }
+}

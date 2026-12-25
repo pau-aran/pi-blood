@@ -129,7 +129,8 @@ and events come out as JSON lines on stdout, in the format of
 It serves these commands of [Pi's list](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/rpc-commands.md),
 and answers any other with an error:
 
-- `prompt`, `steer`, `follow_up`, `abort`, `clear_queue`, `compact`
+- `prompt`, `steer`, `follow_up`, `abort`, `clear_queue`
+- `compact`, `set_auto_compaction`, `set_auto_retry`, `abort_retry`
 - `set_model`, `cycle_model`, `get_available_models`
 - `set_thinking_level`, `cycle_thinking_level`, `get_available_thinking_levels`
 - `get_state`, `get_messages`, `get_last_assistant_text`, `get_session_stats`
@@ -137,7 +138,7 @@ and answers any other with an error:
 - `get_fork_messages`, `get_entries`, `get_tree`, `export_html`
 - `bash`, `abort_bash`
 
-A prompt with images is refused. During a run, a new model, thinking level or session name takes effect when it ends, and so
+A prompt with images is refused. During a run, a new model, thinking level or session name and the two `set_auto` commands take effect when it ends, and so
 do queries for entries when the session is not saved. Closing stdin, or SIGTERM, cancels
 what is running, kills its processes and exits. A second signal exits at once.
 
@@ -156,6 +157,9 @@ Project trust uses the nearest saved directory decision in the agent directory's
 `defaultProjectTrust` (`ask`, `always` or `never`). `ask` skips protected resources outside interactive
 mode. Use `/trust` to save a decision for future runs. Context files and the initial `sessionDir`
 lookup do not require trust. Trust does not sandbox tools.
+
+A request that fails for a reason that may pass, such as an overloaded provider, is sent again up to three
+times, after two, four and eight seconds. The `retry` settings change that.
 
 When the context is nearly full, a summary replaces its older messages. Both modes say when that
 happens, print mode on stderr.
@@ -235,6 +239,22 @@ minutes, at a higher price.
 
 ## Models and keys
 
+Choose the model with these flags. A pattern is an id, with or without its provider, or part of an id or name;
+`:high` or another thinking level can follow it.
+
+| Flag | Use |
+|---|---|
+| `--model <pattern>` | The model to use, such as `sonnet:high` |
+| `--provider <name>` | Look for `--model` at this provider only |
+| `--thinking <level>` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`, or the closest that the model has |
+| `--models <patterns>` | Comma-separated patterns, also with `*`, to start with and cycle through |
+| `--api-key <key>` | A key for this run only, for the provider of `--model` or `--models` |
+| `--list-models [search]` | List the models that have a key |
+
+Without them, a resumed session keeps its model and level, and a new one takes `defaultProvider`, `defaultModel`,
+`defaultThinkingLevel`, `modelThinkingLevels` and `enabledModels` from the settings. `thinkingBudgets` sets the tokens for
+models that take a number.
+
 `auth.json` in the agent directory, `~/.pi/agent`, holds keys that go before those in the environment:
 
 ```json
@@ -264,6 +284,9 @@ variables that count for this provider only. Sign-ins that Pi saved there are le
 That model is `ollama/qwen2.5-coder:7b`. The fields are those of
 [Pi's reference](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models-configuration.md) for chat models;
 [PLAN.md](PLAN.md) lists what is left out. Keys and headers are written as in `auth.json`, but their commands run for every request.
+
+Programs that `pi_blood` starts see `AI_AGENT=pi` and `PI_CODING_AGENT=true`. Commands of the model's `bash` tool also see
+`PI_SESSION_ID`, `PI_SESSION_FILE` if the session is saved, `PI_PROVIDER`, `PI_MODEL` and `PI_REASONING_LEVEL`.
 
 ## Develop
 
