@@ -1,0 +1,129 @@
+/// Which sessions `/resume` shows for what is typed, and in which order.
+namespace pi_blood.coding_agent.interactive
+
+/// Every one of `words` has to be somewhere in a session, or else `pattern` has to match.
+priv struct SessionQuery {
+    priv words: Vec<QueryWord> = [],
+    priv pattern: Option<regex.Matcher> = .None,
+    /// There is a pattern that is none, so that nothing matches.
+    priv is_wrong: bool = false,
+}
+
+/// In quotes a word can have spaces, and has to be there as it is.
+priv struct QueryWord { priv text: str, priv is_quoted: bool }
+
+/// A match in the name goes before one elsewhere, and that before letters that are only in order.
+priv const IN_NAME: f64 = 0.0
+priv const IN_TEXT: f64 = 1_000_000.0
+priv const IN_ORDER: f64 = 2_000_000.0
+
+priv fn read_query(text: str) -> SessionQuery {
+    let query = text.trim()
+    if (try std.text.strip_prefix(query, "re:")) is .Ok(rest) {
+        let source = rest.trim()
+        if source.is_empty() { return SessionQuery { is_wrong: true } }
+        return try { SessionQuery { pattern: .Some(regex.Matcher.compile("(?i:$source)", regex.CompileOptions { budget: .Runtime })?) } } catch {
+            regex.Refused { .. } => SessionQuery { is_wrong: true },
+        }
+    }
+    let quoted = query.split("\"")
+    // A quote without another is a letter like any other.
+    if quoted.len() % 2 == 0 { return SessionQuery { words: loose_words(query) } }
+    let words: Vec<QueryWord> = []
+    for i in 0..quoted.len() {
+        if i % 2 == 0 {
+            words.append_move(loose_words(quoted[i]))
+        } else if !quoted[i].trim().is_empty() {
+            words.push(QueryWord { text: quoted[i].trim(), is_quoted: true })
+        }
+    }
+    SessionQuery { words }
+}
+
+priv fn loose_words(text: str) -> Vec<QueryWord> {
+    [QueryWord { text: word.clone(), is_quoted: false } for word in one_spaced(text).split(" ") if !word.is_empty()]
+}
+
+/// `text` with one space wherever it has any.
+priv fn one_spaced(text: str) -> str {
+    let even = text.replace("\n", " ").replace("\t", " ").replace("\r", " ")
+    std.text.join([word.clone() for word in even.split(" ") if !word.is_empty()], " ")
+}
+
+/// How well `x` matches, where less is better; `.None` when it does not.
+priv fn session_score(x: SavedSession, query: SessionQuery) -> Option<f64> {
+    if query.is_wrong { return .None }
+    if query.pattern is .Some(pattern) {
+        if !x.name.is_empty() && regex.is_match(pattern, x.name) { return .Some(IN_NAME) }
+        return if regex.is_match(pattern, x.id) || regex.is_match(pattern, x.text) || regex.is_match(pattern, x.cwd) { .Some(IN_TEXT) } else { .None }
+    }
+    let total = 0.0
+    for word in query.words { total += query_word_score(x, word)? }
+    .Some(total)
+}
+
+priv fn query_word_score(x: SavedSession, word: QueryWord) -> Option<f64> {
+    let wanted = one_spaced(std.text.ascii_lower_str(word.text))
+    let name = one_spaced(std.text.ascii_lower_str(x.name))
+    if name.contains(wanted) { return .Some(IN_NAME + (pi_blood.tui.letters_score(wanted, name) ?? 0.0)) }
+    if std.text.ascii_lower_str(x.id).contains(wanted) || x.text.contains(wanted) || std.text.ascii_lower_str(x.cwd).contains(wanted) { return .Some(IN_TEXT) }
+    if word.is_quoted { return .None }
+    let best: Option<f64> = .None
+    for field in [x.name.clone(), x.cwd.clone()] {
+        let .Some(score) = pi_blood.tui.letters_score(word.text, field) else { continue }
+        if best.is_none() || score < (best ?? 0.0) { best = .Some(score) }
+    }
+    .Some(IN_ORDER + best?)
+}
+
+/// The sessions to show, by their places in `list.all`, each with the lines of the tree in front of it.
+priv fn sessions_shown(list: SessionList, query: str) -> Vec<(u64, str)> {
+    let shown = [i for i in 0..list.all.len() if (list.is_all || list.all[i].is_here) && (!list.only_named || !list.all[i].name.is_empty())]
+    if query.trim().is_empty() {
+        if list.order == .Threaded { return threads(list.all, shown) }
+        return [(i, "") for i in shown]
+    }
+    let asked = read_query(query)
+    let found: Vec<(f64, u64)> = []
+    for i in shown { if session_score(list.all[i], asked) is .Some(score) { found.push((score, i)) } }
+    // The newest come first already.
+    if list.order != .Recent { found.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { a.1.cmp(b.1) } } }
+    [(i, "") for (_, i) in found]
+}
+
+/// Copies below the session they were made from. Where something was said last comes first.
+priv fn threads(all: Vec<SavedSession>, shown: Vec<u64>) -> Vec<(u64, str)> {
+    let places: Map<str, u64> = Map.new()
+    for i in 0..shown.len() { places.insert(all[shown[i]].path.clone(), i) }
+    let parents: Vec<Option<u64>> = [if all[i].parent is .Some(path) { places.lookup(path) } else { .None } for i in shown]
+    let latest: Vec<i64> = [all[i].active for i in shown]
+    for i in 0..shown.len() {
+        let at = parents[i]
+        let steps: u64 = 0
+        while at is .Some(parent) && steps < shown.len() {
+            latest[parent] = std.num.max(latest[parent], all[shown[i]].active)
+            at = parents[parent]
+            steps += 1
+        }
+    }
+    let by_time = [i for i in 0..shown.len()]
+    by_time.sort_by { a, b => latest[b].cmp(latest[a]).then(a.cmp(b)) }
+    let rows: Vec<(u64, str)> = []
+    // What is still to be shown, the next one last: the row, what goes in front of it, and in front of its copies.
+    let open: Vec<(u64, str, str)> = []
+    let last_first = by_time.clone()
+    last_first.reverse()
+    for i in last_first { if parents[i].is_none() { open.push((i, "", "   ")) } }
+    while !open.is_empty() {
+        let (at, lead, below) = open[open.len() - 1].clone()
+        open.truncate(open.len() - 1)
+        rows.push((shown[at], lead))
+        let copies = [i for i in by_time if parents[i] == .Some(at)]
+        for k in 0..copies.len() {
+            let is_last = k == 0
+            let copy = copies[copies.len() - 1 - k]
+            open.push((copy, "$below${if is_last { "└─ " } else { "├─ " }}", "$below${if is_last { "   " } else { "│  " }}"))
+        }
+    }
+    rows
+}
