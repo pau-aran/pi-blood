@@ -1,0 +1,62 @@
+namespace pi_blood.coding_agent.rpc_server
+
+/// The notices for the client as `kind: message`, its questions, and which prompts were dealt with.
+priv fn told(records: Vec<str>) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    for line in records {
+        let record = std.json.Value.parse(line)?
+        let method = pi_blood.mcp.text_field(record, "method")
+        if method == "notify" { out.push("${pi_blood.mcp.text_field(record, "notifyType")}: ${pi_blood.mcp.text_field(record, "message")}") }
+        else if !method.is_empty() { out.push("$method ${pi_blood.mcp.text_field(record, "title")}") }
+        else if line.contains(r#""data":{"disposition":"handled"}"#) { out.push("handled ${pi_blood.mcp.text_field(record, "id")}") }
+    }
+    out
+}
+
+test "/mcp is answered with notices, asks which server, and takes the address of a sign-in" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, pi_blood.coding_agent.mcp.Mcp.None } {
+        let servers = pi_blood.coding_agent.mcp.pretended_servers()?
+        let states: Vec<pi_blood.coding_agent.mcp.State> = [.Connected, .Connected, .Connected, .Disabled]
+        provide { std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            provide { pi_blood.coding_agent.mcp.Mcp.Pretend(servers, states), std.sys.Process.Refused } {
+                let records = serve_with("/", .Unsaved, [], [
+                    ("", r#"{"id":"1","type":"prompt","message":"/mcp"}"#),
+                    (r#""id":"1","type":"response""#, r#"{"id":"2","type":"prompt","message":"/mcp login"}"#),
+                    (r#""select""#, r#"{"type":"extension_ui_response","id":"other","value":"web"}"#),
+                    ("", r#"{"type":"extension_ui_response","id":"QUESTION","value":"site"}"#),
+                    ("sign-in to site", r#"{"type":"extension_ui_response","id":"QUESTION","value":"http://127.0.0.1/callback"}"#),
+                    (r#""id":"2","type":"response""#, r#"{"id":"3","type":"prompt","message":"/mcp login web"}"#),
+                    ("sign-in to web", r#"{"type":"extension_ui_response","id":"QUESTION","cancelled":true}"#),
+                    (r#""id":"3","type":"response""#, r#"{"id":"4","type":"prompt","message":"/mcp reconnect"}"#),
+                    ("", r#"{"id":"5","type":"steer","message":"/mcp"}"#),
+                    (r#""id":"5""#, ""),
+                ])?
+                let said = told(records)?
+                assert said[0].starts_with("info: local: connected (codemode, user)\n  x\n") && said[1] == "handled 1"
+                assert said[2] == "select MCP server" && said[3] == "info: Open this address in a browser:\n\nhttps://sign.in/site"
+                assert said[4].starts_with("input Waiting for the sign-in to site") && said[5..7] == ["info: site got http://127.0.0.1/callback", "handled 2"]
+                assert said[8].starts_with("input ") && said[9..11] == ["info: web got nothing", "handled 3"]
+                assert answer(records, "5").contains("does not wait in a queue")
+            }
+        }
+    }
+}
+
+test "/mcp works during a run, and says how a command went wrong" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, pi_blood.coding_agent.mcp.Mcp.None } {
+        let servers = pi_blood.coding_agent.mcp.pretended_servers()?
+        let states: Vec<pi_blood.coding_agent.mcp.State> = [.Connected, .Connected, .Connected, .Disabled]
+        provide { std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()), pi_blood.coding_agent.mcp.Mcp.Pretend(servers, states) } {
+            let records = serve_with("/", .Unsaved, [pi_blood.coding_agent.conversation.calls("bash", r#"{"command":"sleep 300"}"#), pi_blood.coding_agent.conversation.says("Done")], [
+                ("", r#"{"id":"1","type":"prompt","message":"go"}"#),
+                ("tool_execution_start", r#"{"id":"2","type":"prompt","message":"/mcp reconnect broken"}"#),
+                (r#""id":"2","type":"response""#, r#"{"id":"3","type":"prompt","message":"/mcp dance web"}"#),
+                (r#""id":"3","type":"response""#, r#"{"id":"4","type":"abort"}"#),
+                ("agent_settled", ""),
+            ])?
+            let said = told(records)?
+            assert said[..2] == ["error: broken is broken", "handled 2"] && said[2].starts_with("warning: Use it as /mcp") && said[3] == "handled 3"
+            assert asked(0).contains(r#""text":"go""#) && !asked(0).contains("/mcp")
+        }
+    }
+}
