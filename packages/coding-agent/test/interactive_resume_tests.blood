@@ -1,0 +1,80 @@
+namespace pi_blood.coding_agent.interactive
+
+/// A saved session of `cwd` with one message, in `dir`.
+priv fn save_session(dir: str, cwd: str, text: str) -> str
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    let saved = pi_blood.coding_agent.session.create(dir, cwd)?
+    let _ = saved.append_message(pi_blood.ai.message.user_message(text, 1))?
+    saved.path
+}
+
+test "/resume lists the sessions, renames, deletes and opens them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let dir = std.r#test.TempDir.with_prefix("resume")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let first = save_session(dir.path(), dir.path(), "fix the bug")?
+        let second = save_session(dir.path(), dir.path(), "write the docs")?
+        let steps: Vec<str> = [
+            "/resume\r", "bug", "\u{12}", "Bugs\r", "\u{e}", "\u{e}\u{15}docs", "\u{4}", "\u{4}", "\u{15}Bugs\r",
+        ]
+        let screens = run_keys([], steps, dir.path())?
+        assert screens[0].contains("fix the bug  1 message · just now") && screens[0].contains("write the docs")
+        assert screens[1].contains("▸ fix the bug") && !screens[1].contains("write the docs")
+        assert screens[2].contains(" Name: ▏")
+        assert screens[4].contains("Bugs  1 message") && !screens[4].contains("write the docs")
+        assert screens[5].contains("▸ write the docs")
+        assert screens[6].contains("Ctrl+D again deletes the session")
+        assert screens[7].contains("nothing matches")
+        assert !std.sys.Fs.exists(second)?
+        assert pi_blood.coding_agent.session.read(first)?.name() == .Some("Bugs")
+        assert screens[8].contains("▌ fix the bug") && screens[8].contains("Continuing the session in")
+    }
+}
+
+test "a session whose directory is gone can be continued here or copied" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let dir = std.r#test.TempDir.with_prefix("resume")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = save_session(dir.path(), "/gone", "hello")?
+        let here = run_keys([], ["/resume $path\r", "\r"], dir.path())?
+        assert here[0].contains("/gone no longer exists") && here[0].contains("▸ Continue here")
+        assert here[1].contains("▌ hello") && here[1].contains("Continuing the session in")
+        let forked = run_keys([], ["/resume $path\r", "\u{1b}[B\r"], dir.path())?
+        assert forked[1].contains("▌ hello") && forked[1].contains("Continuing a copy of the session")
+        assert pi_blood.coding_agent.session.read(path)?.cwd == "/gone"
+        let store = pi_blood.coding_agent.session.Store { agent_dir: "", custom: .Some(dir.path().clone()) }
+        assert store.sessions_of(dir.path())?.len() == 1
+    }
+}
+
+test "the order and the paths of sessions can be switched" {
+    let list = SessionList {
+        here: "/a",
+        all: [
+            SavedSession { path: "/s/2", cwd: "/b", name: "", first_message: "zebra", messages: 2, age: "1 h ago" },
+            SavedSession { path: "/s/1", cwd: "/a", name: "Ant", first_message: "x", messages: 1, age: "2 d ago" },
+        ],
+    }
+    let (items, values) = session_items(list)
+    assert values == ["/s/2", "/s/1"] && items[0].detail == "2 messages · 1 h ago · /b" && items[1].detail == "1 message · 2 d ago"
+    list.by_name = true
+    list.with_paths = true
+    let (sorted, names) = session_items(list)
+    assert names == ["/s/1", "/s/2"] && sorted[0].detail.ends_with("ago · /s/1")
+}
+
+test "closing the list that the program started with ends it" {
+    let screen = open_screen(60, 20)
+    screen.state.exit_on_close = true
+    let list = new_dialog(.Sessions, pi_blood.tui.new_picker("Sessions", [pi_blood.tui.PickerItem { text: "one" }]), ["/s/1"])
+    apply_update(mut screen.state, .Open(list.clone()))
+    assert send_keys(mut screen, "\u{1b}[27u") == [Request.Exit]
+    apply_update(mut screen.state, .Open(list))
+    assert send_keys(mut screen, "\r") == [Request.Submit("/resume /s/1")]
+}
+
+test "ages are rounded down" {
+    assert [age(5), age(120), age(7300), age(200_000)] == ["just now", "2 min ago", "2 h ago", "2 d ago"]
+}

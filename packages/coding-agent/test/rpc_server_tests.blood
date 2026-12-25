@@ -55,7 +55,11 @@ test "a prompt with a tool call runs to the end" {
                 ("agent_settled", r#"{"id":"2","type":"get_last_assistant_text"}"#),
             ])?
             assert answer(records, "2").contains(r#""data":{"text":"Done"}"#)
-            assert pi_blood.coding_agent.rpc.shape(records) == "response agent_start turn_start message_start:user message_end:user message_start:assistant message_update:toolcall_start message_update:toolcall_delta message_update:toolcall_end message_end:assistant tool_execution_start tool_execution_end message_start:toolResult message_end:toolResult turn_end turn_start message_start:assistant message_update:text_start message_update:text_delta message_update:text_end message_end:assistant turn_end agent_end agent_settled response"
+            assert records.contains("{\"type\":\"tool_execution_update\",\"toolCallId\":\"c1\",\"toolName\":\"bash\",\"args\":{\"command\":\"echo hi\"},\"partialResult\":{\"content\":[{\"type\":\"text\",\"text\":\"hi\\n\"}],\"details\":{}}}\n")
+            for record in records {
+                if record.contains("\"tool_execution_end\"") { assert record.contains("\"isError\":false,\"durationMs\":") }
+            }
+            assert pi_blood.coding_agent.rpc.shape(records) == "response agent_start turn_start message_start:user message_end:user message_start:assistant message_update:toolcall_start message_update:toolcall_delta message_update:toolcall_end message_end:assistant tool_execution_start tool_execution_update tool_execution_end message_start:toolResult message_end:toolResult turn_end turn_start message_start:assistant message_update:text_start message_update:text_delta message_update:text_end message_end:assistant turn_end agent_end agent_settled response"
         }
     }
 }
@@ -219,7 +223,7 @@ test "an abort that comes after the last reply lets the queue go on under a new 
             let left = std.sync.Mutex.into_inner(move shared)
             close_cancels(std.sync.Mutex.into_inner(move cancels))
             assert goes_on && usable_again
-            assert left.begin_turn(1).texts == ["later"]
+            assert pi_blood.coding_agent.rpc.said(left.begin_turn(1)) == ["later"]
         }
     }
 }
@@ -467,6 +471,21 @@ test "a message queued before an abort is answered after it, and one before the 
                 assert http.ClientStubCtrl.request_count() == requests
                 assert records.contains("{\"type\":\"agent_settled\",\"aborted\":${requests == 1}}\n")
             }
+        }
+    }
+}
+
+test "images of a prompt and of queued messages reach the model and the events" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let records = serve("/", .Unsaved, [pi_blood.coding_agent.conversation.says("One"), pi_blood.coding_agent.conversation.says("Two")], [
+                ("", r#"{"type":"follow_up","message":"","images":[{"type":"image","data":"BBBB","mimeType":"image/jpeg"}]}"#),
+                ("", r#"{"type":"prompt","message":"look","images":[{"type":"image","data":"AAAA","mimeType":"image/png"}]}"#),
+                ("agent_settled", ""),
+            ])?
+            assert asked(0).contains(r#""data":"AAAA""#) && !asked(0).contains("BBBB")
+            assert asked(1).contains(r#""data":"BBBB""#) && !asked(1).contains(r#""text":"""#)
+            assert std.text.join(records, "").contains(r#""content":[{"type":"text","text":"look"},{"type":"image","data":"AAAA","mimeType":"image/png"}]"#)
         }
     }
 }

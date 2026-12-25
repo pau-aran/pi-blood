@@ -63,7 +63,8 @@ milestone is done when every documented item in its pages has a test or is liste
 
 ### Left out of milestone 8
 
-- `auth.json`: OAuth credentials are passed over until the decision on subscription sign-in.
+- `auth.json`: OAuth credentials are passed over until the decision on subscription sign-in. With them go
+  `auth print-bearer-token`, `--no-browser`, `ANTHROPIC_OAUTH_TOKEN`, Anthropic's workload identity federation and Radius.
 - `models.json`: image and decision models and their overrides, which only `codemode` can call; `oauth`; `inputLimits`, as
   images are not resized; `promptCache`, as caches are not kept warm; and `cost.imageOutput`.
 - Models: `rank` and `label`, which only extensions set, and catalog updates from pi.dev (`pi update --models`): the
@@ -78,6 +79,12 @@ milestone is done when every documented item in its pages has a test or is liste
 - Built-in entries for the other providers in Pi's docs/providers.md, such as Groq, xAI, OpenRouter and Cloudflare.
   Those that speak an API we have can be set up in `models.json`.
 - Strict tool schemas at any provider. No built-in tool needs them, and `ToolSpec` cannot ask for them.
+
+### Left out of milestone 9
+
+- **`powershell`.** It is for Windows.
+- **Images.** `inputLimits.images.resize` of `models.json`: every model gets Pi's default limits. The rotation that a
+  photo's EXIF data asks for is not applied, and only the first picture of an animation survives making it smaller.
 
 ### Left out of milestone 11
 

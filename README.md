@@ -50,6 +50,11 @@ Keys can also be in a file, and other models added: see [Models and keys](#model
 Blood's TLS is unaudited, so use a separate key with a low spending limit.
 
 The model can use `read`, `bash`, `edit` and `write` in the current directory, without asking first.
+The output of a command shows while it runs; what is too long for the model is kept in a temporary file.
+`read` also shows PNG, JPEG, GIF and WebP images to models that see them. Images over 2000 by 2000 pixels or 4.5 MiB
+are made smaller first, unless `images.autoResize` is false; `images.blockImages` keeps all images from the models.
+A path that names nothing is also tried with the look-alike spaces, apostrophes and accents that file names may have;
+only `write` takes it literally.
 `grep`, `find` and `ls` are off until a tool option or `defaultTools` in `settings.json` turns them on; they skip what `.gitignore` names.
 
 In a terminal, `pi_blood` opens the interactive view and asks the prompt, if there is one, at once.
@@ -62,7 +67,7 @@ In a terminal, `pi_blood` opens the interactive view and asks the prompt, if the
 | Shift-Enter, Ctrl-J | New line |
 | Up, Down | Move, and past the first or last line go through the prompts sent before |
 | Tab | Complete the command or path before the cursor |
-| Escape | Cancel the turn and kill the running command |
+| Escape | Cancel the turn and kill the running command; twice in an empty editor opens `/tree`, or what `doubleEscapeAction` says |
 | Ctrl-C | Clear the editor, or cancel if it is empty; twice in a row exits |
 | Ctrl-D | Exit when the editor is empty |
 | Ctrl-X | Copy the last reply |
@@ -86,6 +91,9 @@ A line that starts with `/` is a command:
 | `/model [provider/model]` | Switch to a model, or choose from those that have a key |
 | `/thinking [level]` | Set how much the model thinks, or choose from the levels it has |
 | `/new` | Start a new session, cancelling the turn |
+| `/resume [id]` | Continue another session, or choose from the saved ones |
+| `/tree` | Go back to an earlier point of the session, on any of its branches |
+| `/fork` | Start a new session from an earlier prompt |
 | `/name [name]` | Name the session, or show its name |
 | `/session` | Show the session's file, id, messages, tokens and cost |
 | `/clone` | Go on in a copy of the session |
@@ -99,7 +107,11 @@ A line that starts with `/` is a command:
 | `/skill:name [text]`, `/template [text]` | Send the skill's or the prompt template's text |
 
 In a list, typing narrows it down, Enter chooses and Escape closes it. In the lists of models and thinking levels
-Ctrl-S also makes the choice the default of new sessions.
+Ctrl-S also makes the choice the default of new sessions. In the list of sessions Ctrl-R renames, Ctrl-D twice deletes,
+Ctrl-S sorts by name, Ctrl-N leaves out sessions without one and Ctrl-P shows the files.
+In the tree, choosing a prompt puts it back in the editor and choosing anything else goes on from there; leaving
+messages behind asks whether to summarize them. Shift-L labels an entry, Ctrl-O changes what is shown, Ctrl-Left and
+Ctrl-Right fold and unfold a branch or jump between branches, and Ctrl-X copies the entry.
 
 The other commands wait for a running turn to end. A line that starts with `!` is a shell command, whose output the
 model gets to see; with `!!` it does not. Copying uses `pbcopy`, `wl-copy`, `xclip` or `xsel`. Over SSH,
@@ -144,8 +156,8 @@ and answers any other with an error:
 - `get_fork_messages`, `get_entries`, `get_tree`, `export_html`
 - `bash`, `abort_bash`
 
-An `abort` lets queued messages go on; send `clear_queue` first to keep them back. A prompt with images is
-refused. During a run, a new model, thinking level or session name and the two `set_auto` commands take effect
+An `abort` lets queued messages go on; send `clear_queue` first to keep them back. Messages can have
+`images`. During a run, a new model, thinking level or session name and the two `set_auto` commands take effect
 when it ends, and so do queries for entries when the session is not saved. Closing stdin, or SIGTERM, cancels
 what is running, kills its processes and exits. A second signal exits at once.
 
@@ -210,6 +222,7 @@ model provider instead.
 | `--mode <mode>` | `text`, the default; `json`: write events as JSON lines; `rpc`: serve JSON commands on stdin, without a prompt |
 | `--model <id>` | `<provider>/<id>`, or an id that starts as in the table above; defaults to the resumed model, then settings, then `claude-opus-5-6` |
 | `-c`, `--continue` | Continue the newest session of the current directory |
+| `-r`, `--resume` | Choose the session to continue from all saved ones |
 | `--session <path or id>` | Continue a session in the directory it belongs to. The start of an id is enough |
 | `--session-id <id>` | Continue the session of the current directory with this id, or start it |
 | `--fork <path or id>` | Copy a session into a new one in the current directory; `--session-id` can choose its id |
@@ -273,6 +286,11 @@ models that take a number.
 A key is written as itself, as `$NAME` or `${NAME}` for a variable, or as `!command` for what a command prints
 within ten seconds; `$$` and `$!` stand for `$` and `!`. The command runs once. An `env` object next to `key` holds
 variables that count for this provider only. Sign-ins that Pi saved there are left alone but not used.
+
+`pi_blood auth login <provider>` asks for a key and saves it there, readable only by you, and `pi_blood auth logout <provider>`
+removes it. `pi_blood auth check --provider <provider>` prints `ready`, `not_ready` or `invalid` and exits with 0, 1 or 2;
+with `--json` it prints JSON. `pi_blood auth print-api-key --provider <provider>` prints the key. Both take `--model` too.
+Instead of a key, Anthropic also takes a bearer token in `ANTHROPIC_AUTH_TOKEN`.
 
 `models.json` in the same directory adds servers that speak a known API, and changes built-in providers:
 

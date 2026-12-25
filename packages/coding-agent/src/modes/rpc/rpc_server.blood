@@ -150,6 +150,11 @@ priv fn write(records: Vec<str>) needs { std.sys.Stdio } {
     std.sys.Stdio.write_out(std.text.join(records, "")) ?? ()
 }
 
+/// Holds `state`, as every writer does, so that records do not mix.
+priv fn write_update(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, request: pi_blood.coding_agent.rpc.Request, chunk: str) needs { std.sys.Stdio } {
+    state.with { _ => write([pi_blood.coding_agent.rpc.bash_update(request, chunk)]) }
+}
+
 priv fn read_commands(
     state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>,
     conversation: std.sync.Mutex<pi_blood.coding_agent.conversation.Conversation>,
@@ -248,7 +253,9 @@ priv fn run_bash(
         let Place { cwd, shell } = place.with { p => Place { cwd: p.cwd.clone(), shell: p.shell.clone() } }
         let active = cancels.with { c => c.bash.share() }
         if job.cancel.is_cancelled() { active.cancel() }
-        let outcome = provide { std.sys.Env.Fixed(env.clone()) } { pi_blood.coding_agent.bash_tool.run_outcome(call, cwd, active, shell) }
+        let outcome = provide { std.sys.Env.Fixed(env.clone()) } {
+            pi_blood.coding_agent.bash_tool.run_outcome(call, cwd, active, shell) { chunk => write_update(state, job.request, chunk) }
+        }
         active.close()
         cancels.with { mut c =>
             c.pending -= 1
@@ -339,7 +346,6 @@ priv fn do_work(
                 change_session(state, mut c, job.request)
                 place.with { mut p => p = place_of(c) }
                 cancels.with { mut k => k.leaving = false }
-                let _ = session_ready.send(())
             },
             .GetForkMessages | .GetEntries { .. } | .GetTree | .ExportHtml { .. } => {
                 let record = session_answer(c.history(), job.request, c.cwd())
@@ -349,6 +355,8 @@ priv fn do_work(
         }
         flush_bash(state, mut c)
     }
+    // Only now can the reading task look at the conversation again.
+    if job.request.command.changes_session() { let _ = session_ready.send(()) }
     close_job(move job)
 }
 
@@ -369,7 +377,7 @@ priv fn run_agent(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, cancel
     needs { http.Client, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
 {
     let stop = try {
-        c.run(cancel, { => begin_turn(state) }) { progress => report(state, progress, cancel) }?
+        c.run_inputs(cancel, { => begin_turn(state) }) { progress => report(state, progress, cancel) }?
     } catch {
         pi_blood.coding_agent.conversation.ConversationError { message } => {
             state.with { mut s => write(s.run_failed(message)) }
@@ -390,12 +398,12 @@ priv fn run_agent(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, cancel
     }
 }
 
-priv fn begin_turn(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>) -> Vec<str> needs { std.sys.Clock, std.sys.Stdio } {
+priv fn begin_turn(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>) -> Vec<pi_blood.coding_agent.conversation.Input> needs { std.sys.Clock, std.sys.Stdio } {
     let now = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
     state.with { mut s =>
         let turn = s.begin_turn(now)
         write(turn.records)
-        turn.texts
+        turn.inputs
     }
 }
 
