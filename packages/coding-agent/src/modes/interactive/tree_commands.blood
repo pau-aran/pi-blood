@@ -1,0 +1,125 @@
+/// `/tree` and `/fork`: going back to an earlier point, in this session or in a new one.
+namespace pi_blood.coding_agent.interactive
+
+priv const LABEL: str = "--label"
+/// What becomes of the branch that is left. More instructions for the summary can follow on a second line.
+priv const QUIET: str = "--quiet"
+priv const SUMMARY: str = "--summary"
+
+priv fn setting_text(c: pi_blood.coding_agent.conversation.Conversation, key: str) -> str {
+    if c.settings.values.get_view(key) is .Some(value) { value.as_str() ?? "" } else { "" }
+}
+
+priv fn tree_dialog(c: pi_blood.coding_agent.conversation.Conversation) -> Dialog {
+    let session = c.history()
+    let branches = session.tree()
+    let t = TreeView { filter: filter_named(setting_text(c, "treeFilterMode")) }
+    // The node of each entry, or the closest above an entry that has none.
+    let place: Vec<Option<u64>> = []
+    for i in 0..session.entries.len() {
+        let above: Option<u64> = if branches.nodes[i].parent is .Some(p) { place[p] } else { .None }
+        let .Some(found) = pi_blood.coding_agent.session.outline(session.entries[i]) else {
+            place.push(above)
+            continue
+        }
+        place.push(.Some(t.nodes.len()))
+        let node = TreeNode { id: session.entries[i].id.clone(), parent: above, role: found.role, text: found.text.clone() }
+        if branches.nodes[i].label is .Some(label) {
+            node.label = label.text.clone()
+            node.labelled_at = label.timestamp.clone()
+        }
+        t.nodes.push(node)
+    }
+    if session.leaf is .Some(leaf) && session.index_of(leaf) is .Some(at) { t.leaf = place[at] }
+    let leaf = t.leaf
+    let d = Dialog { tree: t, ..new_dialog(.Tree, pi_blood.tui.new_picker("", [], true), []) }
+    refresh_tree(mut d, leaf)
+    d
+}
+
+/// Returns what to tell the user; nothing when a dialog opens.
+priv fn run_tree_command(mut c: pi_blood.coding_agent.conversation.Conversation, argument: str, cancel: std.tasks.CancelSource, reporter: Reporter) -> str
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks, terminal.TermWakeSys }
+    fails { pi_blood.coding_agent.conversation.ConversationError }
+{
+    if argument.is_empty() {
+        if c.history().entries.is_empty() { fail refusal("The session is empty") }
+        send_update(reporter, .Open(tree_dialog(c)))
+        return ""
+    }
+    if after_flag(argument, LABEL) is .Some(rest) {
+        let (id, label) = two_lines(rest)
+        c.set_label(id, if label.is_empty() { .None } else { .Some(label) })?
+        return ""
+    }
+    let to_summarise = after_flag(argument, SUMMARY)
+    let quietly = after_flag(argument, QUIET)
+    let (id, instructions) = two_lines(to_summarise ?? quietly ?? argument)
+    let .Some(there) = c.history().destination(id) else { fail refusal("Entry not found: $id") }
+    if there.text.is_empty() && there.leaf == c.history().leaf { return "The conversation is there already" }
+    if to_summarise.is_none() && quietly.is_none() && loses_messages(c, there.leaf) && !skips_question(c) {
+        send_update(reporter, .Open(summary_dialog(id)))
+        return ""
+    }
+    if to_summarise.is_some() { send_update(reporter, .Notice("Summarizing the branch that is left")) }
+    let text = c.move_to(id, if to_summarise.is_some() { .Summarized(instructions) } else { .Quietly }, cancel)?
+    show_session(c, reporter)
+    send_update(reporter, .Edit(text))
+    "Continuing from an earlier point"
+}
+
+priv fn two_lines(text: str) -> (str, str) {
+    let end = text.find("\n") ?? text.len()
+    (text[..end].trim(), text[end..].trim())
+}
+
+priv fn loses_messages(c: pi_blood.coding_agent.conversation.Conversation, leaf: Option<str>) -> bool {
+    for i in c.history().abandoned(leaf) {
+        if c.history().entries[i].kind == "message" { return true }
+    }
+    false
+}
+
+priv fn skips_question(c: pi_blood.coding_agent.conversation.Conversation) -> bool {
+    let .Some(settings) = c.settings.values.get_view("branchSummary") else { return false }
+    let .Some(skip) = settings.get_view("skipPrompt") else { return false }
+    skip.as_bool() ?? false
+}
+
+/// The last item asks for instructions first.
+priv fn summary_dialog(id: str) -> Dialog {
+    let items: Vec<pi_blood.tui.PickerItem> = [
+        pi_blood.tui.PickerItem { text: "Leave it", detail: "it stays in the session" },
+        pi_blood.tui.PickerItem { text: "Summarize it", detail: "for the branch you go to" },
+        pi_blood.tui.PickerItem { text: "Summarize it with instructions" },
+    ]
+    new_dialog(.Summary, pi_blood.tui.new_picker("The branch you leave", items, true), ["$QUIET $id", "$SUMMARY $id", "$SUMMARY $id"])
+}
+
+priv fn run_fork_command(mut c: pi_blood.coding_agent.conversation.Conversation, argument: str, reporter: Reporter) -> str
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random, terminal.TermWakeSys }
+    fails { pi_blood.coding_agent.conversation.ConversationError }
+{
+    if argument.is_empty() {
+        let messages = c.history().user_messages()
+        if messages.is_empty() { fail refusal("There is no prompt to fork from") }
+        let items = [pi_blood.tui.PickerItem { text: message.text.clone() } for message in messages]
+        let picker = pi_blood.tui.new_picker("Fork from before", items, true)
+        picker.select(messages.len() - 1)
+        send_update(reporter, .Open(new_dialog(.Fork, move picker, [message.entry_id.clone() for message in messages])))
+        return ""
+    }
+    let text = c.fork(argument)?
+    show_session(c, reporter)
+    send_update(reporter, .Edit(text))
+    "Continuing in a new session"
+}
+
+/// The command that the setting `doubleEscapeAction` stands for.
+priv fn double_escape(c: pi_blood.coding_agent.conversation.Conversation) -> str {
+    match setting_text(c, "doubleEscapeAction") {
+        "none" => "",
+        "fork" => "/fork",
+        _ => "/tree",
+    }
+}

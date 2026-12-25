@@ -16,6 +16,8 @@ priv enum Update {
     Delivered { text: str },
     /// The model for the next turn.
     Model { id: str, thinking: pi_blood.ai.message.ThinkingLevel },
+    /// Text for the editor.
+    Edit { text: str },
     /// Something to choose from.
     Open { dialog: Dialog },
     /// The conversation goes on in another session, which has these messages.
@@ -50,6 +52,8 @@ priv struct ViewState {
     priv editor: tui.TextInputState,
     /// What is shown in place of the editor.
     priv dialog: Option<Dialog> = .None,
+    /// Until a session is chosen, closing a dialog ends the program.
+    priv exit_on_close: bool = false,
     priv memory: pi_blood.tui.EditMemory,
     priv keys: Keybindings,
     priv themes: pi_blood.coding_agent.theme.Themes,
@@ -59,6 +63,9 @@ priv struct ViewState {
     priv running: bool = false,
     priv cancelling: bool = false,
     priv exit_armed: bool = false,
+    /// The command for a second Escape in an empty editor, or nothing.
+    priv double_escape: str = "/tree",
+    priv escape_armed: bool = false,
     /// What skills add to `builtin_commands`.
     priv commands: Vec<CommandInfo> = [],
     priv queued: Vec<Queued> = [],
@@ -124,7 +131,10 @@ priv fn apply_update(mut s: ViewState, move update: Update) {
     match move update {
         .Agent(event) => apply_event(mut s, event),
         .Notice(text) => s.transcript.push(Entry { kind: .Notice, text }),
-        .TurnFailed(reason) => s.transcript.push(Entry { kind: .Error, text: reason }),
+        .TurnFailed(reason) => {
+            s.transcript.push(Entry { kind: .Error, text: reason })
+            if std.mem.replace(mut s.exit_on_close, false) { s.transcript.push(Entry { kind: .Notice, text: "This session is not saved" }) }
+        },
         .TurnDone => {
             s.queued = []
             if s.cancelling { s.transcript.push(Entry { kind: .Notice, text: "Cancelled" }) }
@@ -134,6 +144,10 @@ priv fn apply_update(mut s: ViewState, move update: Update) {
         .Model { id, thinking } => {
             s.model = pi_blood.tui.printable(id)
             s.thinking = thinking
+        },
+        .Edit(text) => if !text.is_empty() {
+            s.editor.clear()
+            let _ = s.editor.paste(text)
         },
         .Open(dialog) => s.dialog = .Some(dialog),
         .Delivered(text) => {
@@ -145,6 +159,7 @@ priv fn apply_update(mut s: ViewState, move update: Update) {
             s.dir = cwd
             s.model = pi_blood.tui.printable(model)
             s.commands = commands
+            s.exit_on_close = false
             s.transcript = []
             s.usage = pi_blood.ai.message.Usage {}
             s.last_reply = ""
@@ -272,6 +287,7 @@ priv fn is_deletion(command: Option<pi_blood.tui.Edit>) -> bool {
 priv fn press_key(mut s: ViewState, event: terminal.Event, key: tui.KeyEvent) -> Request {
     if s.dialog.is_some() { return press_dialog_key(mut s, event, key) }
     let exit_armed = std.mem.replace(mut s.exit_armed, false)
+    let escape_armed = std.mem.replace(mut s.escape_armed, false)
     if s.memory.is_jumping() {
         let typed = is_text(key)
         s.memory.finish_jump(mut s.editor, if typed { .Some(key.code) } else { .None })
@@ -286,11 +302,15 @@ priv fn press_key(mut s: ViewState, event: terminal.Event, key: tui.KeyEvent) ->
         return .None
     }
     if is_key(s.keys, "app.exit", event) && s.editor.is_empty() { return .Exit }
-    if is_key(s.keys, "app.interrupt", event) { return cancel_turn(mut s) }
+    if is_key(s.keys, "app.interrupt", event) {
+        if s.running || !s.editor.is_empty() || s.double_escape.is_empty() { return cancel_turn(mut s) }
+        s.escape_armed = !escape_armed
+        return if escape_armed { run_or_wait(mut s, s.double_escape.clone()) } else { .None }
+    }
     if is_key(s.keys, "app.message.copy", event) { return copy_reply(mut s) }
     if scroll_key(mut s, event) { return .None }
     for (action, command) in COMMAND_KEYS {
-        if is_key(s.keys, action, event) { return run_or_wait(mut s, command) }
+        if is_key(s.keys, action, event) { return run_builtin(mut s, command) }
     }
     if edit_for(s.keys, event) is .Some(command) {
         pi_blood.tui.edit(mut s.editor, mut s.memory, command)
@@ -304,9 +324,10 @@ priv fn press_key(mut s: ViewState, event: terminal.Event, key: tui.KeyEvent) ->
 }
 
 /// Keys that run a command.
-priv const COMMAND_KEYS: [(str, str); 4] = [
+priv const COMMAND_KEYS: [(str, str); 8] = [
     ("app.model.select", "/model"), ("app.model.cycleForward", "/model --next"), ("app.model.cycleBackward", "/model --previous"),
-    ("app.thinking.cycle", "/thinking --next"),
+    ("app.thinking.cycle", "/thinking --next"), ("app.session.new", "/new"), ("app.session.resume", "/resume"),
+    ("app.session.tree", "/tree"), ("app.session.fork", "/fork"),
 ]
 
 /// Whether the key types a character. AltGr can report Ctrl and Alt with one that is not ASCII.
