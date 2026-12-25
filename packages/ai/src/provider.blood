@@ -3,12 +3,26 @@ namespace pi_blood.ai.provider
 
 /// The most tokens to think with at each level, for models that take a number instead of an effort.
 @derive(Copy)
-pub struct Budgets { pub minimal: u64 = 1024, pub low: u64 = 2048, pub medium: u64 = 8192, pub high: u64 = 16_384 }
+pub struct Budgets { pub minimal: Option<u64> = .None, pub low: Option<u64> = .None, pub medium: Option<u64> = .None, pub high: Option<u64> = .None }
 
-/// `thinking` is brought to a level the model has. `long_cache` keeps the prompt cached for longer
-/// where the provider has a choice, at a higher price. `session_id`, the same for a whole
+/// The tokens that the user allows for thinking at `level`, if they said so. There is no more than `high`.
+pub fn Budgets.at(b: Budgets, level: pi_blood.ai.message.ThinkingLevel) -> Option<u64> {
+    match level {
+        .Off => .Some(0),
+        .Minimal => b.minimal,
+        .Low => b.low,
+        .Medium => b.medium,
+        .High | .XHigh | .Max => b.high,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum CacheUse { No, Short, Long }
+
+/// `thinking` is brought to a level the model has. `cache` is
+/// how long to keep the prompt cached, where the provider has a choice; longer has a higher price. `session_id`, the same for a whole
 /// conversation, helps some providers find the cache. `timeout_ms` is how long the provider may stay
-/// silent, and 0 is forever. `reopen` is for a provider that turns the request down for now.
+/// silent, and 0 is forever.
 pub struct Request {
     pub model: Model,
     pub api_key: str,
@@ -17,36 +31,16 @@ pub struct Request {
     pub tools: Vec<pi_blood.ai.message.ToolSpec> = [],
     pub thinking: pi_blood.ai.message.ThinkingLevel = .Medium,
     pub budgets: Budgets = Budgets {},
-    pub long_cache: bool = false,
+    pub cache: CacheUse = .Short,
     pub session_id: str = "",
     pub timeout_ms: u64 = 300_000,
-    pub reopen: pi_blood.ai.provider_retry.Policy = pi_blood.ai.provider_retry.Policy {},
 }
 
 /// The tokens to think with. The reply comes out of the same limit, so some are kept for it.
 pub fn Request.budget(r: Request, level: pi_blood.ai.message.ThinkingLevel) -> u64 {
-    let tokens = match level {
-        .Off => 0,
-        .Minimal => r.budgets.minimal,
-        .Low => r.budgets.low,
-        .Medium => r.budgets.medium,
-        .High | .XHigh | .Max => r.budgets.high,
-    }
+    let usual: u64 = match level { .Off => 0, .Minimal => 1024, .Low => 2048, .Medium => 8192, .High | .XHigh | .Max => 16_384 }
+    let tokens = r.budgets.at(level) ?? usual
     std.num.min(tokens, r.model.max_output.saturating_sub(1024))
-}
-
-/// The effort of the first reply in `messages`, or without one the effort asked for now. For the
-/// whole conversation this is what it started with. A request that keeps saying so, and has each
-/// change where it happened, begins like the one before, which keeps the prompt cached.
-/// A model without the flag `supportsMidConvoEffort` takes one effort for everything, as does one
-/// that is not to think.
-pub fn Request.effort_from(r: Request, messages: [pi_blood.ai.message.Message]) -> Option<Effort> {
-    let now = r.model.effort(r.thinking)?
-    if now.level is .Off || !r.model.flag("supportsMidConvoEffort") { return .Some(now) }
-    for m in messages {
-        if m is .Assistant(reply) && reply.thinking is .Some(level) && level != .Off { return r.model.effort(level) }
-    }
-    .Some(now)
 }
 
 /// `body` with the model's own fields for it, those for the thinking level over the others.
@@ -70,7 +64,7 @@ pub fn stream(
         for known in steps.follow(event, blank) { on_event(priced(request.model, known))? }
     }?
     for event in steps.finish(reply, blank) { on_event(event)? }
-    reply.retryable = reply.retryable && reply.stop is .Error
+    reply.retryable = reply.stop is .Error && (reply.retryable || pi_blood.ai.failure.may_pass(reply.error.clone() ?? ""))
     set_price(mut reply.usage, request.model)
     reply.thinking = .Some(if request.model.effort(request.thinking) is .Some(effort) { effort.level } else { .Off })
     reply.duration_ms = .Some((std.sys.Clock.now() - started) / 1_000_000)
@@ -105,6 +99,7 @@ priv fn set_price(mut usage: pi_blood.ai.message.Usage, model: Model) {
     if usage.total_tokens() == 0 { return }
     let billed = usage.cost
     usage.cost = model.cost(usage)
+    if usage.price_factor != 1.0 { usage.cost = usage.cost.times(usage.price_factor) }
     if billed.from_provider == .Some(true) { usage.cost = pi_blood.ai.message.Cost { total: billed.total, from_provider: .Some(true), ..usage.cost } }
 }
 
@@ -117,7 +112,7 @@ pub fn new_reply(request: Request) -> pi_blood.ai.message.Assistant needs { std.
 }
 
 /// Why a request brought no complete reply. `retryable` is as in `Assistant`.
-pub struct Failure { pub stop: pi_blood.ai.message.StopReason, pub error: str, pub retryable: bool = false }
+pub struct Failure { pub stop: pi_blood.ai.message.StopReason, pub error: str, pub retryable: bool = false, pub refusal: Option<pi_blood.ai.message.Refusal> = .None }
 
 /// Whether OpenRouter serves the model, under whatever name or address.
 pub fn is_open_router(model: Model) -> bool { model.provider == "openrouter" || model.base_url.contains("openrouter.ai") }
@@ -212,39 +207,25 @@ priv fn exchange_opened(
     body: str,
     on_chunk: [u8] -> bool fails E,
 ) needs { http.Client, std.sys.Clock } fails { Failure, E } {
+    let name = request.model.provider.clone()
     let query = if request.model.query.is_empty() { "" } else { "?${request.model.query}" }
-    let url = "${request.model.base_url}$path$query"
-    let all = headers.clone()
-    for header in request.model.headers { all.push(header.clone()) }
-    let retry: u64 = 0
-    let handle = loop {
-        let post = prepared(request, http.ClientRequest.post(url).with_json_body(body), all)?
-        let refusal = try { break open(request.model.provider, move post)? } catch { r => r }
-        pi_blood.ai.provider_retry.wait_to_reopen(request.reopen, request.model.provider, retry, refusal)?
-        retry += 1
+    let all = pi_blood.ai.identity.headers(request.model)
+    for more in [headers.clone(), pi_blood.ai.identity.session_headers(request.model, request.session_id), request.model.headers.clone()] { all.append_cloned(more) }
+    let post = prepared(request, http.ClientRequest.post("${request.model.base_url}$path$query").with_json_body(body), all)?
+    let opened = http.Client.open(post) catch {
+        e => {
+            let failure = client_failure(e)
+            if failure.retryable { failure.refusal = .Some(pi_blood.ai.message.Refusal {}) }
+            fail failure
+        },
     }
+    let (status, reply_headers, handle) = http.OpenedResponse.into_parts(move opened)
     defer http.Client.close_body_quiet(move handle)
+    if status != 200 { fail read_error(name, status, reply_headers, mut handle)? }
     let done = on_chunk([])?
     while !done {
         let chunk = http.Client.read_body(mut handle, 16_384) catch { e => fail client_failure(e) }
         done = on_chunk(chunk.data)? || chunk.done
-    }
-}
-
-/// The reply to `post`, once the provider has accepted it.
-priv fn open(name: str, move post: http.ClientRequest) -> http.BodyHandle needs { http.Client, std.sys.Clock } fails { pi_blood.ai.provider_retry.Refusal } {
-    let opened = http.Client.open(post) catch { e => {
-        let failure = client_failure(e)
-        fail pi_blood.ai.provider_retry.Refusal { again: failure.stop is .Error && failure.retryable, failure }
-    } }
-    let (status, headers, handle) = http.OpenedResponse.into_parts(move opened)
-    if status == 200 { return move handle }
-    defer http.Client.close_body_quiet(move handle)
-    let failure = read_error(name, status, mut handle) catch { f => f }
-    fail pi_blood.ai.provider_retry.Refusal {
-        again: failure.stop is .Error && pi_blood.ai.provider_retry.is_worth_another(status, headers),
-        advised_ms: pi_blood.ai.provider_retry.advised_ms(headers),
-        failure,
     }
 }
 
@@ -287,33 +268,55 @@ priv fn read_events(
 priv fn client_failure(error: http.ClientError) -> Failure {
     if error is http.ClientError.Request { kind: .Cancelled, .. } { return Failure { stop: .Aborted, error: "cancelled" } }
     let retryable = error is http.ClientError.Request { kind: .Connect { .. } | .Dns { .. } | .Timeout { .. } | .Transport { .. } | .BodyRead { .. }, .. }
-    let said = http.ClientError.describe(error)
-    Failure { stop: .Error, retryable: retryable || pi_blood.ai.passing.may_pass(said), error: said }
+    Failure { stop: .Error, error: http.ClientError.describe(error), retryable }
 }
 
 /// What a refused request says went wrong. A proxy's error page is not JSON, so it shows its status.
-priv fn read_error(name: str, status: u16, mut handle: http.BodyHandle) -> Failure needs { http.Client } fails { Failure } {
+priv fn read_error(name: str, status: u16, headers: http.ClientHeaders, mut handle: http.BodyHandle) -> Failure needs { http.Client, std.sys.Clock } fails { Failure } {
     let data = std.bytes.Bytes.new()
     while data.len() < 65_536 {
         let chunk = http.Client.read_body(mut handle, 16_384) catch { e => fail client_failure(e) }
         data.push_bytes(chunk.data)
         if chunk.done { break }
     }
-    let failure = reported_error(name, std.json.Cursor.new(data)) ?? plain_error(name, status, std.json.Cursor.new(data)) ?? Failure { stop: .Error, error: "$name returned HTTP $status" }
-    // The words that tell a spent allowance from a rate limit can be outside of the message.
-    let spent = pi_blood.ai.passing.is_spent(std.text.from_utf8_lossy(data))
-    let passes = pi_blood.ai.passing.is_passing_status(status) || failure.retryable || pi_blood.ai.passing.may_pass(failure.error)
-    Failure { retryable: passes && !spent, ..failure }
+    let failure = reported_error(name, std.json.Cursor.new(data), "HTTP $status, ") ?? plain_error(name, status, std.json.Cursor.new(data))
+        ?? unread_error(name, status, std.text.from_utf8_lossy(data))
+    let passes = match headers.get("x-should-retry") {
+        .Some("true") => true,
+        .Some("false") => false,
+        _ => status is 408 | 409 | 429 || status >= 500,
+    }
+    let refusal: Option<pi_blood.ai.message.Refusal> = if passes { .Some(pi_blood.ai.message.Refusal { wait_ms: asked_wait(headers) }) } else { .None }
+    Failure { refusal, ..failure }
+}
+
+/// The start of a body that is not JSON, unless it is a page.
+priv fn unread_error(name: str, status: u16, body: str) -> Failure {
+    let said = body.trim()
+    let shown = if said.is_empty() || said.starts_with("<") { "" } else { ": ${said[..said.floor_char_boundary(400)]}" }
+    Failure { stop: .Error, error: "$name returned HTTP $status$shown" }
+}
+
+/// How long the provider asks to be left alone, or until when:
+/// https://www.rfc-editor.org/rfc/rfc9110#field.retry-after
+priv fn asked_wait(headers: http.ClientHeaders) -> Option<u64> needs { std.sys.Clock } {
+    for (name, unit) in [("retry-after-ms", 1.0f64), ("retry-after", 1000.0)] {
+        let .Some(text) = headers.get(name) else { continue }
+        let count = std.num.parse_f64(text.trim()) ?? -1.0
+        if count >= 0.0 { return .Some((count * unit).to_u64()) }
+    }
+    let until = http.parse_date(headers.get("retry-after")?)?
+    let left = (until.ns - std.sys.Clock.wall().ns) / 1_000_000
+    .Some(if left < 0 { 0 } else { left.to_u64() })
 }
 
 /// Reads the `error` object that the providers send. OpenAI's `code` says more than its `type`, but
 /// can be missing or null; Anthropic has only the `type`. Google's `code` is the HTTP status, and it
-/// has the kind in `status`.
-pub fn reported_error(name: str, data: std.json.Cursor) -> Failure fails { std.json.Bad } {
+/// has the kind in `status`. `before` goes in front of the kind.
+pub fn reported_error(name: str, data: std.json.Cursor, before: str = "") -> Failure fails { std.json.Bad } {
     let error = data.field("error")?
     let kind = error.opt_str("status")? ?? error.opt_str("code")? ?? error.field("type")?.as_str()?
-    let said = "$name error: ${error.field("message")?.as_str()?} ($kind)"
-    Failure { stop: .Error, retryable: passes(kind, said), error: said }
+    Failure { stop: .Error, error: "$name error: ${error.field("message")?.as_str()?} ($before$kind)" }
 }
 
 /// Reads an error that is only a `message`, as Mistral and Amazon send them, or Mistral's `detail`.
@@ -321,17 +324,4 @@ priv fn plain_error(name: str, status: u16, data: std.json.Cursor) -> Failure fa
     let message = data.opt_str("message") ?? .None
     let said = message ?? std.text.from_utf8_lossy(data.field("detail")?.raw()?)
     Failure { stop: .Error, error: "$name error: $said (HTTP $status)" }
-}
-
-/// Whether asking again can work after an error of `kind` with the text `message`.
-pub fn passes(kind: str, message: str) -> bool {
-    pi_blood.ai.passing.may_pass(message) || is_passing(kind) && !pi_blood.ai.passing.is_spent(message)
-}
-
-/// Whether `kind`, a provider's name for an error inside a reply, means that asking again can work.
-priv fn is_passing(kind: str) -> bool {
-    kind is "api_error" | "overloaded_error" | "rate_limit_error" | "timeout_error"
-        | "rate_limit_exceeded" | "server_error" | "server_is_overloaded" | "slow_down"
-        // https://ai.google.dev/gemini-api/docs/troubleshooting
-        | "RESOURCE_EXHAUSTED" | "UNAVAILABLE" | "INTERNAL" | "DEADLINE_EXCEEDED"
 }

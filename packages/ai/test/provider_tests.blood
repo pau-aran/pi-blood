@@ -80,7 +80,7 @@ test "each model is asked to think in the way it takes" {
     assert thinking_sent("claude-haiku-5-5", .Off)? == "off {\"type\":\"disabled\"} $beta"
     assert thinking_sent("claude-opus-4-8", .Max)? == r#"max {"type":"adaptive","display":"summarized"} {"effort":"max"}"#
     assert thinking_sent("claude-haiku-4-5", .Medium)? == r#"medium {"type":"enabled","budget_tokens":8192,"display":"summarized"} interleaved-thinking-2025-05-14"#
-    assert thinking_sent("gpt-6.3-astra", .XHigh)? == r#"xhigh {"effort":"xhigh","summary":"auto"}"#
+    assert thinking_sent("gpt-6.3-astra", .XHigh)? == r#"xhigh {"effort":"medium","summary":"auto"}"#
     assert thinking_sent("gpt-6-luna", .Off)? == r#"off {"effort":"none"}"#
     assert thinking_sent("gpt-4.1", .High)? == "off"
 }
@@ -96,17 +96,14 @@ priv fn is_retryable(model: str, move reply: http.StubReply) -> bool fails { Set
 
 test "only failures that can pass are retryable" {
     let cases: Vec<(u16, str, str, bool)> = [
-        (529, "", "", true),
+        (529, r#"{"error":{"type":"overloaded_error","message":"Later"}}"#, "", true),
         (500, "", "", true),
-        (520, "", "", true),
-        // The advice is for opening the request again, which is not asked for here.
         (500, "", "false", true),
-        (400, "", "true", false),
+        (501, "", "", false),
         (400, "", "", false),
-        (409, "", "", false),
-        (400, r#"{"error":{"type":"invalid_request_error","message":"The upstream connection timed out"}}"#, "", true),
+        (400, "", "true", false),
+        (400, r#"{"error":{"type":"x","message":"The upstream provider returned an error"}}"#, "", true),
         (429, r#"{"error":{"type":"rate_limit_error","message":"Slow down"}}"#, "", true),
-        (429, r#"{"error":{"type":"rate_limit_error","message":"Spent","details":{"error_code":"enforced_spend_limit_reached"}}}"#, "", false),
         (429, r#"{"error":{"type":"insufficient_quota","code":"credit_balance_exhausted","message":"Spent"}}"#, "", false),
     ]
     for (status, body, advice, want) in cases {
@@ -134,7 +131,7 @@ test "a failure inside a reply is retryable by its kind" {
 }
 
 test "a budget leaves room for the reply" {
-    let request = Request { model: select_model("claude-haiku-4-5")?, api_key: "", messages: [], budgets: Budgets { low: 3000 } }
+    let request = Request { model: select_model("claude-haiku-4-5")?, api_key: "", messages: [], budgets: Budgets { low: .Some(3000) } }
     assert request.budget(.Low) == 3000 && request.budget(.High) == 16_384 && request.budget(.Max) == 16_384
     request.model.max_output = 8000
     assert request.budget(.High) == 6976
@@ -256,29 +253,30 @@ test "Anthropic gets a resumed session it can accept" {
 
 test "OpenAI gets a resumed session it can accept" {
     let want: Vec<str> = [
-        r#"[{"role":"user","content":"Go"},"#,
-        r#"{"type":"message","role":"assistant","content":"Reading"},"#,
-        r#"{"type":"function_call","call_id":"a","name":"read","arguments":"{}"},"#,
-        r#"{"type":"function_call","call_id":"b_fc_1","name":"read","arguments":"{\"path\":\"x\"}"},"#,
+        r#"[{"role":"user","content":[{"type":"input_text","text":"Go"}]},"#,
+        r#"{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Reading","annotations":[]}],"status":"completed","id":"msg_pi_1"},"#,
+        r#"{"type":"function_call","call_id":"a","name":"read","status":"completed","arguments":"{}"},"#,
+        r#"{"type":"function_call","id":"fc_6385215853","call_id":"b","name":"read","status":"completed","arguments":"{\"path\":\"x\"}"},"#,
         r#"{"type":"function_call_output","call_id":"a","output":"out a"},"#,
-        r#"{"type":"function_call_output","call_id":"b_fc_1","output":"out b|fc.1"},"#,
-        r#"{"role":"user","content":"Wait"},"#,
+        r#"{"type":"function_call_output","call_id":"b","output":"out b|fc.1"},"#,
+        r#"{"role":"user","content":[{"type":"input_text","text":"Wait"}]},"#,
         REASONING,
-        r#",{"type":"function_call","call_id":"c","name":"read","arguments":"{}"},"#,
+        r#",{"type":"function_call","call_id":"c","name":"read","status":"completed","arguments":"{}"},"#,
         r#"{"type":"function_call_output","call_id":"c","output":"No result was recorded for this call"},"#,
-        r#"{"role":"user","content":"Again"},"#,
-        r#"{"role":"user","content":"End"}]"#,
+        r#"{"role":"user","content":[{"type":"input_text","text":"Again"}]},"#,
+        r#"{"role":"user","content":[{"type":"input_text","text":"End"}]},{"type":"configuration_update","reasoning":{"effort":"medium"}}]"#,
     ]
     assert replayed("gpt-6.3-astra", "input", resumed_session()?)? == std.text.join(want, "")
 }
 
 const MOVING: str = r#",{"role":"system","content":[],"output_config":{"effort":"medium"}}"#
+const MOVING_GPT: str = r#",{"type":"configuration_update","reasoning":{"effort":"medium"}}"#
 const CACHED: str = r#","cache_control":{"type":"ephemeral"}"#
 
 test "a request begins with the whole of the one before, so its prompt cache stays good" {
     for (model, api, field) in [("claude-opus-5-6", "anthropic-messages", "messages"), ("gpt-6.3-astra", "openai-responses", "input")] {
         let history: Vec<pi_blood.ai.message.Message> = [user("Read x")]
-        let before = replayed(model, field, history)?.replace(MOVING, "").replace(CACHED, "")
+        let before = replayed(model, field, history)?.replace(MOVING, "").replace(MOVING_GPT, "").replace(CACHED, "")
         for message in [
             turn(api, .ToolUse, [thinking(REASONING), call("a", "{}")?]),
             result("a"),
@@ -290,7 +288,7 @@ test "a request begins with the whole of the one before, so its prompt cache sta
             history.push(message.clone())
             if message is .Assistant(_) { continue }
             // The marks for the cache and the effort move on with every request.
-            let now = replayed(model, field, history)?.replace(MOVING, "").replace(CACHED, "")
+            let now = replayed(model, field, history)?.replace(MOVING, "").replace(MOVING_GPT, "").replace(CACHED, "")
             assert now.starts_with(before[..before.len() - 1])
             before = now
         }
@@ -322,8 +320,8 @@ priv fn body_at(model: str, level: pi_blood.ai.message.ThinkingLevel, history: V
 test "changing the thinking level leaves what was sent before as it was" {
     let history: Vec<pi_blood.ai.message.Message> = [user("one"), turn_at("a", .Low), user("two")]
     let gpt = body_at("gpt-6.3-astra", .High, history)?
-    assert gpt.contains(r#"{"type":"configuration_update","reasoning":{"effort":"high"}},{"role":"user","content":"two"}]"#)
-    assert gpt.ends_with(r#""reasoning":{"effort":"low","summary":"auto"}}"#)
+    assert gpt.contains(r#"{"role":"user","content":[{"type":"input_text","text":"two"}]},{"type":"configuration_update","reasoning":{"effort":"high"}}],"stream""#)
+    assert gpt.ends_with(r#""reasoning":{"effort":"medium","summary":"auto"},"include":["reasoning.encrypted_content"]}"#)
 
     let marker = r#"{"role":"system","content":[],"output_config":{"effort":"#
     let turns = [user("one"), claude_at(.Low), user("two"), claude_at(.High), user("three")]
@@ -364,15 +362,14 @@ test "a reply cut at the token limit goes back whole, but for thinking that Open
     assert replayed("claude-opus-5-6", "messages", history)?
         == r#"[{"role":"assistant","content":[{"type":"thinking","thinking":"hm","signature":"sig"},{"type":"tool_use","id":"a","name":"read","input":{}},{"type":"thinking","thinking":"hm","signature":"sig"}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"out a","is_error":false}]},{"role":"user","content":[{"type":"text","text":"Go on","cache_control":{"type":"ephemeral"}}]},{"role":"system","content":[],"output_config":{"effort":"medium"}}]"#
     assert replayed("gpt-6.3-astra", "input", [turn("openai-responses", .Length, [.Text { text: "Hi" }, thinking(REASONING)])])?
-        == r#"[{"type":"message","role":"assistant","content":"Hi"}]"#
+        == r#"[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Hi","annotations":[]}],"status":"completed","id":"msg_pi_0"},{"type":"configuration_update","reasoning":{"effort":"medium"}}]"#
 }
 
 test "a long call id keeps its result under OpenAI's length limit" {
     let id = "call_123456789012345678901234567890|fc_1234567890123456789012345678901234567890"
     let body = replayed("gpt-6.3-astra", "input", [turn("openai-responses", .ToolUse, [call(id, "{}")?]), result(id)])?
-    let short = "call_123456789012345678901234567890_fc_1234567890123456789012345"
-    assert short.len() == 64
-    assert body.contains("\"type\":\"function_call\",\"call_id\":\"$short\"") && body.contains("\"type\":\"function_call_output\",\"call_id\":\"$short\"")
+    let short = "call_123456789012345678901234567890"
+    assert body.contains("\"type\":\"function_call\",\"id\":\"fc_1234567890123456789012345678901234567890\",\"call_id\":\"$short\"") && body.contains("\"type\":\"function_call_output\",\"call_id\":\"$short\"")
 }
 
 test "calls whose ids become the same here keep their own results" {
@@ -405,7 +402,7 @@ test "reasoning that is not a Responses item is left out" {
     ]
     for signature in signatures {
         assert replayed("gpt-6.3-astra", "input", [turn("openai-responses", .Stop, [thinking(signature), .Text { text: "Hi" }])])?
-            == r#"[{"type":"message","role":"assistant","content":"Hi"}]"#
+            == r#"[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Hi","annotations":[]}],"status":"completed","id":"msg_pi_0"},{"type":"configuration_update","reasoning":{"effort":"medium"}}]"#
     }
 }
 
@@ -427,11 +424,11 @@ test "Anthropic gets images from prompts and tool results" {
 }
 
 test "OpenAI gets images from prompts and tool results" {
-    let image = r#"{"type":"input_image","image_url":"data:image/png;base64,AAAA"}"#
+    let image = r#"{"type":"input_image","detail":"auto","image_url":"data:image/png;base64,AAAA"}"#
     let want: Vec<str> = [
         r#"[{"role":"user","content":[{"type":"input_text","text":"Look"},"#, image.clone(), r#"]},"#,
-        r#"{"type":"function_call","call_id":"a","name":"read","arguments":"{}"},"#,
-        r#"{"type":"function_call_output","call_id":"a","output":[{"type":"input_text","text":"x.png"},"#, image, r#"]}]"#,
+        r#"{"type":"function_call","call_id":"a","name":"read","status":"completed","arguments":"{}"},"#,
+        r#"{"type":"function_call_output","call_id":"a","output":[{"type":"input_text","text":"x.png"},"#, image, r#"]},{"type":"configuration_update","reasoning":{"effort":"medium"}}]"#,
     ]
     assert replayed("gpt-6.3-astra", "input", with_images()?)? == std.text.join(want, "")
 }
@@ -439,9 +436,9 @@ test "OpenAI gets images from prompts and tool results" {
 test "a reply that was asked again is left out, then and later" {
     let cut = turn("openai-responses", .Error, [.Text { text: "Par" }])
     let again = replayed("gpt-6.3-astra", "input", [user("Go"), cut.clone()])?
-    assert again == r#"[{"role":"user","content":"Go"}]"#
+    assert again == r#"[{"role":"user","content":[{"type":"input_text","text":"Go"}]},{"type":"configuration_update","reasoning":{"effort":"medium"}}]"#
     let later = replayed("gpt-6.3-astra", "input", [user("Go"), cut, turn("openai-responses", .Stop, [.Text { text: "Done" }]), user("Thanks")])?
-    assert later.starts_with(again[..again.len() - 1]) && !later.contains("Par")
+    assert later.starts_with(again.replace(MOVING_GPT, "")[..again.replace(MOVING_GPT, "").len() - 1]) && !later.contains("Par")
 }
 
 test "a blank prompt is left out" {

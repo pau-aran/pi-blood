@@ -10,6 +10,38 @@ pub struct Settings {
     pub max_agent_delay_ms: u64 = 60_000,
 }
 
+/// The `retry.provider` settings, for a request that the provider refused before any reply.
+/// `max_delay_ms` is the longest wait it may ask for, and 0 is any.
+@derive(Copy)
+pub struct ProviderSettings { pub max_retries: u64 = 0, pub max_delay_ms: u64 = 60_000 }
+
+/// `pi_blood.ai.provider.stream`, asking again at once or as soon as the provider allows. Without
+/// its word the wait starts at half a second and doubles up to 8. A longer wait than allowed is left
+/// to `wait_to_retry`. Cancelling the task scope ends the wait too.
+pub fn stream(
+    settings: ProviderSettings,
+    request: pi_blood.ai.provider.Request,
+    on_event: pi_blood.ai.message.Event -> (),
+) -> pi_blood.ai.message.Assistant needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    let default_ms: u64 = 500
+    for _ in 0..settings.max_retries {
+        let reply = pi_blood.ai.provider.stream(request, on_event)
+        if reply.refusal is .None { return reply }
+        let asked: Option<u64> = if reply.refusal is .Some(refusal) { refusal.wait_ms } else { .None }
+        if asked is .Some(ms) && settings.max_delay_ms > 0 && ms > settings.max_delay_ms {
+            reply.error = .Some("${reply.error ?? ""}; it asks to wait ${ms / 1000} s, and `retry.provider.maxRetryDelayMs` allows ${settings.max_delay_ms / 1000} s")
+            reply.retryable = true
+            return reply
+        }
+        let wait_ms = asked ?? default_ms
+        default_ms = std.num.min(default_ms * 2, 8000)
+        if (try std.tasks.sleep(std.time.millis(wait_ms.to_i64()))) is .Err(_) {
+            return pi_blood.ai.message.Assistant { stop: .Aborted, error: .Some("cancelled"), retryable: false, ..reply }
+        }
+    }
+    pi_blood.ai.provider.stream(request, on_event)
+}
+
 /// A wait before retry number `attempt`, which counts from 1. `error` is what went wrong.
 pub struct Wait { pub attempt: u64, pub max_attempts: u64, pub delay_ms: u64, pub error: str }
 

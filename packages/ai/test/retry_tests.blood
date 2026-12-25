@@ -43,3 +43,29 @@ test "cancelling ends the wait at once and stops the retry" {
         assert std.sys.Clock.now() == 0
     }
 }
+
+/// How `stream` ends, how long it waited in all and how often it asked, when every request is
+/// refused with `status` and `wait` in `retry-after`.
+priv fn refused(settings: ProviderSettings, status: u16, wait: str) -> (str, u64, u64) needs { std.tasks.Tasks } fails { pi_blood.ai.provider.SetupError, http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    if !wait.is_empty() { headers.set("retry-after", wait)? }
+    let model = pi_blood.ai.provider.select_model("claude-next")?
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig { default_reply: .Some(.Ok { status, headers, body: [] }) }) } {
+        let began = std.sys.Clock.now()
+        let reply = stream(settings, pi_blood.ai.provider.Request { model, api_key: "k", messages: [] }) { _ => () }
+        (reply.error ?? "", (std.sys.Clock.now() - began) / 1_000_000, http.ClientStubCtrl.requests().len())
+    }
+}
+
+test "a refused request is repeated when the provider allows" {
+    provide { std.tasks.PoolTasks } {
+        assert refused(ProviderSettings {}, 503, "0")? == ("anthropic returned HTTP 503", 0, 1)
+        assert refused(ProviderSettings { max_retries: 2 }, 503, "0")? == ("anthropic returned HTTP 503", 0, 3)
+        assert refused(ProviderSettings { max_retries: 1 }, 503, "Thu, 01 Jan 1970 00:00:00 GMT")? == ("anthropic returned HTTP 503", 0, 2)
+        assert refused(ProviderSettings { max_retries: 1 }, 503, "Fri, 31 Dec 2100 00:00:00 GMT")?.0.contains("it asks to wait ")
+        assert refused(ProviderSettings { max_retries: 2 }, 409, "0.001")?.2 == 3
+        assert refused(ProviderSettings { max_retries: 2 }, 400, "0")? == ("anthropic returned HTTP 400", 0, 1)
+        assert refused(ProviderSettings { max_retries: 2, max_delay_ms: 5000 }, 429, "61")?
+            == ("anthropic returned HTTP 429; it asks to wait 61 s, and `retry.provider.maxRetryDelayMs` allows 5 s", 0, 1)
+    }
+}
