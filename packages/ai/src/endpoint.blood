@@ -7,6 +7,8 @@ pub fn configured(model: Model, key: str) -> Model needs { std.sys.Env } fails {
         "azure" => azure_endpoint(model)?,
         "google-vertex" => vertex_endpoint(model, key)?,
         "amazon-bedrock" => bedrock_endpoint(model, key),
+        "cloudflare-workers-ai" => cloudflare_endpoint(model)?,
+        "cloudflare-ai-gateway" => cloudflare_endpoint(model)?,
         _ => model.clone(),
     }
 }
@@ -21,11 +23,12 @@ pub fn saved_sign_in(provider: str) -> Option<str> needs { std.sys.Env, std.sys.
     }
 }
 
+/// The catalog's address is only where a model is served without a region of the user's own.
 priv fn bedrock_endpoint(model: Model, key: str) -> Model needs { std.sys.Env } {
-    if !model.base_url.is_empty() { return model.clone() }
+    if !model.base_url.starts_with("https://bedrock-runtime.") || !model.base_url.contains(".amazonaws.com") { return model.clone() }
     let named = if pi_blood.ai.aws.is_credential(key) { std.json.Cursor.new(key).str_or("region", "") ?? "" } else { pi_blood.ai.aws.chosen_region() ?? "" }
-    let place = if named.is_empty() { "us-east-1" } else { named }
-    Model { base_url: "https://bedrock-runtime.$place.${pi_blood.ai.aws.domain(place)}", ..model.clone() }
+    if named.is_empty() { return model.clone() }
+    Model { base_url: "https://bedrock-runtime.$named.${pi_blood.ai.aws.domain(named)}", ..model.clone() }
 }
 
 /// Whether a key is really a file of Google's Application Default Credentials.
@@ -60,7 +63,7 @@ priv fn vertex_place() -> (str, str) needs { std.sys.Env } fails { SetupError } 
 
 /// A key says which project it is for.
 priv fn vertex_endpoint(model: Model, key: str) -> Model needs { std.sys.Env } fails { SetupError } {
-    let own = model.base_url
+    let own = if model.base_url.contains("{location}") { "" } else { model.base_url.clone() }
     if !is_google_credential(key) {
         let host = if own.is_empty() { "https://aiplatform.googleapis.com" } else { own.clone() }
         return Model { base_url: "$host/v1/publishers/google", ..model.clone() }
@@ -74,6 +77,17 @@ priv fn vertex_endpoint(model: Model, key: str) -> Model needs { std.sys.Env } f
         }
     }
     Model { base_url: "$host/v1/projects/$project/locations/$location/publishers/google", ..model.clone() }
+}
+
+/// Puts the user's account and gateway into the address.
+priv fn cloudflare_endpoint(model: Model) -> Model needs { std.sys.Env } fails { SetupError } {
+    let url = model.base_url.clone()
+    for variable in ["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_GATEWAY_ID"] {
+        if !url.contains("{$variable}") { continue }
+        let .Some(id) = std.sys.Env.var_non_empty(variable) else { fail SetupError { message: "$variable is not set, and ${model.provider} models need it" } }
+        url = url.replace("{$variable}", id)
+    }
+    Model { base_url: url, ..model.clone() }
 }
 
 /// Pi's docs/providers.md describes the variables.

@@ -21,30 +21,54 @@ export ANTHROPIC_API_KEY=...
 git diff | ./pi_blood -p "Review this change"
 ```
 
-Each provider has its own key. Models are named `<provider>/<id>`; the ids that start as shown need no provider.
+Each provider has its own key. Models are named `<provider>/<id>`, and `--list-models` shows those that the keys give access to.
+The first provider in this table with a key is the one to start with.
 
-| Provider | Key | Ids |
-|---|---|---|
-| `anthropic` | `ANTHROPIC_API_KEY` | `claude-*` |
-| `openai` | `OPENAI_API_KEY` | `gpt-*` |
-| `google` | `GEMINI_API_KEY` | `gemini-*` |
-| `mistral` | `MISTRAL_API_KEY` | `mistral-*` |
-| `azure` | `AZURE_OPENAI_API_KEY` | |
-| `google-vertex` | `GOOGLE_CLOUD_API_KEY`, or a `gcloud` sign-in | |
-| `amazon-bedrock` | `AWS_BEARER_TOKEN_BEDROCK`, or AWS credentials | |
+| Provider | Key |
+|---|---|
+| `amazon-bedrock` | `AWS_BEARER_TOKEN_BEDROCK`, or AWS credentials |
+| `ant-ling` | `ANT_LING_API_KEY` |
+| `anthropic` | `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` |
+| `openai` | `OPENAI_API_KEY` |
+| `azure` | `AZURE_OPENAI_API_KEY` |
+| `nvidia` | `NVIDIA_API_KEY` |
+| `deepseek` | `DEEPSEEK_API_KEY` |
+| `google` | `GEMINI_API_KEY` |
+| `google-vertex` | `GOOGLE_CLOUD_API_KEY`, or a `gcloud` sign-in |
+| `openrouter` | `OPENROUTER_API_KEY` |
+| `vercel-ai-gateway` | `AI_GATEWAY_API_KEY` |
+| `xai` | `XAI_API_KEY` |
+| `groq` | `GROQ_API_KEY` |
+| `cerebras` | `CEREBRAS_API_KEY` |
+| `zai` | `ZAI_API_KEY` |
+| `zai-coding-cn` | `ZAI_CODING_CN_API_KEY` |
+| `mistral` | `MISTRAL_API_KEY` |
+| `minimax` | `MINIMAX_API_KEY` |
+| `minimax-cn` | `MINIMAX_CN_API_KEY` |
+| `moonshotai` | `MOONSHOT_API_KEY` |
+| `moonshotai-cn` | `MOONSHOT_API_KEY` |
+| `huggingface` | `HF_TOKEN` |
+| `fireworks` | `FIREWORKS_API_KEY` |
+| `together` | `TOGETHER_API_KEY` |
+| `baseten` | `BASETEN_API_KEY` |
+| `opencode` | `OPENCODE_API_KEY` |
+| `opencode-go` | `OPENCODE_API_KEY` |
+| `kimi-coding` | `KIMI_API_KEY` |
+| `meta` | `META_API_KEY` |
+| `cloudflare-workers-ai` | `CLOUDFLARE_API_KEY` |
+| `cloudflare-ai-gateway` | `CLOUDFLARE_API_KEY` |
+| `qwen-token-plan` | `QWEN_TOKEN_PLAN_TEAM_API_KEY` or `QWEN_TOKEN_PLAN_API_KEY` |
+| `qwen-token-plan-cn` | `QWEN_TOKEN_PLAN_TEAM_CN_API_KEY` or `QWEN_TOKEN_PLAN_CN_API_KEY` |
+| `qwen-token-plan-individual` | `QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY` or `QWEN_TOKEN_PLAN_API_KEY` |
+| `qwen-token-plan-individual-cn` | `QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY` or `QWEN_TOKEN_PLAN_CN_API_KEY` |
+| `xiaomi` | `XIAOMI_API_KEY` |
+| `xiaomi-token-plan-cn` | `XIAOMI_TOKEN_PLAN_CN_API_KEY` |
+| `xiaomi-token-plan-ams` | `XIAOMI_TOKEN_PLAN_AMS_API_KEY` |
+| `xiaomi-token-plan-sgp` | `XIAOMI_TOKEN_PLAN_SGP_API_KEY` |
 
-These also take any id that they have, as in `openrouter/<vendor>/<model>`. What their models can do and cost is not
-built in; [`models.json`](#models-and-keys) can say it.
-
-| Provider | Key | Provider | Key |
-|---|---|---|---|
-| `openrouter` | `OPENROUTER_API_KEY` | `fireworks` | `FIREWORKS_API_KEY` |
-| `vercel-ai-gateway` | `AI_GATEWAY_API_KEY` | `huggingface` | `HF_TOKEN` |
-| `deepseek` | `DEEPSEEK_API_KEY` | `nvidia` | `NVIDIA_API_KEY` |
-| `xai` | `XAI_API_KEY` | `baseten` | `BASETEN_API_KEY` |
-| `groq` | `GROQ_API_KEY` | `moonshotai` | `MOONSHOT_API_KEY` |
-| `cerebras` | `CEREBRAS_API_KEY` | `zai` | `ZAI_API_KEY` |
-| `together` | `TOGETHER_API_KEY` | `zai-coding-cn` | `ZAI_CODING_CN_API_KEY` |
+A provider also takes ids that are not in the list, as in `openrouter/<vendor>/<model>`; they are taken to be like its usual model.
+[`models.json`](#models-and-keys) can say more about them. The Cloudflare providers also need `CLOUDFLARE_ACCOUNT_ID`, and the gateway
+`CLOUDFLARE_GATEWAY_ID`.
 
 Azure also needs `AZURE_OPENAI_BASE_URL`, such as `https://<resource>.openai.azure.com`, or
 `AZURE_OPENAI_RESOURCE_NAME`. `AZURE_OPENAI_DEPLOYMENT_NAME_MAP=<id>=<deployment>,...` is for deployments that
@@ -273,7 +297,7 @@ model provider instead.
 |---|---|
 | `-p`, `--print` | Run the prompt and exit; implied when stdin or stdout is redirected |
 | `--mode <mode>` | `text`, the default; `json`: write events as JSON lines; `rpc`: serve JSON commands on stdin, without a prompt |
-| `--model <id>` | `<provider>/<id>`, or an id that starts as in the table above; defaults to the resumed model, then settings, then `claude-opus-5-6` |
+| `--model <id>` | `<provider>/<id>`, an id, or part of one; defaults to the resumed model, then settings, then the usual model of the first provider with a key |
 | `-c`, `--continue` | Continue the newest session of the current directory |
 | `-r`, `--resume` | Choose the session to continue from all saved ones |
 | `--session <path or id>` | Continue a session in the directory it belongs to. The start of an id is enough |
@@ -315,7 +339,7 @@ minutes, at a higher price.
 ## Models and keys
 
 Choose the model with these flags. A pattern is an id, with or without its provider, or part of an id or name;
-`:high` or another thinking level can follow it.
+`:high` or another thinking level can follow it. If several providers have it, the one with a key is meant.
 
 | Flag | Use |
 |---|---|
@@ -343,7 +367,7 @@ variables that count for this provider only. Sign-ins that Pi saved there are le
 `pi_blood auth login <provider>` asks for a key and saves it there, readable only by you, and `pi_blood auth logout <provider>`
 removes it. `pi_blood auth check --provider <provider>` prints `ready`, `not_ready` or `invalid` and exits with 0, 1 or 2;
 with `--json` it prints JSON. `pi_blood auth print-api-key --provider <provider>` prints the key. Both take `--model` too.
-Instead of a key, Anthropic also takes a bearer token in `ANTHROPIC_AUTH_TOKEN`.
+`ANTHROPIC_AUTH_TOKEN` is sent as a bearer token.
 
 `models.json` in the same directory adds servers that speak a known API, and changes built-in providers:
 
