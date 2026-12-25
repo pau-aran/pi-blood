@@ -1,0 +1,63 @@
+namespace pi_blood.coding_agent.interactive
+
+/// A clipboard tool that prints `types`, then for a type its name, and `text`.
+priv fn fake_tool(types: str, text: str) -> ClipboardTool {
+    ClipboardTool { types: ["printf", types.clone()], data: ["printf", "data of %s"], text: ["printf", text.clone()] }
+}
+
+test "Ctrl-V asks for the clipboard" {
+    let screen = open_screen(80, 24)
+    assert send_keys(mut screen, "\u{16}") == [Request.PasteClipboard]
+}
+
+test "an image goes before text, and the first tool that has something before others" {
+    provide { std.sys.Host } {
+        let clip = read_clipboard([fake_tool("text/plain\nimage/jpeg\nimage/png\n", "words")])
+        assert clip is .Image { .. }
+        if clip is .Image { bytes, extension } { assert extension == "png" && std.text.from_utf8_lossy(bytes) == "data of image/png" }
+        let silent: Vec<ClipboardTool> = [ClipboardTool { text: ["/no/such/tool"] }, ClipboardTool { text: ["false"] }, ClipboardTool { text: ["printf", "words"] }]
+        let textual: Vec<ClipboardTool> = [fake_tool("text/plain\n", "words")]
+        for tools in [silent, textual] {
+            let text = read_clipboard(tools)
+            assert text is .Text(_)
+            if text is .Text(words) { assert words == "words" }
+        }
+        assert read_clipboard([ClipboardTool { text: ["true"] }]) is .Nothing
+    }
+}
+
+test "the tools depend on the display" {
+    for (x11, wayland, first) in [("", "", "pbpaste"), (":0", "", "xclip"), (":0", "wayland-0", "wl-paste")] {
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("DISPLAY", x11.clone()), ("WAYLAND_DISPLAY", wayland.clone())])?) } {
+            assert paste_tools()[0].text[0] == first
+        }
+    }
+}
+
+test "a pasted image becomes the path of a file with it" {
+    provide { std.sys.Host, std.os.Libc } {
+        let screen = open_screen(200, 24)
+        let _ = send_keys(mut screen, "what is this?\u{1b}[H\u{1b}[1;3C")
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str("picture")
+        paste_clip(mut screen.state, .Image { bytes, extension: "png" })
+        let words = screen.state.editor.text().split(" ")
+        assert words.len() == 4 && words[0] == "what" && words[2] == "is"
+        assert words[1].contains("/pi-clipboard") && words[1].ends_with("/image.png")
+        assert std.sys.Fs.read_text(words[1])? == "picture"
+        std.os.remove_all(std.path.parent(words[1])?)?
+    }
+}
+
+test "pasted text is folded when it is long, and an empty clipboard is reported" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
+        let screen = open_screen(120, 24)
+        paste_clip(mut screen.state, .Text("one\r\ntwo "))
+        assert screen.state.editor.text() == "one\ntwo "
+        paste_clip(mut screen.state, .Text("x".repeat(2000)))
+        assert screen.state.editor.text() == "one\ntwo [paste #1 2000 chars]"
+        paste_clip(mut screen.state, .Nothing)
+        redraw(mut screen)
+        assert screen.app.contains("The clipboard has nothing to paste")
+    }
+}

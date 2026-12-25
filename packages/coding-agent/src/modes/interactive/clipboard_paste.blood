@@ -1,0 +1,102 @@
+/// Takes what is on the user's clipboard: an image as the path of a file, which the model can read,
+/// and otherwise text.
+namespace pi_blood.coding_agent.interactive
+
+const PASTE_WAIT_NS: u64 = 2_000_000_000
+const MOST_PASTED_BYTES: u64 = 64 * 1024 * 1024
+/// What the directory of a pasted image starts with. The image itself is `image` and an extension.
+priv const PASTED_DIR: str = "pi-clipboard"
+
+/// What models take, best first, and the extension of its files.
+priv const IMAGE_TYPES: [(str, str); 4] = [("image/png", "png"), ("image/jpeg", "jpg"), ("image/webp", "webp"), ("image/gif", "gif")]
+
+priv enum Clip { Nothing, Text { text: str }, Image { bytes: std.bytes.Bytes, extension: str } }
+
+/// The commands of a clipboard tool, each a program and its arguments. `types` lists what there is,
+/// empty for a tool that only knows text; `data` with a type behind it prints that.
+priv struct ClipboardTool { priv types: Vec<str> = [], priv data: Vec<str> = [], priv text: Vec<str> }
+
+priv fn paste_tools() -> Vec<ClipboardTool> needs { std.sys.Env } {
+    let tools: Vec<ClipboardTool> = []
+    if std.sys.Env.var_non_empty("WAYLAND_DISPLAY").is_some() {
+        tools.push(ClipboardTool { types: ["wl-paste", "--list-types"], data: ["wl-paste", "--type"], text: ["wl-paste", "--no-newline"] })
+    }
+    if std.sys.Env.var_non_empty("DISPLAY").is_some() {
+        tools.push(ClipboardTool {
+            types: ["xclip", "-selection", "clipboard", "-o", "-t", "TARGETS"], data: ["xclip", "-selection", "clipboard", "-o", "-t"],
+            text: ["xclip", "-selection", "clipboard", "-o"],
+        })
+        tools.push(ClipboardTool { text: ["xsel", "--clipboard", "--output"] })
+    }
+    tools.push(ClipboardTool { text: ["pbpaste"] })
+    tools
+}
+
+/// What the first tool that finds something has.
+priv fn read_clipboard(tools: Vec<ClipboardTool>) -> Clip needs { std.sys.Process } {
+    for tool in tools {
+        let types = if tool.types.is_empty() { "" } else { std.text.from_utf8_lossy(output_of(tool.types)) }
+        for (mime, extension) in IMAGE_TYPES {
+            if !types.lines().contains(mime) { continue }
+            let command = tool.data.clone()
+            command.push(mime.clone())
+            let bytes = output_of(command)
+            if !bytes.is_empty() { return .Image { bytes, extension: extension.clone() } }
+        }
+        let text = std.text.from_utf8_lossy(output_of(tool.text))
+        if !text.is_empty() { return .Text(text) }
+    }
+    .Nothing
+}
+
+/// What `command` prints; nothing if it fails, hangs or prints too much.
+priv fn output_of(command: Vec<str>) -> std.bytes.Bytes needs { std.sys.Process } {
+    let program = std.sys.command(command[0])
+    for i in 1..command.len() { std.sys.arg(mut program, command[i]) }
+    let out = std.bytes.Bytes.new()
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(program, options) catch { _ => return out }
+    let exit: Option<std.sys.Exit> = try {
+        while child.read_stdout_within(mut out, PASTE_WAIT_NS)? > 0 && out.len() <= MOST_PASTED_BYTES {}
+        if out.len() > MOST_PASTED_BYTES { .None } else { child.wait_within(PASTE_WAIT_NS)? }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    std.sys.IoChild.abort(move child)
+    if exit is .Some(.Code(0)) { out } else { std.bytes.Bytes.new() }
+}
+
+/// Puts `clip` in the editor.
+priv fn paste_clip(mut s: ViewState, clip: Clip) needs { std.sys.Env, std.sys.Fs } {
+    match clip {
+        .Nothing => s.transcript.push(Entry { kind: .Notice, text: "The clipboard has nothing to paste, or there is no wl-paste, xclip, xsel or pbpaste to read it" }),
+        .Text(text) => paste_text(mut s, text),
+        .Image { bytes, extension } => {
+            let path = keep_image(bytes, extension) catch {
+                std.sys.IoError { kind, path } => {
+                    s.transcript.push(Entry { kind: .Error, text: "Cannot save the pasted image: $path: ${kind.message()}" })
+                    return
+                },
+            }
+            insert_word(mut s, path)
+        },
+    }
+    let _ = refresh_completion(mut s)
+}
+
+/// Returns the file, which stays: the model may look at it again later in the session.
+priv fn keep_image(bytes: [u8], extension: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix(PASTED_DIR)?)
+    let path = std.path.join(dir, "image.$extension")
+    std.sys.Fs.write_atomic(path, bytes)?
+    path
+}
+
+/// Inserts `word` with a space to what is around it.
+priv fn insert_word(mut s: ViewState, word: str) {
+    let text = s.editor.text()
+    let caret = s.editor.caret()
+    let before = if caret > 0 && !is_space(text.byte(caret - 1)) { " " } else { "" }
+    let after = if caret < text.len() && !is_space(text.byte(caret)) { " " } else { "" }
+    let _ = s.editor.insert("$before$word$after")
+}
