@@ -1,0 +1,224 @@
+/// Reads the lines that declare a function or a class, whose name and parameters have their own colors.
+namespace pi_blood.tui
+
+/// Marks the declaration that starts with the word at `at` and returns where it ends, or `at` if there is none.
+priv fn read_header(text: str, mut tokens: Vec<Token>, at: u64, word_end: u64, end: u64, g: Grammar, last: u8, last_word: str) -> u64 {
+    let word = text[at..word_end].clone()
+    if last == '.' && !follows_dots(text, at) { return at }
+    match g.family {
+        .Python => if word is "def" | "class" { python_header(text, mut tokens, at, word_end, end, g) } else { at },
+        .Rust => {
+            if !(word is "fn" | "struct" | "enum" | "union" | "trait" | "type") { return at }
+            paint(mut tokens, at, word_end, .Keyword)
+            let name = skip_blank(text, word_end, end)
+            let name_end = skip_word(text, name, end)
+            paint(mut tokens, name, name_end, .Function)
+            std.num.max(word_end, name_end)
+        },
+        .Go => if word == "func" { go_header(text, mut tokens, at, word_end, end, g) } else { at },
+        .Java => {
+            if word == "record" && !is_listed(JAVA_WORDS, last_word) && last != '.' {
+                let next = typed_header(text, mut tokens, at, end, g)
+                if next > at { paint(mut tokens, at, word_end, .Keyword) }
+                return next
+            }
+            if word is "class" | "interface" | "enum" { return class_header(text, mut tokens, at, word_end, end, " extends implements ") }
+            typed_header(text, mut tokens, at, end, g)
+        },
+        .C | .Cpp => {
+            // What is painted as a parameter keeps its color, and only what starts a statement declares a function.
+            if tokens[at] == .Variable { return at }
+            if last is 0 | ';' | '{' | '}' | ':' | '>' | ')' || (last == ']' && text[..at].trim_end().ends_with("]]")) || is_listed(C_WORDS, last_word) && !(last_word is "return" | "new" | "throw" | "else" | "goto" | "case" | "using" | "namespace" | "co_await" | "co_return") {
+                let next = typed_header(text, mut tokens, at, end, g)
+                if next > at { return next }
+            }
+            if word is "class" | "struct" | "union" | "enum" { c_class_header(text, mut tokens, at, word_end, end) } else { at }
+        },
+        .Script | .TypedScript => script_header(text, mut tokens, at, word_end, end, g, last, last_word),
+    }
+}
+
+/// The brackets at `open` up to `end`, as parameters. Their own marks are parameters too with `with_marks`.
+priv fn read_group(text: str, mut tokens: Vec<Token>, open: u64, end: u64, g: Grammar, with_marks: bool) {
+    // Brackets that nothing closes yet go on to the end.
+    let close = if end > open + 1 && text.byte(end - 1) == ')' { end - 1 } else { end }
+    paint(mut tokens, if with_marks { open } else { open + 1 }, if with_marks { end } else { close }, .Variable)
+    read_code(text, mut tokens, open + 1, close, g)
+}
+
+/// Marks only the words of `list` as keywords.
+priv fn mark_words(text: str, mut tokens: Vec<Token>, from: u64, end: u64, list: str, token: Token) {
+    let at = from
+    while at < end {
+        let next = skip_word(text, at, end)
+        if next > at && is_listed(list, text[at..next]) { paint(mut tokens, at, next, token) }
+        at = std.num.max(next, at + 1)
+    }
+}
+
+priv fn python_header(text: str, mut tokens: Vec<Token>, at: u64, word_end: u64, end: u64, g: Grammar) -> u64 {
+    let is_class = text.byte(at) == 'c'
+    let base: Token = if is_class { .Kind } else { .Function }
+    paint(mut tokens, at, word_end, .Keyword)
+    let name = skip_blank(text, word_end, end)
+    let name_end = skip_word(text, name, end)
+    let i = name_end
+    paint(mut tokens, word_end, name_end, .Function)
+    while i < end && !(text.byte(i) is ':' | '\n') {
+        let next = i + 1
+        if text.byte(i) == '(' {
+            next = closing_end(text, i, end) ?? end
+            paint(mut tokens, i, next, base)
+            read_group(text, mut tokens, i, next, g, false)
+        } else {
+            next = next_part(text, i, end)
+            let word = text[i..next].clone()
+            paint(mut tokens, i, next, if is_listed(g.kinds, word) { .Kind } else if is_listed(g.literals, word) { .Number } else { base })
+        }
+        i = next
+    }
+    if i < end && text.byte(i) == ':' {
+        paint(mut tokens, i, i + 1, base)
+        i += 1
+    }
+    i
+}
+
+/// `func (r *R) Name(a int) (string, error) {`: the lists in brackets are parameters, the rest is the name.
+priv fn go_header(text: str, mut tokens: Vec<Token>, at: u64, word_end: u64, end: u64, g: Grammar) -> u64 {
+    paint(mut tokens, at, word_end, .Keyword)
+    let i = word_end
+    while i < end && !(text.byte(i) is '{' | '\n') {
+        let next = i + 1
+        if text.byte(i) == '(' {
+            // As in Pi, a function among the parameters ends them.
+            next = past(text, i, end, ")")
+            paint(mut tokens, i, next, .Variable)
+            mark_words(text, mut tokens, i, next, g.keywords, .Keyword)
+        } else {
+            paint(mut tokens, i, next, .Function)
+        }
+        i = next
+    }
+    i
+}
+
+/// A class up to its `{`: names stand out, and `words` are keywords.
+priv fn class_header(text: str, mut tokens: Vec<Token>, at: u64, word_end: u64, end: u64, words: str) -> u64 {
+    let name = skip_blank(text, word_end, end)
+    if !is_word(byte_at(text, name)) || name == word_end { return at }
+    paint(mut tokens, at, word_end, .Keyword)
+    let i = word_end
+    while i < end && text.byte(i) != '{' {
+        let next = next_part(text, i, end)
+        paint(mut tokens, i, next, if !is_word(text.byte(i)) { .Kind } else if is_listed(words, text[i..next]) { .Keyword } else { .Function })
+        i = next
+    }
+    i
+}
+
+/// `struct point {` or `enum class A : int {`, up to the first mark.
+priv fn c_class_header(text: str, mut tokens: Vec<Token>, at: u64, word_end: u64, end: u64) -> u64 {
+    paint(mut tokens, at, word_end, .Keyword)
+    let i = word_end
+    while i < end {
+        let c = text.byte(i)
+        let next = next_part(text, i, end)
+        paint(mut tokens, i, next, if !is_word(c) { .Kind } else if text[i..next] is "class" | "final" | "struct" { .Keyword } else { .Function })
+        if c == '_' { paint(mut tokens, i, i + 1, .Kind) }
+        i = next
+        if c is '{' | ';' | ':' | '<' | '>' | '=' { break }
+    }
+    i
+}
+
+/// The end of a type name at `at`, such as `std::vector<int>` or `Map<String, List<X>>`; `at` if there is none.
+priv fn type_end(text: str, at: u64, end: u64) -> u64 {
+    let i = skip_word(text, at, end)
+    while has_at(text, i, "::") && skip_word(text, i + 2, end) > i + 2 { i = skip_word(text, i + 2, end) }
+    if i == at || byte_at(text, i) != '<' { return i }
+    let depth: u64 = 0
+    let k = i
+    while k < end {
+        let c = text.byte(k)
+        if c == '<' { depth += 1 }
+        if c == '>' {
+            depth -= 1
+            if depth == 0 { return k + 1 }
+        }
+        if !(is_word(c) || c is '<' | '>' | ',' | ' ' | ':' | '*' | '&' | '?' | '.') { return i }
+        k += 1
+    }
+    i
+}
+
+/// `int main(int argc) {` or `List<String> names() throws X {`: a type, a name and parameters.
+priv fn typed_header(text: str, mut tokens: Vec<Token>, at: u64, end: u64, g: Grammar) -> u64 {
+    let is_java = g.family == .Java
+    // The type, or in C several words, and then the name before the bracket.
+    let i = at
+    let parts: u64 = 0
+    while true {
+        let next = type_end(text, i, end)
+        if next == i || is_decimal(text.byte(i)) || (!is_java && text.byte(i) == '_') || text[i..next] is "return" | "new" | "throw" | "else" | "goto" | "case" | "if" | "for" | "while" | "switch" | "do" | "using" | "operator" { return at }
+        if is_java && parts == 0 && is_listed(" public private protected static final abstract synchronized native default strictfp ", text[i..next]) {
+            // `public Name(` declares how to make one.
+            let name = skip_blank(text, next, end)
+            let name_end = skip_word(text, name, end)
+            if name_end == name || byte_at(text, name_end) != '(' { return at }
+        }
+        parts += 1
+        let gap = next
+        while gap < end && (text.byte(gap) is ' ' | '\n' | '\t' || (!is_java && text.byte(gap) is '*' | '&')) { gap += 1 }
+        if byte_at(text, gap) == '(' && gap < end {
+            i = gap
+            break
+        }
+        if gap == next || (is_java && parts == 2) { return at }
+        i = gap
+    }
+    if parts < 2 { return at }
+    let open = i
+    let next = closing_end(text, open, end) ?? end
+    // What follows must fit too: a body, an end, or words such as `const` and `throws X`.
+    if is_java && !(byte_at(text, skip_blank(text, next, end)) is '{' | ';' | 0 | 't') { return at }
+    paint(mut tokens, at, open, .Function)
+    mark_words(text, mut tokens, at, open, g.keywords.replace(" struct class ", " "), .Keyword)
+    if !is_java { mark_kinds(text, mut tokens, at, open) }
+    i = open
+    // After `Name(int a)` in C++, `: a_(a), b_{b}` sets the members.
+    let sets_members = false
+    while i < end && !(text.byte(i) is '{' | ';' | '=') {
+        next = i + 1
+        if text.byte(i) == ':' { sets_members = true }
+        if text.byte(i) == '(' && !sets_members {
+            next = closing_end(text, i, end) ?? end
+            read_group(text, mut tokens, i, next, g, true)
+        } else {
+            let comment = comment_end(text, i, end, g.family)
+            if comment > i {
+                next = comment
+                paint(mut tokens, i, next, .Comment)
+            } else {
+                next = next_part(text, i, end)
+                paint(mut tokens, i, next, if is_listed(g.keywords, text[i..next]) && text[i..next] != "decltype" { .Keyword } else { .Function })
+            }
+        }
+        i = next
+    }
+    if sets_members && byte_at(text, i) == '{' {
+        paint(mut tokens, i, i + 1, .Function)
+        i += 1
+    }
+    i
+}
+
+/// Words such as `size_t` are keywords in C.
+priv fn mark_kinds(text: str, mut tokens: Vec<Token>, from: u64, end: u64) {
+    let at = from
+    while at < end {
+        let next = skip_word(text, at, end)
+        if next > at + 2 && text[at..next].ends_with("_t") && lowered(text[at..next].clone()) == text[at..next] { paint(mut tokens, at, next, .Keyword) }
+        at = std.num.max(next, at + 1)
+    }
+}
