@@ -42,6 +42,8 @@ pub struct Conversation {
     /// What `start` was given, with paths that no longer depend on the directory. As in Pi, the model
     /// and level that it names go before those of the next session as well.
     priv options: StartOptions,
+    /// The session whose tools the provider takes only without strict schemas.
+    priv loose_session: str = "",
 }
 
 /// The files and directories of `--theme`, resolved, and whether `--no-themes` leaves out all others.
@@ -214,7 +216,6 @@ pub fn start(
     let context_paths = overrides.paths.clone()
     for file in files { context_paths.push(file.path.clone()) }
     let prompt = pi_blood.coding_agent.context.PromptParts { files, skills: skills.clone(), custom: overrides.replace, append: overrides.append }
-    if !settings.enable_skill_commands { skills = [] }
     Conversation {
         context_paths, issues, packages,
         auto_compact: budget.enabled, auto_retry: settings.retry.enabled,
@@ -437,6 +438,7 @@ priv fn Conversation.run_round(
     let session = std.mem.take(mut c.session)
     let saved = messages.len()
     let failure: Option<ConversationError> = .None
+    let loose = c.loose_session == session_id
     let asked = false
     let replied = false
     let stop = provide { std.sys.Env.Fixed(c.env.clone()) } {
@@ -448,11 +450,14 @@ priv fn Conversation.run_round(
                     asked = true
                     let available = c.tools.clone()
                     available.append_cloned(offer.tools)
-                    ask(c, system, history, available, session_id, cache, cancel, emit)
+                    if loose { available = pi_blood.ai.loose_tools.of(available) }
+                    let reply = ask(c, system, history, available, session_id, cache, cancel, emit)
+                    loose = loose || reply.loose_tools
+                    reply
                 }
             },
             { call => order_of(call, c.cwd, c.tools.view_of(), offer.tools.view_of()) },
-            { call, emit => execute_in(env, call, c.cwd, c.tools.view_of(), cancel, c.settings.shell, c.image_rules(), emit) },
+            { call, emit => c.with_reader(call, execute_in(env, call, c.cwd, c.tools.view_of(), cancel, c.settings.shell, c.image_rules(), emit)) },
             { event =>
                 let ended = replied && event is .AssistantEnd(_)
                 replied = replied || event is .AssistantEnd(_)
@@ -472,6 +477,7 @@ priv fn Conversation.run_round(
     messages.truncate(saved)
     c.messages = messages
     c.session = session
+    if loose { c.loose_session = session_id }
     if failure is .Some(e) { fail e }
     stop
 }
@@ -571,6 +577,15 @@ priv fn save(mut session: pi_blood.coding_agent.session.Session, record: Record)
 }
 
 /// The provider modules put a marker in place of an image that the model must not get.
+/// Pi saves with an image that was read which model could not see it.
+priv fn Conversation.with_reader(c: Conversation, call: pi_blood.ai.message.ToolCall, move result: Option<pi_blood.ai.message.ToolResult>) -> Option<pi_blood.ai.message.ToolResult> {
+    let .Some(done) = result else { return .None }
+    if call.name != "read" || c.model.images || !done.content.any({ part => part is .Image { .. } }) { return .Some(done) }
+    let details = std.json.object()
+    details.push("imageUnsupportedByModel", .Str(c.model.id.clone()))
+    .Some(pi_blood.ai.message.ToolResult { details: .Some(details.finish()), ..done })
+}
+
 priv fn Conversation.image_rules(c: Conversation) -> pi_blood.coding_agent.images.Rules {
     pi_blood.coding_agent.images.Rules { resize: c.settings.resizes_images(), visible: c.model.images && !c.settings.blocks_images() }
 }

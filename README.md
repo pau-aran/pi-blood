@@ -80,7 +80,8 @@ account files do not work.
 
 Without a token, `amazon-bedrock` signs with the access keys of `AWS_PROFILE`, of the environment or of the
 default profile, or with the credentials of an EKS or ECS role. The region is `AWS_REGION`, then
-`AWS_DEFAULT_REGION`, then the profile's, then `us-east-1`.
+`AWS_DEFAULT_REGION`, then the profile's, then `us-east-1`. `AWS_BEDROCK_FORCE_CACHE=1` caches the prompt of a model
+that is not recognised as Claude, and `AWS_BEDROCK_SKIP_AUTH=1` is for a proxy that signs by itself.
 
 Keys can also be in a file, and other models added: see [Models and keys](#models-and-keys).
 
@@ -142,7 +143,8 @@ the action off. Mistakes in the file are reported at startup and by `/reload`.
 Typing `/` lists the commands, and `@` searches the files of the directory, without those that `.gitignore`
 names. Up, Down and Tab or Enter choose, and Escape closes the list. Enter also sends a command that it completes,
 and the arguments of `/model` and `/thinking` are completed too. The `@` goes when a file is chosen, and a path with
-spaces gets quotes. What starts with `/` but is no command is sent as a prompt. `autocompleteMaxVisible` in the settings is
+spaces gets quotes. What starts with `/` but is no command is sent as a prompt,
+and so is a command with an argument that it does not take. `autocompleteMaxVisible` in the settings is
 its height, from 3 to 20.
 
 A line that starts with `/` is a command:
@@ -152,11 +154,11 @@ A line that starts with `/` is a command:
 | `/model [provider/model]` | Switch to a model, or choose from those that have a key. Tab goes between all of them and the scoped ones |
 | `/thinking [level]` | Set how much the model thinks, or choose from the levels it has |
 | `/new` | Start a new session, cancelling the turn |
-| `/resume [id]` | Continue another session, or choose from the saved ones |
+| `/resume` | Continue another session. Tab switches between those of this directory and all; typing searches what was said, with `"phrases"` and `re:patterns`. Ctrl+S orders, Ctrl+N shows only named ones, Ctrl+R renames and Ctrl+D deletes, with the `trash` command if there is one |
 | `/tree` | Go back to an earlier point of the session, on any of its branches |
 | `/fork` | Start a new session from an earlier prompt |
 | `/scoped-models` | Choose and order the models that Ctrl-P goes through, at once for this session; Ctrl-S saves them as `enabledModels` |
-| `/settings [key] [value]` | Change common settings, such as the theme, in the settings file of the agent directory |
+| `/settings` | Change settings in the settings file of the agent directory. Enter goes through the values, and typing searches |
 | `/name [name]` | Name the session, or show its name |
 | `/session` | Show the session's file, id, messages, tokens and cost |
 | `/clone` | Go on in a copy of the session |
@@ -442,7 +444,7 @@ variables that count for this provider only. Sign-ins that Pi saved there are le
 
 `pi_blood auth login <provider>` asks for a key and saves it there, readable only by you, and `pi_blood auth logout <provider>`
 removes it. `pi_blood auth check --provider <provider>` prints `ready`, `not_ready` or `invalid` and exits with 0, 1 or 2;
-with `--json` it prints JSON. `pi_blood auth print-api-key --provider <provider>` prints the key. Both take `--model` too.
+with `--json` it prints Pi's JSON, and with `--credentials` the key. `pi_blood auth print-api-key --provider <provider>` prints the key. Both take `--model` too.
 `ANTHROPIC_AUTH_TOKEN` is sent as a bearer token.
 
 `models.json` in the same directory adds servers that speak a known API, and changes built-in providers:
