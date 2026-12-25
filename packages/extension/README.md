@@ -128,6 +128,6 @@ method; look there for the `params`.
 - `systemPromptOptions` in `before_agent_start` is there to read. To change the prompt, answer with a `systemPrompt`, or call `Pi.set_active_tools`.
 - `prepareLoadout` and `directCallError` are not asked for. Only the built-in `codemode` changes how tools are declared.
 - The hooks of requests, such as `before_provider_request`, do not see providers that an extension streams itself.
-- `cache_warming_decision` never comes, as caches are not kept warm.
+- `cache_warming_decision` never comes: whether a cache is kept warm is up to the settings alone.
 - A `project_trust` handler runs before there is a screen, so `hasUI` is false in it.
 - `/login` for a provider of an extension takes a key; `oauth` in its configuration has no effect.

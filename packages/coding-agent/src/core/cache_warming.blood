@@ -1,0 +1,231 @@
+/// Keeps a prompt in the provider's cache while the user thinks or a tool runs, by sending the last
+/// request again for a single token before the cache forgets it. Only if that is likely to save money:
+/// the numbers are Pi's.
+namespace pi_blood.coding_agent.cache_warming
+
+/// `cacheWarming`: not at all, only while a run goes on, or between runs too.
+@derive(Copy, Eq, Show)
+pub enum Mode { Off, Streaming, Idle }
+
+const MAX_RUN_MS: u64 = 3_600_000
+const MAX_IDLE_MS: u64 = 1_800_000
+/// The least that a request should save, in dollars.
+const LEAST_SAVING: f64 = 0.05
+/// How likely the user goes on before the cache forgets the prompt.
+const IDLE_CHANCE: f64 = 0.15
+/// How often to look whether it is time.
+const LOOK_NS: u64 = 500_000_000
+
+pub fn mode_of(settings: pi_blood.coding_agent.settings.Settings) -> Mode {
+    match (settings.values.get("cacheWarming") ?? .Null).as_str() ?? "" { "off" => .Off, "streaming" => .Streaming, _ => .Idle }
+}
+
+/// What one more request costs, and what it is worth.
+@derive(Copy)
+pub struct Decision {
+    pub idle: bool,
+    pub warm_cost: f64,
+    /// What the next request costs more if the cache has forgotten the prompt.
+    pub miss_cost: f64,
+    /// False if the size of the prompt or the prices are not known.
+    pub known: bool,
+}
+
+fn Decision.chance(d: Decision) -> f64 { if d.idle { IDLE_CHANCE } else { 1.0 } }
+fn Decision.saving(d: Decision) -> f64 { d.chance() * d.miss_cost - d.warm_cost }
+pub fn Decision.is_worth_it(d: Decision) -> bool { d.saving() >= LEAST_SAVING }
+
+pub fn decide(model: pi_blood.ai.provider.Model, prompt: u64, idle: bool) -> Decision {
+    let hit = model.cost(pi_blood.ai.message.Usage { cache_read: prompt }).total
+    let miss = model.cost(if model.rates.cache_write > 0.0 { pi_blood.ai.message.Usage { cache_write: prompt } } else { pi_blood.ai.message.Usage { input: prompt } }).total
+    let warm_cost = model.cost(pi_blood.ai.message.Usage { cache_read: prompt, output: 1 }).total
+    Decision { idle, warm_cost, miss_cost: if miss > hit { miss - hit } else { 0.0 }, known: prompt > 0 && (hit > 0.0 || miss > 0.0) }
+}
+
+/// A request that a cache holds.
+pub struct Kept {
+    pub request: pi_blood.ai.provider.Request,
+    /// Tells it from later ones.
+    pub number: u64,
+    ttl_ms: u64,
+    started_ms: u64,
+    next_ms: u64,
+}
+
+pub struct Warmer {
+    pub mode: Mode = .Idle,
+    pub kept: Option<Kept> = .None,
+    idle: bool = false,
+    /// Whether a request is on its way.
+    busy: bool = false,
+    /// Tokens of the last prompt that the provider counted.
+    pub prompt: u64 = 0,
+    /// Why there is nothing to keep, and the decision that led there.
+    reason: str = "waiting for first request",
+    decision: Option<Decision> = .None,
+    last: u64 = 0,
+    /// What requests of its own took, by provider and model, until it is in the session.
+    pub spent: Vec<(str, str, pi_blood.ai.message.Usage)> = [],
+}
+
+impl std.Default for Warmer { fn default() -> Warmer { Warmer {} } }
+
+/// Keeps the prompt of `request`, which goes out now, in place of the one before.
+pub fn Warmer.start(mut w: Warmer, request: pi_blood.ai.provider.Request, now_ms: u64) {
+    w.idle = false
+    w.busy = false
+    w.last += 1
+    if w.mode is .Off { w.stop("cache warming disabled"); return }
+    if !can_repeat(request) { w.stop("request cannot be replayed safely"); return }
+    let life = request.model.cache_life
+    let ttl_ms = (if request.cache is .Long { life.long } else { life.short }) * 1000
+    if ttl_ms <= 10_000 { w.stop("cache lifetime unavailable"); return }
+    w.kept = .Some(Kept { request: request.clone(), number: w.last, ttl_ms, started_ms: now_ms, next_ms: 0 })
+    w.plan(now_ms)
+}
+
+/// Claude's budget to think with depends on the longest reply, and another budget is another cache.
+priv fn can_repeat(request: pi_blood.ai.provider.Request) -> bool {
+    let model = request.model
+    model.api != "anthropic-messages" || request.thinking is .Off || model.efforts.is_empty() || model.flag("forceAdaptiveThinking", false)
+}
+
+pub fn Warmer.stop(mut w: Warmer, reason: str) {
+    w.kept = .None
+    w.busy = false
+    w.reason = reason.clone()
+    w.decision = .None
+}
+
+/// Nine tenths of the time that the cache holds a prompt, and at least ten seconds before its end.
+priv fn delay_ms(ttl_ms: u64) -> u64 { std.num.min(ttl_ms * 9 / 10, ttl_ms - 10_000) }
+
+priv fn Warmer.plan(mut w: Warmer, now_ms: u64) {
+    let .Some(kept) = w.kept.clone() else { return }
+    w.busy = false
+    let next_ms = now_ms + delay_ms(kept.ttl_ms)
+    if next_ms > kept.started_ms + (if w.idle { MAX_IDLE_MS } else { MAX_RUN_MS }) {
+        w.stop(if w.idle { "30-minute idle safety limit reached" } else { "one-hour safety limit reached" })
+    } else { w.kept = .Some(Kept { next_ms, ..kept }) }
+}
+
+/// The run has ended.
+pub fn Warmer.settle(mut w: Warmer) {
+    let .Some(kept) = w.kept.clone() else { return }
+    if w.mode != .Idle { w.stop("agent run settled"); return }
+    w.idle = true
+    if kept.next_ms > kept.started_ms + MAX_IDLE_MS { w.stop("30-minute idle safety limit reached") }
+}
+
+pub fn Warmer.is_time(w: Warmer, now_ms: u64) -> bool { !w.busy && w.kept is .Some(kept) && now_ms >= kept.next_ms }
+
+/// The request to send now to keep its prompt, if it is time and worth it. `finish` comes after it.
+pub fn Warmer.due(mut w: Warmer, now_ms: u64) -> Option<Kept> {
+    let kept = w.kept.clone()?
+    if w.busy || now_ms < kept.next_ms { return .None }
+    // Half of what was to spare. After that the cache is likely to have forgotten, as after a sleep.
+    if now_ms > kept.next_ms + (kept.ttl_ms - delay_ms(kept.ttl_ms)) / 2 {
+        w.stop("cache refresh deadline missed")
+        return .None
+    }
+    let decision = decide(kept.request.model, w.prompt, w.idle)
+    if !decision.is_worth_it() {
+        w.stop(if decision.known { "expected savings below threshold" } else { "cache economics unavailable" })
+        w.decision = .Some(decision)
+        return .None
+    }
+    w.busy = true
+    .Some(kept)
+}
+
+/// Records what came of the request of `due`, unless another has taken its place.
+pub fn Warmer.finish(mut w: Warmer, number: u64, reply: pi_blood.ai.message.Assistant, now_ms: u64) {
+    if !(reply.stop is .Error | .Aborted) { w.spent.push((reply.provider.clone(), reply.response_model.clone() ?? reply.model.clone(), reply.usage.clone())) }
+    if w.kept is .Some(kept) && kept.number == number { w.plan(now_ms) }
+}
+
+/// Asks for a single token with what is left of a request, and its key and address as they are now.
+pub fn repeat(kept: Kept, ready: pi_blood.coding_agent.registry.Ready) -> pi_blood.ai.message.Assistant needs { http.Client, std.sys.Clock } {
+    let model = pi_blood.ai.provider.Model { images: kept.request.model.images, max_output: 1, ..ready.model.clone() }
+    pi_blood.ai.provider.stream(pi_blood.ai.provider.Request { model, api_key: ready.api_key.clone(), ..kept.request.clone() }) { _ => () }
+}
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+/// Keeps the prompt of a run while `body` runs. `ready` gives the key and the address for a model.
+@inline
+pub fn beside<R>(warmer: std.sync.Mutex<Warmer>, registry: pi_blood.coding_agent.registry.Registry, body: () -> R) -> R
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+{
+    scope {
+        let keeper = fork { keep(warmer, registry) }
+        defer std.tasks.Task.cancel(move keeper)
+        body()
+    }
+}
+
+/// Takes the size of the prompt from what the provider counted.
+pub fn note_size(warmer: std.sync.Mutex<Warmer>, usage: pi_blood.ai.message.Usage) {
+    warmer.with { mut w => w.prompt = usage.input + usage.cache_read + usage.cache_write }
+}
+
+/// Keeps the prompt of `request`, which is about to go out.
+pub fn note_request(warmer: std.sync.Mutex<Warmer>, request: pi_blood.ai.provider.Request) needs { std.sys.Clock } {
+    let now = now_ms()
+    warmer.with { mut w => w.start(request, now) }
+}
+
+priv fn keep(warmer: std.sync.Mutex<Warmer>, registry: pi_blood.coding_agent.registry.Registry)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+{
+    while (try std.tasks.sleep(std.time.nanos(LOOK_NS))).is_ok() {
+        let now = now_ms()
+        let .Some(kept) = warmer.with({ mut w => w.due(now) }) else { continue }
+        let ready = registry.ready(kept.request.model) catch { pi_blood.ai.provider.SetupError { message } => { warmer.with { mut w => w.stop(message) }; continue } }
+        let reply = repeat(kept, ready)
+        let later = now_ms()
+        warmer.with { mut w => w.finish(kept.number, reply, later) }
+    }
+}
+
+/// A line about what is kept, as Pi has it in `/session`.
+pub fn Warmer.describe(w: Warmer, is_current: bool, now_ms: u64) -> str {
+    if w.mode is .Off { return "Inactive (cache warming disabled)" }
+    let .Some(kept) = w.kept.clone() else { return if w.decision is .Some(d) && d.known { "Stopped (${economics(d)} -> stop)" } else { "Inactive (${w.reason})" } }
+    if !is_current { return "Inactive (conversation context changed)" }
+    let d = decide(kept.request.model, w.prompt, w.idle)
+    if !d.known { return "Inactive (cache economics unavailable)" }
+    let what = "${economics(d)} -> ${if d.is_worth_it() { "warm" } else { "stop" }}"
+    if w.busy { "Warming cache ($what)" } else { "${time_left(kept.next_ms, now_ms)} ($what)" }
+}
+
+/// The next decision, or the one that ended it all.
+pub fn Warmer.outlook(w: Warmer, is_current: bool) -> Option<Decision> {
+    if w.mode is .Off { return .None }
+    let d = if w.kept is .Some(kept) { if !is_current { return .None }; decide(kept.request.model, w.prompt, w.idle) } else { w.decision? }
+    if d.known { .Some(d) } else { .None }
+}
+
+priv fn economics(d: Decision) -> str {
+    let when = if d.idle { "" } else { " while agent is running" }
+    let sign = if d.is_worth_it() { ">=" } else { "<" }
+    "${if d.idle { "15" } else { "100" }}% continuation probability$when, expected savings ${thousandths(d.saving())} $sign ${thousandths(LEAST_SAVING)}"
+}
+
+/// Dollars with three decimals.
+pub fn thousandths(amount: f64) -> str {
+    let size = if amount < 0.0 { 0.0 - amount } else { amount }
+    let units = (size * 1000.0 + 0.5).to_u64()
+    let decimals = "000${units % 1000}"
+    "${if amount < 0.0 { "-" } else { "" }}$$${units / 1000}.${decimals[decimals.len() - 3..]}"
+}
+
+priv fn time_left(next_ms: u64, now_ms: u64) -> str {
+    if next_ms <= now_ms { return "Decision now" }
+    let seconds = (next_ms - now_ms + 999) / 1000
+    let parts: Vec<str> = []
+    if seconds >= 3600 { parts.push("${seconds / 3600}h") }
+    if seconds / 60 % 60 > 0 { parts.push("${seconds / 60 % 60}m") }
+    if seconds % 60 > 0 || parts.is_empty() { parts.push("${seconds % 60}s") }
+    "Decision in ${std.text.join(parts, " ")}"
+}

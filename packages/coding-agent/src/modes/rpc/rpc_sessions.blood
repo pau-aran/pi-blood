@@ -2,10 +2,11 @@
 namespace pi_blood.coding_agent.rpc_server
 
 /// Answers `request` from the reading task if the conversation is not needed for it: queries during a
-/// run, from the session's file, and commands that would only fail after ending the run.
+/// run, from the copy of the session, and commands that would only fail after ending the run.
 priv fn answer_early(
     state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>,
     conversation: std.sync.Mutex<pi_blood.coding_agent.conversation.Conversation>,
+    mirror: std.sync.Mutex<pi_blood.coding_agent.conversation.Mirror>,
     place: std.sync.Mutex<Place>,
     request: pi_blood.coding_agent.rpc.Request,
 ) -> Option<str> needs { std.sys.Fs } {
@@ -14,24 +15,20 @@ priv fn answer_early(
     match request.command {
         .SwitchSession(path) => if working && unreadable(std.path.join(place.with { p => p.cwd.clone() }, path)) is .Some(reason) { return .Some(request.failed(reason)) },
         .Fork(entry_id) => {
-            let session: Option<pi_blood.coding_agent.session.Session> = if working { file_session(state) } else { .Some(conversation.with { c => c.history().to_owned() }) }
-            if session is .Some(s) && !s.user_messages().any({ message => message.entry_id == entry_id }) {
+            let known = if working { mirror.with { m => is_prompt(m.session, entry_id) } } else { conversation.with { c => is_prompt(c.history(), entry_id) } }
+            if !known {
                 return .Some(request.failed("Not a user message: $entry_id"))
             }
         },
         .GetForkMessages | .GetEntries { .. } | .GetTree | .ExportHtml { .. } => {
-            if working && file_session(state) is .Some(session) { return .Some(session_answer(session, request, session.cwd)) }
+            if working { return .Some(mirror.with { m => session_answer(m.session, request, m.session.cwd) }) }
         },
         _ => {},
     }
     .None
 }
 
-/// The session as its file has it, which holds every message that was reported.
-priv fn file_session(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>) -> Option<pi_blood.coding_agent.session.Session> needs { std.sys.Fs } {
-    let path = state.with { s => s.session_file() }?
-    (try pi_blood.coding_agent.session.read(path)).ok()
-}
+priv fn is_prompt(session: pi_blood.coding_agent.session.Session, id: str) -> bool { session.user_messages().any({ message => message.entry_id == id }) }
 
 /// Why `path` cannot be continued as a session.
 priv fn unreadable(path: str) -> Option<str> needs { std.sys.Fs } {

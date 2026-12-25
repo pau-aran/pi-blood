@@ -1,15 +1,12 @@
 /// Images on their way to a model: which files are images, and how large one may be.
 namespace pi_blood.coding_agent.images
 
-/// Pi's defaults (docs/models.md): the longest side, and the most bytes once encoded as base64.
-const MAX_SIDE: u32 = 2000
-const MAX_BASE64: u64 = 4_718_592
 /// Larger ones are not decoded.
 const MAX_PIXELS: u64 = 64_000_000
 
 /// The `images.autoResize` setting, and whether the model in use sees images at all.
 @derive(Copy)
-pub struct Rules { pub resize: bool = true, pub visible: bool = true }
+pub struct Rules { pub resize: bool = true, pub visible: bool = true, pub limits: pi_blood.ai.provider.ImageLimits = pi_blood.ai.provider.ImageLimits {} }
 
 /// `original` is set when `width` and `height` are not those of the file.
 pub struct Prepared {
@@ -34,15 +31,15 @@ priv fn starts_with(bytes: [u8], prefix: [u8]) -> bool {
 
 /// Encodes `bytes`, an image by `is_image`. One over the limits is made smaller, unless `resize` is off.
 /// It is decoded either way, because a provider refuses the whole conversation over one broken image.
-pub fn prepare(bytes: [u8], resize: bool) -> Prepared fails { BadImage } {
+pub fn prepare(bytes: [u8], resize: bool, most: pi_blood.ai.provider.ImageLimits = pi_blood.ai.provider.ImageLimits {}) -> Prepared fails { BadImage } {
     let caps = image.Caps { max_pixels: MAX_PIXELS }
     let header = image.inspect(bytes, caps) catch { e => fail BadImage { reason: describe(e) } }
-    let fits = header.w <= MAX_SIDE && header.h <= MAX_SIDE && image.base64_len(bytes.len()) <= MAX_BASE64
+    let fits = header.w <= most.width && header.h <= most.height && image.base64_len(bytes.len()) <= most.base64
     if fits || !resize {
         let _ = image.decode(bytes, caps) catch { e => fail BadImage { reason: describe(e) } }
         return Prepared { part: encoded(bytes, header.format.mime()), width: header.w, height: header.h, original: .None }
     }
-    let limits = image.Limits { max_width: MAX_SIDE, max_height: MAX_SIDE, max_base64_bytes: MAX_BASE64, max_pixels: MAX_PIXELS }
+    let limits = image.Limits { max_width: most.width, max_height: most.height, max_base64_bytes: most.base64, max_pixels: MAX_PIXELS }
     match image.normalize(bytes, limits) {
         .Content { bytes: smaller, mime } => {
             let shown = image.inspect(smaller, caps) catch { e => fail BadImage { reason: describe(e) } }
@@ -68,13 +65,13 @@ priv fn describe(e: image.Error) -> str {
 }
 
 /// Makes the images of a tool's result small enough. One that cannot be read becomes a note.
-pub fn fit_parts(mut content: Vec<pi_blood.ai.message.Part>, resize: bool) {
+pub fn fit_parts(mut content: Vec<pi_blood.ai.message.Part>, rules: Rules) {
     for part in mut content {
         let .Image { data, .. } = part else { continue }
         let fitted: pi_blood.ai.message.Part = try {
             let bytes = std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard)?
             if !is_image(bytes) { fail BadImage { reason: describe(.Unsupported) } }
-            prepare(bytes, resize)?.part
+            prepare(bytes, rules.resize, rules.limits)?.part
         } catch {
             BadImage { reason } => .Text { text: "[image left out: $reason]" },
             std.Malformed { .. } => .Text { text: "[image left out: ${describe(.Malformed)}]" },
