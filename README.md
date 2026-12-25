@@ -126,7 +126,7 @@ In a terminal, `pi_blood` opens the interactive view and asks the prompt, if the
 | Shift-Tab | Next thinking level, which the color of the editor's border shows |
 | Ctrl-O | Show tool output in full, or cut to its last lines |
 | Ctrl-T | Show or hide thinking, also in later sessions (`hideThinkingBlock` in the settings) |
-| Ctrl-G | Edit the prompt in the `externalEditor` of the settings, `$VISUAL`, `$EDITOR` or `nano` |
+| Ctrl-G | Edit the prompt, or what a dialog asks for in several lines, in the `externalEditor` of the settings, `$VISUAL`, `$EDITOR` or `nano` |
 | Ctrl-V | Paste copied files (macOS), an image or text. An image becomes the path of a new file, which the model can `read`; Linux needs `wl-paste`, `xclip` or `xsel` |
 | Ctrl-Z | Suspend; `fg` in the shell goes on. The turn stops meanwhile, but not the commands it runs |
 | Page Up, Page Down, mouse wheel | Scroll; Ctrl-Home and Ctrl-End go to the ends, Ctrl-Up and Ctrl-Down to a prompt or an answer. Alt makes the wheel five times as fast |
@@ -355,13 +355,14 @@ MCP tools too. A `--tools` list without such entries has to name `codemode` or `
 earlier ones.
 
 `/mcp` lists the servers of a session, those that need you first; choose one to see its tools, reconnect it, sign in or
-out, change its exposure, or enable and disable it, and go back with Escape. `/mcp login`, `/mcp logout` and
+out, change its exposure, or enable and disable it, and go back with Escape. The list shows servers as they connect, and what is
+wrong in the files. `/mcp login`, `/mcp logout` and
 `/mcp reconnect` need no name when only one server can be meant. The choices can be typed too, such as
 `/mcp expose docs direct` or `/mcp disable docs --project`. A change is saved in the file that defines the server.
 With `--project` it goes to the project's `.pi/mcp.json`, and later choices for that server too.
 `login`, `logout` and `reconnect` need no name if it is clear which server is meant, and ask otherwise.
 `pi_blood -p /mcp` prints the list. In RPC mode the answer to a prompt with `/mcp` is a `notify` of `extension_ui_request`, and
-what it asks a `select` or an `input`, as in Pi. With `--mode json` it goes to stderr.
+what it asks a `select` or an `input`, as in Pi; what is wrong with the servers comes as a `notify` once all have been tried. With `--mode json` it goes to stderr.
 
 A server over HTTP that wants a sign-in needs nothing in `mcp.json`. `login` opens its page in the browser and
 waits for the answer on this machine; if the browser runs elsewhere, paste the address it ends at. Tokens are
@@ -433,7 +434,7 @@ different from Pi. [examples/extensions](examples/extensions) has a tool, comman
 | `--mode <mode>` | `text`, the default; `json`: write events as JSON lines; `rpc`: serve JSON commands on stdin; a prompt on the command line is passed over |
 | `--model <id>` | `<provider>/<id>`, an id, or part of one; defaults to the resumed model, then settings, then the usual model of the first provider with a key |
 | `-c`, `--continue` | Continue the newest session of the current directory |
-| `-r`, `--resume` | Choose the session to continue from all saved ones |
+| `-r`, `--resume` | Choose the session to continue from all saved ones, also before `-p`, `--mode json` and `--mode rpc`; the list is then on stderr |
 | `--session <path or id>` | Continue a session in the directory it belongs to. The start of an id is enough |
 | `--session-id <id>` | Continue the session of the current directory with this id, or start it |
 | `--fork <path or id>` | Copy a session into a new one in the current directory; `--session-id` can choose its id |

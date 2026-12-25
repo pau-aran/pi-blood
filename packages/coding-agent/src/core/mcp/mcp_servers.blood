@@ -48,6 +48,8 @@ pub struct Servers {
     priv is_off: bool,
     /// What is wrong with the files of a directory that the session has moved to.
     priv problems: Shared<Mutex<Vec<str>>>,
+    /// What is wrong with the files of the directory it is in.
+    priv errors: Shared<Mutex<Vec<str>>>,
     priv switch: Shared<Switch>,
     /// What `adopt` was last given, to notice a change.
     priv adopted: Shared<Mutex<str>>,
@@ -106,7 +108,7 @@ pub fn open_servers(config: Config, session_dir: str, agent_dir: str) -> Servers
     }
     Servers {
         list, place: Shared.new_mutex(place), selection: config.selection.clone(), is_off: config.is_off,
-        problems: Shared.new_mutex([]), adopted: Shared.new_mutex(""),
+        problems: Shared.new_mutex([]), errors: Shared.new_mutex(config.errors.clone()), adopted: Shared.new_mutex(""),
         switch: Shared.new(Switch { count: Atomic.new(config.servers.len()), changes: Atomic.new(0), is_attended: Atomic.new(false), has_warned: Atomic.new(false) }),
     }
 }
@@ -141,6 +143,7 @@ pub fn Servers.reload(servers: Servers, session_dir: str, trusted: bool) needs {
         place.trusted = config.trusted
     }
     servers.problems.with_mutex { mut problems => problems.append_cloned(config.errors) }
+    servers.errors.with_mutex { mut errors => errors = config.errors.clone() }
     servers.adopted.with_mutex { mut old => old = "" }
     servers.switch.with { s => s.count.store(config.servers.len(), .Release) }
     servers.switch.with { s => let _ = s.changes.fetch_add(1, .SeqCst) }
@@ -197,6 +200,13 @@ pub fn Servers.reports(servers: Servers) -> Vec<Report> {
     reports
 }
 
+/// What the user has not been told of yet.
+fn Servers.take_problems(servers: Servers) -> Vec<str> {
+    let problems = servers.problems.with_mutex { mut problems => std.mem.take(mut problems) }
+    for i in 0..servers.len() { problems.append_move(servers.list[i].status.with { mut status => std.mem.take(mut status.problems) }) }
+    problems
+}
+
 /// Ends all connections and leaves no process behind. Stopping again does nothing.
 pub fn Servers.stop(servers: Servers) needs { http.Client, std.sys.Process, std.tasks.Tasks } {
     std.tasks.for_n_unordered(servers.len(), servers.len() + 1) { i => drop_client(servers.list[i]) }
@@ -204,9 +214,10 @@ pub fn Servers.stop(servers: Servers) needs { http.Client, std.sys.Process, std.
 
 pub fn close(move servers: Servers) needs { http.Client, std.sys.Process, std.tasks.Tasks } {
     servers.stop()
-    let Servers { list, place, problems, switch, adopted, .. } = move servers
+    let Servers { list, place, problems, errors, switch, adopted, .. } = move servers
     Shared.release_mutex(move place)
     Shared.release_mutex(move problems)
+    Shared.release_mutex(move errors)
     Shared.release_mutex(move adopted)
     Shared.release(move switch)
     list.drain_with { move server =>
