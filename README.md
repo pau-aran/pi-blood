@@ -94,7 +94,7 @@ the whole text.
 The keys, their action names and `keybindings.json` in the agent directory follow
 [Pi's keybindings](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/keybindings.md),
 with the editor's word, delete, yank and undo keys. A value replaces the default, and an empty list turns
-the action off. Mistakes in the file are reported at startup.
+the action off. Mistakes in the file are reported at startup and by `/reload`.
 
 Typing `/` lists the commands, and `@` searches the files of the directory, without those that `.gitignore`
 names. Up, Down and Tab or Enter choose, and Escape closes the list. `autocompleteMaxVisible` in the settings is
@@ -117,6 +117,7 @@ A line that starts with `/` is a command:
 | `/import <path>` | Copy a session file to where sessions are kept and continue it |
 | `/export [path]` | Write the session as HTML, or as JSONL when the path ends in `.jsonl` |
 | `/copy` | Copy the last reply |
+| `/reload` | Read settings, `keybindings.json`, `models.json`, themes, skills, prompt templates, context files and MCP servers again |
 | `/trust` | Decide whether to trust the project from the next run on |
 | `/hotkeys` | Show the keyboard shortcuts |
 | `/quit` | Exit |
@@ -137,7 +138,7 @@ The view uses the terminal's own colors. `--use-theme` or the `theme` setting pi
 theme of yours; `light/dark` follows the terminal's background. Themes are files in
 [Pi's format](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/themes.md), read
 from `themes/` in the agent directory, `.pi/themes/` in a trusted project and the `themes` setting. One
-that cannot be used is reported at startup.
+that cannot be used is reported at startup and by `/reload`.
 
 With `-p`, the reply streams to stdout; tool calls and errors go to stderr. Ctrl-C aborts the turn
 and kills the running command. In both modes SIGTERM, SIGHUP and closing the terminal do that too,
@@ -186,7 +187,8 @@ directories replaces the default system prompt, and `APPEND_SYSTEM.md` adds to i
 `/skill:name` loads that skill unless `enableSkillCommands` is false. Pi Blood reads `settings.json`
 from the agent directory, then `.pi/settings.json` in trusted projects. Nested settings merge;
 skill paths are combined and resolved relative to their settings file. Model defaults, compaction,
-session storage, shell path and command prefix take effect at startup. Invalid JSON is reported.
+session storage, shell path and command prefix take effect at startup, and with `/reload` all but the model does.
+Invalid JSON is reported.
 
 Project trust uses the nearest saved directory decision in the agent directory's `trust.json`, then
 `defaultProjectTrust` (`ask`, `always` or `never`). `ask` skips protected resources outside interactive
