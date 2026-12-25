@@ -84,6 +84,8 @@ profile, or the credentials of an EKS or ECS role. A profile can have access key
 `credential_process`, or a sign-in of `aws sso login`, which is renewed when it can be. On a machine of EC2,
 `AWS_EC2_METADATA_SERVICE_ENDPOINT=http://169.254.169.254` takes the machine's own role, and so does a profile with
 `credential_source = Ec2InstanceMetadata`. The region is `AWS_REGION`, then `AWS_DEFAULT_REGION`, then the profile's, then `us-east-1`.
+`AWS_BEDROCK_FORCE_CACHE=1` caches the prompt of a model that is not recognised as Claude, and `AWS_BEDROCK_SKIP_AUTH=1` is for a
+proxy that signs by itself.
 
 Without a key, `anthropic` exchanges the token of a workload for one of Anthropic's if `ANTHROPIC_FEDERATION_RULE_ID`,
 `ANTHROPIC_ORGANIZATION_ID` and `ANTHROPIC_IDENTITY_TOKEN_FILE` are set; `ANTHROPIC_SERVICE_ACCOUNT_ID` and `ANTHROPIC_WORKSPACE_ID`
@@ -457,7 +459,7 @@ Tokens are renewed when they are about to expire, and the new ones are written b
 |---|---|
 | `pi_blood auth login <provider>` | Signs in with an account in the browser, or asks for a key if the provider has no accounts; `--api-key` always asks for a key, and `--no-browser` signs in with a device code or a code to paste |
 | `pi_blood auth logout <provider>` | Removes what is saved |
-| `pi_blood auth check --provider <provider>`, or `status` | Prints `ready`, `not_ready` or `invalid` and exits with 0, 1 or 2; takes `--json`, `--credentials` and `--no-refresh` |
+| `pi_blood auth check --provider <provider>`, or `status` | Prints `ready`, `not_ready` or `invalid` and exits with 0, 1 or 2; takes `--json`, `--credentials`, which prints the key, and `--no-refresh` |
 | `pi_blood auth print-api-key --provider <provider>` | Prints the key |
 | `pi_blood auth print-bearer-token --provider <provider>` | Prints the token of a sign-in, good for `--min-expiry` (30m) |
 

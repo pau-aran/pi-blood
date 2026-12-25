@@ -28,7 +28,7 @@ pub struct Check {
     model: Option<str>,
     @cli.Command(help: "Print JSON")
     json: bool,
-    @cli.Command(help: "Print the key or token in place of ready")
+    @cli.Command(help: "Print the key too with --json, or else in place of ready")
     credentials: bool,
     @cli.Command(help: "Do not renew a sign-in that has expired")
     no_refresh: bool,
@@ -95,7 +95,7 @@ pub fn run(words: Vec<str>, agent_dir: str) -> u8
         pi_blood.coding_agent.settings.InvalidSetting { message } => complain(message),
         pi_blood.ai.oauth.SignInError { message, .. } => complain(message),
         std.sys.IoError { kind, path } => complain("$path: ${kind.message()}"),
-        usage => cli.report(usage),
+        usage => if cli.report(usage) == 0 { 0 } else { 1 },
     }
 }
 
@@ -311,44 +311,51 @@ priv fn logout(named: str, agent_dir: str)
     std.sys.Stdio.write_out("$text\n")?
 }
 
-/// `reason` is a word for programs, and `detail` is for people.
-priv struct Finding { state: str, status: u8, reason: str = "", detail: str = "", credential: str = "", kind: str = "" }
+/// What Pi's programs look for in the answer: `status`, and `reason` unless it is ready.
+priv struct Answer { status: str, exit: u8, provider: str, reason: str = "", key: str = "", kind: str = "api_key" }
 
 priv fn check(args: Check, agent_dir: str) -> u8
     needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
-    let registry = pi_blood.coding_agent.registry.load(agent_dir, std.sys.Env.snapshot())
-    let provider = args.provider.clone() ?? ""
-    let found = try { find_credential(args, registry, mut provider)? } catch {
-        Refused { reason } => Finding { state: "invalid", status: 2, reason: "invalid_state", detail: reason },
-        pi_blood.ai.provider.SetupError { message } => Finding { state: "invalid", status: 2, reason: "invalid_state", detail: message },
+    if args.provider.is_none() && args.model.is_none() {
+        std.sys.Stdio.eprintln("pi_blood: Give --provider <provider> or --model <model>")
+        return 2
     }
-    if args.json {
-        let o = std.json.object()
-        o.push("status", .Str(found.state.clone()))
-        if !provider.is_empty() { o.push("provider", .Str(provider)) }
-        for (name, value) in [("reason", found.reason), ("authType", found.kind), ("credentials", found.credential)] { if !value.is_empty() { o.push(name, .Str(value.clone())) } }
-        std.sys.Stdio.write_out("${o.finish().encode()}\n")?
-        return found.status
+    let answer = readiness(args, pi_blood.coding_agent.registry.load(agent_dir, std.sys.Env.snapshot()))
+    let shown = answer.exit == 0 && args.credentials
+    if !args.json {
+        std.sys.Stdio.write_out("${if shown { answer.key } else { answer.status }}\n")?
+        return answer.exit
     }
-    std.sys.Stdio.write_out("${if found.credential.is_empty() { found.state } else { found.credential }}\n")?
-    if found.status != 0 { std.sys.Stdio.eprintln("pi_blood: ${found.detail}") }
-    found.status
+    let o = std.json.object()
+    o.push("status", .Str(answer.status.clone()))
+    o.push("provider", .Str(answer.provider.clone()))
+    if answer.exit == 0 { o.push("authType", .Str(answer.kind.clone())) } else { o.push("reason", .Str(answer.reason.clone())) }
+    if shown { o.push("credentials", .Str(answer.key.clone())) }
+    std.sys.Stdio.write_out("${o.finish().encode()}\n")?
+    answer.exit
 }
 
 /// Tries what a request would use, so a command runs and a sign-in is renewed, unless `args` say not to.
-priv fn find_credential(args: Check, registry: pi_blood.coding_agent.registry.Registry, mut provider: str) -> Finding
+priv fn readiness(args: Check, registry: pi_blood.coding_agent.registry.Registry) -> Answer
     needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
-    fails { Refused, pi_blood.ai.provider.SetupError }
 {
-    if args.model.is_none() && !provider.is_empty() && !registry.knows(provider) {
-        return Finding { state: "not_ready", status: 1, reason: "provider_not_found", detail: "Unknown provider \"$provider\"" }
+    let broken = Answer { status: "invalid", exit: 2, provider: args.provider.clone() ?? args.model.clone() ?? "", reason: "invalid_state" }
+    let provider = broken.provider.clone()
+    if args.model is .Some(pattern) {
+        let chosen = registry.choose(pattern, args.provider) catch { pi_blood.ai.provider.SetupError { .. } => return broken }
+        provider = chosen.model.provider.clone()
     }
-    provider = provider_of(registry, args.provider, args.model)?
-    if !registry.has_credential(provider) { return Finding { state: "not_ready", status: 1, reason: "credentials_not_configured", detail: "There is no key for $provider" } }
-    let is_signed_in = registry.is_signed_in(provider)
-    let key = if is_signed_in && !args.no_refresh { registry.fresh_key(provider)? } else { registry.key(provider)? }
-    if args.credentials && pi_blood.ai.provider.is_google_credential(key) { fail Refused { reason: "$provider has a sign-in, not a key" } }
-    Finding { state: "ready", status: 0, kind: if is_signed_in { "oauth" } else { "api_key" }, credential: if args.credentials { key } else { "" } }
+    if registry.warnings.any({ warning => warning.contains("models.json") && !warning.starts_with("models.json: skipped") }) { return Answer { provider, ..broken } }
+    let missing = Answer { status: "not_ready", exit: 1, provider: provider.clone(), reason: "credentials_not_configured" }
+    if !registry.knows(provider) { return Answer { reason: "provider_not_found", ..missing } }
+    if !registry.has_credential(provider) { return missing }
+    if registry.is_signed_in(provider) {
+        let token = try { if args.no_refresh { registry.key(provider)? } else { registry.fresh_key(provider)? } } catch { pi_blood.ai.provider.SetupError { .. } => return Answer { provider, ..broken } }
+        return Answer { status: "ready", exit: 0, provider, key: token, kind: "oauth" }
+    }
+    let key = registry.key(provider) catch { pi_blood.ai.provider.SetupError { .. } => return missing }
+    if args.credentials && pi_blood.ai.provider.is_google_credential(key) { return Answer { reason: "credential_not_available", ..missing } }
+    Answer { status: "ready", exit: 0, provider, key }
 }
