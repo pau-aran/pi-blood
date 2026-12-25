@@ -131,7 +131,7 @@ milestone is done when every documented item in its pages has a test or is liste
 
 - **Changes during a run.** `get_entries` and its like show a change of model, level or name at once, but the session's file
   gets it only with the next message.
-- **RPC without a key.** Without a key for any model pi_blood does not start; Pi starts with a model named `unknown`.
+- **SIGINT in RPC.** The exit status is 130, after the commands are killed. Pi dies of the signal and leaves a command running.
 - **Models in RPC.** `promptCache` and `inputLimits` are not sent, and `thinkingLevelMap` leaves out a level that the
   provider calls by its own name.
 - **Arguments in RPC.** An unknown thinking level, queue mode or `streamingBehavior`, an empty message and a line that is

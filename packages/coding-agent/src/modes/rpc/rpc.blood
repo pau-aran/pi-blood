@@ -322,6 +322,10 @@ pub struct State {
     /// Finished `bash` commands waiting to be saved to the conversation once it is free.
     priv pending_bash: Vec<pi_blood.coding_agent.message_json.BashExecution>,
     priv now: u64,
+    /// Only answers are still to be written.
+    priv answers_only: bool = false,
+    /// Why the model cannot be asked: there is no key for it.
+    priv no_key: Option<str> = .None,
 }
 
 pub fn State.new(move model: pi_blood.ai.provider.Model, move session: SessionInfo, move messages: Vec<pi_blood.ai.message.Message>) -> State {
@@ -367,7 +371,7 @@ pub fn State.new(move model: pi_blood.ai.provider.Model, move session: SessionIn
 }
 
 /// The state of `c` with nothing running.
-pub fn state_of(c: pi_blood.coding_agent.conversation.Conversation) -> State {
+pub fn state_of(c: pi_blood.coding_agent.conversation.Conversation) -> State needs { std.sys.Process } {
     let history = c.history()
     let session = SessionInfo { id: history.id.clone(), file: history.file(), name: history.name() }
     let state = State.new(c.model().to_owned(), session, [message.clone() for message in c.messages()])
@@ -382,10 +386,18 @@ pub fn state_of(c: pi_blood.coding_agent.conversation.Conversation) -> State {
     state.gauge = c.gauge()
     state.window = c.real_model().context_window
     state.system_tokens = c.system_tokens()
+    state.no_key = c.lacks_key()
     state.auto_compaction = c.auto_compact
     state.all_steering = c.settings.steering_mode == "all"
     state.all_follow_up = c.settings.follow_up_mode == "all"
     state
+}
+
+/// From now on `wanted` leaves out what is not an answer to a request.
+pub fn State.end_events(mut s: State) { s.answers_only = true }
+
+pub fn State.wanted(s: State, records: Vec<str>) -> Vec<str> {
+    [record.clone() for record in records if !s.answers_only || record.starts_with("{\"id\":") || record.starts_with("{\"type\":\"response\"")]
 }
 
 /// Whether the client has said something that is still to reach the model.
@@ -523,6 +535,7 @@ priv fn prompt(mut s: State, r: Request, input: pi_blood.coding_agent.conversati
     }
     if !s.running {
         if s.is_working() { return answered(r.failed("Cannot prompt: a compaction is running")) }
+        if s.no_key is .Some(reason) { return answered(r.failed(reason)) }
         s.running = true
         s.prompts = [input.clone()]
         return execute([r.ok(.Some(disposition("started")))])
@@ -567,6 +580,7 @@ pub fn State.sync(mut s: State, move fresh: State, moved: bool, is_settled: bool
     if is_settled {
         s.model = fresh.model.clone()
         s.thinking = fresh.thinking
+        s.no_key = fresh.no_key.clone()
     }
     s.available = fresh.available.clone()
     s.scope = fresh.scope.clone()

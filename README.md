@@ -246,7 +246,7 @@ that cannot be used is reported at startup and by `/reload`. Saving the file of 
 
 With `-p`, the last reply goes to stdout once every prompt has been answered. If it failed, the reason goes to stderr
 instead and the exit status is 1; it is 0 only when that reply is complete. Of tools, retries and compaction nothing is said. Ctrl-C, SIGTERM and SIGHUP
-abort the turn, kill the running command and exit with 130, 143 or 129; a second one does not wait for the turn to end. Piped stdin,
+abort the turn, kill the running command and exit with 130, 143 or 129, which for Ctrl-C is what a shell makes of the signal; a second one does not wait for the turn to end. Piped stdin,
 without the space around it, goes right in front of the first prompt; without any prompt nothing happens.
 
 When the model asks for several tools at once, they run at the same time. Only `edit` and `write` calls for the same
@@ -259,7 +259,7 @@ in front of the first one, and `--` ends the options:
 ./pi_blood -p @notes.txt "Summarize this" "Now list the open questions"
 ```
 
-With `--mode json`, the session header and then every event come out as JSON lines on stdout, for the same prompts. The exit status is 0 even if a reply failed: the events say so.
+With `--mode json`, the session header and then every event come out as JSON lines on stdout, for the same prompts. The exit status is 0 even if a reply failed: the events say so. It is 1 if there is no key to ask a model with.
 
 With `--mode rpc`, another program drives it: commands go in as JSON lines on stdin, and responses
 and events come out as JSON lines on stdout, in the format of
@@ -287,7 +287,9 @@ After an `abort`, queued messages stay queued until the next `prompt`; `clear_qu
 `images`. A new model or thinking level goes for the next request, also during a run; `compact` ends the run first. The
 queue modes and the two `set_auto` commands are kept in `settings.json`, as in Pi. Up to eight `bash` commands run
 beside each other, and `abort_bash` ends them all. Queries are answered at once, also during a run. Closing stdin, or SIGTERM,
-cancels what is running, kills its processes and exits; a second signal only kills the processes and exits.
+cancels what is running, kills its processes and exits; a second signal only kills the processes and exits. Once stdin is
+closed only answers are written, and no more events. Without a key for any model it starts with one named `unknown`, and a
+`prompt` fails.
 
 A prompt that starts with `/name` is replaced by the prompt template `name.md` from `.pi/prompts` in a trusted
 project or `prompts` in the agent directory, with its arguments filled in. The `prompts` setting lists more files
