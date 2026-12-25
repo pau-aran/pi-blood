@@ -234,6 +234,10 @@ pub struct State {
     priv commands: std.json.Value,
     priv session: SessionInfo,
     priv messages: Vec<pi_blood.ai.message.Message>,
+    /// What the whole session took so far.
+    priv spent: pi_blood.ai.message.Usage,
+    /// `messages` starts with a summary.
+    priv compacted: bool,
     /// A prompt was accepted and `agent_settled` has not been written.
     priv running: bool,
     /// Why a compaction runs, or empty.
@@ -277,6 +281,8 @@ pub fn State.new(move model: pi_blood.ai.provider.Model, move session: SessionIn
         commands: object([("commands", strings([]))]),
         session,
         messages,
+        spent: pi_blood.ai.message.Usage {},
+        compacted: false,
         running: false,
         compacting: "",
         auto_compaction: true,
@@ -307,6 +313,8 @@ pub fn state_of(c: pi_blood.coding_agent.conversation.Conversation) -> State {
     state.thinking = c.thinking()
     state.available = c.available_models()
     state.commands = commands_value(c)
+    state.spent = history.usage()
+    state.compacted = history.last_compaction().is_some()
     state.auto_compaction = c.auto_compact
     state.all_steering = c.settings.steering_mode == "all"
     state.all_follow_up = c.settings.follow_up_mode == "all"
@@ -627,6 +635,7 @@ priv fn assistant_end(mut s: State, mut out: Vec<str>, message: pi_blood.ai.mess
         out.push(record("message_start", [("message", value.clone())]))
     }
     push_call_updates(mut out, message, value)
+    s.spent.add(message.usage)
     out.push(record("message_end", [("message", value)]))
     add_message(mut s, .Assistant { message: message.clone() })
     if tool_call_count(message) == 0 {
@@ -856,6 +865,8 @@ priv fn compaction_end(mut s: State, reason: str, outcome: Result<pi_blood.codin
     match outcome {
         .Ok(done) => {
             s.messages = done.messages.clone()
+            s.spent.add(done.usage)
+            s.compacted = true
             fields.push(("result", compaction_result(done)))
         },
         .Err(error) => if !aborted { fields.push(("errorMessage", .Str("Compaction failed: $error"))) },
@@ -869,7 +880,8 @@ priv fn compaction_result(done: pi_blood.coding_agent.conversation.Compacted) ->
         ("firstKeptEntryId", .Str(done.first_kept_entry_id.clone())),
         ("tokensBefore", std.json.Value.from_u64(done.tokens_before)),
         ("estimatedTokensAfter", std.json.Value.from_u64(pi_blood.coding_agent.compaction.context_tokens(done.messages.view_of()))),
-        ("details", object([])),
+        ("usage", pi_blood.coding_agent.message_json.usage_value(done.usage)),
+        ("details", done.details.clone()),
     ])
 }
 
@@ -989,7 +1001,7 @@ priv fn reply_text(message: pi_blood.ai.message.Assistant) -> str {
 priv fn stats_data(s: State) -> std.json.Value {
     let messages = all_messages(s)
     let t = pi_blood.coding_agent.conversation.tally(messages)
-    let u = t.usage
+    let u = s.spent
     let tokens = object([
         ("input", std.json.Value.from_u64(u.input)),
         ("output", std.json.Value.from_u64(u.output)),
@@ -1007,15 +1019,20 @@ priv fn stats_data(s: State) -> std.json.Value {
     fields.push(("totalMessages", std.json.Value.from_u64(messages.len())))
     fields.push(("tokens", tokens))
     fields.push(("cost", pi_blood.coding_agent.message_json.dollars_value(u.cost.total)))
-    fields.push(("contextUsage", context_usage(s)))
+    if s.model.context_window > 0 { fields.push(("contextUsage", context_usage(s))) }
     object(move fields)
 }
 
+/// Right after a compaction nobody knows how much context there is.
 priv fn context_usage(s: State) -> std.json.Value {
+    let window = std.json.Value.from_u64(s.model.context_window)
+    if s.compacted && !pi_blood.coding_agent.compaction.is_measured(s.messages.view_of()) {
+        return object([("tokens", .Null), ("contextWindow", window), ("percent", .Null)])
+    }
     let tokens = pi_blood.coding_agent.compaction.context_tokens(s.messages.view_of())
     object([
         ("tokens", std.json.Value.from_u64(tokens)),
-        ("contextWindow", std.json.Value.from_u64(s.model.context_window)),
+        ("contextWindow", window),
         ("percent", std.json.Value.from_f64(tokens.to_f64() * 100.0 / s.model.context_window.to_f64())),
     ])
 }

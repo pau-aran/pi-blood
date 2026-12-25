@@ -574,3 +574,28 @@ test "the model gets the image it reads, unless images are blocked or it cannot 
 
 /// Prompts that are only text.
 fn typed(texts: Vec<str>) -> Vec<Input> { [Input { text: text.clone() } for text in texts] }
+
+test "a compaction keeps account of files and usage, across compactions" {
+    let script: Vec<http.StubReply> = [calls("read", r#"{"path":"a"}"#), calls("write", r#"{"path":"b","content":""}"#), says("First"), says("Second"), stream_blocks([(r#"{"type":"text","text":""}"#, r#"{"type":"text_delta","text":"Notes"}"#)], "end_turn", 500), says("Third"), says("More notes")]
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel(script) } {
+        let dir = std.r#test.TempDir.with_prefix("conversation")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = start_test(dir.path(), .New(dir.path()))?
+        let _ = run_long_turn(mut c)?
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let before = c.history().usage().total_tokens()
+        let done = c.compact(.None, cancel) { _ => () }?
+        assert done.summary == "Notes\n\n<read-files>\na\n</read-files>\n\n<modified-files>\nb\n</modified-files>"
+        assert done.details.encode() == r#"{"readFiles":["a"],"modifiedFiles":["b"]}"#
+        assert done.usage.total_tokens() > 0 && c.history().usage().total_tokens() == before + done.usage.total_tokens()
+        let _ = c.run_turn(pi_blood.coding_agent.compaction.filler(25_000), cancel) { _ => () }?
+        let again = c.compact(.None, cancel) { _ => () }?
+        assert again.summary.starts_with("More notes\n\n<read-files>\na\n") && again.details.encode() == done.details.encode()
+        assert http.ClientStubCtrl.request_count() == 7 && !sent(6)?.contains("read-files")
+        let path = pi_blood.coding_agent.session.latest(dir.path(), dir.path())? ?? ""
+        let saved = pi_blood.coding_agent.session.open(path)?
+        assert saved.usage().total_tokens() == c.history().usage().total_tokens()
+        assert saved.last_compaction() is .Some(entry) && entry.value.get("details")?.encode() == done.details.encode()
+    }
+}

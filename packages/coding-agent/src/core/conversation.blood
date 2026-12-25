@@ -111,6 +111,10 @@ pub struct Compacted {
     pub summary: str,
     pub first_kept_entry_id: str,
     pub tokens_before: u64,
+    /// The files that the summarized part read and modified, for the session.
+    pub details: std.json.Value,
+    /// What the summary took.
+    pub usage: pi_blood.ai.message.Usage,
     pub messages: Vec<pi_blood.ai.message.Message>,
 }
 
@@ -514,7 +518,8 @@ pub fn Conversation.compact(mut c: Conversation, instructions: Option<str>, canc
 }
 
 priv fn Conversation.plan_compaction(c: Conversation) -> Option<pi_blood.coding_agent.compaction.Plan> {
-    pi_blood.coding_agent.compaction.plan(c.messages[summary_len(c)..], c.summary, c.budget.keep_recent)
+    let previous: Option<str> = if c.summary is .Some(summary) { .Some(pi_blood.coding_agent.compaction.without_files(summary)) } else { .None }
+    pi_blood.coding_agent.compaction.plan(c.messages[summary_len(c)..], previous, c.budget.keep_recent)
 }
 
 /// How many messages the last summary takes up.
@@ -529,16 +534,29 @@ priv fn Conversation.apply_plan(mut c: Conversation, plan: pi_blood.coding_agent
 {
     let tokens_before = pi_blood.coding_agent.compaction.context_tokens(c.messages.view_of())
     let history: Option<str> = .None
-    if plan.history is .Some(request) { history = .Some(summarise(c, request, extra, cancel, report)?.text) }
+    let usage = pi_blood.ai.message.Usage {}
+    if plan.history is .Some(request) {
+        let part = summarise(c, request, extra, cancel, report)?
+        usage.add(part.usage)
+        history = .Some(part.text)
+    }
     let turn_prefix: Option<str> = .None
-    if plan.turn_prefix is .Some(request) { turn_prefix = .Some(summarise(c, request, extra, cancel, report)?.text) }
-    let summary = plan.summary(history, turn_prefix)
+    if plan.turn_prefix is .Some(request) {
+        let part = summarise(c, request, extra, cancel, report)?
+        usage.add(part.usage)
+        turn_prefix = .Some(part.text)
+    }
     let first_kept = summary_len(c) + plan.first_kept
+    let files = pi_blood.coding_agent.compaction.TouchedFiles { read: [], modified: [] }
+    if c.session.last_compaction() is .Some(last) { files.add_details(last.value) }
+    for message in c.messages[..first_kept] { files.add_calls(message) }
+    let details = files.details()
+    let summary = "${plan.summary(history, turn_prefix)}${files.text()}"
     let first_kept_entry_id = entry_id(c.session, first_kept)?
-    save(mut c.session, .Compaction { summary: summary.clone(), first_kept: first_kept_entry_id.clone(), tokens_before })?
+    save(mut c.session, .Compaction { summary: summary.clone(), first_kept: first_kept_entry_id.clone(), tokens_before, details: details.clone(), usage: pi_blood.coding_agent.message_json.usage_value(usage) })?
     c.messages = pi_blood.coding_agent.compaction.compacted(c.messages.view_of(), first_kept, summary, now_ms())
     c.summary = .Some(summary.clone())
-    Compacted { summary, first_kept_entry_id, tokens_before, messages: c.messages.clone() }
+    Compacted { summary, first_kept_entry_id, tokens_before, details, usage, messages: c.messages.clone() }
 }
 
 priv struct Summary { text: str, usage: pi_blood.ai.message.Usage }
@@ -612,7 +630,7 @@ priv fn finished_message(event: pi_blood.ai.message.Event) -> Option<pi_blood.ai
 priv enum Record {
     Message { message: pi_blood.ai.message.Message },
     RawMessage { message: std.json.Value },
-    Compaction { summary: str, first_kept: str, tokens_before: u64 },
+    Compaction { summary: str, first_kept: str, tokens_before: u64, details: std.json.Value, usage: std.json.Value },
     Model { provider: str, id: str },
     Thinking { level: pi_blood.ai.message.ThinkingLevel },
     Name { name: str },
@@ -628,7 +646,7 @@ priv fn save(mut session: pi_blood.coding_agent.session.Session, record: Record)
         match record {
             .Message(message) => session.append_message(message)?,
             .RawMessage(message) => session.append_message_value(message)?,
-            .Compaction { summary, first_kept, tokens_before } => session.append_compaction(summary, first_kept, tokens_before)?,
+            .Compaction { summary, first_kept, tokens_before, details, usage } => session.append_compaction(summary, first_kept, tokens_before, .Some(details.clone()), .Some(usage.clone()))?,
             .Model { provider, id } => session.append_model_change(provider, id)?,
             .Thinking(level) => session.append_thinking_change(level)?,
             .Name(name) => session.append_session_info(name)?,
