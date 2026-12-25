@@ -19,76 +19,39 @@ priv fn report(mut found: Skills, issue: pi_blood.coding_agent.resources.Issue) 
     found.issues.push(issue.clone())
 }
 
-pub struct LoadOptions {
-    pub discover: bool = true,
-    pub extra_paths: Vec<str> = [],
-    /// Those of `configured` that the project's settings list.
-    pub project_paths: Vec<str> = [],
-}
-
-/// Loads every skill visible from `cwd`. On a name collision the earlier location wins:
-/// `cwd/.pi/skills`, `.agents/skills` from `cwd` up to the repository root, then the user's,
-/// then explicit `extra_paths`. When `discover` is false (`--no-skills`), only `extra_paths` load.
-/// The first two belong to the project and are read only with `trust_project` (Pi's
-/// docs/security.md). `configured` paths have already passed the same trust check, and `!` and `-`
-/// entries there exclude skills. `--no-skills` leaves them out too.
-pub fn load_skills(
-    home: str,
-    agent_dir: str,
-    cwd: str,
-    trust_project: bool,
-    configured: Vec<str> = [],
-    options: LoadOptions = LoadOptions {},
-) -> Skills needs { std.sys.Fs } {
+/// Loads `files`, what settings, directories and packages offer, and then `extra_paths`, files and directories
+/// that the command line names from `cwd`. Of two skills with one name the first counts. What is skipped is
+/// left with a warning.
+pub fn load_skills(files: Vec<pi_blood.coding_agent.resources.Located>, cwd: str, extra_paths: Vec<str> = []) -> Skills needs { std.sys.Fs } {
     let found = Skills { skills: [], warnings: [] }
     let seen = Set.new<str>()
-    if options.discover { discover(home, agent_dir, cwd, trust_project, configured, options.project_paths, mut seen, mut found) }
-    for raw in options.extra_paths {
-        load_extra(resolve_from(cwd, raw), mut seen, mut found)
+    for file in files {
+        if seen.insert(resolved(file.path)) { add_skill(file.path, file.origin, mut found) }
+    }
+    for raw in extra_paths {
+        let path = resolve_from(cwd, raw)
+        let .Ok(meta) = try std.sys.Fs.stat(path) else {
+            report(mut found, pi_blood.coding_agent.resources.Issue { kind: .Skill, path: path.clone(), message: "does not exist", text: "skill path not found: $path" })
+            continue
+        }
+        let inside = if meta.kind is .Dir { pi_blood.coding_agent.packages.files_in(path, .Skills) } else { [path].to_vec() }
+        for file in inside {
+            if seen.insert(resolved(file)) { add_skill(file, pi_blood.coding_agent.resources.Origin { scope: .Path }, mut found) }
+        }
     }
     found
 }
 
-priv fn discover(home: str, agent_dir: str, cwd: str, trust_project: bool, configured: Vec<str>, project_paths: Vec<str>, mut seen: Set<str>, mut found: Skills)
-    needs { std.sys.Fs }
-{
-    let user: Vec<str> = [std.path.join(agent_dir, "skills"), std.path.join(home, ".agents/skills")]
-    let roots = project_roots(cwd, [resolved(root) for root in user])
-    if !trust_project && !roots.is_empty() {
-        let text = "project skills not loaded from ${std.text.join(roots, ", ")}: the project is not trusted"
-        report(mut found, pi_blood.coding_agent.resources.Issue { kind: .Untrusted, path: roots[0].clone(), message: text.clone(), text })
-        roots = []
-    }
-    let found_in: Vec<(str, pi_blood.coding_agent.resources.Origin)> = [(root.clone(), pi_blood.coding_agent.resources.Origin { scope: .Project, usual: true }) for root in roots]
-    for root in user { found_in.push((root.clone(), pi_blood.coding_agent.resources.Origin { scope: .User, usual: true })) }
-    for path in configured {
-        if path.starts_with("!") || path.starts_with("-") { continue }
-        found_in.push(((try std.text.strip_prefix(path, "+")).ok() ?? path.clone(), pi_blood.coding_agent.resources.configured_origin(path, project_paths)))
-    }
-    for (root, origin) in found_in {
-        if (try std.sys.Fs.stat(root)) is .Ok(info) && info.kind is .File {
-            if included(root, configured) { add_skill(root, origin, mut found) }
-        } else {
-            scan(root, configured, origin, mut seen, mut found)
-        }
-    }
+/// Says which skills of the project are left out because it is not trusted.
+pub fn note_untrusted(mut found: Skills, home: str, agent_dir: str, cwd: str) needs { std.sys.Fs } {
+    let roots = project_roots(cwd, [resolved(root) for root in [std.path.join(agent_dir, "skills"), std.path.join(home, ".agents/skills")]])
+    if roots.is_empty() { return }
+    let text = "project skills not loaded from ${std.text.join(roots, ", ")}: the project is not trusted"
+    report(mut found, pi_blood.coding_agent.resources.Issue { kind: .Untrusted, path: roots[0].clone(), message: text.clone(), text })
 }
 
 priv fn resolve_from(cwd: str, raw: str) -> str {
     if std.path.is_abs(raw) { std.path.normalize(raw) } else { std.path.normalize(std.path.join(cwd, raw)) }
-}
-
-priv fn load_extra(path: str, mut seen: Set<str>, mut found: Skills) needs { std.sys.Fs } {
-    let .Ok(meta) = try std.sys.Fs.stat(path) else {
-        report(mut found, pi_blood.coding_agent.resources.Issue { kind: .Skill, path: path.clone(), message: "does not exist", text: "skill path not found: $path" })
-        return
-    }
-    let origin = pi_blood.coding_agent.resources.Origin { scope: .Path }
-    if meta.kind is .Dir {
-        scan(path, [], origin, mut seen, mut found)
-    } else {
-        add_skill(path, origin, mut found)
-    }
 }
 
 /// The project's skill directories that exist. Those of the user, which the walk up from a
@@ -108,42 +71,6 @@ priv fn project_roots(cwd: str, user: Vec<str>) -> Vec<str> needs { std.sys.Fs }
 
 priv fn resolved(path: str) -> str needs { std.sys.Fs } {
     (try std.sys.Fs.resolve(path)).ok().unwrap_or(path.clone())
-}
-
-/// Whether `configured`, a setting that lists resources, keeps `file`: `!` leaves out what a pattern
-/// matches, `+` and `-` put in and leave out one path. The last rule counts.
-pub fn included(file: str, configured: Vec<str>) -> bool {
-    let dir = std.path.parent(file) ?? "."
-    let include = true
-    for rule in configured {
-        if rule.starts_with("!") {
-            if walk.glob_at(rule[1..], 0, file, 0, .Sensitive) || walk.glob_at(rule[1..], 0, dir, 0, .Sensitive) { include = false }
-        } else if rule.starts_with("+") || rule.starts_with("-") {
-            if rule[1..] == file || rule[1..] == dir { include = rule.starts_with("+") }
-        }
-    }
-    include
-}
-
-/// A directory with a `SKILL.md` is one skill; any other is searched. `seen` holds resolved
-/// paths, which stops symlink loops.
-priv fn scan(dir: str, configured: Vec<str>, origin: pi_blood.coding_agent.resources.Origin, mut seen: Set<str>, mut found: Skills) needs { std.sys.Fs } {
-    if !seen.insert(resolved(dir)) { return }
-    let file = std.path.join(dir, "SKILL.md")
-    if (try std.sys.Fs.exists(file)).ok().unwrap_or(false) {
-        if included(file, configured) { add_skill(file, origin, mut found) }
-        return
-    }
-    // Missing roots and plain files cannot be listed.
-    let entries = (try std.sys.Fs.list(dir)).ok().unwrap_or([])
-    let names: Vec<str> = []
-    for entry in entries {
-        if !entry.name.starts_with(".") && entry.name != "node_modules" { names.push(entry.name.clone()) }
-    }
-    names.sort()
-    for name in names {
-        scan(std.path.join(dir, name), configured, origin, mut seen, mut found)
-    }
 }
 
 priv fn add_skill(path: str, origin: pi_blood.coding_agent.resources.Origin, mut found: Skills) needs { std.sys.Fs } {
@@ -170,7 +97,7 @@ priv fn add_skill(path: str, origin: pi_blood.coding_agent.resources.Origin, mut
     if char_count(description) > 1024 { doubts.push("description is over 1024 characters") }
     for doubt in doubts { report(mut found, pi_blood.coding_agent.resources.Issue { kind: .Skill, path: path.clone(), message: doubt.clone(), text: "$path: $doubt" }) }
     let manual = std.text.eq_ignore_ascii_case(frontmatter_field(front, "disable-model-invocation"), "true")
-    found.skills.push(Skill { name, description, path: path.clone(), disable_model_invocation: manual, origin })
+    found.skills.push(Skill { name, description, path: path.clone(), disable_model_invocation: manual, origin: origin.clone() })
 }
 
 priv fn fallback_name(path: str) -> str {

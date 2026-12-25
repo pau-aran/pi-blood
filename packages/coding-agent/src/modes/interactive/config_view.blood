@@ -1,0 +1,345 @@
+/// `pi_blood config`: a list of every extension, skill, prompt and theme, with what is enabled.
+namespace pi_blood.coding_agent.interactive
+
+/// Rows around the list: an empty one, a rule, an empty one, two of the title, an empty one, and two below it.
+priv const CONFIG_FRAME: u64 = 8
+
+/// A heading, or a resource with its name.
+priv struct ConfigRow {
+    priv text: str,
+    priv depth: u64,
+    /// The resource itself; a heading has none.
+    priv item: Option<pi_blood.coding_agent.packages.Resource> = .None,
+    priv kind: pi_blood.coding_agent.packages.Kind = .Extensions,
+    /// Whether what it is or heads is the user's, not the project's.
+    priv of_user: bool,
+    /// Which headings it belongs to.
+    priv group: u64,
+}
+
+priv struct ConfigView {
+    priv manager: pi_blood.coding_agent.packages.Manager,
+    priv global: Vec<ConfigRow>,
+    priv project: Vec<ConfigRow>,
+    /// Whether the rows shown are the project's, and whether those can be shown at all.
+    priv in_project: bool = false,
+    priv has_project: bool = false,
+    priv query: tui.TextInputState,
+    /// A place in `shown`.
+    priv selected: u64 = 0,
+    /// The rows that match the query.
+    priv shown: Vec<ConfigRow> = [],
+    priv page: u64 = 10,
+    priv problem: str = "",
+    priv keys: Keybindings,
+    priv theme: pi_blood.coding_agent.theme.Theme,
+}
+
+priv fn kind_title(kind: pi_blood.coding_agent.packages.Kind) -> str {
+    match kind {
+        .Extensions => "Extensions",
+        .Skills => "Skills",
+        .Prompts => "Prompts",
+        .Themes => "Themes",
+    }
+}
+
+/// What stands over the resources of one origin.
+priv fn origin_title(home: str, item: pi_blood.coding_agent.packages.Resource) -> str {
+    let is_user = item.scope == .User
+    match item.found {
+        .Package { source } => "$source (${if is_user { "user" } else { "project" }})",
+        .Builtin => if is_user { "Built-in" } else { "Built-in (project override)" },
+        .Listed => if is_user { "User settings" } else { "Project settings" },
+        .Auto => {
+            let base = if home != "/" && item.base.starts_with("$home/") { "~${item.base[home.len()..]}" } else { item.base.clone() }
+            "${if is_user { "User" } else { "Project" }} ($base/)"
+        },
+    }
+}
+
+priv fn item_title(kind: pi_blood.coding_agent.packages.Kind, item: pi_blood.coding_agent.packages.Resource) -> str {
+    if item.found is .Builtin { return item.path["builtin:".len()..].clone() }
+    let name = std.path.file_name(item.path) ?? item.path.clone()
+    let parent = std.path.file_name(std.path.parent(item.path) ?? "/") ?? ""
+    if kind == .Extensions && parent != "extensions" { return "$parent/$name" }
+    if kind == .Skills && name == "SKILL.md" { parent } else { name }
+}
+
+/// Packages, the usual directories, the built-in ones and what settings name; the user's before the project's.
+priv fn origin_order(item: pi_blood.coding_agent.packages.Resource) -> str {
+    let scope = if item.scope == .User { "0" } else { "1" }
+    match item.found {
+        .Package { source } => "0$scope${std.text.ascii_lower_str(source)}",
+        .Auto => "1${scope}auto",
+        .Builtin => "1${scope}builtin",
+        .Listed => "1${scope}local",
+    }
+}
+
+priv fn config_rows_of(home: str, found: pi_blood.coding_agent.packages.Resources) -> Vec<ConfigRow> {
+    let titles: Vec<(str, str)> = []
+    for kind in pi_blood.coding_agent.packages.kinds() {
+        for item in found.of(kind) {
+            let entry = (origin_order(item), origin_title(home, item))
+            if !titles.contains(entry) { titles.push(entry) }
+        }
+    }
+    titles.sort_by { a, b => a.0.cmp(b.0) }
+    let rows: Vec<ConfigRow> = []
+    for g in 0..titles.len() {
+        let has_title = false
+        for kind in pi_blood.coding_agent.packages.kinds() {
+            let items = [item.clone() for item in found.of(kind) if origin_order(item) == titles[g].0 && origin_title(home, item) == titles[g].1]
+            if items.is_empty() { continue }
+            let of_user = items[0].scope == .User
+            if !has_title { rows.push(ConfigRow { text: titles[g].1.clone(), depth: 0, of_user, group: g }) }
+            has_title = true
+            rows.push(ConfigRow { text: kind_title(kind), depth: 1, kind, of_user, group: g })
+            items.sort_by { a, b => std.text.ascii_lower_str(item_title(kind, a)).cmp(std.text.ascii_lower_str(item_title(kind, b))) }
+            for item in items { rows.push(ConfigRow { text: item_title(kind, item), depth: 2, kind, of_user, group: g, item: .Some(item.clone()) }) }
+        }
+    }
+    rows
+}
+
+priv fn new_config_view(
+    manager: pi_blood.coding_agent.packages.Manager,
+    user: std.json.Value,
+    project: Option<std.json.Value>,
+    keys: Keybindings,
+    theme: pi_blood.coding_agent.theme.Theme,
+) -> ConfigView needs { std.sys.Fs } {
+    let global = config_rows_of(manager.places.home, pi_blood.coding_agent.packages.find_resources(manager.places, user, .None))
+    let both = if project.is_some() { config_rows_of(manager.places.home, pi_blood.coding_agent.packages.find_resources(manager.places, user, project)) } else { [] }
+    let view = ConfigView {
+        manager: manager.clone(), global, project: both, has_project: project.is_some(), query: tui.TextInputState.single_line(), keys: keys.clone(), theme: theme.clone(),
+    }
+    view.filter()
+    view
+}
+
+/// Shows the rows that have the query in their name, kind or path, below their headings.
+priv fn ConfigView.filter(mut c: ConfigView) {
+    let all = if c.in_project { c.project.clone() } else { c.global.clone() }
+    let wanted = std.text.ascii_lower_str(c.query.text().trim())
+    let kept = [row.clone() for row in all if row.item is .Some(item) && has_text([row.text.clone(), row.kind.key(), item.path.clone()], wanted)]
+    c.shown = []
+    for row in all {
+        let is_kept = match row.depth {
+            0 => kept.any({ other => other.group == row.group }),
+            1 => kept.any({ other => other.group == row.group && other.kind == row.kind }),
+            _ => kept.any({ other => other.group == row.group && other.kind == row.kind && path_of(other) == path_of(row) }),
+        }
+        if is_kept { c.shown.push(row.clone()) }
+    }
+    c.selected = c.shown.find_index({ row => row.item.is_some() }) ?? 0
+}
+
+priv fn has_text(texts: Vec<str>, wanted: str) -> bool { texts.any({ text => std.text.ascii_lower_str(text).contains(wanted) }) }
+
+priv fn path_of(row: ConfigRow) -> str { if row.item is .Some(item) { item.path.clone() } else { "" } }
+
+/// Goes `steps` rows down or up and on to the next resource. Stays where it is if there is none.
+priv fn ConfigView.go(mut c: ConfigView, down: bool, steps: u64) {
+    if c.shown.is_empty() { return }
+    let last = c.shown.len() - 1
+    let at = if down { std.num.min(c.selected + steps, last) } else { c.selected.saturating_sub(steps) }
+    // A page ends at the resource before it, as the first heading has none above.
+    let onward = if steps == 1 { down } else { !down }
+    while c.shown[at].item.is_none() {
+        if onward && at == last || !onward && at == 0 { return }
+        at = if onward { at + 1 } else { at - 1 }
+    }
+    c.selected = at
+}
+
+/// Whether the user's settings alone enable the resource; `.None` when they do not have it.
+priv fn ConfigView.inherited(c: ConfigView, row: ConfigRow) -> Option<bool> {
+    for other in c.global {
+        if other.kind == row.kind && other.item is .Some(item) && item.path == path_of(row) { return .Some(item.enabled) }
+    }
+    .None
+}
+
+/// Enables or disables the selected resource, or in the project goes on to the next of its three states.
+priv fn ConfigView.change(mut c: ConfigView) needs { std.sys.Fs } {
+    if c.selected >= c.shown.len() { return }
+    let row = c.shown[c.selected].clone()
+    let .Some(item) = row.item else { return }
+    let on = !item.enabled
+    try {
+        if c.in_project {
+            let inherited = c.inherited(row)
+            let usual = inherited ?? (if row.of_user { item.enabled } else { true })
+            let next = match c.manager.override_of(row.kind, item) {
+                .Inherit => if usual { pi_blood.coding_agent.packages.Override.Unload } else { pi_blood.coding_agent.packages.Override.Load },
+                .Unload => if usual { pi_blood.coding_agent.packages.Override.Load } else { pi_blood.coding_agent.packages.Override.Inherit },
+                .Load => if usual { pi_blood.coding_agent.packages.Override.Inherit } else { pi_blood.coding_agent.packages.Override.Unload },
+            }
+            c.manager.set_override(row.kind, item, row.of_user || inherited.is_some(), next)?
+            on = if next == .Inherit { usual } else { next == .Load }
+        } else {
+            c.manager.toggle(row.kind, item, on)?
+        }
+    } catch {
+        pi_blood.coding_agent.packages.PackageError { message } => {
+            c.problem = message
+            return
+        },
+    }
+    c.problem = ""
+    set_enabled(mut c.shown, row, on)
+    if c.in_project { set_enabled(mut c.project, row, on) } else { set_enabled(mut c.global, row, on) }
+}
+
+priv fn set_enabled(mut rows: Vec<ConfigRow>, row: ConfigRow, on: bool) {
+    for other in mut rows {
+        if other.kind == row.kind && other.item is .Some(item) && item.path == path_of(row) { other.item = .Some(pi_blood.coding_agent.packages.Resource { enabled: on, ..item.clone() }) }
+    }
+}
+
+/// Returns whether to close the list.
+priv fn config_key(mut c: ConfigView, event: terminal.Event) -> bool needs { std.sys.Fs } {
+    let .Key { code, mods, kind, .. } = event else { return false }
+    if kind == terminal.KEY_RELEASE || is_modifier_key(code) { return false }
+    if is_key(c.keys, "tui.select.up", event) { c.go(false, 1); return false }
+    if is_key(c.keys, "tui.select.down", event) { c.go(true, 1); return false }
+    if is_key(c.keys, "tui.select.pageUp", event) { c.go(false, c.page); return false }
+    if is_key(c.keys, "tui.select.pageDown", event) { c.go(true, c.page); return false }
+    if is_key(c.keys, "tui.select.cancel", event) { return true }
+    if is_key(c.keys, "tui.input.tab", event) {
+        if c.has_project {
+            c.in_project = !c.in_project
+            c.filter()
+        }
+        return false
+    }
+    let key = tui.KeyEvent { code, mods, kind }
+    if is_key(c.keys, "tui.select.confirm", event) || code == 32 && mods == 0 {
+        c.change()
+        return false
+    }
+    let before = c.query.text()
+    let _ = c.query.handle_key(key)
+    if c.query.text() != before { c.filter() }
+    false
+}
+
+/// All of the view, for a screen of `width` columns and `height` rows.
+priv fn config_rows(mut c: ConfigView, width: u64, height: u64) -> Vec<Vec<pi_blood.tui.StyledText>> needs { std.sys.Fs } {
+    c.page = std.num.max(height.saturating_sub(CONFIG_FRAME + 3), 5)
+    let muted = c.theme.style("muted")
+    let faint = c.theme.style("dim")
+    let rule: Vec<pi_blood.tui.StyledText> = [part("─".repeat(width), c.theme.style("border"))]
+    let title = if c.in_project { "Project Local Resources" } else { "Global Resources" }
+    let hints: Vec<(str, str)> = if c.has_project { [(key_hint(c.keys, "tui.input.tab"), "switch mode")] } else { [] }
+    hints.append_move([("space", if c.in_project { "cycle inherit/+/-" } else { "toggle" }), (key_hint(c.keys, "tui.select.cancel"), "close")])
+    let help: Vec<pi_blood.tui.StyledText> = []
+    let used = title.len()
+    for (key, use) in hints {
+        if !help.is_empty() { help.push(part(" · ", muted)) }
+        help.push(part(key, faint))
+        help.push(part(" $use", muted))
+    }
+    for piece in help { used += std.text.str_width(piece.text) }
+    let top: Vec<pi_blood.tui.StyledText> = [part(title, tui.Style { bold: true }), part(" ".repeat(std.num.max(width.saturating_sub(used), 1)), tui.Style {})]
+    top.append_move(help)
+    let place = if c.in_project { ".pi/settings.json · inherited global resources are dimmed" } else { "~/.pi/agent/settings.json" }
+    let (before, after) = split_at_caret(c.query)
+    let caret = if after.is_empty() { " " } else { after[..char_len(after)].clone() }
+    let rows: Vec<Vec<pi_blood.tui.StyledText>> = [
+        [], rule.clone(), [], move top, [part(place, muted)], [],
+        [part("> $before", tui.Style {}), part(caret, tui.Style { reverse: true }), part(if after.is_empty() { "" } else { after[char_len(after)..].clone() }, tui.Style {})], [],
+    ]
+    if c.shown.is_empty() { rows.push([part("  No resources found", muted)]) }
+    let first = std.num.min(c.selected.saturating_sub(c.page / 2), c.shown.len().saturating_sub(c.page))
+    let end = std.num.min(first + c.page, c.shown.len())
+    for i in first..end { rows.push(c.row_text(c.shown[i], i == c.selected)) }
+    if first > 0 || end < c.shown.len() {
+        let count = [row.group for row in c.shown if row.item.is_some()].len()
+        let at: u64 = 1
+        for i in 0..c.selected { if c.shown[i].item.is_some() { at += 1 } }
+        rows.push([part("  ($at/$count)", faint)])
+    }
+    if !c.problem.is_empty() { rows.push([part("  ${pi_blood.tui.printable(c.problem)}", c.theme.style("error"))]) }
+    rows.append_move([[], rule])
+    rows
+}
+
+priv fn split_at_caret(query: tui.TextInputState) -> (str, str) {
+    let text = query.text()
+    let at = query.caret()
+    (text[..at].clone(), text[at..].clone())
+}
+
+/// How many bytes the first character of `text` takes.
+priv fn char_len(text: str) -> u64 {
+    let end: u64 = 1
+    while end < text.len() && text.byte(end) >= 0x80 && text.byte(end) < 0xC0 { end += 1 }
+    end
+}
+
+priv fn ConfigView.row_text(c: ConfigView, row: ConfigRow, is_selected: bool) -> Vec<pi_blood.tui.StyledText> needs { std.sys.Fs } {
+    let is_dim = c.in_project && row.of_user
+    let faint = c.theme.style("dim")
+    let .Some(item) = row.item else {
+        if row.depth == 1 { return [part("    ${row.text}", if is_dim { faint } else { c.theme.style("muted") })] }
+        let style = tui.Style { bold: true, ..if is_dim { faint } else { c.theme.style("accent") } }
+        return [part("  ${pi_blood.tui.printable(row.text)}${if is_dim { " · inherited global" } else { "" }}", style)]
+    }
+    let said = if c.in_project { c.manager.override_of(row.kind, item) } else { pi_blood.coding_agent.packages.Override.Inherit }
+    let is_inherited = c.in_project && said == .Inherit && (row.of_user || c.inherited(row).is_some())
+    let (mark, role) = match said {
+        .Load => ("[+]", "success"),
+        .Unload => ("[-]", "warning"),
+        .Inherit => (if item.enabled { "[x]" } else { "[ ]" }, if item.enabled && !c.in_project { "success" } else { "dim" }),
+    }
+    let name = if is_inherited { faint } else { tui.Style { bold: is_selected } }
+    let out: Vec<pi_blood.tui.StyledText> = [part("${if is_selected { ">" } else { " " }}     ", tui.Style {}), part(mark, c.theme.style(role)), part(" ${pi_blood.tui.printable(row.text)}", name)]
+    if said != .Inherit { out.push(part(if said == .Load { "  project load" } else { "  project unload" }, c.theme.style("muted"))) }
+    if is_inherited { out.push(part("  inherited global", faint)) }
+    out
+}
+
+priv fn draw_config(mut c: ConfigView, mut v: tui.View<Update>) needs { std.sys.Fs } {
+    let rows = config_rows(mut c, v.width().to_u64(), v.height().to_u64())
+    v.with_theme(c.theme.widgets(v.color_depth())) { mut v =>
+        v.col(tui.Box.fill()) { mut v =>
+            for row in rows { draw_header_row(row, mut v) }
+        }
+    }
+}
+
+/// Shows the list until the user closes it. `project` holds the settings of a trusted project.
+pub fn choose_packages(manager: pi_blood.coding_agent.packages.Manager, settings: pi_blood.coding_agent.settings.Settings, user: std.json.Value, project: Option<std.json.Value>, local: bool) -> i32
+    needs { Terminal, std.sys.Env, std.sys.Fs }
+{
+    let warnings: Vec<str> = []
+    let keys = load_keybindings(manager.places.agent, mut warnings)
+    let found = pi_blood.coding_agent.packages.find_resources(manager.places, user, project)
+    let themes = pi_blood.coding_agent.theme.load_themes(found.enabled(.Themes), [], settings.theme, mut warnings)
+    themes.light = pi_blood.coding_agent.theme.background_is_light(std.sys.Env.var("COLORFGBG") ?? "") ?? false
+    let view = new_config_view(manager, user, project, keys, themes.current())
+    if local && view.has_project {
+        view.in_project = true
+        view.filter()
+    }
+    let caps = terminal.caps_from_env()
+    let config = tui.RunConfig {}
+    let runtime = tui.Runtime.new<Update>(80, 24, ui.tokens.Theme.Dark, caps, config)
+    runtime.set_theme(view.theme.widgets(caps.color))
+    let wake = terminal.WakeChannel.open()
+    let updates = std.sync.Channel.new<Update>(1)
+    let status = tui.run(
+        mut runtime, mut view, config, wake, updates,
+        { mut c, mut v =>
+            draw_config(mut c, mut v)
+        },
+        { mut _c, move _update => tui.Action.None },
+        { mut c, event, _input => if config_key(mut c, event) { tui.Action.Quit } else { .Redraw } },
+    )
+    std.sync.Channel.release(move updates)
+    terminal.WakeChannel.close(move wake)
+    status
+}
