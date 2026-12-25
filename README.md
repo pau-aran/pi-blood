@@ -64,6 +64,9 @@ In a terminal, `pi_blood` opens the interactive view and asks the prompt, if the
 | Ctrl-Z | Suspend; `fg` in the shell goes on. The turn stops meanwhile, but not the commands it runs |
 | Page Up, Page Down, mouse wheel | Scroll; Ctrl-Home and Ctrl-End go to the ends, Ctrl-Up and Ctrl-Down to a prompt |
 
+A paste of more than 10 lines or 1000 characters shows as a marker such as `[paste #1 +50 lines]`; the prompt gets
+the whole text.
+
 The keys, their action names and `keybindings.json` in the agent directory follow
 [Pi's keybindings](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/keybindings.md),
 with the editor's word, delete, yank and undo keys. A value replaces the default, and an empty list turns
