@@ -1,0 +1,61 @@
+namespace pi_blood.coding_agent.conversation
+
+/// The recorded `system` messages.
+priv fn told_messages(c: Conversation) -> Vec<str> {
+    [entry.value.encode() for entry in c.history().entries if entry.value.encode().contains(r#""role":"system""#)]
+}
+
+test "the session records the system prompt and tools, and later only what changes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([says("A"), says("B"), says("C")]) } {
+        let c = start_test("/")?
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let _ = c.run_turn("one", cancel) { _ => () }?
+        let _ = c.run_turn("two", cancel) { _ => () }?
+        let first = told_messages(c)
+        assert first.len() == 1 && first[0].contains(r#""sections":{"preamble":"#) && first[0].contains(r#""toolsAdded":[{"name":"read""#)
+        assert c.history().entries[2].value.encode() == first[0] && c.history().entries[3].value.encode().contains(r#""role":"user""#)
+        assert c.messages().len() == 4 && c.history().other_messages()?.len() == 1
+
+        c.set_model("claude-haiku-5-5")?
+        let _ = c.run_turn("three", cancel) { _ => () }?
+        let later = told_messages(c)
+        assert later.len() == 2 && later[1].contains(r#""sections":{"model":"#) && !later[1].contains("preamble") && !later[1].contains("tools")
+        assert http.ClientStubCtrl.requests()[2].body is .Json(body) && body.contains("claude-haiku-5-5.\\n</model>")
+    }
+}
+
+test "a session goes on with the tools it recorded" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([says("A")]) } {
+        let c = start_with("/", "/.pi/agent", .None, StartOptions { tools: pi_blood.coding_agent.tool_selection.Selection { tools: .Some("read,grep") } })?
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let _ = c.run_turn("one", cancel) { _ => () }?
+        let old = c.history().to_owned()
+        let again = start_with("/", "/.pi/agent", .None, StartOptions {}, .Resume(old.clone()))?
+        assert [tool.name.clone() for tool in again.tools] == ["read", "grep"]
+        let more = start_with("/", "/.pi/agent", .None, StartOptions { tools: pi_blood.coding_agent.tool_selection.Selection { tools: .Some("+bash,-grep") } }, .Resume(old))?
+        assert [tool.name.clone() for tool in more.tools] == ["read", "bash"]
+        again.new_session()?
+        assert again.tools.len() == 4
+    }
+}
+
+test "a compaction sums up what the model was told" {
+    provide { std.sys.Host } {
+        let session = pi_blood.coding_agent.session.in_memory("/")?
+        let first = std.json.Value.parse(r#"{"role":"system","content":"","sections":{"preamble":"P","skills":"S"},"timestamp":1,"toolsAdded":[{"name":"read","description":"R","parameters":{}}]}"#)?
+        let second = std.json.Value.parse(r#"{"role":"system","content":"","sections":{"skills":null},"timestamp":2}"#)?
+        let _ = session.append_message_value(first)?
+        let kept = session.append_message(pi_blood.ai.message.user_message("hi", 3))?
+        let _ = session.append_message_value(second)?
+        let _ = session.append_compaction("SUM", kept, 9)?
+        let entry = session.entries[3].value.encode()
+        assert entry.contains(r#""systemMessage":{"role":"system","content":"","sections":{"preamble":"P"},"toolsAdded":[{"name":"read""#)
+        // The messages before the compaction no longer count, not even those it kept.
+        assert session.told().sections.len() == 1 && session.told().tool_names() == ["read"]
+        let others = session.other_messages()?
+        assert others.len() == 2 && others[0].value.encode().starts_with(r#"{"role":"system""#) && others[1].value.encode().starts_with(r#"{"role":"compactionSummary""#)
+        assert session.context()?.len() == 2 && session.recorded_tools() == .Some(["read"])
+    }
+}

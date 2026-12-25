@@ -47,51 +47,72 @@ priv fn add_context_file(dir: str, mut context: Context) needs { std.sys.Fs } {
     }
 }
 
-priv const PREAMBLE: str = "You are pi-blood, a coding agent working in the user's terminal. Help with their task by reading and changing files and running commands. Inspect before you change anything, keep changes to what was asked, check your work, and answer briefly."
+priv const PREAMBLE: str = "You are pi-blood, a coding agent working in the user's terminal. Help with their task by reading and changing files and running commands."
 
-/// The whole system prompt. `date` is shown as given. `custom` replaces the default preamble and
-/// tool summary; `append` adds extra instructions while keeping context files, skills, date and cwd.
-pub fn system_prompt(
-    tools: [pi_blood.ai.message.ToolSpec],
-    files: [ContextFile],
-    skills: [pi_blood.coding_agent.skills.Skill],
-    date: str,
-    cwd: str,
-    custom: Option<str> = .None,
-    append: Option<str> = .None,
-) -> str {
-    let prompt = if custom is .Some(text) {
-        text.trim_end().clone()
-    } else {
-        let base = PREAMBLE.clone()
-        let listed: Vec<str> = []
-        for tool in tools { listed.push("- ${tool.name}: ${tool.description}") }
-        add_section(mut base, "# Tools", listed, "\n")
-        base
-    }
-
-    let instructions: Vec<str> = []
-    for file in files { instructions.push("## ${file.path}\n\n${file.text.trim()}") }
-    add_section(mut prompt, "# Project instructions\n\nFollow these. A later file is closer to the working directory and wins a conflict.", instructions, "\n\n")
-
-    let index: Vec<str> = []
-    for skill in skills {
-        if skill.disable_model_invocation { continue }
-        index.push("- ${skill.name}: ${skill.description.replace("\n", " ")} (${skill.path})")
-    }
-    add_section(mut prompt, "# Skills\n\nWhen a task matches a skill, read its file first. Paths inside it are relative to its directory.", index, "\n")
-
-    if append is .Some(extra) {
-        let trimmed = extra.trim()
-        if !trimmed.is_empty() { prompt.push("\n\n$trimmed") }
-    }
-
-    prompt.push("\n\nDate: $date\nWorking directory: $cwd\n")
-    prompt
+/// What the user can change about the system prompt. `custom` stands in for the preamble, tools and
+/// rules, and `append` is added to them.
+pub struct PromptParts {
+    pub files: Vec<ContextFile> = [],
+    pub skills: Vec<pi_blood.coding_agent.skills.Skill> = [],
+    pub custom: Option<str> = .None,
+    pub append: Option<str> = .None,
 }
 
-priv fn add_section(mut prompt: str, heading: str, items: Vec<str>, separator: str) {
-    if items.is_empty() { return }
-    let body = std.text.join(items, separator)
-    prompt.push("\n\n$heading\n\n$body")
+/// A part of the system prompt that can change on its own. All but the `preamble` are inside a tag of
+/// their name, by which the model finds what a later version replaces.
+@derive(Eq)
+pub struct Section { pub name: str, pub text: str }
+
+pub fn section(name: str, body: str) -> Section { Section { name: name.clone(), text: "<$name>\n$body\n</$name>" } }
+
+/// The system prompt for `model`, with the names and order of Pi's sections.
+pub fn PromptParts.sections(parts: PromptParts, tools: [pi_blood.ai.message.ToolSpec], model: pi_blood.ai.provider.Model, cwd: str) -> Vec<Section> {
+    let sections: Vec<Section> = []
+    let custom = parts.custom.clone() ?? ""
+    if custom.is_empty() {
+        sections.push(Section { name: "preamble", text: PREAMBLE })
+        let listed = ["- ${tool.name}: ${first_sentence(tool.description)}" for tool in tools]
+        sections.push(section("tools", if listed.is_empty() { "(none)" } else { std.text.join(listed, "\n") }))
+        sections.push(section("rules", rules(tools)))
+    } else {
+        sections.push(Section { name: "preamble", text: custom })
+    }
+    let append = parts.append.clone() ?? ""
+    if !append.is_empty() { sections.push(section("addendum", append)) }
+    if !parts.files.is_empty() {
+        let files = ["<file path=\"${file.path}\">\n${file.text}\n</file>" for file in parts.files]
+        sections.push(section("project_context", "The user's instructions for work in this directory. Follow them. A later file is closer to the working directory and wins a conflict.\n\n${std.text.join(files, "\n\n")}"))
+    }
+    let index = ["- ${skill.name}: ${skill.description.replace("\n", " ")} (${skill.path})" for skill in parts.skills if !skill.disable_model_invocation]
+    let reader = if has_tool(tools, "read") { "with read" } else { "with bash" }
+    if !index.is_empty() && (has_tool(tools, "read") || has_tool(tools, "bash")) {
+        sections.push(section("skills", "When a task matches a skill, read its file $reader first. Paths inside it are relative to its directory.\n\n${std.text.join(index, "\n")}"))
+    }
+    let name = if model.name.is_empty() { model.id } else { model.name }
+    sections.push(section("model", "You are $name, which the user selects as ${model.provider}/${model.id}."))
+    sections.push(section("cwd", cwd))
+    sections
+}
+
+/// What the model is sent.
+pub fn prompt_text(sections: [Section]) -> str {
+    std.text.join([part.text.clone() for part in sections], "\n\n")
+}
+
+priv fn rules(tools: [pi_blood.ai.message.ToolSpec]) -> str {
+    let rules: Vec<str> = []
+    if has_tool(tools, "bash") && !has_tool(tools, "grep") && !has_tool(tools, "find") && !has_tool(tools, "ls") {
+        rules.push("- List, search and find files with bash.")
+    }
+    if has_tool(tools, "read") && has_tool(tools, "bash") { rules.push("- Look at a file with read, not with cat or sed.") }
+    if has_tool(tools, "edit") { rules.push("- Change part of a file with edit, and put all changes to one file in one call.") }
+    if has_tool(tools, "edit") && has_tool(tools, "write") { rules.push("- Use write only for new files and complete rewrites.") }
+    rules.append_move(["- Inspect before you change anything, keep changes to what was asked, and check your work.", "- Answer briefly, and give the paths of the files you talk about."])
+    std.text.join(rules, "\n")
+}
+
+priv fn has_tool(tools: [pi_blood.ai.message.ToolSpec], name: str) -> bool { tools.any({ tool => tool.name == name }) }
+
+priv fn first_sentence(text: str) -> str {
+    if text.contains(". ") { "${text.split(". ")[0]}." } else { text.clone() }
 }

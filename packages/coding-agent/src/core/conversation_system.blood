@@ -1,0 +1,56 @@
+/// The system prompt and tools of a conversation. As in Pi, the session records what the model is told of
+/// them, and each time only what has changed.
+namespace pi_blood.coding_agent.conversation
+
+/// The built-in tools to declare: those that the branch recorded, or that the settings enable, as the
+/// options change them.
+priv fn builtin_tools(session: pi_blood.coding_agent.session.Session, settings: pi_blood.coding_agent.settings.Settings, options: StartOptions)
+    -> Vec<pi_blood.ai.message.ToolSpec> fails { ConversationError }
+{
+    // A reload keeps tools and takes the settings anew.
+    let recorded: Option<Vec<str>> = if options.kept_tools.is_empty() { session.recorded_tools() } else { .None }
+    let defaults = recorded ?? settings.default_tools.clone()
+    let names = pi_blood.coding_agent.tool_selection.resolve(options.tools, builtin_tool_names(), defaults) catch {
+        pi_blood.coding_agent.tool_selection.BadSelection { message } => fail ConversationError { message },
+    }
+    for name in options.kept_tools { if !names.contains(name) { names.push(name.clone()) } }
+    select_tools(names)
+}
+
+/// The system prompt, with the servers that `offer` lists if that is known.
+fn Conversation.sections(c: Conversation, offer: Option<pi_blood.coding_agent.mcp.Offer>) -> Vec<pi_blood.coding_agent.context.Section> {
+    let sections = c.prompt.sections(c.tools, c.model, c.cwd)
+    if offer is .Some(known) && !known.section.is_empty() { sections.push(pi_blood.coding_agent.context.section(MCP_SECTION, known.section)) }
+    sections
+}
+
+priv const MCP_SECTION: str = "mcp_servers"
+
+/// Records what the model has not been told yet. Without an `offer` that leaves out the MCP servers,
+/// about which nothing is known then.
+fn Conversation.tell_system(mut c: Conversation, offer: Option<pi_blood.coding_agent.mcp.Offer>, report: Progress -> ())
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { ConversationError }
+{
+    let told = c.session.told()
+    let sections = c.sections(offer)
+    let tools = c.tools.clone()
+    if offer is .Some(known) {
+        tools.append_cloned(known.tools)
+    } else {
+        for old in told.sections { if old.name == MCP_SECTION { sections.push(old.clone()) } }
+        let own = builtin_tool_names()
+        for tool in told.specs() { if !own.contains(tool.name) { tools.push(tool.clone()) } }
+    }
+    let .Some(message) = told.update(sections, tools, now_ms()) else { return }
+    save(mut c.session, .RawMessage(message.clone()))?
+    report(.System(message))
+}
+
+/// What the model is sent as its system prompt. A session that another program wrote may hold text
+/// outside the sections, which goes in front.
+fn Conversation.system_text(c: Conversation, offer: pi_blood.coding_agent.mcp.Offer) -> str {
+    let parts = c.session.told().content
+    parts.push(pi_blood.coding_agent.context.prompt_text(c.sections(.Some(offer.clone()))))
+    std.text.join(parts, "\n\n")
+}

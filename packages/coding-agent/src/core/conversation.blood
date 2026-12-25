@@ -15,7 +15,7 @@ pub struct Conversation {
     priv thinking: pi_blood.ai.message.ThinkingLevel,
     pub registry: pi_blood.coding_agent.registry.Registry,
     priv cwd: str,
-    priv system: str,
+    priv prompt: pi_blood.coding_agent.context.PromptParts,
     priv skills: Vec<pi_blood.coding_agent.skills.Skill>,
     priv tools: Vec<pi_blood.ai.message.ToolSpec>,
     priv templates: Vec<pi_blood.coding_agent.prompt_templates.PromptTemplate>,
@@ -77,6 +77,8 @@ pub enum Progress {
     Agent { event: pi_blood.ai.message.Event },
     /// A user message as the model gets it, with its skill expanded.
     User { message: pi_blood.ai.message.Message },
+    /// A `system` message: what changed about the system prompt and tools.
+    System { message: std.json.Value },
     CompactionStart { reason: CompactionReason },
     /// `Err` holds why nothing was compacted. The run goes on, except after an `Overflow`.
     CompactionEnd { reason: CompactionReason, outcome: Result<Compacted, str> },
@@ -103,7 +105,7 @@ pub fn Progress.compaction_notice(progress: Progress) -> Option<str> {
         .RetryWait(wait) => .Some("Trying again in ${(wait.delay_ms + 999) / 1000} s (${wait.attempt} of ${wait.max_attempts})"),
         .SummaryRetry(.Wait(wait)) => .Some("${wait.error}\nAsking for the summary again (${wait.attempt} of ${wait.max_attempts})"),
         .Problem(message) => .Some(message.clone()),
-        .Agent(_) | .User(_) | .RetryEnd { .. } | .SummaryRetry(_) => .None,
+        .Agent(_) | .User(_) | .System(_) | .RetryEnd { .. } | .SummaryRetry(_) => .None,
     }
 }
 
@@ -157,15 +159,12 @@ pub fn start(
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
     fails { pi_blood.ai.provider.SetupError, ConversationError }
 {
-    let names = pi_blood.coding_agent.tool_selection.resolve(options.tools, builtin_tool_names(), settings.default_tools) catch {
-        pi_blood.coding_agent.tool_selection.BadSelection { message } => fail ConversationError { message },
-    }
-    for name in options.kept_tools { if !names.contains(name) { names.push(name.clone()) } }
     let notes: Vec<str> = []
     let scope = registry.scope(options.models.clone() ?? settings.enabled_models(), mut notes)
     let kept = options.clone()
     kept.model = model_name.clone()
     let session = open_storage(move storage, cwd)?
+    let tools = builtin_tools(session, settings, options)?
     let (model, thinking) = first_choice(registry, settings, scope, session, kept, mut notes)?
     if options.api_key is .Some(key) { registry.use_key(model.provider, key) }
     let budget = budget_for(settings, model)?
@@ -218,21 +217,15 @@ pub fn start(
     for warning in move overrides.warnings { warnings.push(warning) }
     if options.system_prompt.is_some() { kept.system_prompt = overrides.replace.clone() }
     if !options.append_system_prompt.is_empty() { kept.append_system_prompt = [overrides.append.clone() ?? ""] }
-    let enabled = select_tools(names)
-    let system = pi_blood.coding_agent.context.system_prompt(enabled, files, skills, today(), cwd, overrides.replace, overrides.append)
-    if !settings.enable_skill_commands { skills = [] }
     let context_paths = [file.path.clone() for file in files]
+    let prompt = pi_blood.coding_agent.context.PromptParts { files, skills: skills.clone(), custom: overrides.replace, append: overrides.append }
+    if !settings.enable_skill_commands { skills = [] }
     Conversation {
         context_paths,
         auto_compact: budget.enabled, auto_retry: settings.retry.enabled,
-        model, thinking, scope, settings, budget, registry, cwd: cwd.clone(), system, skills, tools: enabled, templates, env: std.sys.Env.snapshot(), messages, summary,
+        model, thinking, scope, settings, budget, registry, cwd: cwd.clone(), prompt, skills, tools, templates, env: std.sys.Env.snapshot(), messages, summary,
         session, session_dir: .None, approval: .None, warnings, options: kept,
     }
-}
-
-priv fn today() -> str needs { std.sys.Clock } {
-    let now = std.sys.Clock.wall()
-    std.time.format_civil(std.time.local(now) ?? std.time.utc(now), "%F")
 }
 
 priv fn open_storage(move storage: Storage, cwd: str) -> pi_blood.coding_agent.session.Session
@@ -346,14 +339,17 @@ pub fn Conversation.run_inputs(
         // The prompt still joins the conversation; what is to steer the run stays with the caller.
         if asked && cancel.is_cancelled() { return .Aborted }
         asked = true
-        for input in incoming() {
+        let inputs = incoming()
+        c.tell_system(.None, report)?
+        for input in inputs {
             let message = c.add_user_message(input)?
             report(.User(message))
         }
         // `switch_session` may have changed the directory since the last run.
         pi_blood.coding_agent.mcp.Mcp.enter(c.cwd, c.settings.trusted)
-        let offer = pi_blood.coding_agent.mcp.Mcp.offer(c.messages.view_of(), cancel)
+        let offer = pi_blood.coding_agent.mcp.Mcp.offer(c.messages.view_of(), c.session.told().tool_names(), cancel)
         for problem in offer.problems { report(.Problem(problem.clone())) }
+        c.tell_system(.Some(offer.clone()), report)?
         let stop = c.run_round(offer, cancel) { event => report(.Agent(event.clone())) }?
         if stop is .Error && c.wait_to_retry(attempt, cancel, { wait =>
             attempt = wait.attempt
@@ -428,6 +424,7 @@ priv fn Conversation.run_round(
     fails { ConversationError }
 {
     let env = session_env(c)
+    let system = c.system_text(offer)
     let messages = std.mem.take(mut c.messages)
     let session = std.mem.take(mut c.session)
     let saved = messages.len()
@@ -443,7 +440,7 @@ priv fn Conversation.run_round(
                     asked = true
                     let available = c.tools.clone()
                     available.append_cloned(offer.tools)
-                    ask(c, if offer.section.is_empty() { c.system.clone() } else { "${c.system}\n${offer.section}\n" }, history, available, cancel, emit)
+                    ask(c, system, history, available, cancel, emit)
                 }
             },
             { call => pi_blood.coding_agent.file_tools.order_of(call, c.cwd) },
@@ -771,7 +768,10 @@ priv fn execute(call: pi_blood.ai.message.ToolCall, cwd: str, enabled: [pi_blood
             .Ok(.None) => try pi_blood.coding_agent.file_tools.run_read(cwd, call.arguments),
             .Err(e) => return .Some(call.text_result(e.message, true, now_ms())),
         },
-        "edit" => try pi_blood.coding_agent.file_tools.run_edit(cwd, call.arguments),
+        "edit" => match try pi_blood.coding_agent.file_tools.run_edit(cwd, call.arguments) {
+            .Ok(done) => return .Some(pi_blood.ai.message.ToolResult { details: .Some(done.details), ..call.text_result(done.text, false, now_ms()) }),
+            .Err(e) => return .Some(call.text_result(e.message, true, now_ms())),
+        },
         "write" => try pi_blood.coding_agent.file_tools.run_write(cwd, call.arguments),
         "grep" => try pi_blood.coding_agent.grep_tool.run(cwd, call.arguments),
         "find" => try pi_blood.coding_agent.find_tool.run(cwd, call.arguments),
