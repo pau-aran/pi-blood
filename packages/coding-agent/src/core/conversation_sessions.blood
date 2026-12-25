@@ -131,7 +131,9 @@ pub fn Conversation.switch_session(mut c: Conversation, path: str, cwd: Option<s
     let options = c.options.clone()
     let (auto_compact, auto_retry) = (c.auto_compact, c.auto_retry)
     c = provide { std.sys.Env.Fixed(c.env.clone()) } {
-        let settings = pi_blood.coding_agent.settings.load_settings(home(), agent_dir(), target, approval)
+        let decided = if target == c.cwd { Option.Some(c.settings.trusted) } else { approval }
+        let settings = pi_blood.coding_agent.settings.load_settings(home(), agent_dir(), target, decided)
+        if target == c.cwd { settings.nothing_to_trust = c.settings.nothing_to_trust }
         start(options.model, target, .Resume(session), move settings, move registry, options)?
     }
     c.session_dir = session_dir
@@ -157,6 +159,17 @@ pub fn Conversation.import_session(mut c: Conversation, path: str)
     imported = true
 }
 
+/// A project that had nothing to trust when the session started, and got it since, is the user's own work.
+priv fn trust_what_came(mut settings: pi_blood.coding_agent.settings.Settings, cwd: str) needs { std.sys.Env, std.sys.Fs } {
+    if !settings.nothing_to_trust || !pi_blood.coding_agent.trust.needs_approval(home(), cwd) { return }
+    settings.nothing_to_trust = false
+    if pi_blood.coding_agent.trust.saved_decision(agent_dir(), cwd, mut settings.warnings).is_some() { return }
+    pi_blood.coding_agent.trust.save_decision(agent_dir(), cwd, true) catch {
+        pi_blood.coding_agent.settings.InvalidSetting { message } => settings.warnings.push(message),
+        std.sys.IoError { path, kind } => settings.warnings.push("$path: ${kind.message()}"),
+    }
+}
+
 /// Reads settings, models, keys, context files, skills, prompt templates and system prompt files again.
 /// The session, its model and thinking level stay, and so do the tools it has. If this fails, nothing
 /// has changed.
@@ -168,7 +181,8 @@ pub fn Conversation.reload(mut c: Conversation)
     options.thinking = .Some(c.thinking)
     options.kept_tools = [tool.name.clone() for tool in c.tools]
     c = provide { std.sys.Env.Fixed(c.env.clone()) } {
-        let settings = pi_blood.coding_agent.settings.load_settings(home(), agent_dir(), c.cwd, c.approval)
+        let settings = settings_again(c)
+        trust_what_came(mut settings, c.cwd)
         let registry = c.registry.clone()
         registry.reload(agent_dir())
         let asked = c.options.model.clone()

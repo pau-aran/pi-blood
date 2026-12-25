@@ -336,6 +336,7 @@ priv fn run_interactive(args: Args) -> u8
     }
 {
     let place = choose_place(args)?
+    place.trusted = settle_trust(args, place.cwd)?
     let picks = args.resume && args.session.is_none() && !args.no_session
     if picks {
         // The view starts in a session that is not saved, and lists the others.
@@ -384,8 +385,8 @@ priv fn open_conversation(args: Args, move place: Choice) -> pi_blood.coding_age
     if args.name.is_some() && name.is_empty() { fail Refused { reason: "--name needs a name" } }
     let options = start_options(args)?
     let session_dir = given_session_dir(args, std.sys.Fs.resolve(".")?)
-    let Choice { cwd, storage } = place
-    let settings = configuration(args, cwd)?
+    let Choice { cwd, storage, trusted } = place
+    let settings = pi_blood.coding_agent.settings.load_settings(pi_blood.coding_agent.conversation.home(), pi_blood.coding_agent.conversation.agent_dir(), cwd, if trusted.is_some() { trusted } else { approval(args) })
     let registry = pi_blood.coding_agent.registry.load(pi_blood.coding_agent.conversation.agent_dir(), std.sys.Env.snapshot())
     let conversation = pi_blood.coding_agent.conversation.start(args.model, cwd, move storage, move settings, move registry, options)?
     conversation.session_dir = session_dir
@@ -399,25 +400,19 @@ priv fn approval(args: Args) -> Option<bool> {
     if args.approve || args.no_approve { .Some(args.approve) } else { .None }
 }
 
-priv fn configuration(args: Args, cwd: str) -> pi_blood.coding_agent.settings.Settings
-    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused }
+/// Asks whether to trust the project, where that is open. Returns what holds for this session.
+priv fn settle_trust(args: Args, cwd: str) -> Option<bool>
+    needs { pi_blood.coding_agent.interactive.Terminal, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, Refused }
 {
-    let home = pi_blood.coding_agent.conversation.home()
     let agent = pi_blood.coding_agent.conversation.agent_dir()
-    let settings = pi_blood.coding_agent.settings.load_settings(home, agent, cwd, approval(args))
-    if !settings.ask || !is_interactive(args) { return settings }
-    if !pi_blood.coding_agent.trust.needs_approval(home, cwd) { return settings }
-    std.sys.Stdio.eprintln(pi_blood.coding_agent.trust.question(cwd))
-    let input = std.bytes.Bytes.new()
-    let _ = std.sys.Stdio.read_in(mut input)?
-    let answer = (try input.to_str()).ok() ?? ""
-    let yes = answer.trim() == "y"
-    if !yes && answer.trim() != "n" { return settings }
-    pi_blood.coding_agent.trust.save_decision(agent, cwd, yes) catch {
+    let settings = pi_blood.coding_agent.settings.load_settings(pi_blood.coding_agent.conversation.home(), agent, cwd, approval(args))
+    if !settings.ask { return approval(args) }
+    let .Some(answer) = pi_blood.coding_agent.interactive.ask_for_trust(agent, cwd, settings) else { return .Some(false) }
+    pi_blood.coding_agent.trust.save_decisions(agent, answer.updates) catch {
         pi_blood.coding_agent.settings.InvalidSetting { message } => fail Refused { reason: message },
         _ => ?,
     }
-    pi_blood.coding_agent.settings.load_settings(home, agent, cwd, .Some(yes))
+    .Some(answer.trusted)
 }
 
 priv fn read_piped() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {

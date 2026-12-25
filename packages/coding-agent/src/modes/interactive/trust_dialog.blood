@@ -1,0 +1,130 @@
+/// `/trust`, and the question whether to trust a project before the view opens.
+namespace pi_blood.coding_agent.interactive
+
+/// Opens the answers, or saves the one with the number `argument`.
+priv fn run_trust_command(c: pi_blood.coding_agent.conversation.Conversation, argument: str, reporter: Reporter) -> str
+    needs { std.sys.Fs, terminal.TermWakeSys }
+    fails { pi_blood.coding_agent.conversation.ConversationError }
+{
+    let agent = c.store().agent_dir
+    let answers = pi_blood.coding_agent.trust.answers(c.cwd(), false)
+    try {
+        let at = std.num.parse_u64(argument) ?? answers.len()
+        if at < answers.len() {
+            pi_blood.coding_agent.trust.save_decisions(agent, answers[at].updates)?
+            return "Saved for this project: ${trust_word(answers[at].trusted)}. It counts from the next start of pi_blood on."
+        }
+        let saved = pi_blood.coding_agent.trust.saved_entry(agent, c.cwd())?
+        send_update(reporter, .Open(trust_dialog(answers, c.cwd(), saved, c.settings.trusted)))
+    } catch {
+        pi_blood.coding_agent.settings.InvalidSetting { message } => fail pi_blood.coding_agent.conversation.ConversationError { message },
+        std.sys.IoError { path, kind } => fail pi_blood.coding_agent.conversation.ConversationError { message: "$path: ${kind.message()}" },
+    }
+    ""
+}
+
+priv fn trust_word(trusted: bool) -> str { if trusted { "trusted" } else { "untrusted" } }
+
+priv fn trust_dialog(answers: Vec<pi_blood.coding_agent.trust.Answer>, cwd: str, saved: Option<(str, bool)>, trusted: bool) -> Dialog {
+    let decision = "none"
+    let current: Option<u64> = .None
+    if saved is .Some((path, is_trusted)) {
+        decision = "${trust_word(is_trusted)} (${if path == answers[0].saved_path { "" } else { "inherited from " }}$path)"
+        current = answers.find_index({ answer => answer.saved_path == path && answer.trusted == is_trusted })
+    }
+    let about = "Project trust\n$cwd\nSaved decision: $decision\nCurrent session: ${trust_word(trusted)}"
+    let choices: Vec<(str, str)> = []
+    for i in 0..answers.len() { choices.push(("${if current == .Some(i) { "✓ " } else { "  " }}|${answers[i].label}", "$i")) }
+    let d = choice_dialog(.Trust, about, choices, .Quietly)
+    if current is .Some(at) { d.picker.select(at) }
+    d
+}
+
+priv fn trust_panel(mut p: Page, d: Dialog) {
+    let about = d.picker.title.split("\n")
+    p.rule()
+    p.blank()
+    p.title(about[0], 1)
+    p.text(about[1], "muted", 1)
+    p.blank()
+    for line in about.slice(2, about.len()) { p.text(line, "muted", 1) }
+    p.blank()
+    for at in 0..d.picker.items.len() {
+        let halves = d.picker.items[at].text.split("|")
+        let is_selected = d.picker.selected() == .Some(at)
+        p.wrapped([
+            part(if is_selected { "→ " } else { "  " }, p.theme.style("accent")), part(halves[0].clone(), p.theme.style("accent")),
+            part(halves[1].clone(), p.theme.style(if is_selected { "accent" } else { "text" })),
+        ], 1)
+    }
+    p.blank()
+    choice_keys(mut p, "save")
+    p.blank()
+    p.rule()
+}
+
+priv struct TrustQuestion {
+    priv dialog: Dialog,
+    priv keys: Keybindings,
+    priv theme: pi_blood.coding_agent.theme.Theme,
+    priv answer: Option<u64> = .None,
+}
+
+/// Returns whether to close the question.
+priv fn answer_trust(mut q: TrustQuestion, event: terminal.Event) -> bool {
+    let .Key { code, mods, kind, .. } = event else { return false }
+    if kind == terminal.KEY_RELEASE || is_modifier_key(code) { return false }
+    if is_key(q.keys, "tui.select.cancel", event) { return true }
+    if is_key(q.keys, "tui.select.confirm", event) {
+        q.answer = q.dialog.picker.selected()
+        return true
+    }
+    choice_move(mut q.dialog, q.keys, event, tui.KeyEvent { code, mods, kind })
+    false
+}
+
+priv fn trust_question(answers: Vec<pi_blood.coding_agent.trust.Answer>, cwd: str, keys: Keybindings, theme: pi_blood.coding_agent.theme.Theme) -> TrustQuestion {
+    let question = "Trust this project?\n$cwd\n\nIts .pi directory can change settings, add prompts, skills and themes, start MCP servers, and bring packages and extensions that run programs."
+    let choices: Vec<(str, str)> = []
+    for i in 0..answers.len() { choices.push((answers[i].label.clone(), "$i")) }
+    TrustQuestion { dialog: choice_dialog(.Import, question, choices, .Quietly), keys: keys.clone(), theme: theme.clone() }
+}
+
+priv fn draw_trust(q: TrustQuestion, mut v: tui.View<Update>) {
+    let rows = dialog_panel(q.dialog, Page { keys: q.keys.clone(), theme: q.theme.clone(), width: v.width().to_u64(), height: v.height().to_u64() })
+    v.with_theme(q.theme.widgets(v.color_depth())) { mut v =>
+        v.col(tui.Box.fill()) { mut v =>
+            for row in rows { draw_header_row(row, mut v) }
+        }
+    }
+}
+
+/// Asks before anything of the project is read. `.None` when the user leaves the question.
+pub fn ask_for_trust(agent: str, cwd: str, settings: pi_blood.coding_agent.settings.Settings) -> Option<pi_blood.coding_agent.trust.Answer>
+    needs { Terminal, std.sys.Env, std.sys.Fs }
+{
+    let unread: Vec<str> = []
+    let places = pi_blood.coding_agent.packages.Places { home: pi_blood.coding_agent.conversation.home(), agent: agent.clone(), cwd: cwd.clone() }
+    let found = pi_blood.coding_agent.packages.find_resources(places, settings.values, .None)
+    let themes = pi_blood.coding_agent.theme.load_themes(found.enabled(.Themes), [], settings.theme, mut unread)
+    themes.light = pi_blood.coding_agent.theme.background_is_light(std.sys.Env.var("COLORFGBG") ?? "") ?? false
+    let answers = pi_blood.coding_agent.trust.answers(cwd, true)
+    let question = trust_question(answers, cwd, load_keybindings(agent, mut unread), themes.current())
+    let caps = terminal.caps_from_env()
+    let config = tui.RunConfig {}
+    let runtime = tui.Runtime.new<Update>(80, 24, ui.tokens.Theme.Dark, caps, config)
+    runtime.set_theme(question.theme.widgets(caps.color))
+    let wake = terminal.WakeChannel.open()
+    let updates = std.sync.Channel.new<Update>(1)
+    let _ = tui.run(
+        mut runtime, mut question, config, wake, updates,
+        { mut q, mut v =>
+            draw_trust(q, mut v)
+        },
+        { mut _q, move _update => tui.Action.None },
+        { mut q, event, _input => if answer_trust(mut q, event) { tui.Action.Quit } else { .Redraw } },
+    )
+    std.sync.Channel.release(move updates)
+    terminal.WakeChannel.close(move wake)
+    .Some(answers[question.answer?].clone())
+}

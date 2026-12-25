@@ -270,8 +270,10 @@ session storage, shell path and command prefix take effect at startup, and with 
 Invalid JSON is reported.
 
 Project trust uses the nearest saved directory decision in the agent directory's `trust.json`, then
-`defaultProjectTrust` (`ask`, `always` or `never`). `ask` skips protected resources outside interactive
-mode. Use `/trust` to save a decision for future runs. Context files and the initial `sessionDir`
+`defaultProjectTrust`. With `ask`, a project that has something in `.pi` or `.agents/skills` brings up a question before the
+view opens: trust the project, its parent directory, or neither, for good or for this session. Outside the interactive mode
+such a project is not trusted. One without anything to trust is, also with what it gets later: `/reload` then saves the decision. Use
+`/trust` to see what is saved and change it for future runs. Context files and the initial `sessionDir`
 lookup do not require trust. Trust does not sandbox tools.
 
 A request that fails for a reason that may pass, such as an overloaded provider, is sent again up to three
