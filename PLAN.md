@@ -61,6 +61,15 @@ milestone is done when every documented item in its pages has a test or is liste
 13. **MCP.** Servers over stdio and HTTP, `mcp.json`, exposure, OAuth, `pi_blood mcp`.
 14. **Extensions, packages and codemode.** Needs the decision below.
 
+### Left out of milestone 11
+
+- **Keys.** The Windows and WSL defaults: Windows is out of scope, and WSL is not told apart. The actions
+  `tui.input.copy` and `tui.altScreen.search*`: the view has no selection or search of its own.
+- **Themes.** `system` uses the terminal's 16 colors by their numbers, as Pi does for a terminal that
+  answers no queries, instead of building colors from the palette. A changed theme file is not noticed while
+  running. `mdCodeBlockBorder`, `syntax*`, `toolDiff*`, `scrollbar*`, `searchMatch*` and `export.*` are checked
+  but have nothing to color yet: code is not highlighted, and exported pages keep their own style.
+
 ## Verified on 2026-12-24 with Blood 0.0.22
 
 - `http` over Blood's TLS completes requests to `api.anthropic.com` and `api.openai.com`.

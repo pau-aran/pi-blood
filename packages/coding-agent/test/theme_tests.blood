@@ -1,0 +1,99 @@
+namespace pi_blood.coding_agent.theme
+
+/// A theme file with every color set to `color`, apart from what `extra` adds in front of them.
+priv fn file_with(name: str, color: str, extra: str = "", more: str = "") -> str {
+    let colors = std.text.join(["\"$role\": $color" for role in REQUIRED], ", ")
+    "{\"name\": \"$name\", $more \"colors\": {$extra $colors}}"
+}
+
+priv fn reason_of(text: str) -> str {
+    match try parse_theme(text) { .Ok(_) => "", .Err(e) => e.reason.clone() }
+}
+
+test "the built-in themes are valid and readable" {
+    for text in [SYSTEM, DARK, LIGHT] { assert reason_of(text) == "" }
+    let themes = built_in()
+    assert [theme.name.clone() for theme in themes.all] == ["system", "dark", "light"]
+    assert !themes.all[1].light && themes.all[2].light
+    for at in [1u64, 2] {
+        let theme = themes.all[at].clone()
+        for role in ["text", "muted", "error", "success", "warning", "accent"] {
+            let ink = brightness(theme.color(role)).ok_or(std.NotFound {})?
+            let panel = brightness(theme.color("userMessageBg")).ok_or(std.NotFound {})?
+            assert std.num.max(ink, panel) - std.num.min(ink, panel) > 90
+        }
+        assert theme.color("thinkingMax") == theme.color("thinkingXhigh")
+    }
+    assert themes.all[0].style("dim").dim
+    assert themes.all[0].color("text").is_default() && !themes.all[0].style("text").dim
+}
+
+test "a theme takes every documented form of color" {
+    let vars = "\"$$schema\": \"x\", \"vars\": {\"a\": \"b\", \"b\": \"#102030\", \"n\": 39}, \"export\": {\"pageBg\": \"a\"},"
+    for (color, want) in [
+        ("\"a\"", tui.Color.hex(0x102030)), ("\"n\"", tui.Color.palette(39)), ("9", tui.Color.ansi(9)), ("\"\"", tui.Color {}),
+        ("\"#fff\"", tui.Color.hex(0xffffff)), ("\"oklch(100% 0 0)\"", tui.Color.hex(0xffffff)), ("\"okhsl(9 0% 0%)\"", tui.Color.hex(0)),
+    ] {
+        let theme = parse_theme(file_with("mine", color, "", vars))?
+        assert theme.color("accent") == want
+        assert theme.color("scrollbarThumb") == want
+    }
+}
+
+test "a theme that breaks a rule says which" {
+    assert reason_of("{") == "invalid JSON"
+    assert reason_of(file_with("a/b", "1")).contains("without \"/\"")
+    assert reason_of(file_with("a", "256")) == "colors.accent is not a palette index from 0 to 255"
+    assert reason_of(file_with("a", "1.5")) == "colors.accent is not a palette index from 0 to 255"
+    assert reason_of(file_with("a", "true")) == "colors.accent is not a color"
+    assert reason_of(file_with("a", "\"nope\"")) == "colors.accent: \"nope\" is neither a color nor in \"vars\""
+    assert reason_of(file_with("a", "\"x\"", "", "\"vars\": {\"x\": \"y\", \"y\": \"x\"},")) == "colors.accent refers to itself"
+    assert reason_of(file_with("a", "1", "\"mine\": 2,")) == "unknown color colors.mine"
+    assert reason_of(file_with("a", "1", "", "\"export\": {\"x\": 1},")) == "unknown color export.x"
+    assert reason_of(file_with("a", "1", "", "\"author\": 1,")) == "unknown property \"author\""
+    assert reason_of(file_with("a", "1", "", "\"appearance\": \"dim\",")).contains("\"dim\"")
+    assert reason_of("{\"name\": \"a\", \"colors\": {}}") == "colors.accent is missing"
+}
+
+test "without an appearance the colors tell" {
+    assert parse_theme(file_with("a", "\"#222\""))?.light == false
+    assert parse_theme("{\"name\": \"a\", \"colors\": {${std.text.join(["\"$role\": ${if role == "text" { "\"#111\"" } else { "\"#eee\"" }}" for role in REQUIRED], ", ")}}}")?.light
+}
+
+test "themes come from the agent, the project and the setting" {
+    provide { std.sys.MemFs } {
+        for dir in ["/agent/themes", "/work/.pi/themes", "/more"] { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.write_text("/agent/themes/one.json", file_with("one", "1"))?
+        std.sys.write_text("/agent/themes/broken.json", "{")?
+        std.sys.write_text("/agent/themes/system.json", file_with("system", "1"))?
+        std.sys.write_text("/agent/themes/notes.txt", "x")?
+        std.sys.write_text("/work/.pi/themes/two.json", file_with("two", "2"))?
+        std.sys.write_text("/more/one.json", file_with("one", "3"))?
+        std.sys.write_text("/more/three.json", file_with("three", "3"))?
+        std.sys.write_text("/more/four.json", file_with("four", "3"))?
+        let warnings: Vec<str> = []
+        let places = Places { agent: "/agent", project: .Some("/work"), configured: ["/more", "!**/four.json"] }
+        let themes = load_themes(places, "two", mut warnings)
+        assert [theme.name.clone() for theme in themes.all] == ["system", "dark", "light", "one", "two", "three"]
+        assert themes.current().color("accent") == tui.Color.ansi(2)
+        assert warnings == [
+            "/agent/themes/broken.json: invalid JSON", "/agent/themes/system.json: the theme name \"system\" is reserved",
+            "/more/one.json: there is already a theme \"one\"",
+        ]
+        let untrusted = load_themes(Places { agent: "/agent", project: .None, configured: [] }, "two", mut warnings)
+        assert untrusted.current().name == "system"
+        assert warnings[warnings.len() - 1] == "There is no theme \"two\""
+    }
+}
+
+test "a pair of themes follows the background" {
+    let themes = Themes { setting: "light/dark", ..built_in() }
+    assert themes.current().name == "dark"
+    themes.light = true
+    assert themes.current().name == "light"
+    assert background_is_light("15;0") == .Some(false)
+    assert background_is_light("0;default;15") == .Some(true)
+    assert background_is_light("0;7") == .Some(true)
+    assert background_is_light("7;8") == .Some(false)
+    assert background_is_light("").is_none()
+}
