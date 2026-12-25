@@ -29,16 +29,7 @@ Each provider has its own key. Models are named `<provider>/<id>`; the ids that 
 | `openai` | `OPENAI_API_KEY` | `gpt-*` |
 | `google` | `GEMINI_API_KEY` | `gemini-*` |
 
-A key can also be in `auth.json` in the agent directory
-(`~/.pi/agent`), which goes before the environment:
-
-```json
-{ "anthropic": { "type": "api_key", "key": "!pass show anthropic" } }
-```
-
-`key` is the key itself, `$NAME` or `${NAME}` for a variable, or `!command` for what a command prints; `$$` and
-`$!` stand for `$` and `!`. A command runs once, for at most ten seconds. An `env` object next to `key` holds variables that count
-for this provider only. Sign-ins that Pi saved there are left alone but not used.
+Keys can also be in a file, and other models added: see [Models and keys](#models-and-keys).
 
 Blood's TLS is unaudited, so use a separate key with a low spending limit.
 
@@ -145,6 +136,38 @@ An exported page holds the whole session, with its other branches folded. Read i
 
 Prompts are cached at the provider. `PI_CACHE_RETENTION=long` keeps Anthropic's for an hour instead of five
 minutes, at a higher price.
+
+## Models and keys
+
+`auth.json` in the agent directory, `~/.pi/agent`, holds keys that go before those in the environment:
+
+```json
+{ "anthropic": { "type": "api_key", "key": "!pass show anthropic" } }
+```
+
+A key is written as itself, as `$NAME` or `${NAME}` for a variable, or as `!command` for what a command prints
+within ten seconds; `$$` and `$!` stand for `$` and `!`. The command runs once. An `env` object next to `key` holds
+variables that count for this provider only. Sign-ins that Pi saved there are left alone but not used.
+
+`models.json` in the same directory adds servers that speak a known API, and changes built-in providers:
+
+```json
+{
+  "providers": {
+    "ollama": {
+      "baseUrl": "http://localhost:11434/v1",
+      "api": "openai-completions",
+      "apiKey": "ollama",
+      "models": [{ "id": "qwen2.5-coder:7b", "contextWindow": 32768 }]
+    },
+    "anthropic": { "baseUrl": "https://proxy.example.com" }
+  }
+}
+```
+
+That model is `ollama/qwen2.5-coder:7b`. The fields are those of
+[Pi's reference](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models-configuration.md) for chat models;
+[PLAN.md](PLAN.md) lists what is left out. Keys and headers are written as in `auth.json`, but their commands run for every request.
 
 ## Develop
 

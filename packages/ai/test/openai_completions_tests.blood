@@ -254,3 +254,27 @@ test "chat takes the model's own names for its thinking levels, and says which f
     }
     assert !chat([r#"{"choices":[{"finish_reason":"content_filter"}]}"#], "{}")?.0.retryable
 }
+
+test "sampling parameters follow the thinking level, and \"off\" can have a value of its own" {
+    let c = config("{}")?
+    let efforts: Vec<pi_blood.ai.provider.Effort> = [pi_blood.ai.provider.Effort { level: .Off, value: "none" }, pi_blood.ai.provider.Effort { level: .High, value: "high" }]
+    let model = pi_blood.ai.provider.Model {
+        efforts, sampling: std.json.Value.parse(r#"{"temperature":1,"top_p":0.9}"#)?,
+        sampling_by_level: std.json.Value.parse(r#"{"off":{"top_p":0.8},"high":{"top_k":20}}"#)?, ..request_of(c).model
+    }
+    for (level, api, want) in [
+        (pi_blood.ai.message.ThinkingLevel.Off, "openai-completions", r#"none 1 0.8 -"#), (.Max, "openai-completions", "high 1 0.9 20"),
+        (.Off, "openai-responses", "none 1 0.8 -"), (.High, "openai-responses", "high 1 0.9 20"),
+    ] {
+        provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let request = pi_blood.ai.provider.Request { thinking: level, model: pi_blood.ai.provider.Model { api: api.clone(), ..model.clone() }, ..request_of(c) }
+            let _ = pi_blood.ai.provider.stream(request) { _ => () }
+            let http.ClientBody.Json { data } = http.ClientStubCtrl.requests()[0].body else { assert false; return }
+            let body = std.json.Value.parse(data)?
+            let effort = if body.get_view("reasoning_effort") is .Some(e) { e.to_owned() } else { body.get("reasoning")?.get("effort")? }
+            let shown: Vec<str> = [effort.as_str() ?? ""]
+            for key in ["temperature", "top_p", "top_k"] { shown.push(if body.get_view(key) is .Some(v) { v.encode() } else { "-" }) }
+            assert std.text.join(shown, " ") == want
+        }
+    }
+}
