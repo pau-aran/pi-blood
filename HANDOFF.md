@@ -72,12 +72,11 @@ Not yet compared with the real Pi, so assume differences:
 From comparing `pi --help` and Pi's `slash-commands.md` with ours, and the lists in `PLAN.md`:
 
 - **Flags Pi has and we lack:** `--extension`, `--no-extensions`.
-- **Subcommands:** `pi install`, `remove`, `uninstall`, `update`, `list`, `config`. All are about
-  packages and extensions.
 - **Slash commands:** `/login`, `/logout`, `/share`, `/bug`, `/changelog`, `/llama`.
-- **Milestone 14:** extensions, packages, codemode, the SDK, virtual models, custom providers
-  from extensions, and the RPC extension-UI protocol. Pi's extensions are TypeScript; this needs
-  the owner's decision (a Node or Bun helper process, or leave out).
+- **Milestone 14:** loading extensions, which are Blood programs here (`packages/extension` has their
+  API), and with it the extensions of packages, MCP servers from extensions, virtual models, custom
+  providers, and the rest of the RPC extension-UI protocol. Packages, codemode with the image and
+  decision models, and the SDK page are done.
 - **Subscription sign-in** (OAuth) with `auth print-bearer-token`: also an open decision.
 - **Providers without a module:** Cloudflare, GitHub Copilot, OpenCode, Kimi, Meta, MiniMax, Qwen,
   Xiaomi, Moonshot China, Ant Ling, TypeSafe, llama.cpp router.

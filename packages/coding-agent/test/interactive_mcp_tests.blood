@@ -18,10 +18,20 @@ priv fn show_mcp(mut screen: Screen, conversation: std.sync.Mutex<pi_blood.codin
         run_mcp_command(conversation, queue, argument, cancel, reporter)
     }
     while updates.try_recv() is .Ok(update) { apply_update(mut screen.state, update) }
+    screen.state.running = false
     redraw(mut screen)
 }
 
-test "/mcp lists the servers, and choosing one offers what can be done with it" {
+/// Sends `keys` to a menu, and lets the worker answer what it asks for.
+priv fn follow(mut screen: Screen, conversation: std.sync.Mutex<pi_blood.coding_agent.conversation.Conversation>, keys: str)
+    needs { pi_blood.coding_agent.mcp.Mcp, std.os.Libc, std.sys.Process, terminal.TermWakeCtlSys, terminal.TermWakeSys }
+{
+    for request in send_keys(mut screen, keys) {
+        if request is .Submit(text) { show_mcp(mut screen, conversation, text.replace("/mcp ", "")) }
+    }
+}
+
+test "/mcp leads from the servers to one of them and to its exposure, and Escape back" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("mcp")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -31,37 +41,94 @@ test "/mcp lists the servers, and choosing one offers what can be done with it" 
         defer pi_blood.coding_agent.mcp.close(move servers)
         let conversation = std.sync.Mutex.new(pi_blood.coding_agent.conversation.start_with(dir.path(), dir.path())?)
         defer { let _ = std.sync.Mutex.into_inner(move conversation) }
-        let screen = open_screen(80, 24)
+        let screen = open_screen(100, 30)
         provide { pi_blood.coding_agent.mcp.Mcp.Connected(servers) } {
             show_mcp(mut screen, conversation, "")
-            assert screen.app.contains("MCP servers") && screen.app.contains("→ off         codemode, user, disabled") && screen.app.contains("web         direct, user, connecting")
-            // Nothing here can become the default, so the key for that does nothing.
-            assert send_keys(mut screen, "\u{13}") == []
-            assert send_keys(mut screen, "off\r") == [Request.Submit("/mcp off")]
-            screen.state.running = false
+            assert screen.app.contains("\n MCP servers\n\n") && screen.app.contains("\n→ web                             connecting · direct · user\n  off                             disabled · codemode · user\n")
+            assert screen.app.contains("\n\n enter manage • escape/ctrl+c close\n")
+            follow(mut screen, conversation, "\u{1b}[B\r")
+            assert screen.app.contains("\n MCP server off\n x\n user:") && screen.app.contains("\n State: disabled\n\n→ Enable ")
+            assert !screen.app.contains("Exposure") && !screen.app.contains("in this project")
+            follow(mut screen, conversation, "\u{1b}[27u")
+            // The server that was open is selected.
+            assert screen.app.contains("\n→ off ")
+            follow(mut screen, conversation, "\r")
+            follow(mut screen, conversation, "\r")
+            assert std.sys.Fs.read_text(file)?.contains("\"enabled\": true") && screen.app.contains(" Exposure ") && screen.app.contains(" Disable ")
+            show_mcp(mut screen, conversation, "--menu exposure off")
+            // It has been left, so nothing opens again.
+            screen.state.dialog = .None
+            show_mcp(mut screen, conversation, "--menu exposure off")
+            assert screen.state.dialog.is_none()
             show_mcp(mut screen, conversation, "off")
-            assert screen.app.contains("off: disabled (codemode, user)") && screen.app.contains("→ Enable") && screen.app.contains("Exposure: codemode")
-            assert !screen.app.contains("Reconnect") && !screen.app.contains("in this project")
-            assert send_keys(mut screen, "hidden\r") == [Request.Submit("/mcp expose off hidden")]
-            screen.state.running = false
-            show_mcp(mut screen, conversation, "expose off hidden")
-            assert screen.app.contains("The tools of MCP server \"off\" are now hidden") && std.sys.Fs.read_text(file)?.contains("\"exposure\": \"hidden\"")
+            show_mcp(mut screen, conversation, "--menu exposure off")
+            assert screen.app.contains("\n→ ✓ codemode ") && screen.app.contains("\n    direct ") && !screen.app.contains("hidden")
+            follow(mut screen, conversation, "\u{1b}[B\u{1b}[B\r")
+            assert std.sys.Fs.read_text(file)?.contains("\"exposure\": \"direct\"") && screen.app.contains("\n MCP server off\n")
             show_mcp(mut screen, conversation, "nope")
             assert screen.app.contains("There is no MCP server \"nope\"")
         }
     }
 }
 
-test "an address typed during a sign-in goes there, and other prompts stay queued" {
-    provide { std.sys.Host, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
-        let wake = terminal.WakeChannel.open()
-        defer terminal.WakeChannel.close(move wake)
-        let updates = std.sync.Channel.new<Update>(4)
-        defer std.sync.Channel.release(move updates)
-        let reporter = Reporter { updates: updates.sink(), waker: wake.waker() }
-        defer close_reporter(move reporter)
-        let queue = std.sync.Mutex.new(Queue { steering: ["later", "http://127.0.0.1:1/callback?code=x"] })
-        assert take_address(queue, reporter) == "http://127.0.0.1:1/callback?code=x" && take_address(queue, reporter) == ""
-        assert std.sync.Mutex.into_inner(move queue).steering == ["later"]
+test "without servers /mcp says how to add one" {
+    let screen = open_screen(100, 24)
+    apply_update(mut screen.state, .Open(servers_dialog([], "")))
+    redraw(mut screen)
+    assert screen.app.contains("\n MCP servers\n\n There are no MCP servers. Add them to mcp.json") && screen.app.contains("\n\n escape/ctrl+c close\n")
+    assert send_keys(mut screen, "\r") == [] && screen.state.dialog.is_some()
+    assert send_keys(mut screen, "\u{1b}[27u") == [] && screen.state.dialog.is_none()
+}
+
+test "a sign-in shows the page, takes an address and can be cancelled" {
+    let screen = open_screen(100, 24)
+    let _ = send_keys(mut screen, "/mcp login web\r")
+    apply_update(mut screen.state, .Open(mcp_sign_in("web", "")))
+    redraw(mut screen)
+    assert screen.app.contains("Asking the server how to sign in...") && screen.app.contains("\n\n escape/ctrl+c cancel\n")
+    // There is nothing to answer yet.
+    assert send_keys(mut screen, "x\r") == []
+    apply_update(mut screen.state, .Open(mcp_sign_in("web", "https://x.test/allow")))
+    redraw(mut screen)
+    assert screen.app.contains("\n https://x.test/allow\n") && screen.app.contains("\n\n enter submit • escape/ctrl+c cancel\n")
+    assert send_keys(mut screen, "\u{18}") == [Request.Copy("https://x.test/allow")] && screen.app.contains("Copied the address")
+    assert send_keys(mut screen, "nothing\r") == []
+    assert send_keys(mut screen, "\u{15}http://127.0.0.1:1/callback?code=x\r") == [Request.Reply("http://127.0.0.1:1/callback?code=x")]
+    assert send_keys(mut screen, "\u{1b}[27u") == [Request.Cancel]
+    apply_update(mut screen.state, .CloseMenu)
+    assert screen.state.dialog.is_none()
+}
+
+test "an address that was pasted goes to the sign-in once, and prompts stay queued" {
+    let queue = std.sync.Mutex.new(Queue { steering: ["http://later"], replies: ["code", "http://127.0.0.1:1/callback?code=x"] })
+    assert take_address(queue) == "http://127.0.0.1:1/callback?code=x" && take_address(queue) == ""
+    assert std.sync.Mutex.into_inner(move queue).steering == ["http://later"]
+}
+
+test "the verbs of /mcp complete, and then the servers that they are for" {
+    let servers: Vec<ServerOffer> = [
+        ServerOffer { name: "web", state: "needs sign-in", signs_in: true, is_enabled: true }, ServerOffer { name: "off", state: "disabled", signs_in: false, is_enabled: false },
+        ServerOffer { name: "local", state: "connected", signs_in: false, is_enabled: true },
+    ]
+    assert [choice.value.clone() for choice in mcp_choices(servers, "")] == ["login ", "logout ", "reconnect "]
+    assert [choice.value.clone() for choice in mcp_choices(servers, "log")] == ["login ", "logout "]
+    assert [choice.value.clone() for choice in mcp_choices(servers, "login ")] == ["login web"]
+    assert [choice.value.clone() for choice in mcp_choices(servers, "reconnect ")] == ["reconnect web", "reconnect local"]
+    assert mcp_choices(servers, "reconnect l")[0].detail == "connected" && mcp_choices(servers, "tools ").is_empty()
+}
+
+test "the state of a connected server says what it offers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, pi_blood.coding_agent.mcp.Mcp.None } {
+        let servers = pi_blood.coding_agent.mcp.pretended_servers()?
+        let states: Vec<pi_blood.coding_agent.mcp.State> = [.Connected, .Failed("gone\nmore"), .Disabled, .Disabled]
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        provide { pi_blood.coding_agent.mcp.Mcp.Pretend(servers, states) } {
+            let reports = pi_blood.coding_agent.mcp.Mcp.reports(0, cancel)
+            assert state_line(reports[0]) == "connected · 0 tools" && state_line(reports[1]) == "failed: gone" && state_line(reports[1], false) == "failed"
+            reports[0].status.tools = [pi_blood.coding_agent.mcp.pretended_tool("echo")]
+            reports[0].status.has_resources = true
+            assert state_line(reports[0]) == "connected · 1 tool · resources"
+        }
     }
 }

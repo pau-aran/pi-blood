@@ -1,6 +1,8 @@
-/// `/mcp`: a list of the servers, and one of what can be done with each. The choices are commands
-/// that can also be typed.
+/// `/mcp` on the worker's side: it opens the menus, and does what is chosen there or typed.
 namespace pi_blood.coding_agent.interactive
+
+/// In front of what a menu asks for, which is answered with a menu again.
+priv const MENU: str = "--menu"
 
 priv fn run_mcp_command(
     conversation: std.sync.Mutex<pi_blood.coding_agent.conversation.Conversation>,
@@ -13,65 +15,110 @@ priv fn run_mcp_command(
 {
     let (cwd, trusted) = conversation.with { c => (c.cwd(), c.settings.trusted) }
     pi_blood.coding_agent.mcp.Mcp.enter(cwd, trusted)
+    let place = McpPlace { cwd, trusted }
     try {
+        if after_flag(argument, MENU) is .Some(wish) {
+            follow_menu(wish, place, queue, cancel, reporter)?
+            return
+        }
         let reports = pi_blood.coding_agent.mcp.Mcp.reports(0, cancel)
-        if argument.is_empty() && !reports.is_empty() {
-            send_update(reporter, .Open(servers_dialog(pi_blood.coding_agent.mcp.by_need(reports))))
+        if argument_words(argument).is_empty() {
+            send_update(reporter, .Open(servers_dialog(reports, "")))
             return
         }
-        let meant = pi_blood.coding_agent.mcp.meanings(argument, reports)?
+        let meant = pi_blood.coding_agent.mcp.meanings(argument, reports) catch {
+            pi_blood.coding_agent.mcp.Refused { message, .. } => { send_update(reporter, .Answer(message)); return },
+        }
         if meant.len() > 1 {
-            send_update(reporter, .Open(new_dialog(.Mcp, pi_blood.tui.new_picker("MCP server", [pi_blood.tui.PickerItem { text: command.clone() } for command in meant]), meant)))
+            let ways: Vec<(str, str)> = [(argument_words(command)[1].clone(), command.clone()) for command in meant]
+            send_update(reporter, .Open(choice_dialog(.PickServer, "MCP server", ways, .Quietly)))
             return
         }
-        let notice = pi_blood.coding_agent.mcp.run_command(
-            meant[0],
-            { url => send_update(reporter, .Notice(pi_blood.coding_agent.mcp.invite(url, true))) },
-            { => take_address(queue, reporter) },
-            0,
-            cancel,
-        )?
-        send_update(reporter, .Answer(notice))
-        for report in reports {
-            if report.config.name == argument { send_update(reporter, .Open(server_dialog(report, report.config.may_override(cwd, trusted)))) }
+        let command = meant[0].clone()
+        let words = argument_words(command)
+        if words.len() == 1 {
+            send_update(reporter, .Open(server_dialog(pi_blood.coding_agent.mcp.report_of(words[0], 0, cancel)?, place, "")))
+            return
         }
+        if words[0] == "login" && words.len() == 2 {
+            let outcome = try sign_in_to(words[1], queue, cancel, reporter)
+            send_update(reporter, .CloseMenu)
+            if cancel.is_cancelled() { send_update(reporter, .Answer(NO_SIGN_IN)); return }
+            send_update(reporter, .Answer(outcome?))
+            return
+        }
+        send_update(reporter, .Answer(pi_blood.coding_agent.mcp.run_command(command, { _ => () }, { => "" }, 0, cancel)?))
     } catch {
-        pi_blood.coding_agent.mcp.Refused { message, .. } => if !cancel.is_cancelled() { send_update(reporter, .TurnFailed(message)) },
+        pi_blood.coding_agent.mcp.Refused { message, is_usage } => if !cancel.is_cancelled() {
+            send_update(reporter, if is_usage { .Warning(message) } else { .TurnFailed(message) })
+        },
     }
+}
+
+/// The directory of the session, and whether its project is trusted.
+priv struct McpPlace { priv cwd: str, priv trusted: bool }
+
+priv const NO_SIGN_IN: str = "The sign-in was cancelled"
+
+priv fn argument_words(argument: str) -> Vec<str> { [word.clone() for word in argument.split(" ") if !word.is_empty()] }
+
+/// `wish` is a verb, mostly with a server and what the verb needs besides.
+priv fn follow_menu(wish: str, place: McpPlace, queue: std.sync.Mutex<Queue>, cancel: std.tasks.CancelSource, reporter: Reporter)
+    needs { pi_blood.coding_agent.mcp.Mcp, std.sys.Process, terminal.TermWakeSys }
+    fails { pi_blood.coding_agent.mcp.Refused }
+{
+    let words = argument_words(wish)
+    let (verb, name) = (words[0].clone(), words[1].clone())
+    let problem = ""
+    match verb {
+        "back" => {
+            send_update(reporter, .Open(next_menu(servers_dialog(pi_blood.coding_agent.mcp.Mcp.reports(0, cancel), name))))
+            return
+        },
+        "tools" => {
+            send_update(reporter, .Open(next_menu(tools_dialog(pi_blood.coding_agent.mcp.report_of(name, 0, cancel)?))))
+            return
+        },
+        "exposure" => {
+            send_update(reporter, .Open(next_menu(exposure_dialog(pi_blood.coding_agent.mcp.report_of(name, 0, cancel)?))))
+            return
+        },
+        "open" => (),
+        "login" => problem = failure_of(try sign_in_to(name, queue, cancel, reporter)),
+        _ => problem = failure_of(try pi_blood.coding_agent.mcp.run_command(wish, { _ => () }, { => "" }, 0, cancel)),
+    }
+    if verb == "login" && cancel.is_cancelled() { problem = NO_SIGN_IN.clone() }
+    send_update(reporter, .Open(next_menu(server_dialog(pi_blood.coding_agent.mcp.report_of(name, 0, cancel)?, place, problem))))
+}
+
+priv fn failure_of(outcome: Result<str, pi_blood.coding_agent.mcp.Refused>) -> str {
+    match outcome { .Ok(_) => "", .Err(refused) => refused.message.clone() }
+}
+
+/// Shows the sign-in in place of the editor until it has ended.
+priv fn sign_in_to(name: str, queue: std.sync.Mutex<Queue>, cancel: std.tasks.CancelSource, reporter: Reporter) -> str
+    needs { pi_blood.coding_agent.mcp.Mcp, std.sys.Process, terminal.TermWakeSys }
+    fails { pi_blood.coding_agent.mcp.Refused }
+{
+    // Whatever an earlier sign-in has left is not for this one.
+    queue.with { mut q => q.replies.clear() }
+    send_update(reporter, .Open(mcp_sign_in(name, "")))
+    pi_blood.coding_agent.mcp.run_command(
+        "login $name",
+        { url =>
+            send_update(reporter, .Open(mcp_sign_in(name, url)))
+            let _ = pi_blood.coding_agent.mcp.open_browser(url)
+        },
+        { => take_address(queue) },
+        0,
+        cancel,
+    )?
 }
 
 /// The address that the user has pasted during a sign-in, or an empty text if there is none yet.
-priv fn take_address(queue: std.sync.Mutex<Queue>, reporter: Reporter) -> str needs { terminal.TermWakeSys } {
-    let address = queue.with { mut q =>
-        let at = q.steering.find_index({ text => text.starts_with("http://") })
-        if at is .Some(i) { q.steering.remove(i) ?? "" } else { "" }
+priv fn take_address(queue: std.sync.Mutex<Queue>) -> str {
+    queue.with { mut q =>
+        let at = q.replies.find_index({ text => text.starts_with("http://") })
+        if at is .Some(i) { q.replies.remove(i) ?? "" } else { "" }
     }
-    if !address.is_empty() { report_delivery([address.clone()], reporter) }
-    address
-}
-
-priv fn servers_dialog(reports: Vec<pi_blood.coding_agent.mcp.Report>) -> Dialog {
-    let items = [pi_blood.tui.PickerItem { text: report.config.name.clone(), detail: pi_blood.coding_agent.mcp.summarize(report) } for report in reports]
-    new_dialog(.Mcp, pi_blood.tui.new_picker("MCP servers", items), [report.config.name.clone() for report in reports])
-}
-
-/// What can be done with a server. `may_override` is whether this project may have its own choice.
-priv fn server_dialog(report: pi_blood.coding_agent.mcp.Report, may_override: bool) -> Dialog {
-    let server = report.config.clone()
-    let name = server.name.clone()
-    let choices: Vec<(str, str)> = []
-    let signs_in = server.transport is .Http { auth: .OAuth(_), .. }
-    if signs_in && report.status.state is .NeedsSignIn { choices.push(("Sign in", "login $name")) }
-    if !report.status.tools.is_empty() { choices.push(("Show the tools", "tools $name")) }
-    if server.enabled { choices.push(("Reconnect", "reconnect $name")) }
-    if signs_in && !(report.status.state is .NeedsSignIn) { choices.push(("Sign out", "logout $name")) }
-    let (label, verb) = if server.enabled { ("Disable", "disable") } else { ("Enable", "enable") }
-    choices.push((label.clone(), "$verb $name"))
-    if may_override { choices.push(("$label in this project", "$verb $name --project")) }
-    for exposure in ["codemode", "deferred", "direct", "hidden"] { choices.push(("Exposure: $exposure", "expose $name $exposure")) }
-    let now = "expose $name ${server.exposure.name()}"
-    let items = [pi_blood.tui.PickerItem { text: label.clone(), current: command == now } for (label, command) in choices]
-    let picker = pi_blood.tui.new_picker("MCP server $name", items)
-    picker.select(0)
-    new_dialog(.Mcp, picker, [command.clone() for (_, command) in choices])
 }

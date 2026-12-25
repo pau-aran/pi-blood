@@ -339,8 +339,9 @@ MCP tools too. A `--tools` list without such entries has to name `codemode` or `
 earlier ones.
 
 `/mcp` lists the servers of a session, those that need you first; choose one to see its tools, reconnect it, sign in or
-out, change its exposure, or enable and disable it. Each choice is also a command, such as `/mcp login sentry`,
-`/mcp expose docs direct` or `/mcp disable docs --project`, and is saved in the file that defines the server.
+out, change its exposure, or enable and disable it, and go back with Escape. `/mcp login`, `/mcp logout` and
+`/mcp reconnect` need no name when only one server can be meant. The choices can be typed too, such as
+`/mcp expose docs direct` or `/mcp disable docs --project`. A change is saved in the file that defines the server.
 With `--project` it goes to the project's `.pi/mcp.json`, and later choices for that server too.
 `login`, `logout` and `reconnect` need no name if it is clear which server is meant, and ask otherwise.
 `pi_blood -p /mcp` prints the list. In RPC mode the answer to a prompt with `/mcp` is a `notify` of `extension_ui_request`, and
