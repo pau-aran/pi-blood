@@ -88,35 +88,34 @@ priv fn member(name: str, move value: std.json.Value) -> std.json.Value {
 
 /// `accept` has cancelled whatever was running. A command that fails leaves the conversation in its session.
 priv fn change_session(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, mut c: pi_blood.coding_agent.conversation.Conversation, request: pi_blood.coding_agent.rpc.Request)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio }
+    needs { pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio }
 {
     // The run before it has ended by now, but a `bash` command runs beside this task.
     wait_until_idle(state)
     flush_bash(state, mut c)
-    let outcome: Result<Option<str>, str> = try { .Ok(move_conversation(mut c, request.command)?) } catch {
+    let outcome: Result<pi_blood.coding_agent.conversation.Arrival, str> = try { .Ok(move_conversation(mut c, request.command)?) } catch {
         pi_blood.coding_agent.conversation.ConversationError { message } | pi_blood.ai.provider.SetupError { message } => .Err(message),
     }
     state.with { mut s =>
         write([match outcome {
-            .Ok(text) => s.session_changed(request, pi_blood.coding_agent.rpc.state_of(c), text),
+            .Ok(arrival) if arrival.cancelled => pi_blood.coding_agent.rpc.not_moved(request),
+            .Ok(arrival) => s.session_changed(request, pi_blood.coding_agent.rpc.state_of(c), if request.command is .Fork(_) { .Some(arrival.text) } else { .None }),
             .Err(reason) => request.failed(reason),
         }])
     }
 }
 
-/// Returns the text of the message that a fork took back.
-priv fn move_conversation(mut c: pi_blood.coding_agent.conversation.Conversation, command: pi_blood.coding_agent.rpc.Command) -> Option<str>
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio }
+priv fn move_conversation(mut c: pi_blood.coding_agent.conversation.Conversation, command: pi_blood.coding_agent.rpc.Command) -> pi_blood.coding_agent.conversation.Arrival
+    needs { pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio }
     fails { pi_blood.coding_agent.conversation.ConversationError, pi_blood.ai.provider.SetupError }
 {
-    match command {
-        .NewSession(parent) => c.new_session(parent)?,
-        .SwitchSession(path) => {
-            c.switch_session(std.path.join(c.cwd(), path))?
-            for warning in c.script_warnings { std.sys.Stdio.eprintln(warning) }
-        },
-        .Fork(entry_id) => return .Some(c.fork(entry_id)?),
-        _ => c.clone_session()?,
+    let trip: pi_blood.coding_agent.conversation.Trip = match command {
+        .NewSession(parent) => .New { parent: parent.clone() },
+        .SwitchSession(path) => .Resume { path: std.path.join(c.cwd(), path), cwd: .None },
+        .Fork(entry) => .Fork { entry: entry.clone() },
+        _ => .Clone,
     }
-    .None
+    let arrival = c.go(trip)?
+    if command is .SwitchSession(_) && !arrival.cancelled { for warning in c.script_warnings { std.sys.Stdio.eprintln(warning) } }
+    arrival
 }

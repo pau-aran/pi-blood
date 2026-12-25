@@ -39,6 +39,16 @@ pub struct Conversation {
     pub context_paths: Vec<str> = [],
     /// What of `warnings` is about resources that were left out.
     pub issues: Vec<pi_blood.coding_agent.resources.Issue> = [],
+    /// The tools of extensions, on or off.
+    priv owned: Vec<pi_blood.coding_agent.extensions.Owned> = [],
+    /// What the system prompt is made of besides the tools.
+    /// The system prompt that an extension wants for this run.
+    priv forced_system: Option<str> = .None,
+    /// Where extensions have themes.
+    priv found_themes: Vec<str> = [],
+    priv outbox: Outbox = Outbox {},
+    /// Whether a run is going on.
+    priv running: bool = false,
     /// What the settings, the usual directories and packages offer.
     pub packages: pi_blood.coding_agent.packages.Resources,
     /// What `start` was given, with paths that no longer depend on the directory. As in Pi, the model
@@ -53,7 +63,11 @@ pub struct Conversation {
 }
 
 /// The files and directories of `--theme`, resolved, and whether `--no-themes` leaves out all others.
-pub fn Conversation.theme_paths(c: Conversation) -> Vec<str> { c.options.theme_paths.clone() }
+pub fn Conversation.theme_paths(c: Conversation) -> Vec<str> {
+    let paths = c.options.theme_paths.clone()
+    paths.append_cloned(c.found_themes)
+    paths
+}
 
 pub fn Conversation.has_no_themes(c: Conversation) -> bool { c.options.no_themes }
 
@@ -85,6 +99,24 @@ pub struct StartOptions {
     pub kept_tools: Vec<str> = [],
     /// Whether to start even if no provider has a key, with `no_model`.
     pub may_lack_key: bool = false,
+    /// What the running extensions add.
+    pub additions: Additions = Additions {},
+    pub no_extensions: bool = false,
+    pub extension_paths: Vec<str> = [],
+    /// What the settings and packages offer, if that has been read already.
+    pub offer: Option<Offer> = .None,
+}
+
+/// `warnings` says what is wrong with the packages.
+pub struct Offer { pub packages: pi_blood.coding_agent.packages.Resources, pub warnings: Vec<str> }
+
+/// Fetches missing packages first.
+pub fn read_offer(settings: pi_blood.coding_agent.settings.Settings, cwd: str) -> Offer needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let warnings: Vec<str> = []
+    let packages = pi_blood.coding_agent.packages.prepare(
+        pi_blood.coding_agent.packages.Places { home: home(), agent: agent_dir(), cwd: cwd.clone() }, settings.trusted, mut warnings,
+    )
+    Offer { packages, warnings }
 }
 
 /// Where a conversation is kept. `New` holds the directory for the session file. `Copy` continues a
@@ -118,6 +150,17 @@ pub enum Progress {
     CacheWarmed { entry: std.json.Value },
     /// Something that the user has to look at. The run goes on.
     Problem { message: str },
+    /// An extension has added a message, in JSON as `other_messages` has it.
+    Custom { message: std.json.Value },
+    /// An extension has added this to the session.
+    EntryAppended { entry: std.json.Value },
+    /// An extension has dealt with this message of the user, so that the model does not get it.
+    Taken { text: str },
+    ExtensionFailed { error: pi_blood.coding_agent.extensions.ExtensionError },
+    /// The run was over, but an extension has the model go on.
+    GoesOn,
+    /// A command of an extension has gone to another place or session.
+    Moved,
 }
 
 /// Goes from `Wait` to `Start` for each retry, and then to `Finished`.
@@ -127,19 +170,24 @@ pub enum SummaryRetry { Wait { wait: pi_blood.ai.retry.Wait }, Start, Finished }
 pub fn Progress.compaction_notice(progress: Progress) -> Option<str> {
     match progress {
         .CompactionStart(.Threshold) => .Some("The context is nearly full; compacting it"),
+        .CompactionStart(.Manual) => .Some("An extension has the context compacted"),
         .CompactionStart(.Overflow) => .Some("The context is too long for the model; compacting it"),
         .CompactionEnd { outcome: .Ok(done), .. } => .Some("Replaced older messages with a summary; the context was ${done.tokens_before} tokens"),
         .CompactionEnd { outcome: .Err(reason), .. } => .Some("Could not compact the context: $reason"),
         .RetryWait(wait) => .Some("Trying again in ${(wait.delay_ms + 999) / 1000} s (${wait.attempt} of ${wait.max_attempts})"),
         .SummaryRetry(.Wait(wait)) => .Some("${wait.error}\nAsking for the summary again (${wait.attempt} of ${wait.max_attempts})"),
         .Problem(message) => .Some(message.clone()),
-        .Agent(_) | .User(_) | .System(_) | .Omitted(_) | .RetryEnd { .. } | .SummaryRetry(_) | .CacheWarmed(_) => .None,
+        .ExtensionFailed(error) => .Some(error.text()),
+        .Agent(_) | .User(_) | .System(_) | .Omitted(_) | .RetryEnd { .. } | .SummaryRetry(_) | .CacheWarmed(_) | .Custom(_) | .EntryAppended(_) | .GoesOn | .Moved | .Taken(_) => .None,
     }
 }
 
-/// `Threshold`: the context is nearly full. `Overflow`: the provider refused it as too long.
+/// `Threshold`: the context is nearly full. `Overflow`: the provider refused it as too long. `Manual`: an
+/// extension wants it.
 @derive(Copy, Eq)
-pub enum CompactionReason { Threshold, Overflow }
+pub enum CompactionReason { Threshold, Overflow, Manual }
+
+pub fn CompactionReason.name(reason: CompactionReason) -> str { match reason { .Threshold => "threshold", .Overflow => "overflow", .Manual => "manual" } }
 
 /// What kept a conversation from starting or going on. `message` is ready to show.
 pub struct ConversationError { pub message: str }
@@ -175,6 +223,7 @@ pub fn start(
     fails { pi_blood.ai.provider.SetupError, ConversationError }
 {
     let notes: Vec<str> = []
+    registry.extend(options.additions.providers, [item.1.clone() for item in options.additions.virtual_models])
     let scope = registry.scope(options.models.clone() ?? settings.enabled_models(), mut notes)
     let kept = options.clone()
     kept.model = model_name.clone()
@@ -190,16 +239,15 @@ pub fn start(
     kept.kept_tools = []
     kept.skill_paths = [pi_blood.coding_agent.settings.resolve_path(home(), cwd, path) for path in options.skill_paths]
     kept.theme_paths = [pi_blood.coding_agent.settings.resolve_path(home(), cwd, path) for path in options.theme_paths]
+    kept.extension_paths = [pi_blood.coding_agent.settings.resolve_path(home(), cwd, path) for path in options.extension_paths]
     kept.prompt_template_paths = [pi_blood.coding_agent.settings.resolve_path(home(), cwd, path) for path in options.prompt_template_paths]
     let pi_blood.coding_agent.context.Context { files, warnings } = if options.no_context_files {
         pi_blood.coding_agent.context.Context { files: [], warnings: [] }
     } else {
         pi_blood.coding_agent.context.load_context(agent_dir(), cwd)
     }
-    let script_warnings: Vec<str> = []
-    let packages = pi_blood.coding_agent.packages.prepare(
-        pi_blood.coding_agent.packages.Places { home: home(), agent: agent_dir(), cwd: cwd.clone() }, settings.trusted, mut script_warnings,
-    )
+    let Offer { packages, warnings: script_warnings } = options.offer.clone() ?? read_offer(settings, cwd)
+    kept.offer = .None
     let loaded = pi_blood.coding_agent.skills.load_skills(if options.no_skills { [] } else { packages.enabled(.Skills) }, cwd, kept.skill_paths)
     if !settings.trusted && !options.no_skills { pi_blood.coding_agent.skills.note_untrusted(mut loaded, home(), agent_dir(), cwd) }
     let pi_blood.coding_agent.skills.Skills { skills, warnings: skill_warnings, issues } = move loaded
@@ -225,11 +273,12 @@ pub fn start(
     for warning in move overrides.warnings { warnings.push(warning) }
     if options.system_prompt.is_some() { kept.system_prompt = overrides.replace.clone() }
     if !options.append_system_prompt.is_empty() { kept.append_system_prompt = [overrides.append.clone() ?? ""] }
+    let owned = options.additions.tools.clone()
     let context_paths = overrides.paths.clone()
     for file in files { context_paths.push(file.path.clone()) }
     let prompt = pi_blood.coding_agent.context.PromptParts { files, skills: skills.clone(), custom: overrides.replace, append: overrides.append }
     Conversation {
-        context_paths, issues, packages,
+        context_paths, issues, owned, packages,
         auto_compact: budget.enabled, auto_retry: settings.retry.enabled,
         model, thinking, scope, settings, budget, registry, cwd: cwd.clone(), prompt, skills, tools, templates, env: std.sys.Env.snapshot(), messages, summary,
         session, session_dir: .None, approval: .None, warnings, script_warnings, options: kept,
@@ -302,7 +351,8 @@ pub fn Conversation.cwd(c: Conversation) -> str {
 }
 
 /// What the user says, with the images that go along.
-pub struct Input { pub text: str, pub images: Vec<pi_blood.ai.message.Part> = [] }
+/// `received` means that `Conversation.receive` has had it.
+pub struct Input { pub text: str, pub images: Vec<pi_blood.ai.message.Part> = [], pub received: bool = false }
 
 /// `run_inputs` for messages that are only text.
 pub fn Conversation.run(
@@ -311,7 +361,7 @@ pub fn Conversation.run(
     incoming: () -> Vec<str>,
     report: Progress -> (),
 ) -> pi_blood.ai.message.StopReason
-    needs { http.Client, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    needs { http.Client, pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
     fails { ConversationError }
 {
     c.run_inputs(cancel, { => [Input { text: text.clone() } for text in incoming()] }, { => false }, { => [] }, report)?
@@ -338,15 +388,43 @@ pub fn Conversation.run_inputs(
     changes: () -> Vec<Change>,
     report: Progress -> (),
 ) -> pi_blood.ai.message.StopReason
-    needs { http.Client, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    needs { http.Client, pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
     fails { ConversationError }
 {
     defer c.warmer.settle()
     c.record_thinking()?
+    c.share()
+    let outcome = try c.run_turns(cancel, incoming, waiting, changes, report)
+    c.running = false
+    c.forced_system = .None
+    pi_blood.coding_agent.extensions.Extensions.set_busy(false)
+    c.perform_actions(report)
+    c.share()
+    outcome?
+}
+
+/// Where a run stands. An agent run begins again after each failure.
+priv struct Run { open: bool = false, turn: u64 = 0, from: u64 = 0 }
+
+priv fn Conversation.run_turns(
+    mut c: Conversation,
+    cancel: std.tasks.CancelSource,
+    incoming: () -> Vec<Input>,
+    waiting: () -> bool,
+    changes: () -> Vec<Change>,
+    report: Progress -> (),
+) -> pi_blood.ai.message.StopReason
+    needs { http.Client, pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    fails { ConversationError }
+{
     let recovered = false
     let asked = false
+    let run = Run {}
     // Not before a retry, which goes out as it is.
     let check = true
+    // What the next request replaces, if it is a retry.
+    let retries = false
+    let failed: Option<pi_blood.ai.message.Assistant> = .None
     // The number of the last retry, whether it has been asked for or is waited for.
     let attempt: u64 = 0
     loop {
@@ -357,29 +435,46 @@ pub fn Conversation.run_inputs(
         } else if check && c.is_nearly_full()? { let _ = c.auto_compact(.Threshold, false, cancel, report) }
         check = true
         // The prompt still joins the conversation; what is to steer the run stays with the caller.
-        if asked && cancel.is_cancelled() { return .Aborted }
-        asked = true
-        let inputs = incoming()
-        c.take_changes(changes)?
-        c.tell_system(.None, report)?
-        for input in inputs {
-            let message = c.add_user_message(input)?
-            report(.User(message))
+        if asked && cancel.is_cancelled() {
+            c.end_agent(mut run, false, cancel)
+            return .Aborted
         }
+        let is_first = !asked
+        asked = true
+        let given = incoming()
+        let drafts = c.take_drafts(given, is_first, cancel, report)?
+        // Extensions have dealt with all of it.
+        if is_first && !given.is_empty() && drafts.is_empty() { return .Stop }
+        c.take_changes(changes)?
+        c.running = true
+        c.begin_turn(mut run, cancel)
+        c.tell_system(.None, report)?
+        for draft in drafts { c.add_draft(draft, cancel, report)? }
         // `switch_session` may have changed the directory since the last run.
         pi_blood.coding_agent.mcp.Mcp.enter(c.cwd, c.settings.trusted)
+        adopt_servers()
         let offer = pi_blood.coding_agent.mcp.Mcp.offer(c.messages.view_of(), c.session.told().tool_names(), has_tool(c.tools.view_of(), pi_blood.coding_agent.codemode.NAME), cancel)
         for problem in offer.problems { report(.Problem(problem.clone())) }
         c.tell_system(.Some(offer.clone()), report)?
-        let stop = c.run_round(offer, changes, cancel) { event => report(.Agent(event.clone())) }?
+        let reason = if retries { "retry" } else if drafts.any({ draft => draft is .User(_) }) { "user" } else { "continuation" }
+        let to = c.next_target(reason, failed, cancel, report)?
+        retries = false
+        failed = .None
+        let stop = c.run_round(offer, to, changes, cancel) { event => report(.Agent(event.clone())) }?
         c.take_changes(changes)?
         for entry in c.save_warming() { report(.CacheWarmed(entry.clone())) }
+        let goes_on = c.end_turn(mut run, stop, cancel, report)? && !(stop is .Error | .Aborted)
         if stop is .Error && c.next_wait(attempt) is .Some(wait) {
             attempt = wait.attempt
+            failed = c.last_reply()
+            c.end_agent(mut run, true, cancel)
             report(.RetryWait(wait.clone()))
             c.omit_attempt(report)?
             check = false
-            if pi_blood.ai.retry.sit_out(wait, cancel) { continue }
+            if pi_blood.ai.retry.sit_out(wait, cancel) {
+                retries = true
+                continue
+            }
             report(.RetryEnd { attempt, error: .Some("Retry cancelled") })
             return stop
         }
@@ -389,9 +484,17 @@ pub fn Conversation.run_inputs(
         }
         if cancel.is_cancelled() && c.ends_with_tool_result() { add_cut_reply(mut c, report)? }
         if stop is .ToolUse && c.ends_with_tool_result() { continue }
-        if stop is .Aborted || cancel.is_cancelled() || !(stop is .Error) && waiting() { return stop }
+        if stop is .Aborted || cancel.is_cancelled() || !(stop is .Error) && waiting() {
+            c.end_agent(mut run, false, cancel)
+            return stop
+        }
         if !(stop is .Error | .Length) { recovered = false }
-        if !c.make_room(true, mut recovered, cancel, report)? { return stop }
+        let ends = !goes_on && !c.has_drafts(stop, cancel)
+        if ends { c.end_agent(mut run, stop is .Error && !recovered && c.is_too_long(), cancel) }
+        failed = c.last_reply()
+        retries = c.make_room(true, mut recovered, cancel, report)?
+        if !retries { failed = .None }
+        if !retries && ends { return stop }
     }
 }
 
@@ -415,24 +518,27 @@ priv fn Conversation.last_error(c: Conversation) -> Option<str> {
     .Some(reply.error.clone() ?? "cancelled")
 }
 
-priv fn Conversation.add_user_message(mut c: Conversation, input: Input) -> pi_blood.ai.message.Message
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+/// `input` as the model gets it. With `expands`, skills and prompt templates in it are expanded.
+fn Conversation.user_message(c: Conversation, input: Input, expands: bool) -> pi_blood.ai.message.Message
+    needs { std.sys.Clock, std.sys.Fs }
     fails { ConversationError }
 {
-    let text = pi_blood.coding_agent.skills.expand_skill(input.text, c.skills) catch {
-        std.sys.IoError { path, .. } => fail ConversationError { message: "Cannot read the skill $path" },
-        std.Malformed { .. } => fail ConversationError { message: "The skill is not UTF-8 text" },
-    }
-    if text == input.text { text = pi_blood.coding_agent.prompt_templates.expand(input.text, c.templates) }
+    let text = if expands { c.expanded(input)? } else { input.text.clone() }
     // Providers refuse a text part that is blank.
     let content: Vec<pi_blood.ai.message.Part> = if text.trim().is_empty() && !input.images.is_empty() { [] } else { [.Text(text)] }
     for image in input.images { content.push(image.clone()) }
     pi_blood.coding_agent.images.fit_parts(mut content, c.image_rules())
     content.append_move(pi_blood.coding_agent.pasted_images.attached(input.text, c.image_rules()))
-    let message = pi_blood.ai.message.Message.User { content, timestamp: now_ms() }
-    save(mut c.session, .Message(message.clone()))?
-    c.messages.push(message.clone())
-    message
+    .User { content, timestamp: now_ms() }
+}
+
+priv fn Conversation.expanded(c: Conversation, input: Input) -> str needs { std.sys.Fs } fails { ConversationError } {
+    let text = pi_blood.coding_agent.skills.expand_skill(input.text, c.skills) catch {
+        std.sys.IoError { path, .. } => fail ConversationError { message: "Cannot read the skill $path" },
+        std.Malformed { .. } => fail ConversationError { message: "The skill is not UTF-8 text" },
+    }
+    if text == input.text { text = pi_blood.coding_agent.prompt_templates.expand(input.text, c.templates) }
+    text
 }
 
 /// The reply to tool results that the model was not to see any more. It keeps the turns whole.
@@ -458,20 +564,27 @@ priv fn now_ms() -> u64 needs { std.sys.Clock } {
 priv fn Conversation.run_round(
     mut c: Conversation,
     offer: pi_blood.coding_agent.mcp.Offer,
+    to: Result<Target, str>,
     changes: () -> Vec<Change>,
     cancel: std.tasks.CancelSource,
     on_event: pi_blood.ai.message.Event -> (),
 ) -> pi_blood.ai.message.StopReason
-    needs { http.Client, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    needs { http.Client, pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
     fails { ConversationError }
 {
-    c.registry.borrow_key(c.model)
+    if to is .Ok(target) { c.registry.borrow_key(target.model) }
     let env = session_env(c)
-    let system = c.system_text(offer)
+    let toolbox = c.toolbox()
+    let reader = c.real_model()
+    // What extensions want the model to see in place of the conversation.
+    let shown = c.shown_messages(cancel)
+    // Messages that extensions have changed at the last moment, with their places.
+    let altered: Vec<(u64, pi_blood.ai.message.Message)> = []
+    let system = c.forced_text(offer) ?? c.system_text(offer)
     let available = c.offered_tools(offer)
     let scripts = c.scripts(offer)
     let session_id = c.session.id.clone()
-    let cache: pi_blood.ai.provider.CacheUse = if c.registry.env_of(c.model.provider).get("PI_CACHE_RETENTION") == .Some("long") { .Long } else { .Short }
+    let cache: pi_blood.ai.provider.CacheUse = if c.registry.env_of(if to is .Ok(target) { target.model.provider.clone() } else { c.model.provider.clone() }).get("PI_CACHE_RETENTION") == .Some("long") { .Long } else { .Short }
     c.warmer.mode = pi_blood.coding_agent.cache_warming.mode_of(c.settings)
     let warmer = std.sync.Mutex.new(std.mem.take(mut c.warmer))
     let messages = std.mem.take(mut c.messages)
@@ -483,25 +596,30 @@ priv fn Conversation.run_round(
     let asked = false
     let replied = false
     let stop = provide { std.sys.Env.Fixed(c.env.clone()) } {
-        pi_blood.coding_agent.cache_warming.beside(warmer, c.registry) { pi_blood.agent.run(
+        pi_blood.coding_agent.cache_warming.beside(warmer, c.registry) { pi_blood.agent.run_prepared(
             mut messages,
             cancel,
             { history, emit =>
                 if asked { end_of_round() } else {
                     asked = true
                     let tools = if loose { pi_blood.ai.loose_tools.of(available) } else { available.clone() }
-                    let reply = ask(c, warmer, system, history, tools, session_id, cache, cancel, emit)
+                    let reply = asked_openly(c, to, system, shown.clone() ?? history.clone(), tools, session_id, cache, cancel, { question => pi_blood.coding_agent.cache_warming.note_request(warmer, question) }, emit)
                     loose = loose || reply.loose_tools
                     reply
                 }
             },
             { call => if scripts.is_on && only_for_scripts(call.name, scripts.catalog, offer) { .Refused { reason: pi_blood.coding_agent.codemode.direct_call_error(call.name) } } else { order_of(call, c.cwd, c.tools.view_of(), offer.tools.view_of()) } },
-            { call, emit => c.with_reader(call, execute_in(env, call, c.cwd, c.tools.view_of(), scripts, c.registry, cancel, c.settings.shell, c.image_rules(), emit)) },
+            { call => vetted(call, toolbox.enabled.view_of(), cancel) },
+            { call, emit => with_reader(reader, call, execute_in(env, call, toolbox, scripts, c.registry, cancel, emit)) },
             { reported =>
                 let event = reported.clone()
                 if event is .Entry(entry) && failure.is_none() {
                     match try save(mut session, .Custom(entry.clone())) {
-                        .Ok(_) => event = .Entry(session.entries[session.entries.len() - 1].value.clone()),
+                        .Ok(_) => {
+                            let value = session.entries[session.entries.len() - 1].value.clone()
+                            pi_blood.coding_agent.extensions.Extensions.learn_entry(value)
+                            event = .Entry(value)
+                        },
                         .Err(e) => {
                             failure = .Some(e)
                             cancel.cancel()
@@ -511,11 +629,19 @@ priv fn Conversation.run_round(
                 let ended = replied && event is .AssistantEnd(_)
                 replied = replied || event is .AssistantEnd(_)
                 if event is .AssistantEnd(reply) { pi_blood.coding_agent.cache_warming.note_size(warmer, reply.usage) }
+                let news = event.clone()
                 if !ended && failure.is_none() && finished_message(event) is .Some(message) {
+                    if finished_result(message, cancel) is .Some(changed) {
+                        message = .ToolResult(changed.clone())
+                        news = .ToolMessage(changed)
+                        altered.push((saved, message.clone()))
+                    }
                     let made = changes()
+                    let known = session.entries.len()
                     match try save_after(mut session, made.view_of(), message) {
                         .Ok(_) => {
                             saved += 1
+                            for at in known..session.entries.len() { pi_blood.coding_agent.extensions.Extensions.learn_entry(session.entries[at].value) }
                             recorded.append_move(move made)
                         },
                         .Err(e) => {
@@ -524,15 +650,19 @@ priv fn Conversation.run_round(
                         },
                     }
                 }
-                if !ended && failure.is_none() { on_event(event) }
+                if !ended && failure.is_none() {
+                    hint_of(event)
+                    on_event(news)
+                }
             },
         ) }
     }
     c.warmer = std.sync.Mutex.into_inner(move warmer)
+    for (at, message) in altered { messages[at] = message.clone() }
     messages.truncate(saved)
     c.messages = messages
     c.session = session
-    for change in recorded { c.follow(change) }
+    for change in recorded { c.go_by(change) }
     if loose { c.loose_session = session_id }
     if failure is .Some(e) { fail e }
     stop
@@ -548,7 +678,7 @@ priv fn save_after(mut session: pi_blood.coding_agent.session.Session, changes: 
 }
 
 priv fn Conversation.take_changes(mut c: Conversation, changes: () -> Vec<Change>)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
+    needs { pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
     fails { ConversationError }
 {
     for change in changes() { c.change(change)? }
@@ -573,7 +703,7 @@ priv fn order_of(call: pi_blood.ai.message.ToolCall, cwd: str, enabled: [pi_bloo
 /// `call` with arguments of the types that its tool expects.
 priv fn fitted(call: pi_blood.ai.message.ToolCall, tools: [pi_blood.ai.message.ToolSpec]) -> pi_blood.ai.message.ToolCall fails { pi_blood.coding_agent.tool_arguments.Misfit } {
     for tool in tools {
-        if tool.name == call.name { return pi_blood.ai.message.ToolCall { arguments: pi_blood.coding_agent.tool_arguments.fitted(tool, call.arguments)?, ..call.clone() } }
+        if tool.name == call.name { return pi_blood.ai.message.ToolCall { arguments: pi_blood.coding_agent.tool_arguments.fitted(tool, if call.name == "edit" { pi_blood.coding_agent.tool_arguments.with_edits(call.arguments) } else { call.arguments.clone() })?, ..call.clone() } }
     }
     call.clone()
 }
@@ -631,6 +761,8 @@ priv enum Record {
     Custom { entry: std.json.Value },
     Label { target: str, label: Option<str> },
     BranchSummary { from: str, summary: str, details: std.json.Value, usage: std.json.Value },
+    /// An entry of a kind that extensions add.
+    Own { kind: str, fields: Vec<(str, std.json.Value)> },
 }
 
 priv fn save(mut session: pi_blood.coding_agent.session.Session, record: Record)
@@ -649,6 +781,7 @@ priv fn save(mut session: pi_blood.coding_agent.session.Session, record: Record)
             .Custom(entry) => session.append_custom(pi_blood.mcp.text_field(entry, "customType"), entry.get("data") ?? .Null)?,
             .Label { target, label } => session.append_label(target, label)?,
             .BranchSummary { from, summary, details, usage } => session.append_branch_summary(from, summary, details, usage)?,
+            .Own { kind, fields } => session.append_fields(kind, fields)?,
         }
     } catch {
         std.sys.IoError { kind, path } => fail ConversationError { message: "Cannot save the session: $path: ${kind.message()}" },
@@ -658,58 +791,69 @@ priv fn save(mut session: pi_blood.coding_agent.session.Session, record: Record)
 
 /// The provider modules put a marker in place of an image that the model must not get.
 /// Pi saves with an image that was read which model could not see it.
-priv fn Conversation.with_reader(c: Conversation, call: pi_blood.ai.message.ToolCall, move result: Option<pi_blood.ai.message.ToolResult>) -> Option<pi_blood.ai.message.ToolResult> {
+priv fn with_reader(model: pi_blood.ai.provider.Model, call: pi_blood.ai.message.ToolCall, move result: Option<pi_blood.ai.message.ToolResult>) -> Option<pi_blood.ai.message.ToolResult> {
     let .Some(done) = result else { return .None }
-    if call.name != "read" || c.model.images || !done.content.any({ part => part is .Image { .. } }) { return .Some(done) }
+    if call.name != "read" || model.images || !done.content.any({ part => part is .Image { .. } }) { return .Some(done) }
     let details = std.json.object()
-    details.push("imageUnsupportedByModel", .Str(c.model.id.clone()))
+    details.push("imageUnsupportedByModel", .Str(model.id.clone()))
     .Some(pi_blood.ai.message.ToolResult { details: .Some(details.finish()), ..done })
 }
 
 /// What happens to images on their way to the model.
 pub fn Conversation.image_rules(c: Conversation) -> pi_blood.coding_agent.images.Rules {
-    pi_blood.coding_agent.images.Rules { resize: c.settings.resizes_images(), visible: c.model.images && !c.settings.blocks_images(), limits: c.model.image_limits }
+    pi_blood.coding_agent.images.Rules { resize: c.settings.resizes_images(), visible: c.real_model().images && !c.settings.blocks_images(), limits: c.real_model().image_limits }
 }
 
-/// The one place that calls the model. `provider.stream` stops when its task scope is cancelled, so
+/// `ask_noting`, for what does not go on in the same cache.
+priv fn ask(
+    c: Conversation, to: Result<Target, str>, system: str, messages: Vec<pi_blood.ai.message.Message>, tools: Vec<pi_blood.ai.message.ToolSpec>, session_id: str,
+    cache: pi_blood.ai.provider.CacheUse, cancel: std.tasks.CancelSource, emit: pi_blood.ai.message.Event -> (),
+) -> pi_blood.ai.message.Assistant needs { http.Client, pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    ask_noting(c, to, system, messages, tools, session_id, cache, cancel, { _ => () }, emit)
+}
+
+/// The one place that calls the model. `noted` gets the request, unless an extension answers it. `provider.stream` stops when its task scope is cancelled, so
 /// a watcher passes `cancel` on to `request`. That scope is outside the watcher's own because
 /// Blood does not let a task borrow the token of the scope that runs it.
-priv fn ask(
+priv fn ask_noting(
     c: Conversation,
-    warmer: std.sync.Mutex<pi_blood.coding_agent.cache_warming.Warmer>,
+    to: Result<Target, str>,
     system: str,
     messages: Vec<pi_blood.ai.message.Message>,
     tools: Vec<pi_blood.ai.message.ToolSpec>,
     session_id: str,
     cache: pi_blood.ai.provider.CacheUse,
     cancel: std.tasks.CancelSource,
+    noted: pi_blood.ai.provider.Request -> (),
     emit: pi_blood.ai.message.Event -> (),
-) -> pi_blood.ai.message.Assistant needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
-    let ready = c.registry.ready(c.model) catch {
-        pi_blood.ai.provider.SetupError { message } => {
-            let blank = pi_blood.ai.provider.Request { model: c.model.clone(), api_key: "", messages: [] }
-            return pi_blood.ai.message.Assistant { error: .Some(message), retryable: false, ..pi_blood.ai.provider.new_reply(blank) }
-        },
-    }
+) -> pi_blood.ai.message.Assistant needs { http.Client, pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    let target = match to { .Ok(target) => target.clone(), .Err(message) => return unasked(c.model, message) }
+    let ready = c.registry.ready(target.model) catch { pi_blood.ai.provider.SetupError { message } => return unasked(target.model, message) }
     scope {
         let request = std.tasks.scope_token()
         scope {
             let watcher = fork { forward_cancel(cancel, request)? }
             defer std.tasks.Task.cancel(move watcher)
-            let model = pi_blood.ai.provider.Model { images: c.image_rules().visible, ..ready.model.clone() }
+            let model = pi_blood.ai.provider.Model { images: ready.model.images && !c.settings.blocks_images(), ..ready.model.clone() }
             let question = pi_blood.ai.provider.Request {
                 model, api_key: ready.api_key.clone(), system: system.clone(), messages: messages.clone(), tools: tools.clone(),
-                thinking: c.thinking, budgets: c.settings.thinking_budgets,
+                thinking: target.thinking, budgets: c.settings.thinking_budgets,
                 timeout_ms: c.settings.retry.provider_timeout_ms,
                 cache, session_id: session_id.clone(),
             }
-            let now = pi_blood.coding_agent.cache_warming.now_ms()
-            warmer.with { mut w => w.start(question, now) }
+            if streamer_of(c.options.additions, target.model.provider) is .Some(at) { return stream_from(at, question, cancel, emit) }
+            noted(question)
             let retry = c.settings.retry
             let again = pi_blood.ai.retry.ProviderSettings { max_retries: retry.provider_max_retries, max_delay_ms: retry.provider_max_retry_delay_ms }
-            pi_blood.ai.retry.stream(again, question, emit)
+            overheard(again, question, cancel, emit)
         }
     }
+}
+
+/// The reply to a request that could not be sent.
+priv fn unasked(model: pi_blood.ai.provider.Model, message: str) -> pi_blood.ai.message.Assistant needs { std.sys.Clock } {
+    let blank = pi_blood.ai.provider.Request { model: model.clone(), api_key: "", messages: [] }
+    pi_blood.ai.message.Assistant { error: .Some(message.clone()), retryable: false, ..pi_blood.ai.provider.new_reply(blank) }
 }
 
 priv fn forward_cancel(cancel: std.tasks.CancelSource, request: std.tasks.CancelToken) needs { std.tasks.Tasks } fails { std.tasks.Cancelled } {
@@ -735,8 +879,10 @@ priv fn all_tools() -> Vec<pi_blood.ai.message.ToolSpec> {
     ]
 }
 
-priv fn select_tools(names: Vec<str>) -> Vec<pi_blood.ai.message.ToolSpec> {
-    let catalog = all_tools()
+/// The specs of `names`. An extension's tool goes before a built-in one of the same name.
+priv fn select_tools(names: Vec<str>, owned: Vec<pi_blood.coding_agent.extensions.Owned>) -> Vec<pi_blood.ai.message.ToolSpec> {
+    let catalog = [item.tool.spec.clone() for item in owned if item.tool.visible]
+    for tool in all_tools() { if owner_of(owned, tool.name).is_none() { catalog.push(tool.clone()) } }
     let out: Vec<pi_blood.ai.message.ToolSpec> = []
     for name in names {
         for tool in catalog {
@@ -754,38 +900,72 @@ priv fn has_tool(enabled: [pi_blood.ai.message.ToolSpec], name: str) -> bool {
 }
 
 /// `execute` for a task of its own, where the system `Env` is out of reach.
-priv fn execute_in(env: std.sys.EnvMap, call: pi_blood.ai.message.ToolCall, cwd: str, enabled: [pi_blood.ai.message.ToolSpec], scripts: Scripts, registry: pi_blood.coding_agent.registry.Registry, cancel: std.tasks.CancelSource,
-    shell: pi_blood.coding_agent.settings.Shell, images: pi_blood.coding_agent.images.Rules, emit: pi_blood.ai.message.Event -> ())
+priv fn execute_in(env: std.sys.EnvMap, call: pi_blood.ai.message.ToolCall, tools: Toolbox, scripts: Scripts, registry: pi_blood.coding_agent.registry.Registry, cancel: std.tasks.CancelSource, emit: pi_blood.ai.message.Event -> ())
     -> Option<pi_blood.ai.message.ToolResult>
-    needs { http.Client, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    needs { http.Client, pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
 {
-    if call.name != pi_blood.coding_agent.codemode.NAME || !scripts.is_on { return execute_with(env, call, cwd, enabled, cancel, shell, images, emit) }
+    if call.name != pi_blood.coding_agent.codemode.NAME || !scripts.is_on { return execute_with(env, call, tools, cancel, emit) }
     provide { std.sys.Env.Fixed(env.clone()) } {
-        .Some(run_script(call, cwd, enabled, scripts, registry, cancel, { nested, stop, emit => execute_with(env, nested, cwd, enabled, stop, shell, images, emit) }, emit))
+        let result = run_script(call, tools, scripts, registry, cancel, { nested, stop, emit => execute_nested(env, nested, tools, stop, emit) }, emit)
+        .Some(judged(call, move result, cancel))
     }
 }
 
-priv fn execute_with(env: std.sys.EnvMap, call: pi_blood.ai.message.ToolCall, cwd: str, enabled: [pi_blood.ai.message.ToolSpec], cancel: std.tasks.CancelSource,
-    shell: pi_blood.coding_agent.settings.Shell, images: pi_blood.coding_agent.images.Rules, emit: pi_blood.ai.message.Event -> ())
+/// Runs what a script calls, if extensions let it.
+priv fn execute_nested(env: std.sys.EnvMap, asked: pi_blood.ai.message.ToolCall, tools: Toolbox, cancel: std.tasks.CancelSource, emit: pi_blood.ai.message.Event -> ())
     -> Option<pi_blood.ai.message.ToolResult>
-    needs { pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process }
+    needs { pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process }
 {
-    provide { std.sys.Env.Fixed(env.clone()) } { execute(call, cwd, enabled, cancel, shell, images, emit) }
+    let reachable = for_tools(tools)
+    let prepared = vetted(asked, reachable.enabled.view_of(), cancel)
+    if prepared.refusal is .Some(reason) { return .Some(asked.text_result(reason, true, now_ms())) }
+    execute_with(env, prepared.changed.clone() ?? asked, reachable, cancel, emit)
 }
 
-priv fn execute(call: pi_blood.ai.message.ToolCall, cwd: str, enabled: [pi_blood.ai.message.ToolSpec], cancel: std.tasks.CancelSource, shell: pi_blood.coding_agent.settings.Shell,
-    images: pi_blood.coding_agent.images.Rules, emit: pi_blood.ai.message.Event -> ())
+priv fn execute_with(env: std.sys.EnvMap, call: pi_blood.ai.message.ToolCall, tools: Toolbox, cancel: std.tasks.CancelSource, emit: pi_blood.ai.message.Event -> ())
     -> Option<pi_blood.ai.message.ToolResult>
-    needs { pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
+    needs { pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process }
 {
-    if !has_tool(enabled, call.name) {
+    provide { std.sys.Env.Fixed(env.clone()) } { execute(call, tools, cancel, emit) }
+}
+
+/// What `execute` works with.
+priv struct Toolbox {
+    cwd: str,
+    enabled: Vec<pi_blood.ai.message.ToolSpec>,
+    owned: Vec<pi_blood.coding_agent.extensions.Owned>,
+    shell: pi_blood.coding_agent.settings.Shell,
+    images: pi_blood.coding_agent.images.Rules,
+}
+
+fn Conversation.toolbox(c: Conversation) -> Toolbox {
+    Toolbox { cwd: c.cwd.clone(), enabled: c.tools.clone(), owned: c.owned.clone(), shell: c.settings.shell.clone(), images: c.image_rules() }
+}
+
+/// Runs `call`, and lets extensions change the result.
+priv fn execute(call: pi_blood.ai.message.ToolCall, tools: Toolbox, cancel: std.tasks.CancelSource, emit: pi_blood.ai.message.Event -> ())
+    -> Option<pi_blood.ai.message.ToolResult>
+    needs { pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    let .Some(result) = execute_plainly(call, tools, cancel, emit) else { return .None }
+    .Some(judged(call, move result, cancel))
+}
+
+priv fn execute_plainly(call: pi_blood.ai.message.ToolCall, tools: Toolbox, cancel: std.tasks.CancelSource, emit: pi_blood.ai.message.Event -> ())
+    -> Option<pi_blood.ai.message.ToolResult>
+    needs { pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    let cwd = tools.cwd
+    let images = tools.images
+    if !has_tool(tools.enabled.view_of(), call.name) {
         let .Some(result) = pi_blood.coding_agent.mcp.Mcp.call(call, cancel) else { return .None }
         pi_blood.coding_agent.images.fit_parts(mut result.content, images)
         return .Some(result)
     }
-    let arguments = (fitted(call, enabled) ?? call.clone()).arguments
+    let arguments = (fitted(call, tools.enabled.view_of()) ?? call.clone()).arguments
+    if owner_of(tools.owned, call.name) is .Some(owner) { return .Some(run_owned(owner, pi_blood.ai.message.ToolCall { arguments, ..call.clone() }, tools, cancel, emit)) }
     let outcome = match call.name {
-        "bash" => return .Some(pi_blood.coding_agent.bash_tool.run(pi_blood.ai.message.ToolCall { arguments, ..call.clone() }, cwd, cancel, shell) { partial => emit(.ToolUpdate { call: call.clone(), partial: partial.clone() }) }),
+        "bash" => return .Some(pi_blood.coding_agent.bash_tool.run(pi_blood.ai.message.ToolCall { arguments, ..call.clone() }, cwd, cancel, tools.shell) { partial => emit(.ToolUpdate { call: call.clone(), partial: partial.clone() }) }),
         "read" => match try pi_blood.coding_agent.file_tools.run_read_image(cwd, arguments, images) {
             .Ok(.Some(content)) => return .Some(pi_blood.ai.message.ToolResult { content, ..call.text_result("", false, now_ms()) }),
             .Ok(.None) => try pi_blood.coding_agent.file_tools.run_read(cwd, arguments),

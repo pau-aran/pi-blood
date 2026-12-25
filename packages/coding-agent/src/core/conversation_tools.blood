@@ -1,0 +1,205 @@
+/// The tools of extensions, and what extensions do to the calls and the requests of others.
+namespace pi_blood.coding_agent.conversation
+
+/// The same with the tools besides that other tools may call.
+priv fn for_tools(tools: Toolbox) -> Toolbox {
+    let enabled: Vec<pi_blood.ai.message.ToolSpec> = []
+    for spec in tools.enabled { if !(owner_of(tools.owned, spec.name) is .Some(owner) && pi_blood.coding_agent.extensions.text_in(owner.tool.definition, "exposure") == "model-only") { enabled.push(spec.clone()) } }
+    for item in tools.owned {
+        if item.tool.is_for_scripts() && !has_tool(enabled.view_of(), item.tool.spec.name) { enabled.push(item.tool.spec.clone()) }
+    }
+    Toolbox { enabled, ..tools.clone() }
+}
+
+priv fn owner_of(owned: Vec<pi_blood.coding_agent.extensions.Owned>, name: str) -> Option<pi_blood.coding_agent.extensions.Owned> {
+    for item in owned { if item.tool.spec.name == name { return .Some(item.clone()) } }
+    .None
+}
+
+/// What the `tool_call` handlers say about `call`. As in Pi, one that fails keeps the tool from running.
+priv fn vetted(call: pi_blood.ai.message.ToolCall, enabled: [pi_blood.ai.message.ToolSpec], cancel: std.tasks.CancelSource) -> pi_blood.agent.Prepared needs { pi_blood.coding_agent.extensions.Extensions } {
+    let current = fitted(call, enabled) ?? call.clone()
+    let prepared = pi_blood.agent.Prepared {}
+    for at in pi_blood.coding_agent.extensions.Extensions.listeners("tool_call") {
+        let fields: Vec<(str, std.json.Value)> = [("toolName", .Str(current.name.clone())), ("toolCallId", .Str(current.id.clone())), ("input", current.arguments.clone())]
+        if current.parent is .Some(parent) { fields.push(("parentToolCallId", .Str(parent.clone()))) }
+        let event = pi_blood.coding_agent.extensions.event("tool_call", fields)
+        match pi_blood.coding_agent.extensions.Extensions.send(at, event, cancel, { _, _ => .None }) {
+            .Refused(reason) => {
+                prepared.refusal = .Some("Extension failed, blocking execution: $reason")
+                return prepared
+            },
+            .Done(answer) => {
+                if answer.get_view("input") is .Some(input) && input.is_object() {
+                    current.arguments = input.to_owned()
+                    prepared.changed = .Some(current.clone())
+                }
+                if pi_blood.coding_agent.extensions.flag_in(answer, "block") {
+                    let reason = pi_blood.coding_agent.extensions.text_in(answer, "reason")
+                    prepared.refusal = .Some(if reason.is_empty() { "Tool execution was blocked by an extension" } else { reason })
+                    prepared.terminate = pi_blood.coding_agent.extensions.flag_in(answer, "terminate")
+                    return prepared
+                }
+            },
+        }
+    }
+    prepared
+}
+
+/// `result` as the `tool_result` handlers leave it.
+priv fn judged(call: pi_blood.ai.message.ToolCall, move result: pi_blood.ai.message.ToolResult, cancel: std.tasks.CancelSource) -> pi_blood.ai.message.ToolResult needs { pi_blood.coding_agent.extensions.Extensions } {
+    if pi_blood.coding_agent.extensions.Extensions.listeners("tool_result").is_empty() { return result }
+    let whole = pi_blood.coding_agent.message_json.to_value(.ToolResult(result.clone()))
+    let fields: Vec<(str, std.json.Value)> = [("toolName", .Str(call.name.clone())), ("toolCallId", .Str(call.id.clone())), ("input", call.arguments.clone()), ("isError", .Bool(result.is_error))]
+    if call.parent is .Some(parent) { fields.push(("parentToolCallId", .Str(parent.clone()))) }
+    for name in ["content", "details"] { if whole.get_view(name).is_some() { fields.push((name.clone(), pi_blood.coding_agent.extensions.value_in(whole, name))) } }
+    if result.structured is .Some(structured) { fields.push(("structuredContent", structured.clone())) }
+    let is_changed = false
+    let event = pi_blood.coding_agent.extensions.consult(pi_blood.coding_agent.extensions.event("tool_result", fields), cancel) { answer, mut event =>
+        // Structured content may no longer fit new content.
+        if answer.get_view("content").is_some() && answer.get_view("structuredContent").is_none() { event = pi_blood.coding_agent.extensions.with_field(event, "structuredContent", .Null) }
+        pi_blood.coding_agent.extensions.take_fields(answer, ["content", "details", "structuredContent", "isError"], mut event)
+        is_changed = true
+        true
+    }
+    if !is_changed { return result }
+    let structured = pi_blood.coding_agent.extensions.value_in(event, "structuredContent")
+    pi_blood.ai.message.ToolResult {
+        structured: if structured.is_null() { .None } else { .Some(structured) }, terminate: result.terminate, duration_ms: result.duration_ms,
+        ..answer_of(call, event, result.timestamp)
+    }
+}
+
+/// The result of `call` from `value`, which has `content` and maybe `details`, `isError` and `terminate`.
+priv fn answer_of(call: pi_blood.ai.message.ToolCall, value: std.json.Value, timestamp: u64) -> pi_blood.ai.message.ToolResult {
+    let content = pi_blood.coding_agent.extensions.value_in(value, "content")
+    let parts: Vec<pi_blood.ai.message.Part> = if content.as_str() is .Some(text) { [.Text(text)] } else if content.is_null() { [] } else {
+        pi_blood.coding_agent.message_json.parts_from(content) catch {
+            pi_blood.coding_agent.message_json.BadMessage { field } => return call.text_result("The tool ${call.name} returned content with a bad $field", true, timestamp),
+        }
+    }
+    let details = pi_blood.coding_agent.extensions.value_in(value, "details")
+    pi_blood.ai.message.ToolResult {
+        content: parts, details: if details.is_null() { .None } else { .Some(details) }, is_error: pi_blood.coding_agent.extensions.flag_in(value, "isError"),
+        terminate: pi_blood.coding_agent.extensions.flag_in(value, "terminate"), ..call.text_result("", false, timestamp)
+    }
+}
+
+/// Has the extension that `owner` belongs to run `call`. Meanwhile it can show what it has so far, and call other tools.
+priv fn run_owned(owner: pi_blood.coding_agent.extensions.Owned, call: pi_blood.ai.message.ToolCall, tools: Toolbox, cancel: std.tasks.CancelSource, emit: pi_blood.ai.message.Event -> ())
+    -> pi_blood.ai.message.ToolResult
+    needs { pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    let event = pi_blood.coding_agent.extensions.event("tool", [("toolName", .Str(call.name.clone())), ("toolCallId", .Str(call.id.clone())), ("params", call.arguments.clone())])
+    let nested: u64 = 0
+    let answer = pi_blood.coding_agent.extensions.Extensions.send(owner.at, event, cancel) { method, params =>
+        if method == "toolUpdate" {
+            emit(.ToolUpdate { call: call.clone(), partial: answer_of(call, params, now_ms()) })
+            return .Some(.Done(.Null))
+        }
+        if method != "executeTool" { return .None }
+        nested += 1
+        .Some(run_nested(call, nested, params, tools, cancel))
+    }
+    match answer {
+        .Refused(reason) => call.text_result(reason, true, now_ms()),
+        .Done(value) => {
+            let result = answer_of(call, value, now_ms())
+            pi_blood.coding_agent.images.fit_parts(mut result.content, tools.images)
+            result
+        },
+    }
+}
+
+/// Runs the tool that an extension calls from its own tool, which `parent` is about.
+priv fn run_nested(parent: pi_blood.ai.message.ToolCall, number: u64, params: std.json.Value, tools: Toolbox, cancel: std.tasks.CancelSource) -> pi_blood.coding_agent.extensions.Answer
+    needs { pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    let name = pi_blood.coding_agent.extensions.text_in(params, "name")
+    // An extension that waits for itself would wait for ever.
+    if owner_of(tools.owned, name) is .Some(other) && owner_of(tools.owned, parent.name) is .Some(own) && own.at == other.at { return .Refused("The tool $name belongs to the extension that calls it") }
+    let asked = pi_blood.ai.message.ToolCall { id: "${parent.id}/$number", name: name.clone(), arguments: pi_blood.coding_agent.extensions.value_in(params, "params"), parent: .Some(parent.id.clone()) }
+    let reachable = for_tools(tools)
+    let prepared = vetted(asked, reachable.enabled.view_of(), cancel)
+    let call = prepared.changed.clone() ?? asked
+    if prepared.refusal is .Some(reason) { return .Refused(reason) }
+    let .Some(result) = execute(call, reachable, cancel) { _ => () } else { return .Refused("Unknown tool: $name") }
+    let whole = result_value(result)
+    .Done(pi_blood.coding_agent.extensions.with_field(whole, "isError", .Bool(result.is_error)))
+}
+
+/// `provider.stream` with the hooks of extensions around its requests.
+priv fn overheard(again: pi_blood.ai.retry.ProviderSettings, question: pi_blood.ai.provider.Request, cancel: std.tasks.CancelSource, emit: pi_blood.ai.message.Event -> ()) -> pi_blood.ai.message.Assistant
+    needs { http.Client, pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.tasks.Tasks }
+{
+    provide { Overheard(question.model, cancel, std.sync.Mutex.new(http.SseParser.new())) } { pi_blood.ai.retry.stream(again, question, emit) }
+}
+
+layer Overheard(model: pi_blood.ai.provider.Model, cancel: std.tasks.CancelSource, move parser: std.sync.Mutex<http.SseParser>): http.Client needs { http.Client, pi_blood.coding_agent.extensions.Extensions } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let opened = http.Client.open(changed_request(req, cancel))?
+        if !pi_blood.coding_agent.extensions.Extensions.listeners("after_provider_response").is_empty() {
+            let headers = [(std.text.ascii_lower_str(header.name), std.json.Value.Str(opened.headers.get(header.name) ?? "")) for header in opened.headers.entries()]
+            pi_blood.coding_agent.extensions.tell(
+                pi_blood.coding_agent.extensions.event("after_provider_response", [("status", std.json.Value.from_u64(opened.status.to_u64())), ("headers", pi_blood.coding_agent.extensions.object(headers))]), cancel)
+        }
+        opened
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let chunk = http.Client.read_body(mut handle, max_bytes)?
+        if !pi_blood.coding_agent.extensions.Extensions.listeners("provider_stream_event").is_empty() {
+            for data in (parser.with { mut p => events_in(mut p, chunk.data) }) {
+                pi_blood.coding_agent.extensions.tell(pi_blood.coding_agent.extensions.event("provider_stream_event", [
+                    ("provider", .Str(model.provider.clone())), ("api", .Str(model.api.clone())), ("model", .Str(model.id.clone())), ("data", data.clone()),
+                ]), cancel)
+            }
+        }
+        chunk
+    }
+    ..
+}
+
+/// The JSON of the server-sent events that `chunk` completes.
+priv fn events_in(mut parser: http.SseParser, chunk: [u8]) -> Vec<std.json.Value> {
+    let found: Vec<std.json.Value> = []
+    let at: u64 = 0
+    while (try parser.step(chunk, mut at)) is .Ok(.Some(event)) {
+        if (try std.json.Value.parse(event.data)) is .Ok(data) { found.push(data.clone()) }
+    }
+    found
+}
+
+/// `req` with the body and the headers that extensions want.
+priv fn changed_request(req: http.ClientRequest, cancel: std.tasks.CancelSource) -> http.ClientRequest needs { pi_blood.coding_agent.extensions.Extensions } {
+    let next = req.clone()
+    change_headers(mut next, cancel)
+    if next.body is .Json { data } && !pi_blood.coding_agent.extensions.Extensions.listeners("before_provider_request").is_empty() {
+        let before = std.json.Value.parse(data) ?? .Null
+        let event = pi_blood.coding_agent.extensions.consult(pi_blood.coding_agent.extensions.event("before_provider_request", [("payload", before)]), cancel) { answer, mut event =>
+            event = pi_blood.coding_agent.extensions.with_field(event, "payload", answer)
+            true
+        }
+        next.body = .Json(pi_blood.coding_agent.extensions.value_in(event, "payload").encode())
+    }
+    next
+}
+
+priv fn change_headers(mut next: http.ClientRequest, cancel: std.tasks.CancelSource) needs { pi_blood.coding_agent.extensions.Extensions } {
+    if pi_blood.coding_agent.extensions.Extensions.listeners("before_provider_headers").is_empty() { return }
+    let headers = [(header.name.clone(), std.json.Value.Str(next.headers.get(header.name) ?? "")) for header in next.headers.entries()]
+    let event = pi_blood.coding_agent.extensions.consult(pi_blood.coding_agent.extensions.event("before_provider_headers", [("headers", pi_blood.coding_agent.extensions.object(headers))]), cancel) { answer, mut event =>
+        // An answer lists what is to change.
+        if pi_blood.coding_agent.extensions.value_in(answer, "headers") is .Object { keys, values } {
+            let all = pi_blood.coding_agent.extensions.value_in(event, "headers")
+            for i in 0..keys.len() { all = pi_blood.coding_agent.extensions.with_field(all, keys[i], values[i]) }
+            event = pi_blood.coding_agent.extensions.with_field(event, "headers", all)
+        }
+        true
+    }
+    if pi_blood.coding_agent.extensions.value_in(event, "headers") is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if values[i].is_null() { next.headers.remove(keys[i]) }
+            if values[i].as_str() is .Some(text) { next.headers.set(keys[i], text) ?? () }
+        }
+    }
+}

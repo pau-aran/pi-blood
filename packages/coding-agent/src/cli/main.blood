@@ -48,6 +48,10 @@ pub struct Args {
     @cli.Command(alias: "-nt")
     no_tools: bool,
     no_mcp: bool,
+    @cli.Command(short: "e", value_name: "PATH")
+    extension: Vec<str>,
+    @cli.Command(alias: "-ne")
+    no_extensions: bool,
     @cli.Command(value_name: "NAME", last_wins: true)
     use_theme: Option<str>,
     @cli.Command(value_name: "PATH")
@@ -72,6 +76,9 @@ pub struct Args {
     append_system_prompt: Vec<str>,
     @cli.Command(positional: true)
     messages: Vec<str>,
+    /// The flags that only an extension can know, with their values. `with_extension_flags` fills it.
+    @cli.Command(hidden: true)
+    unknown: Vec<str>,
 }
 
 /// Why nothing was asked.
@@ -99,8 +106,11 @@ pub fn main() -> u8 {
                         return pi_blood.coding_agent.auth_commands.run(words.slice(1, words.len()), pi_blood.coding_agent.conversation.agent_dir())
                     }
                     if !words.is_empty() && pi_blood.coding_agent.package_commands.is_command(words[0]) { return run_packages(words) }
-                    try { run(parse_args(words)?) } catch {
-                        usage => answer_usage(move usage),
+                    try { run(with_extension_flags(words)?) } catch {
+                        usage => {
+                            let flags = if usage.kind is .Help { .. } { flags_for_help(words, cwd) } else { [] }
+                            answer_usage(move usage, flags)
+                        },
                     }
                 }
             }
@@ -125,6 +135,29 @@ priv fn parse_args(words: Vec<str>) -> Args fails { cli.Usage } {
     }
     if !trust.is_empty() { given.insert(0, trust) ?? () }
     cli.parse_versioned<Args>("pi_blood", pi_blood.coding_agent.version.VERSION, given)?
+}
+
+/// `parse_args`, with every long flag that it does not know in `unknown`: once as `name=value`, or as `name` if
+/// no value follows. As in Pi, the next word is the value unless it begins with `-` or `@`.
+priv fn with_extension_flags(words: Vec<str>) -> Args fails { cli.Usage } {
+    let left = words.clone()
+    let unknown: Vec<str> = []
+    loop {
+        let flag = ""
+        let args = parse_args(left) catch {
+            usage => {
+                if usage.kind is .Error(.UnknownFlag { flag: name, .. }) { flag = name.split("=")[0].clone() }
+                let found = left.find_index({ word => word == flag || word.starts_with("$flag=") }) ?? left.len()
+                if !flag.starts_with("--") || found == left.len() { fail usage }
+                let word = left.remove(found) ?? ""
+                if !word.contains("=") && found < left.len() && !left[found].starts_with("-") && !left[found].starts_with("@") { word = "$word=${left.remove(found) ?? ""}" }
+                unknown.push(word[2..].clone())
+                continue
+            },
+        }
+        args.unknown = unknown
+        return args
+    }
 }
 
 priv fn tool_flags(args: Args) -> pi_blood.coding_agent.tool_selection.Selection {
@@ -186,8 +219,8 @@ priv fn run(args: Args) -> u8
         if args.resume { fail Refused { reason: "--resume needs a terminal; --session and --continue do not" } }
         let place = choose_place(args)?
         let prompts = print_prompts(place.cwd, args)?
-        converse(args, move place) { move conversation, servers =>
-            provide { pi_blood.coding_agent.mcp.Mcp.Connected(servers) } { pi_blood.coding_agent.print_mode.run(mut conversation, prompts)? }
+        converse(args, move place) { move conversation, servers, hub =>
+            provide { pi_blood.coding_agent.extensions.Extensions.Running(hub), pi_blood.coding_agent.mcp.Mcp.Connected(servers) } { pi_blood.coding_agent.print_mode.run(mut conversation, prompts)? }
         }?
     } catch {
         Refused { reason } => complain(reason),
@@ -233,6 +266,8 @@ priv fn start_options(args: Args) -> pi_blood.coding_agent.conversation.StartOpt
         append_system_prompt: args.append_system_prompt.clone(),
         no_themes: args.no_themes,
         theme_paths: args.theme.clone(),
+        no_extensions: args.no_extensions,
+        extension_paths: args.extension.clone(),
         may_lack_key: is_interactive(args),
     }
 }
@@ -255,8 +290,8 @@ priv fn run_json(args: Args) -> u8
 {
     let place = choose_place(args)?
     let prompts = pi_blood.coding_agent.input_args.build_prompts(place.cwd, read_piped()?, args.messages)?
-    converse(args, move place) { move conversation, servers =>
-        provide { pi_blood.coding_agent.mcp.Mcp.Connected(servers) } { pi_blood.coding_agent.json_mode.run(mut conversation, prompts)? }
+    converse(args, move place) { move conversation, servers, hub =>
+        provide { pi_blood.coding_agent.extensions.Extensions.Running(hub), pi_blood.coding_agent.mcp.Mcp.Connected(servers) } { pi_blood.coding_agent.json_mode.run(mut conversation, prompts)? }
     }?
 }
 
@@ -273,16 +308,20 @@ priv fn run_rpc(args: Args) -> u8
     if pi_blood.coding_agent.input_args.has_file_args(args.messages) {
         fail Refused { reason: "@file arguments are not supported in RPC mode" }
     }
-    converse(args, choose_place(args)?) { move conversation, servers =>
-        provide { pi_blood.coding_agent.mcp.Mcp.Connected(servers) } { pi_blood.coding_agent.rpc_server.run(move conversation)? }
+    converse(args, choose_place(args)?) { move conversation, servers, hub =>
+        provide { pi_blood.coding_agent.extensions.Extensions.Running(hub), pi_blood.coding_agent.mcp.Mcp.Connected(servers) } { pi_blood.coding_agent.rpc_server.run(move conversation)? }
         0
     }?
 }
 
-/// Starts the conversation in `place` and connects its MCP servers while `body` runs. No process of theirs is
-/// left afterwards.
+/// Starts the extensions and the conversation in `place` and connects its MCP servers while `body` runs. No
+/// process of theirs is left afterwards.
 @inline
-priv fn converse(args: Args, move place: Choice, body: (move pi_blood.coding_agent.conversation.Conversation, pi_blood.coding_agent.mcp.Servers) -> u8 fails E) -> u8
+priv fn converse(
+    args: Args,
+    move place: Choice,
+    body: (move pi_blood.coding_agent.conversation.Conversation, pi_blood.coding_agent.mcp.Servers, pi_blood.coding_agent.extensions.Hub) -> u8 fails E,
+) -> u8
     needs {
         http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio,
         std.tasks.Tasks,
@@ -292,7 +331,16 @@ priv fn converse(args: Args, move place: Choice, body: (move pi_blood.coding_age
         pi_blood.coding_agent.conversation.ConversationError, E,
     }
 {
-    let conversation = open_conversation(args, move place)?
+    if place.trusted_once.is_none() && !is_interactive(args) { place.trusted_once = ask_extensions(args, place.cwd)? }
+    let settings = configuration(args, place.cwd, place.trusted_once)
+    let hub = pi_blood.coding_agent.extensions.open_hub(pi_blood.coding_agent.extensions.Facts { mode: mode_name(args), cwd: place.cwd.clone(), trusted: settings.trusted })
+    defer pi_blood.coding_agent.extensions.close(move hub)
+    let options = start_options(args)?
+    let offer = pi_blood.coding_agent.conversation.read_offer(settings, place.cwd)
+    options.additions = start_extensions(args, offer, place.cwd, options, hub)?
+    options.offer = .Some(offer)
+    let conversation = open_conversation(args, move place, move settings, move options)?
+    defer farewell(hub)
     let cwd = conversation.cwd()
     let agent_dir = pi_blood.coding_agent.conversation.agent_dir()
     let has_mcp = !args.no_mcp && conversation.packages.has_builtin("builtin:mcp")
@@ -316,8 +364,61 @@ priv fn converse(args: Args, move place: Choice, body: (move pi_blood.coding_age
     scope {
         let connecting = fork { servers.connect_all() }
         defer std.tasks.Task.cancel(move connecting)
-        body(move conversation, servers)?
+        let attending = fork { hub.attend() }
+        defer std.tasks.Task.cancel(move attending)
+        body(move conversation, servers, hub)?
     }
+}
+
+/// The mode has ended, so extensions can only clean up.
+priv fn farewell(hub: pi_blood.coding_agent.extensions.Hub) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    hub.shut_desk()
+    provide { pi_blood.coding_agent.extensions.Extensions.Running(hub) } { pi_blood.coding_agent.conversation.say_goodbye() }
+}
+
+priv fn mode_name(args: Args) -> str needs { std.sys.Stdio } {
+    if is_interactive(args) { "tui" } else if args.mode is .Some(mode) && mode != "text" { mode.clone() } else { "print" }
+}
+
+/// The flags of the extensions that a session with the other `words` would have. Nobody is asked anything for them.
+priv fn flags_for_help(words: Vec<str>, cwd: str) -> Vec<(str, str)> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let others = [word.clone() for word in words if !(word is "--help" | "-h")]
+    let parsed: Option<Args> = try with_extension_flags(others)
+    let .Some(args) = parsed else { return [] }
+    let chosen: Option<pi_blood.coding_agent.conversation.StartOptions> = try start_options(args)
+    let .Some(options) = chosen else { return [] }
+    let settings = pi_blood.coding_agent.settings.load_settings(pi_blood.coding_agent.conversation.home(), pi_blood.coding_agent.conversation.agent_dir(), cwd, approval(args))
+    let offer = pi_blood.coding_agent.conversation.read_offer(settings, cwd)
+    let hub = pi_blood.coding_agent.extensions.open_hub(pi_blood.coding_agent.extensions.Facts { mode: "print", cwd: cwd.clone(), trusted: settings.trusted })
+    defer pi_blood.coding_agent.extensions.close(move hub)
+    for error in hub.start(pi_blood.coding_agent.conversation.places_of(offer.packages, cwd, options), true) { std.sys.Stdio.eprintln(error.text()) }
+    let flags: Vec<(str, str)> = []
+    for card in hub.cards() {
+        for flag in card.flags {
+            flags.push(("--${flag.name}${if flag.is_switch { "" } else { " <value>" }}", if flag.description.is_empty() { "Registered by ${card.path}" } else { flag.description.clone() }))
+        }
+    }
+    flags
+}
+
+/// Starts the extensions of the session, and gives them their flags. As in Pi, one that fails ends the program.
+priv fn start_extensions(
+    args: Args,
+    offer: pi_blood.coding_agent.conversation.Offer,
+    cwd: str,
+    options: pi_blood.coding_agent.conversation.StartOptions,
+    hub: pi_blood.coding_agent.extensions.Hub,
+) -> pi_blood.coding_agent.conversation.Additions
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio }
+    fails { Refused }
+{
+    let errors = hub.start(pi_blood.coding_agent.conversation.places_of(offer.packages, cwd, options), true)
+    if !errors.is_empty() {
+        let text = std.text.join([error.text() for error in errors], "\n")
+        fail Refused { reason: "$text\nTo start without it, use --no-extensions" }
+    }
+    hub.take_flags(args.unknown) catch { pi_blood.coding_agent.extensions.BadFlags { message } => fail Refused { reason: message } }
+    pi_blood.coding_agent.conversation.additions_of(hub.cards())
 }
 
 priv fn run_interactive(args: Args) -> u8
@@ -341,11 +442,11 @@ priv fn run_interactive(args: Args) -> u8
         if !prompt.images.is_empty() { fail Refused { reason: "Images on the command line need -p or --mode json" } }
     }
     let texts = [prompt.text.clone() for prompt in prompts]
-    place.trusted_once = is_trusted_once(args, place.cwd)?
+    place.trusted_once = ask_trust(args, place.cwd)?
     let status: i32 = 0
-    let _ = converse(args, move place) { move conversation, servers =>
+    let _ = converse(args, move place) { move conversation, servers, hub =>
         let cwd = conversation.cwd()
-        status = provide { pi_blood.coding_agent.mcp.Mcp.Connected(servers) } { pi_blood.coding_agent.interactive.run(move conversation, cwd, texts, args.use_theme, picks, args.verbose, args.tui_mode)? }
+        status = provide { pi_blood.coding_agent.extensions.Extensions.Running(hub), pi_blood.coding_agent.mcp.Mcp.Connected(servers) } { pi_blood.coding_agent.interactive.run(move conversation, cwd, texts, args.use_theme, picks, args.verbose, args.tui_mode)? }
         0
     }?
     if status == pi_blood.coding_agent.interactive.ENDED_BY_SIGNAL { return 1 }
@@ -368,7 +469,7 @@ priv fn choose_place(args: Args) -> Choice
 }
 
 /// Starts the conversation in `place`, with everything else that the flags ask for.
-priv fn open_conversation(args: Args, move place: Choice) -> pi_blood.coding_agent.conversation.Conversation
+priv fn open_conversation(args: Args, move place: Choice, move settings: pi_blood.coding_agent.settings.Settings, move options: pi_blood.coding_agent.conversation.StartOptions) -> pi_blood.coding_agent.conversation.Conversation
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio }
     fails {
         Refused, std.sys.IoError, pi_blood.ai.provider.SetupError,
@@ -377,10 +478,8 @@ priv fn open_conversation(args: Args, move place: Choice) -> pi_blood.coding_age
 {
     let name = (args.name.clone() ?? "").replace("\n", " ").trim()
     if args.name.is_some() && name.is_empty() { fail Refused { reason: "--name needs a name" } }
-    let options = start_options(args)?
     let session_dir = given_session_dir(args, std.sys.Fs.resolve(".")?)
     let Choice { cwd, storage, trusted_once } = place
-    let settings = configuration(args, cwd, trusted_once)
     let registry = pi_blood.coding_agent.registry.load(pi_blood.coding_agent.conversation.agent_dir(), std.sys.Env.snapshot())
     let warnings = registry.warnings.clone()
     let conversation = pi_blood.coding_agent.conversation.start(args.model, cwd, move storage, move settings, move registry, options) catch {
@@ -393,7 +492,7 @@ priv fn open_conversation(args: Args, move place: Choice) -> pi_blood.coding_age
     }
     conversation.session_dir = session_dir
     conversation.approval = approval(args)
-    if trusted_once { conversation.trusted_once = conversation.cwd() }
+    if trusted_once == .Some(true) { conversation.trusted_once = conversation.cwd() }
     if !name.is_empty() { conversation.set_session_name(name)? }
     conversation
 }
@@ -403,23 +502,50 @@ priv fn approval(args: Args) -> Option<bool> {
     if args.approve || args.no_approve { .Some(args.approve) } else { .None }
 }
 
-priv fn configuration(args: Args, cwd: str, trusted_once: bool = false) -> pi_blood.coding_agent.settings.Settings needs { std.sys.Env, std.sys.Fs } {
-    let approved = if trusted_once { Option<bool>.Some(true) } else { approval(args) }
+/// What extensions that are the user's own say about the project, if nobody has decided. They run apart from
+/// those of the session, and without a view that could show dialogs.
+priv fn ask_extensions(args: Args, cwd: str) -> Option<bool>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, Refused, pi_blood.ai.provider.SetupError }
+{
+    let home = pi_blood.coding_agent.conversation.home()
+    let agent = pi_blood.coding_agent.conversation.agent_dir()
+    if approval(args).is_some() || !pi_blood.coding_agent.trust.needs_approval(home, cwd) { return .None }
+    let offer = pi_blood.coding_agent.conversation.read_offer(configuration(args, cwd, .Some(false)), cwd)
+    let places = pi_blood.coding_agent.conversation.places_of(offer.packages, cwd, start_options(args)?)
+    let hub = pi_blood.coding_agent.extensions.open_hub(pi_blood.coding_agent.extensions.Facts { mode: "print", cwd: cwd.clone() })
+    defer pi_blood.coding_agent.extensions.close(move hub)
+    // What is wrong with them is said when they start for the session.
+    let _ = hub.start(places, true)
+    let answer = provide { pi_blood.coding_agent.extensions.Extensions.Running(hub) } { pi_blood.coding_agent.extensions.trust_answer(cwd) }
+    let .Some((trusted, remember)) = answer else { return .None }
+    if remember {
+        pi_blood.coding_agent.trust.save_decision(agent, cwd, trusted) catch {
+            pi_blood.coding_agent.settings.InvalidSetting { message } => fail Refused { reason: message },
+            _ => ?,
+        }
+    }
+    .Some(trusted)
+}
+
+priv fn configuration(args: Args, cwd: str, trusted_once: Option<bool>) -> pi_blood.coding_agent.settings.Settings needs { std.sys.Env, std.sys.Fs } {
+    let approved = if trusted_once.is_some() { trusted_once } else { approval(args) }
     pi_blood.coding_agent.settings.load_settings(pi_blood.coding_agent.conversation.home(), pi_blood.coding_agent.conversation.agent_dir(), cwd, approved)
 }
 
-/// Asks about the project in `cwd` if it has something of its own and nobody has decided. Returns whether
-/// to trust it for this run; other answers are saved.
-priv fn is_trusted_once(args: Args, cwd: str) -> bool
-    needs { pi_blood.coding_agent.interactive.Terminal, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio }
-    fails { Refused, std.sys.IoError }
+/// Asks about the project in `cwd` if it has something of its own and nobody has decided. Returns what
+/// goes for this run only; other answers are saved.
+priv fn ask_trust(args: Args, cwd: str) -> Option<bool>
+    needs { pi_blood.coding_agent.interactive.Terminal, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio }
+    fails { Refused, std.sys.IoError, pi_blood.ai.provider.SetupError }
 {
-    let settings = configuration(args, cwd)
-    if !settings.ask || !pi_blood.coding_agent.trust.needs_approval(pi_blood.coding_agent.conversation.home(), cwd) { return false }
-    pi_blood.coding_agent.interactive.ask_about_trust(pi_blood.coding_agent.conversation.agent_dir(), cwd, settings) catch {
+    if ask_extensions(args, cwd)? is .Some(decision) { return .Some(decision) }
+    let settings = configuration(args, cwd, .None)
+    if !settings.ask || !pi_blood.coding_agent.trust.needs_approval(pi_blood.coding_agent.conversation.home(), cwd) { return .None }
+    let is_trusted = pi_blood.coding_agent.interactive.ask_about_trust(pi_blood.coding_agent.conversation.agent_dir(), cwd, settings) catch {
         pi_blood.coding_agent.settings.InvalidSetting { message } => fail Refused { reason: message },
         _ => ?,
     }
+    if is_trusted { .Some(true) } else { .None }
 }
 
 priv fn read_piped() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {

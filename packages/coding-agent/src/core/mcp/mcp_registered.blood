@@ -1,0 +1,54 @@
+/// The servers that extensions register, which last as long as they say.
+namespace pi_blood.coding_agent.mcp
+
+/// `config` is as in `mcp.json`, and `path` is where the extension is.
+pub struct Registered { pub name: str, pub config: std.json.Value, pub path: str }
+
+/// Why a server cannot be registered like that.
+pub fn fault_of(name: str, config: std.json.Value) -> Option<str> {
+    match try parse_server(name, config, "", false) { .Ok(_) => .None, .Err(BadEntry { message }) => .Some(message.clone()) }
+}
+
+/// Has these servers besides those of the files, which go before one of the same name. The others stay connected.
+fn Servers.adopt(servers: Servers, registered: Vec<Registered>) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    if servers.is_off { return }
+    let wanted: Vec<ServerConfig> = []
+    for item in registered {
+        let parsed: Option<ServerConfig> = try parse_server(item.name, item.config, item.path, false)
+        if parsed is .Some(config) { wanted.push(ServerConfig { registered: item.config.encode(), ..config.clone() }) }
+    }
+    let key = std.text.join([ "${config.name} ${config.registered}" for config in wanted ], "\n")
+    if servers.adopted.with_mutex({ old => old == key }) { return }
+    servers.switch.with { s => let _ = s.changes.fetch_add(1, .SeqCst) }
+    while servers.switch.with({ s => s.is_attended.load(.SeqCst) }) { std.time.sleep(std.time.millis(5)) }
+    for i in 0..servers.len() {
+        let config = config_of(servers.list[i]).clone()
+        if config.registered.is_empty() || wanted.any({ item => is_same(item, config) }) { continue }
+        drop_client(servers.list[i])
+        servers.put(i, unused_config())
+    }
+    for config in wanted { servers.add(config) }
+    servers.adopted.with_mutex { mut old => old = key }
+    servers.switch.with { s => let _ = s.changes.fetch_add(1, .SeqCst) }
+}
+
+priv fn is_same(a: ServerConfig, b: ServerConfig) -> bool { a.name == b.name && a.registered == b.registered }
+
+/// Puts the server in the first place that is not in use.
+priv fn Servers.add(servers: Servers, config: ServerConfig) {
+    for i in 0..servers.len() {
+        if tool_name_part(config_of(servers.list[i]).name) == tool_name_part(config.name) { return }
+    }
+    for i in 0..servers.list.len() {
+        if i < servers.len() && !config_of(servers.list[i]).name.is_empty() { continue }
+        servers.put(i, config)
+        servers.switch.with { s => if i >= s.count.load(.Acquire) { s.count.store(i + 1, .Release) } }
+        return
+    }
+    servers.problems.with_mutex { mut problems => problems.push("There are too many MCP servers for \"${config.name}\"") }
+}
+
+priv fn Servers.put(servers: Servers, i: u64, config: ServerConfig) {
+    servers.list[i].status.with { mut status => status = new_status(if config.enabled { .Connecting } else { .Disabled }) }
+    servers.list[i].config.with { mut old => old = config.clone() }
+}

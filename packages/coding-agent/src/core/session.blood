@@ -322,10 +322,17 @@ pub fn Session.append_custom(mut s: Session, kind: str, data: std.json.Value) ->
     needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
     fails { std.sys.IoError, std.os.Errno }
 {
+    append_fields(mut s, "custom", [("customType", .Str(kind.clone())), ("data", data.clone())])?
+}
+
+/// Appends an entry of a kind that extensions add, such as `custom` or `custom_message`, with its fields as they are.
+pub fn Session.append_fields(mut s: Session, kind: str, fields: Vec<(str, std.json.Value)>) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno }
+{
     let o = std.json.object()
-    o.push("customType", .Str(kind.clone()))
-    o.push("data", data)
-    append(mut s, "custom", o)?
+    for (name, value) in fields { o.push(name, value) }
+    append(mut s, kind, o)?
 }
 
 /// Bookmarks the entry `target`, or removes its bookmark without a `label`.
@@ -412,18 +419,32 @@ pub fn Session.last_compaction(s: Session) -> Option<Entry> {
     .None
 }
 
-/// The model in use at the leaf, as `provider/model-id`: the last one chosen, or that last replied.
-pub fn Session.model(s: Session) -> Option<str> {
+/// The model last used or chosen at the leaf, as `provider/model-id`.
+pub fn Session.model(s: Session) -> Option<str> { last_model(s, true, true) }
+
+/// The one last chosen, whichever has answered since.
+pub fn Session.chosen_model(s: Session) -> Option<str> { last_model(s, true, false) }
+
+/// The one that last answered.
+pub fn Session.answering_model(s: Session) -> Option<str> { last_model(s, false, true) }
+
+priv fn last_model(s: Session, chosen: bool, answered: bool) -> Option<str> {
     let path = branch(s.entries, s.leaf)
     path.reverse()
     for i in path {
         let entry = s.entries[i].value
-        if s.entries[i].kind == "model_change" { return .Some("${text_at(entry, "provider")?}/${text_at(entry, "modelId")?}") }
+        if chosen && s.entries[i].kind == "model_change" { return .Some("${text_at(entry, "provider")?}/${text_at(entry, "modelId")?}") }
         let .Some(message) = entry.get_view("message") else { continue }
-        if text_at(message, "role") == .Some("assistant") { return .Some("${text_at(message, "provider")?}/${text_at(message, "model")?}") }
+        // A reply that names a virtual model was never routed.
+        if answered && text_at(message, "role") == .Some("assistant") && text_at(message, "api") != .Some("pi-virtual") {
+            return .Some("${text_at(message, "provider")?}/${text_at(message, "model")?}")
+        }
     }
     .None
 }
+
+/// The entries from the root to the leaf.
+pub fn Session.path(s: Session) -> Vec<Entry> { [s.entries[i].clone() for i in branch(s.entries, s.leaf)] }
 
 /// The thinking level last chosen at the leaf.
 pub fn Session.thinking(s: Session) -> Option<pi_blood.ai.message.ThinkingLevel> {

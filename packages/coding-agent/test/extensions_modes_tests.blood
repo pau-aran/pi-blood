@@ -1,0 +1,143 @@
+/// Extensions in print, JSON and RPC mode, against a scripted model.
+namespace pi_blood.coding_agent.rpc_server
+
+/// What a client sees that plays `script` while the example extensions `names` run.
+priv fn serve_extended(names: Vec<str>, move replies: Vec<http.StubReply>, script: Vec<(str, str)>, dir: str) -> Vec<str>
+    needs {
+        http.Client, http.ClientStubCtrl, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals,
+        std.sys.Stdio, std.sys.Stdio.CaptureControl, std.tasks.Tasks, std.test.Asserts,
+    }
+    fails { std.Malformed, std.sys.IoError, pi_blood.ai.provider.SetupError, pi_blood.coding_agent.conversation.ConversationError }
+{
+    let hub = pi_blood.coding_agent.extensions.open_examples(names, pi_blood.coding_agent.extensions.Facts { mode: "rpc" })?
+    defer pi_blood.coding_agent.extensions.close(move hub)
+    let conversation = pi_blood.coding_agent.conversation.start_test(dir)?
+    conversation.find_blood()
+    scope {
+        let attending = fork { hub.attend() }
+        defer std.tasks.Task.cancel(move attending)
+        provide {
+            pi_blood.coding_agent.extensions.Extensions.Running(hub), pi_blood.coding_agent.mcp.Mcp.None, ScriptedClient(script, std.sync.Atomic.new(0u64)),
+            pi_blood.coding_agent.conversation.ScriptedModel(replies),
+        } {
+            // The program has done this by the time it serves.
+            conversation.adopt_additions()
+            run(move conversation)?
+        }
+    }
+    [ "$line\n" for line in std.sys.Stdio.Capture.stdout_text()?.lines() ]
+}
+
+test "in RPC mode a client answers the dialog of an extension, whose hook then blocks a tool call" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !pi_blood.coding_agent.extensions.can_build() { return }
+        provide { std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let records = serve_extended(["hello.blood"], [
+                pi_blood.coding_agent.conversation.calls("bash", r#"{"command":"rm -rf nothing"}"#), pi_blood.coding_agent.conversation.calls("greet", r#"{"name":"Bob"}"#),
+                pi_blood.coding_agent.conversation.says("Done"),
+            ], [
+                ("", r#"{"id":"0","type":"prompt","message":"/hello you"}"#),
+                (r#""id":"0""#, r#"{"id":"1","type":"prompt","message":"go"}"#),
+                (r#""method":"confirm""#, r#"{"type":"extension_ui_response","id":"ui-2","confirmed":false}"#),
+                ("agent_settled", r#"{"id":"2","type":"get_commands"}"#),
+            ], "/")?
+            assert records[0] == "{\"type\":\"extension_ui_request\",\"id\":\"ui-1\",\"method\":\"notify\",\"message\":\"Hello you!\"}\n"
+            assert answer(records, "0").contains(r#""data":{"disposition":"handled"}"#) && answer(records, "1").contains(r#""disposition":"started""#)
+            assert asked(1).contains("Blocked by user") && asked(2).contains("Hello, Bob! You are number 1.")
+            assert answer(records, "2").contains(r#"{"name":"hello","description":"Say hello","source":"extension""#)
+        }
+    }
+}
+
+test "in RPC mode an extension adds to the session, changes prompts and starts a run of its own" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !pi_blood.coding_agent.extensions.can_build() { return }
+        provide { std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let records = serve_extended(["notes.blood"], [pi_blood.coding_agent.conversation.says("First"), pi_blood.coding_agent.conversation.says("Your notes say little")], [
+                ("", r##"{"id":"0","type":"prompt","message":"# be brief"}"##),
+                (r#""id":"0""#, r#"{"id":"1","type":"prompt","message":"? why"}"#),
+                ("agent_settled", r#"{"id":"2","type":"prompt","message":"/notes"}"#),
+                ("say little", r#"{"id":"3","type":"get_messages"}"#),
+            ], "/")?
+            assert answer(records, "0").contains("handled") && records.any({ record => record.starts_with(r#"{"type":"entry_appended","entry":{"type":"custom""#) && record.contains("be brief") })
+            assert records.any({ record => record.contains(r#""method":"setStatus","statusKey":"notes","statusText":"1 note"}"#) })
+            assert asked(0).contains("Answer in one sentence: why") && asked(0).contains(r#"The user's notes:\n- be brief"#) && !asked(0).contains("? why")
+            assert answer(records, "2").contains("handled") && asked(1).contains("Sum up my notes")
+        }
+    }
+}
+
+test "a virtual model sends each request to another one, whose extension brings the reply" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !pi_blood.coding_agent.extensions.can_build() { return }
+        provide { std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let records = serve_extended(["provider.blood"], [], [
+                ("", r#"{"id":"0","type":"set_model","provider":"router","modelId":"auto"}"#),
+                (r#""id":"0""#, r#"{"id":"1","type":"set_thinking_level","level":"high"}"#),
+                (r#""id":"1""#, r#"{"id":"2","type":"prompt","message":"hello there"}"#),
+                ("agent_settled", r#"{"id":"3","type":"set_thinking_level","level":"low"}"#),
+                (r#""id":"3""#, r#"{"id":"4","type":"prompt","message":"hush now"}"#),
+                (r#""delta":"now ""#, r#"{"id":"5","type":"get_state"}"#),
+                (r#""id":"5""#, r#"{"id":"6","type":"set_model","provider":"router","modelId":"nothing"}"#),
+            ], "/")?
+            assert answer(records, "0").contains(r#""api":"pi-virtual""#) && answer(records, "0").contains(r#""provider":"router""#)
+            let replies = [record.clone() for record in records if record.starts_with(r#"{"type":"message_end","message":{"role":"assistant""#)]
+            assert replies.len() == 2 && replies[0].contains(r#""text":"HELLO THERE ""#) && replies[0].contains(r#""provider":"parrot","model":"loud-bird""#)
+            assert replies[1].contains(r#""text":"hush now ""#) && replies[1].contains(r#""model":"bird""#) && replies[1].contains(r#""stopReason":"stop""#)
+            // The router remembers on the branch how often it was asked.
+            let kept = [record.clone() for record in records if record.contains("pi.virtual-model-state")]
+            assert kept[0].contains(r#""state":{"routed":1}"#) && kept[1].contains(r#""state":{"routed":2}"#)
+            assert answer(records, "5").contains(r#""id":"auto""#) && answer(records, "6").contains(r#""success":false"#)
+            assert http.ClientStubCtrl.request_count() == 0
+        }
+    }
+}
+
+test "an extension changes the whole request, and asks the model apart from the conversation" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !pi_blood.coding_agent.extensions.can_build() { return }
+        provide { std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let records = serve_extended(["helpers.blood"], [pi_blood.coding_agent.conversation.says("Good morning"), pi_blood.coding_agent.conversation.says("Blue")], [
+                ("", r#"{"id":"1","type":"prompt","message":"hello"}"#),
+                ("agent_settled", r#"{"id":"2","type":"prompt","message":"/ask Which colour is the sky?"}"#),
+                (r#""method":"notify""#, r#"{"id":"3","type":"prompt","message":"/server two! sh"}"#),
+                (r#""id":"3""#, r#"{"id":"4","type":"get_messages"}"#),
+            ], "/")?
+            assert asked(0).contains("The office is closed today.") && asked(0).contains(r#""name":"bash""#)
+            assert asked(1).contains("Which colour is the sky?") && asked(1).contains("Answer in one word.") && !asked(1).contains("hello")
+            let notes = [record.clone() for record in records if record.contains(r#""method":"notify""#)]
+            assert notes[0].contains("Blue (") && !notes[0].contains("(0 steps")
+            assert notes[1].contains("may hold only letters") && notes[1].contains(r#""notifyType":"error""#)
+            assert !answer(records, "4").contains("sky")
+        }
+    }
+}
+
+test "a script calls a tool of an extension that the model cannot" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !pi_blood.coding_agent.extensions.can_build() { return }
+        provide { std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let code = r#"{"code":"let when = tools.office__opens(day: \"Monday\")?\ntext(\"It opens $when\")"}"#
+            let _ = serve_extended(["helpers.blood"], [
+                pi_blood.coding_agent.conversation.calls("office__opens", r#"{"day":"Sunday"}"#), pi_blood.coding_agent.conversation.calls("codemode", code), pi_blood.coding_agent.conversation.says("Nine"),
+            ], [("", r#"{"id":"1","type":"prompt","message":"/scripts"}"#), (r#""id":"1""#, r#"{"id":"2","type":"prompt","message":"when?"}"#), ("agent_settled", r#"{"id":"3","type":"get_state"}"#)], "/")?
+            assert asked(0).contains(r#""name":"codemode""#) && !asked(0).contains(r#""name":"office__opens""#) && asked(0).contains("About the office")
+            assert asked(1).contains("cannot be called directly") && asked(2).contains("It opens at nine")
+        }
+    }
+}
+
+test "an extension sees what a run has come to, and has the model go on" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !pi_blood.coding_agent.extensions.can_build() { return }
+        provide { std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let records = serve_extended(["finish.blood"], [pi_blood.coding_agent.conversation.says("TODO: the rest"), pi_blood.coding_agent.conversation.says("Now it is done")], [
+                ("", r#"{"id":"2","type":"prompt","message":"begin"}"#),
+                ("agent_settled", r#"{"id":"3","type":"prompt","message":"/roles"}"#),
+            ], "/")?
+            assert !asked(0).contains("still marked") && asked(1).contains("Do what is still marked as TODO.")
+            let notes = [record.clone() for record in records if record.contains(r#""method":"notify""#)]
+            assert notes.len() == 1 && notes[0].contains(r#""system user assistant, then assistant""#)
+        }
+    }
+}

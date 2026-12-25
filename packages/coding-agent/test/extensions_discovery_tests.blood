@@ -1,0 +1,66 @@
+namespace pi_blood.coding_agent.extensions
+
+priv fn paths(found: Found) -> Vec<str> { [std.path.file_name(source.path) ?? "" for source in found.sources] }
+
+test "the command line's extensions come first, a directory stands for those in it, and each counts once" {
+    provide { std.sys.MemFs } {
+        for path in ["/w/dir/b.blood", "/w/dir/a.blood", "/w/dir/pair/index.blood", "/w/dir/none/x.blood", "/w/dir/notes.md", "/w/kit/extensions/k.blood", "/s/own.blood"] {
+            std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+            std.sys.write_text(path, "namespace x")?
+        }
+        let offered = [
+            pi_blood.coding_agent.resources.Located { path: path.clone(), origin: pi_blood.coding_agent.resources.Origin { scope: .User, usual: true } }
+            for path in ["/w/dir/a.blood", "/s/own.blood", "/s/old.ts"]
+        ]
+        let found = find_extensions(Places { offered, extra: ["/w/dir", "/w/kit"] })
+        assert paths(found) == ["a.blood", "b.blood", "pair", "k.blood", "own.blood"] && found.errors.is_empty()
+        assert found.sources[0].origin.scope == .Path && found.sources[4].origin.usual
+    }
+}
+
+test "what the user names and what cannot be loaded is reported" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/old.ts", "export default")?
+        let found = find_extensions(Places { extra: ["/w/none.blood", "/w/old.ts", "builtin:mcp"] })
+        assert found.sources.is_empty()
+        assert [error.text() for error in found.errors] == [
+            "Failed to load extension \"/w/none.blood\": Path does not exist: /w/none.blood",
+            "Failed to load extension \"/w/old.ts\": Extensions are written in Blood here, not in TypeScript or JavaScript",
+        ]
+    }
+}
+
+test "a package gives its entry and its grants, and files without one get a package" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p/src")?
+        std.sys.Fs.make_dir_all("/i")?
+        std.sys.write_text("/p/package.blood", "Package {\n    name: \"mine\"\n    grants: [Grant { via: [\"http\"], caps: [.Fs] }]\n    deps: [Dep { name: \"pi_blood.extension\" }]\n}\n")?
+        std.sys.write_text("/p/src/main.blood", "namespace mine")?
+        let package = read_package("/p")?
+        assert package.entry == "mine.main" && package.grants == "[Grant { via: [\"http\"], caps: [.Fs] }]" && !package.manifest.contains("rants")
+        assert package.files == [SourceFile { path: "src/main.blood", text: "namespace mine" }]
+        std.sys.write_text("/i/index.blood", "/// About.\nnamespace pair\n")?
+        std.sys.write_text("/i/more.blood", "namespace pair\n")?
+        let pair = read_package("/i")?
+        assert pair.entry == "pair.main" && pair.files.len() == 2 && pair.manifest.contains("name: \"pi_blood.extension\"")
+        assert key_of(package) != key_of(pair) && key_of(pair) == key_of(read_package("/i")?)
+        std.sys.write_text("/i/index.blood", "pub fn main() {}")?
+        let refused: Option<Package> = try read_package("/i")
+        assert refused.is_none()
+    }
+}
+
+test "extensions are built against the package in this repository" {
+    provide { std.sys.Host } {
+        let carried = api_files()
+        let names: Vec<str> = ["package.blood"]
+        for entry in std.sys.Fs.list("packages/extension/src")? { names.push("src/${entry.name}") }
+        assert carried.len() == names.len()
+        for file in carried {
+            assert names.contains(file.path)
+            // If this fails, run tools/extension_api.py.
+            assert file.text == std.sys.Fs.read_text("packages/extension/${file.path}")?
+        }
+    }
+}

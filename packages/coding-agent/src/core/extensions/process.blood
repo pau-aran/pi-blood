@@ -1,0 +1,66 @@
+/// The process of an extension: one JSON message to a line on its stdin and stdout.
+namespace pi_blood.coding_agent.extensions
+
+/// How much of an extension's stderr is kept to explain why it has ended.
+priv const STDERR_TAIL: u64 = 4096
+/// How long it may take to exit once its stdin is closed.
+priv const EXIT_GRACE_NS: u64 = 2_000_000_000
+
+priv linear struct Process { child: std.sys.IoChild, stdout: std.bytes.Bytes, stderr: std.bytes.Bytes, last_event: u64 }
+
+/// The extension has ended, or closed its side. `reason` has its last words.
+priv struct Ended { reason: str }
+
+/// In a session of its own, so that it cannot read the user's terminal and dies with its children.
+priv fn spawn(program: str, cwd: str, env: Vec<(str, str)>) -> Process needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command(program)
+    std.sys.in_dir(mut command, cwd)
+    command.env = .Some(["$key=$value" for (key, value) in env])
+    let options = std.sys.SpawnOptions { own_group: true, detached: true, reset_sigpipe: true, stdin: .Pipe, stdout: .Capture, stderr: .Capture }
+    Process { child: std.sys.spawn_io(command, options)?, stdout: std.bytes.Bytes.new(), stderr: std.bytes.Bytes.new(), last_event: 0 }
+}
+
+priv fn write_message(mut p: Process, message: std.json.Value) fails { Ended } {
+    p.child.write_all("${message.encode()}\n") catch { std.sys.IoError { .. } => fail ended(mut p) }
+}
+
+/// The next message, waited for at most `wait_ns`. Lines that are not JSON objects are skipped.
+priv fn read_message(mut p: Process, wait_ns: u64) -> Option<std.json.Value> fails { Ended } {
+    if p.stdout.view_of().find_byte(0, p.stdout.len(), '\n') == p.stdout.len() {
+        let count = try { p.child.read_stdout_within(mut p.stdout, wait_ns)? } catch {
+            // A child of the extension can keep its stdout open after it has exited.
+            std.sys.IoError { kind: .TimedOut, .. } => {
+                if (p.child.try_wait() ?? .None).is_some() { fail ended(mut p) }
+                return .None
+            },
+            std.sys.IoError { .. } => fail ended(mut p),
+        }
+        keep_stderr(mut p)
+        if count == 0 { fail ended(mut p) }
+    }
+    let end = p.stdout.view_of().find_byte(0, p.stdout.len(), '\n')
+    if end == p.stdout.len() { return .None }
+    let message = (try std.json.Value.parse_bytes(p.stdout.view_range(0, end))).ok()
+    p.stdout.consume(end + 1)
+    message
+}
+
+priv fn keep_stderr(mut p: Process) {
+    while (p.child.read_stderr_within(mut p.stderr, 0) ?? 0) > 0 {}
+    if p.stderr.len() > STDERR_TAIL { p.stderr.consume(p.stderr.len() - STDERR_TAIL) }
+}
+
+priv fn ended(mut p: Process) -> Ended {
+    let _ = p.child.wait_within(100_000_000) ?? .None
+    keep_stderr(mut p)
+    let tail = std.text.from_utf8_lossy(p.stderr).trim()
+    Ended { reason: if tail.is_empty() { "The extension has ended" } else { "The extension has ended: $tail" } }
+}
+
+/// Closes stdin, and kills what is left of the process group after a while.
+priv fn stop(move p: Process) needs { std.sys.Process } {
+    let Process { child, .. } = move p
+    child.close_stdin()
+    let _ = child.wait_within(EXIT_GRACE_NS) ?? .None
+    std.sys.IoChild.abort(move child)
+}

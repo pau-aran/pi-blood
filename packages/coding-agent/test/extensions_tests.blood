@@ -1,0 +1,74 @@
+namespace pi_blood.coding_agent.extensions
+
+/// Whether extensions can be built here. Without the toolchain there is nothing to test.
+pub fn can_build() -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let command = std.sys.command("blood")
+    std.sys.arg(mut command, "--version")
+    let answer: Option<std.sys.Output> = try std.sys.Process.run(command)
+    if answer.is_some() { return true }
+    std.sys.Stdio.eprintln("skipped: there is no `blood` on PATH to build an extension with")
+    false
+}
+
+/// The example extensions `names`, running. Their programs are kept in the build directory of the user.
+pub fn open_examples(names: Vec<str>, facts: Facts) -> Hub
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.test.Asserts }
+    fails { std.sys.IoError }
+{
+    let extra = [std.sys.Fs.resolve("examples/extensions/$name")? for name in names]
+    let hub = open_hub(Facts { cwd: std.sys.Fs.resolve(".")?, ..facts.clone() })
+    let errors = hub.start(Places { extra }, true)
+    for error in errors { std.sys.Stdio.eprintln(error.text()) }
+    assert errors.is_empty()
+    hub
+}
+
+/// Answers the next dialog.
+priv fn answer_dialog(hub: Hub, value: std.json.Value) needs { std.sys.Clock } {
+    while hub.next_wish(10_000) is .Some(wish) {
+        if is_dialog(wish.method) { return hub.answer(wish.id, value) }
+    }
+}
+
+priv fn ask(hub: Hub, event: std.json.Value) -> str needs { std.sys.Clock, std.sys.Process } {
+    let never = std.tasks.CancelSource.new()
+    defer never.close()
+    let answer = hub.deliver(0, event, never) { _, _ => .None }
+    match answer { .Done(value) => value.encode(), .Refused(reason) => reason }
+}
+
+test "an extension in Blood is built and run, with a tool, a command and a hook" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !can_build() { return }
+        let hub = open_examples(["hello.blood"], Facts { mode: "rpc" })?
+        defer close(move hub)
+        let card = hub.cards()[0].clone()
+        assert card.tools.len() == 1 && card.tools[0].spec.name == "greet" && card.commands[0].name == "hello" && hub.listeners("tool_call") == [0]
+        let call = event("tool", [("toolName", .Str("greet")), ("params", object([("name", .Str("Bob"))]))])
+        assert ask(hub, call) == r#"{"content":[{"type":"text","text":"Hello, Bob! You are number 1."}]}"#
+        scope {
+            // The user says no.
+            let user = fork { answer_dialog(hub, .Bool(false)) }
+            let asked = event("tool_call", [("toolName", .Str("bash")), ("input", object([("command", .Str("rm -rf /"))]))])
+            assert ask(hub, asked) == r#"{"block":true,"reason":"Blocked by user"}"#
+            std.tasks.Task.join_ok(move user)
+        }
+        hub.stop_all()
+        assert hub.cards().is_empty()
+    }
+}
+
+test "an extension of the user decides whether a project is trusted" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !can_build() { return }
+        let dir = std.r#test.TempDir.with_prefix("trust")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let hub = open_examples(["helpers.blood"], Facts { mode: "print" })?
+        defer close(move hub)
+        provide { Extensions.Running(hub) } {
+            assert trust_answer(dir.path()).is_none()
+            std.sys.write_text(dir.join(".trusted-by-me")?, "")?
+            assert trust_answer(dir.path()) == .Some((true, false))
+        }
+    }
+}

@@ -1,0 +1,288 @@
+/// What runs beside the view for extensions: their wishes on the way to the screen, and commands and keys of
+/// theirs that do not wait for the end of a turn.
+namespace pi_blood.coding_agent.interactive
+
+/// Lines for the worker that no user can type. The first starts the extensions' session, the second has it look at
+/// what they have sent, and the third is followed by an extension's place and a key.
+priv const START: str = "\u{0}start"
+priv const NEWS: str = "\u{0}news"
+priv const PRESS: str = "\u{0}press "
+
+/// What an extension is to do at once, even during a turn.
+@derive(Eq, Show)
+priv enum Aside {
+    Press { at: u64, key: str },
+    Command { at: u64, name: str, args: str },
+    Complete { at: u64, command: str, name: str, prefix: str },
+}
+
+/// Runs `body` beside the tasks that serve extensions. In the end dialogs are answered as if they were closed.
+@inline
+priv fn attending(
+    asides: std.sync.Channel<Aside>, applied: std.sync.Mutex<u64>, updates: std.sync.Channel<Update>, wake: terminal.WakeChannel, body: () -> i32,
+) -> i32
+    needs { pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.tasks.Tasks, terminal.TermWakeSys }
+{
+    let waker = wake.waker()
+    let over = std.tasks.CancelSource.new()
+    defer over.close()
+    let status = 0i32
+    scope {
+        let forwarder = fork {
+            let reporter = Reporter { updates: updates.sink(), waker }
+            forward_wishes(applied, over, reporter)
+            close_reporter(move reporter)
+        }
+        let helper = fork {
+            let reporter = Reporter { updates: updates.sink(), waker }
+            while (try asides.recv()).ok() is .Some(aside) { take_aside(aside, over, reporter) }
+            close_reporter(move reporter)
+        }
+        status = body()
+        pi_blood.coding_agent.extensions.Extensions.shut_desk()
+        over.cancel()
+        std.sync.Channel.close(asides)
+        std.tasks.Task.join_ok(move forwarder)
+        std.tasks.Task.join_ok(move helper)
+    }
+    status
+}
+
+/// An extension goes on once the view has done what it wants.
+priv fn forward_wishes(applied: std.sync.Mutex<u64>, over: std.tasks.CancelSource, reporter: Reporter)
+    needs { pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, terminal.TermWakeSys }
+{
+    let sent: u64 = applied.with { count => count }
+    while !over.is_cancelled() {
+        // `/reload` can bring the first extension.
+        if pi_blood.coding_agent.extensions.Extensions.cards().is_empty() {
+            std.time.sleep(std.time.millis(50))
+            continue
+        }
+        if pi_blood.coding_agent.extensions.Extensions.next_wish(100) is .Some(wish) {
+            send_update(reporter, .Wish(wish))
+            sent += 1
+            let started = std.sys.Clock.now()
+            while applied.with({ count => count < sent }) && !over.is_cancelled() && std.sys.Clock.now() - started < 300_000_000 { std.time.sleep(std.time.millis(1)) }
+            sent = applied.with { count => std.num.max(count, sent) }
+        } else if pi_blood.coding_agent.extensions.Extensions.has_news() { send_update(reporter, .News) }
+    }
+}
+
+priv fn take_aside(aside: Aside, over: std.tasks.CancelSource, reporter: Reporter) needs { pi_blood.coding_agent.extensions.Extensions, terminal.TermWakeSys } {
+    match aside {
+        .Press { at, key } => {
+            let _ = pi_blood.coding_agent.extensions.Extensions.send(at, pi_blood.coding_agent.extensions.event("shortcut", [("key", .Str(key.clone()))]), over) { _, _ => .None }
+        },
+        .Command { at, name, args } => {
+            let _ = pi_blood.coding_agent.extensions.Extensions.send(at, pi_blood.coding_agent.extensions.event("command", [("name", .Str(name.clone())), ("args", .Str(args.clone()))]), over) { _, _ => .None }
+        },
+        .Complete { at, command, name, prefix } => {
+            let answer = pi_blood.coding_agent.extensions.Extensions.send(at, pi_blood.coding_agent.extensions.event("complete", [("name", .Str(name.clone())), ("prefix", .Str(prefix.clone()))]), over) { _, _ => .None }
+            let items = if answer is .Done(value) { pi_blood.coding_agent.extensions.items_in(value, "items") } else { [] }
+            let offered: Vec<Offered> = []
+            for item in items {
+                let value = pi_blood.coding_agent.extensions.text_in(item, "value")
+                let label = pi_blood.coding_agent.extensions.text_in(item, "label")
+                offered.push(Offered { label: if label.is_empty() { value.clone() } else { label }, detail: pi_blood.coding_agent.extensions.text_in(item, "description"), value, search: "" })
+            }
+            send_update(reporter, .Offered { command: command.clone(), prefix: prefix.clone(), offered })
+        },
+    }
+}
+
+/// Lets the extension at `at` draw what `event` is about. `.None` if it does not.
+priv fn drawn(at: u64, event: std.json.Value) -> Option<Drawing> needs { pi_blood.coding_agent.extensions.Extensions } {
+    let never = std.tasks.CancelSource.new()
+    defer never.close()
+    let lines: Vec<std.json.Value> = []
+    for expanded in [false, true] {
+        let answer = pi_blood.coding_agent.extensions.Extensions.send(at, pi_blood.coding_agent.extensions.with_field(event, "expanded", .Bool(expanded)), never) { _, _ => .None }
+        let .Done(value) = answer else { return .None }
+        if value.get_view("lines").is_none() { return .None }
+        lines.push(pi_blood.coding_agent.extensions.value_in(value, "lines"))
+    }
+    .Some(Drawing { short: lines[0].clone(), full: lines[1].clone() })
+}
+
+/// The extension that draws the tool `name`: the first that asked to draw the tools of others, or its own.
+priv fn drawer_of(cards: Vec<pi_blood.coding_agent.extensions.Card>, name: str) -> Option<u64> {
+    for card in cards { if card.drawn_tools.any({ start => name.starts_with(start) }) { return .Some(card.at) } }
+    for card in cards {
+        for tool in card.tools { if tool.spec.name == name { return if tool.renders { .Some(card.at) } else { .None } } }
+    }
+    .None
+}
+
+priv fn draw_call(call: pi_blood.ai.message.ToolCall) -> Option<Drawing> needs { pi_blood.coding_agent.extensions.Extensions } {
+    let at = drawer_of(pi_blood.coding_agent.extensions.Extensions.cards(), call.name)?
+    drawn(at, pi_blood.coding_agent.extensions.event("render_call", [("toolName", .Str(call.name.clone())), ("toolCallId", .Str(call.id.clone())), ("args", call.arguments.clone())]))
+}
+
+priv fn draw_result(result: pi_blood.ai.message.ToolResult) -> Option<Drawing> needs { pi_blood.coding_agent.extensions.Extensions } {
+    let at = drawer_of(pi_blood.coding_agent.extensions.Extensions.cards(), result.tool_name)?
+    drawn(at, pi_blood.coding_agent.extensions.event("render_result", [
+        ("toolName", .Str(result.tool_name.clone())), ("toolCallId", .Str(result.call_id.clone())), ("content", pi_blood.coding_agent.message_json.parts_value(result.content.view_of())),
+        ("details", result.details.clone() ?? .Null), ("isError", .Bool(result.is_error)),
+    ]))
+}
+
+/// Has extensions draw what is theirs in a session.
+priv fn extras_of(shown: Vec<pi_blood.coding_agent.session.Shown>) -> Extras needs { pi_blood.coding_agent.extensions.Extensions } {
+    let extras = Extras {}
+    let messages: Vec<pi_blood.ai.message.Message> = []
+    for item in shown {
+        if item is .Own(value) { extras.own.push(if pi_blood.coding_agent.extensions.text_in(value, "role") == "custom" { own_message(value) } else { own_entry(value) }) }
+        if item is .Message(message) { messages.push(message.clone()) }
+    }
+    extras.drawings = drawings_of(messages)
+    extras
+}
+
+/// How the tool calls and results among `messages` are drawn, each with its call and whether it is a result.
+priv fn drawings_of(messages: Vec<pi_blood.ai.message.Message>) -> Vec<(str, bool, Drawing)> needs { pi_blood.coding_agent.extensions.Extensions } {
+    let found: Vec<(str, bool, Drawing)> = []
+    if !pi_blood.coding_agent.extensions.Extensions.cards().any({ card => !card.drawn_tools.is_empty() || card.tools.any({ tool => tool.renders }) }) { return found }
+    for message in messages {
+        if message is .Assistant(reply) {
+            for block in reply.content {
+                if block is .Call(call) && draw_call(call) is .Some(drawing) { found.push((call.id.clone(), false, drawing)) }
+            }
+        }
+        if message is .ToolResult(result) && draw_result(result) is .Some(drawing) { found.push((result.call_id.clone(), true, drawing)) }
+    }
+    found
+}
+
+/// How a message with the role `custom` looks, or `.None` if the user is not to see it.
+priv fn own_message(message: std.json.Value) -> Option<Own> needs { pi_blood.coding_agent.extensions.Extensions } {
+    if !pi_blood.coding_agent.extensions.flag_in(message, "display") { return .None }
+    let kind = pi_blood.coding_agent.extensions.text_in(message, "customType")
+    let content = pi_blood.coding_agent.extensions.value_in(message, "content")
+    let text = content.as_str() ?? std.text.join([pi_blood.coding_agent.extensions.text_in(item, "text") for item in pi_blood.coding_agent.extensions.list_items(content) if pi_blood.coding_agent.extensions.text_in(item, "type") == "text"], "\n")
+    let drawing: Option<Drawing> = .None
+    for card in pi_blood.coding_agent.extensions.Extensions.cards() {
+        if drawing.is_none() && card.message_types.contains(kind) { drawing = drawn(card.at, pi_blood.coding_agent.extensions.event("render_message", [("message", message.clone())])) }
+    }
+    .Some(Own { label: kind, text, drawing })
+}
+
+/// How an entry of an extension looks. Without a drawing the user does not see it.
+priv fn own_entry(entry: std.json.Value) -> Option<Own> needs { pi_blood.coding_agent.extensions.Extensions } {
+    if pi_blood.coding_agent.extensions.text_in(entry, "type") != "custom" { return .None }
+    let kind = pi_blood.coding_agent.extensions.text_in(entry, "customType")
+    for card in pi_blood.coding_agent.extensions.Extensions.cards() {
+        if card.entry_types.contains(kind) && drawn(card.at, pi_blood.coding_agent.extensions.event("render_entry", [("entry", entry.clone())])) is .Some(drawing) {
+            return .Some(Own { label: kind, text: "", drawing: .Some(drawing) })
+        }
+    }
+    .None
+}
+
+/// Hands the view what the last `Conversation.run` or an extension says, and remembers how it went.
+priv struct Following {
+    priv gauge: pi_blood.coding_agent.conversation.Gauge,
+    priv system: u64,
+    /// Whether to show what the provider's cache costs.
+    priv tells_warming: bool,
+    /// Whether the model was asked.
+    priv ran: bool = false,
+    /// Whether an extension has gone to another session.
+    priv moved: bool = false,
+}
+
+priv fn following(c: pi_blood.coding_agent.conversation.Conversation) -> Following { Following { gauge: c.gauge(), system: c.system_tokens(), tells_warming: tells_warming(c.settings) } }
+
+priv fn follow(mut f: Following, progress: pi_blood.coding_agent.conversation.Progress, queue: std.sync.Mutex<Queue>, reporter: Reporter)
+    needs { pi_blood.coding_agent.extensions.Extensions, terminal.TermWakeSys }
+{
+    if progress is .Agent(event) {
+        send_update(reporter, .Agent(event.clone()))
+        if event is .ToolStart(call) && draw_call(call) is .Some(drawing) { send_update(reporter, .Drawn { call_id: call.id.clone(), is_result: false, drawing }) }
+        if event is .ToolEnd(result) && draw_result(result) is .Some(drawing) { send_update(reporter, .Drawn { call_id: result.call_id.clone(), is_result: true, drawing }) }
+    }
+    let before = f.gauge
+    let system = f.system
+    match progress {
+        .User(message) => f.gauge.add(message, system),
+        .Agent(.AssistantEnd(reply)) => f.gauge.add(.Assistant(reply.clone()), system),
+        .Agent(.ToolMessage(result)) => f.gauge.add(.ToolResult(result.clone()), system),
+        .CompactionEnd { outcome: .Ok(_), .. } => f.gauge.known = false,
+        // Prompts can join the run again.
+        .GoesOn => {
+            queue.with { mut q => q.open = true }
+            send_update(reporter, .Began(.Working))
+        },
+        .CacheWarmed(entry) if f.tells_warming => send_update(reporter, .Warmed { cost: cost_of(entry) }),
+        .Moved => f.moved = true,
+        _ => {},
+    }
+    if progress is .User(_) | .Agent(_) { f.ran = true }
+    if f.gauge != before { send_update(reporter, .Gauge(f.gauge)) }
+    report_progress(progress, reporter)
+}
+
+/// Does what extensions have asked for, and tells them that the run is over if there was one.
+priv fn settle_added(
+    conversation: std.sync.Mutex<pi_blood.coding_agent.conversation.Conversation>, queue: std.sync.Mutex<Queue>, ended: Option<pi_blood.ai.message.StopReason>, cancel: std.tasks.CancelSource, reporter: Reporter,
+) -> Option<pi_blood.ai.message.StopReason>
+    needs { http.Client, pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks, terminal.TermWakeSys }
+{
+    if pi_blood.coding_agent.extensions.Extensions.cards().is_empty() && !pi_blood.coding_agent.extensions.Extensions.has_news() { return .None }
+    let again: Option<pi_blood.ai.message.StopReason> = .None
+    try {
+        conversation.with { mut c =>
+            let f = following(c)
+            let all = together(c.settings).steering
+            let stop = ended ?? .Stop
+            if ended.is_none() && c.catch_up(cancel, { progress => follow(mut f, progress, queue, reporter) }) {
+                queue.with { mut q => q.open = true }
+                send_update(reporter, .Began(.Working))
+                stop = c.run_inputs(cancel, { => inputs_of(take_steering(queue, all, reporter)) }, { => false }, { => [] }) { progress => follow(mut f, progress, queue, reporter) }?
+            }
+            if ended.is_some() || f.ran { stop = c.settle(stop, cancel, { => inputs_of(take_steering(queue, all, reporter)) }, { => false }, { => [] }) { progress => follow(mut f, progress, queue, reporter) }? }
+            if f.ran { again = .Some(stop) }
+            if f.moved { show_session(c, reporter) }
+            if c.wants_exit() { send_update(reporter, .Exit) }
+        }
+    } catch {
+        pi_blood.coding_agent.conversation.ConversationError { message } => send_update(reporter, .TurnFailed(message)),
+    }
+    if again.is_some() { conversation.with { c => show_status(c, reporter) } }
+    again
+}
+
+priv fn inputs_of(texts: Vec<str>) -> Vec<pi_blood.coding_agent.conversation.Input> { [pi_blood.coding_agent.conversation.Input { text: text.clone() } for text in texts] }
+
+/// Runs one of the lines above. Returns false for any other.
+priv fn run_added(conversation: std.sync.Mutex<pi_blood.coding_agent.conversation.Conversation>, queue: std.sync.Mutex<Queue>, text: str, cancel: std.tasks.CancelSource, reporter: Reporter) -> bool
+    needs { http.Client, pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks, terminal.TermWakeSys }
+{
+    if text == NEWS { return true }
+    if text == START {
+        conversation.with { mut c =>
+            c.meet_extensions("startup")
+            show_preferences(c, reporter)
+            show_status(c, reporter)
+        }
+        return true
+    }
+    let .Ok(rest) = try std.text.strip_prefix(text, PRESS) else { return false }
+    let end = rest.find(" ") ?? rest.len()
+    let at = std.num.parse_u64(rest[..end]) ?? 0
+    conversation.with { mut c =>
+        let f = following(c)
+        c.press(at, rest[std.num.min(end + 1, rest.len())..], cancel) { progress => follow(mut f, progress, queue, reporter) }
+        if f.moved { show_session(c, reporter) }
+        show_status(c, reporter)
+    }
+    true
+}
+
+/// The preferences once more, without the warnings that have been shown.
+priv fn show_preferences(c: pi_blood.coding_agent.conversation.Conversation, reporter: Reporter) needs { std.sys.Fs, std.sys.Process, terminal.TermWakeSys } {
+    let now = preferences_now(c)
+    now.warnings = []
+    now.untrusted = false
+    send_update(reporter, .Preferences(now))
+}
