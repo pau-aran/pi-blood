@@ -1,0 +1,215 @@
+/// What `/mcp` shows of the servers and does with them.
+namespace pi_blood.coding_agent.mcp
+
+/// What the user can do with a server. `here` is for this project only.
+@derive(Copy)
+pub enum Change { Reconnect, Logout, Enable { on: bool, here: bool }, Expose { exposure: Exposure } }
+
+/// Why something could not be done.
+pub struct Refused { pub message: str }
+
+/// How long the user has to sign in.
+priv const SIGN_IN_MS: u64 = 300_000
+
+priv const USAGE: str = "Use it as /mcp, /mcp <server>, or /mcp tools|login|logout|reconnect|enable|disable|expose <server>"
+
+priv fn unknown_server(name: str) -> Refused { Refused { message: "There is no MCP server \"$name\"" } }
+
+/// What follows `/mcp` in `text`, or `.None` if it is something else.
+pub fn read_command(text: str) -> Option<str> {
+    let rest = (try std.text.strip_prefix(text.trim(), "/mcp")).ok()?
+    if rest.is_empty() || rest.starts_with(" ") { .Some(rest.trim()) } else { .None }
+}
+
+/// Runs `/mcp` with `argument` and returns what to show. `show` gets the address of a sign-in page.
+/// Servers that are still connecting get `wait_ms`.
+pub fn run_command(argument: str, show: str -> (), pasted: () -> str, wait_ms: u64, cancel: std.tasks.CancelSource) -> str
+    needs { Mcp }
+    fails { Refused }
+{
+    let words = [word.clone() for word in argument.split(" ") if !word.is_empty()]
+    if words.is_empty() { return describe_servers(Mcp.reports(wait_ms, cancel)) }
+    if words.len() == 1 { return describe_report(report_of(words[0], wait_ms, cancel)?) }
+    let name = words[1]
+    let rest = std.text.join(words.slice(2, words.len()), " ")
+    if words[0] == "expose" {
+        let .Some(exposure) = exposure_named(rest) else { fail Refused { message: "Use it as /mcp expose <server> codemode|deferred|direct|hidden" } }
+        return Mcp.change(name, .Expose(exposure))?
+    }
+    if words[0] is "enable" | "disable" && rest is "" | "--project" {
+        return Mcp.change(name, .Enable { on: words[0] == "enable", here: !rest.is_empty() })?
+    }
+    if !rest.is_empty() { fail Refused { message: USAGE.clone() } }
+    match words[0] {
+        "tools" => describe_tools(report_of(name, wait_ms, cancel)?),
+        "login" => Mcp.login(name, show, pasted, cancel)?,
+        "logout" => Mcp.change(name, .Logout)?,
+        "reconnect" => Mcp.change(name, .Reconnect)?,
+        _ => fail Refused { message: USAGE.clone() },
+    }
+}
+
+pub fn report_of(name: str, wait_ms: u64, cancel: std.tasks.CancelSource) -> Report needs { Mcp } fails { Refused } {
+    for report in Mcp.reports(wait_ms, cancel) {
+        if report.config.name == name { return report.clone() }
+    }
+    fail unknown_server(name)
+}
+
+/// Opens the sign-in page `url` and says what to do there. `can_paste` is whether the user can give
+/// us the address that the browser ends at.
+pub fn invite(url: str, can_paste: bool) -> str needs { std.sys.Process } {
+    let first = if open_browser(url) { "Allow access in the browser. If it does not show the page, open this address" } else { "Open this address in a browser" }
+    let last = if can_paste { "\n\nIf the browser runs on another machine, paste the address that it ends at here and press Enter." } else { "" }
+    "$first:\n\n$url$last"
+}
+
+/// The servers with those that need the user first.
+pub fn by_need(reports: Vec<Report>) -> Vec<Report> {
+    let sorted = [report.clone() for report in reports if needs_attention(report)]
+    for report in reports {
+        if !needs_attention(report) { sorted.push(report.clone()) }
+    }
+    sorted
+}
+
+priv fn needs_attention(report: Report) -> bool { report.status.state is .Failed(_) | .NeedsSignIn | .Disconnected(_) }
+
+priv fn describe_servers(reports: Vec<Report>) -> str {
+    if reports.is_empty() { return "There are no MCP servers in mcp.json" }
+    std.text.join([describe_report(report) for report in by_need(reports)], "\n")
+}
+
+/// The file that a server comes from.
+priv fn scope_name(server: ServerConfig) -> str { if server.from_project { "project" } else { "user" } }
+
+/// The command line or the URL.
+pub fn ServerConfig.address(server: ServerConfig) -> str {
+    match server.transport {
+        .Stdio { command, args, .. } => if args.is_empty() { command.clone() } else { "$command ${std.text.join(args, " ")}" },
+        .Http { url, .. } => url.clone(),
+    }
+}
+
+/// Everything about one server, in a few lines.
+pub fn describe_report(report: Report) -> str {
+    let server = report.config.clone()
+    let details = report.status.state.describe().replace("\n", "\n  ")
+    let colon = details.find(": ") ?? details.len()
+    let lines: Vec<str> = ["${server.name}: ${details[..colon]} (${server.exposure.name()}, ${scope_name(server)})", "  ${server.address()}"]
+    if colon < details.len() { lines.push("  ${details[colon + 2..]}") }
+    let tools = [if tool.exposure == server.exposure { tool.remote.clone() } else { "${tool.remote} (${tool.exposure.name()})" } for tool in report.status.tools]
+    if !tools.is_empty() { lines.push("  tools: ${std.text.join(tools, ", ")}") }
+    if report.status.has_resources { lines.push("  has resources") }
+    std.text.join(lines, "\n")
+}
+
+/// The state, the number of tools, the exposure and the source, in one line.
+pub fn summarize(report: Report) -> str {
+    let state = report.status.state.describe().replace("\n", " ")
+    let n = report.status.tools.len()
+    let tools = if report.status.state is .Connected { ", $n ${if n == 1 { "tool" } else { "tools" }}" } else { "" }
+    "${report.config.exposure.name()}, ${scope_name(report.config)}$tools, $state"
+}
+
+/// The tools of a server with how the model reaches each.
+priv fn describe_tools(report: Report) -> str {
+    if report.status.tools.is_empty() { return "MCP server \"${report.config.name}\" is ${report.status.state.describe()} and has no tools" }
+    let lines: Vec<str> = []
+    for tool in report.status.tools {
+        let about = tool.description[..tool.description.find("\n") ?? tool.description.len()].trim()
+        lines.push("${tool.remote} (${tool.exposure.name()})${if about.is_empty() { "" } else { ": $about" }}")
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Whether the project's file may get choices for a server that the user's file defines.
+pub fn ServerConfig.may_override(config: ServerConfig, cwd: str, trusted: bool) -> bool {
+    trusted && !config.from_project && config.saved_in != project_config_path(cwd)
+}
+
+pub fn Servers.change(servers: Servers, name: str, change: Change) -> str
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    fails { Refused }
+{
+    try {
+        let i = servers.index_of(name)?
+        if change is .Logout {
+            return if servers.logout(name)? { "Signed out of MCP server \"$name\"" } else { "There are no credentials for MCP server \"$name\"" }
+        }
+        change_server(servers.list[i], change, servers.place())?
+    } catch {
+        Refused { message } => fail Refused { message },
+        BadEntry { message } => fail Refused { message },
+        pi_blood.mcp.SignInError { message, .. } => fail Refused { message },
+        std.sys.IoError { kind, path } => fail Refused { message: "$path: ${kind.message()}" },
+        error => fail Refused { message: error.text() },
+    }
+}
+
+priv fn change_server(server: Server, change: Change, place: Place) -> str
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    fails { Refused, BadEntry, std.sys.IoError }
+{
+    let now = config_of(server)
+    let name = now.name.clone()
+    match change {
+        .Reconnect => {
+            if !now.enabled { fail Refused { message: "MCP server \"$name\" is disabled" } }
+            reconnect(server, place)
+        },
+        .Enable { on, here } => {
+            if here && !now.may_override(place.session_dir, place.trusted) { fail Refused { message: "Only a trusted project can enable or disable a server of the user" } }
+            let path = if here { project_config_path(place.session_dir) } else { now.saved_in }
+            write_choice(path, name, "enabled", .Bool(on))?
+            server.config.with { mut config =>
+                config.enabled = on
+                config.saved_in = path
+            }
+            if on { return reconnect(server, place) }
+            switch_off(server)
+            "MCP server \"$name\" is disabled${if here { " in this project" } else { "" }}"
+        },
+        .Logout => fail Refused { message: USAGE.clone() },
+        .Expose(exposure) => {
+            write_choice(now.saved_in, name, "exposure", .Str(exposure.name()))?
+            server.config.with { mut config => config.exposure = exposure }
+            let config = config_of(server)
+            server.status.with { mut status =>
+                for tool in mut status.tools { tool.exposure = config.exposure_of(tool.remote) }
+            }
+            "The tools of MCP server \"$name\" are now ${exposure.name()}"
+        },
+    }
+}
+
+/// Connects the server and says how that went.
+priv fn reconnect(server: Server, place: Place) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let _ = connect_now(server, place)
+    "MCP server \"${config_of(server).name}\": ${state_of(server).describe()}"
+}
+
+priv fn switch_off(server: Server) needs { http.Client, std.sys.Process } {
+    server.client.with { mut client =>
+        empty(mut client)
+        server.status.with { mut status =>
+            status.state = .Disabled
+            status.tools = []
+            status.has_resources = false
+        }
+    }
+}
+
+pub fn Servers.guided_login(servers: Servers, name: str, show: str -> (), pasted: () -> str, cancel: std.tasks.CancelSource) -> str
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    fails { Refused }
+{
+    let was_needed = try { within(SIGN_IN_MS, cancel) { servers.login(name, show, pasted)? } } catch {
+        pi_blood.mcp.SignInError { message, .. } => fail Refused { message },
+        pi_blood.mcp.Error.Cancelled => fail Refused { message: "The sign-in to MCP server \"$name\" has ended without a token" },
+        error => fail Refused { message: error.text() },
+    }
+    if !was_needed { return "You are signed in to MCP server \"$name\" already" }
+    let state = state_of(servers.list[servers.index_of(name) catch { pi_blood.mcp.SignInError { message, .. } => fail Refused { message } }])
+    "Signed in to MCP server \"$name\": ${state.describe()}"
+}

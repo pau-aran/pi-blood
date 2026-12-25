@@ -1,0 +1,72 @@
+/// `/mcp`: a list of the servers, and one of what can be done with each. The choices are commands
+/// that can also be typed.
+namespace pi_blood.coding_agent.interactive
+
+priv fn run_mcp_command(
+    conversation: std.sync.Mutex<pi_blood.coding_agent.conversation.Conversation>,
+    queue: std.sync.Mutex<Queue>,
+    argument: str,
+    cancel: std.tasks.CancelSource,
+    reporter: Reporter,
+)
+    needs { pi_blood.coding_agent.mcp.Mcp, std.sys.Process, terminal.TermWakeSys }
+{
+    let (cwd, trusted) = conversation.with { c => (c.cwd(), c.settings.trusted) }
+    pi_blood.coding_agent.mcp.Mcp.enter(cwd, trusted)
+    try {
+        let reports = pi_blood.coding_agent.mcp.Mcp.reports(0, cancel)
+        if argument.is_empty() && !reports.is_empty() {
+            send_update(reporter, .Open(servers_dialog(pi_blood.coding_agent.mcp.by_need(reports))))
+            return
+        }
+        let notice = pi_blood.coding_agent.mcp.run_command(
+            argument,
+            { url => send_update(reporter, .Notice(pi_blood.coding_agent.mcp.invite(url, true))) },
+            { => take_address(queue, reporter) },
+            0,
+            cancel,
+        )?
+        send_update(reporter, .Notice(notice))
+        for report in reports {
+            if report.config.name == argument { send_update(reporter, .Open(server_dialog(report, report.config.may_override(cwd, trusted)))) }
+        }
+    } catch {
+        pi_blood.coding_agent.mcp.Refused { message } => if !cancel.is_cancelled() { send_update(reporter, .TurnFailed(message)) },
+    }
+}
+
+/// The address that the user has pasted during a sign-in, or an empty text if there is none yet.
+priv fn take_address(queue: std.sync.Mutex<Queue>, reporter: Reporter) -> str needs { terminal.TermWakeSys } {
+    let address = queue.with { mut q =>
+        let at = q.steering.find_index({ text => text.starts_with("http://") })
+        if at is .Some(i) { q.steering.remove(i) ?? "" } else { "" }
+    }
+    if !address.is_empty() { report_delivery([address.clone()], reporter) }
+    address
+}
+
+priv fn servers_dialog(reports: Vec<pi_blood.coding_agent.mcp.Report>) -> Dialog {
+    let items = [pi_blood.tui.PickerItem { text: report.config.name.clone(), detail: pi_blood.coding_agent.mcp.summarize(report) } for report in reports]
+    new_dialog(.Mcp, pi_blood.tui.new_picker("MCP servers", items), [report.config.name.clone() for report in reports])
+}
+
+/// What can be done with a server. `may_override` is whether this project may have its own choice.
+priv fn server_dialog(report: pi_blood.coding_agent.mcp.Report, may_override: bool) -> Dialog {
+    let server = report.config.clone()
+    let name = server.name.clone()
+    let choices: Vec<(str, str)> = []
+    let signs_in = server.transport is .Http { auth: .OAuth(_), .. }
+    if signs_in && report.status.state is .NeedsSignIn { choices.push(("Sign in", "login $name")) }
+    if !report.status.tools.is_empty() { choices.push(("Show the tools", "tools $name")) }
+    if server.enabled { choices.push(("Reconnect", "reconnect $name")) }
+    if signs_in && !(report.status.state is .NeedsSignIn) { choices.push(("Sign out", "logout $name")) }
+    let (label, verb) = if server.enabled { ("Disable", "disable") } else { ("Enable", "enable") }
+    choices.push((label.clone(), "$verb $name"))
+    if may_override { choices.push(("$label in this project", "$verb $name --project")) }
+    for exposure in ["codemode", "deferred", "direct", "hidden"] { choices.push(("Exposure: $exposure", "expose $name $exposure")) }
+    let now = "expose $name ${server.exposure.name()}"
+    let items = [pi_blood.tui.PickerItem { text: label.clone(), current: command == now } for (label, command) in choices]
+    let picker = pi_blood.tui.new_picker("MCP server $name", items, true)
+    picker.select(0)
+    new_dialog(.Mcp, picker, [command.clone() for (_, command) in choices])
+}
