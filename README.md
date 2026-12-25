@@ -126,6 +126,11 @@ Images in prompts and tool results are shown in Kitty, Ghostty, iTerm2 and WezTe
 `terminal.images` (`"kitty"`, `"iterm2"`, `false`) or `PI_IMAGE_PROTOCOL` decides where that is not found out, and
 `terminal.showImages` and `terminal.imageWidthCells` say whether and how wide.
 
+Where the terminal is known to open links (OSC 8), a click on a link, or on the path of a tool, opens it, and the
+address is not written out unless `markdown.showLinkUrls` is on. `terminal.hyperlinks` (`true`, `false`, `"auto"`) goes
+before `PI_HYPERLINKS` (`1`, `0`, `auto`), and that before what is found out. `terminal.trueColor` and `PI_TRUE_COLOR` do
+the same for 24-bit colors; without them the view uses 256.
+
 A paste of more than 10 lines or 1000 characters shows as a marker such as `[paste #1 +50 lines]`; the prompt gets
 the whole text.
 
