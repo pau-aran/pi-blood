@@ -6,7 +6,7 @@ namespace pi_blood.coding_agent.json_mode
 /// run and are written out, even if a reply failed: the records say that. Diagnostics go to stderr.
 pub fn run(mut conversation: pi_blood.coding_agent.conversation.Conversation, prompts: [pi_blood.coding_agent.conversation.Input]) -> u8
     needs {
-        http.Client, pi_blood.coding_agent.mcp.Mcp, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals,
+        http.Client, pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals,
         std.sys.Stdio, std.tasks.Tasks,
     }
     fails { std.sys.IoError, pi_blood.coding_agent.conversation.ConversationError }
@@ -21,6 +21,8 @@ pub fn run(mut conversation: pi_blood.coding_agent.conversation.Conversation, pr
     pi_blood.coding_agent.ending.until_signal(cancel) {
         provide { pi_blood.coding_agent.print_mode.InterruptibleOutput(cancel) } {
             write_records([header], cancel)
+            conversation.meet_extensions("startup")
+            if conversation.catch_up(cancel, { progress => report_progress(state, progress, cancel) }) { run_one(mut conversation, state, cancel) }
             run_prompts(mut conversation, state, prompts, cancel)
             if cancel.is_cancelled() { 1 } else { 0 }
         }
@@ -33,27 +35,36 @@ priv fn run_prompts(
     prompts: [pi_blood.coding_agent.conversation.Input],
     cancel: std.tasks.CancelSource,
 )
-    needs { http.Client, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    needs { http.Client, pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
 {
     for prompt in prompts {
         if cancel.is_cancelled() { return }
-        state.with { mut s => s.start_prompt(prompt) }
-        let stop = try {
-            conversation.run_inputs(
-                cancel,
-                { => begin_turn(state, cancel) },
-                { progress => report_progress(state, progress, cancel) },
-            )?
-        } catch {
-            pi_blood.coding_agent.conversation.ConversationError { message } => {
-                let records = state.with { mut s => s.run_failed(message) }
-                write_records(records, cancel)
-                pi_blood.ai.message.StopReason.Error
-            },
-        }
-        let records = state.with { mut s => s.after_run(if cancel.is_cancelled() { .Aborted } else { stop }).records }
-        write_records(records, cancel)
+        let .Some(input) = conversation.receive(prompt, cancel) { progress => report_progress(state, progress, cancel) } else { continue }
+        state.with { mut s => s.start_prompt(input) }
+        run_one(mut conversation, state, cancel)
     }
+}
+
+/// Runs what `state` has, or what extensions have sent.
+priv fn run_one(mut conversation: pi_blood.coding_agent.conversation.Conversation, state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, cancel: std.tasks.CancelSource)
+    needs { http.Client, pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+{
+    let stop = try {
+        let stop = conversation.run_inputs(
+            cancel,
+            { => begin_turn(state, cancel) },
+            { progress => report_progress(state, progress, cancel) },
+        )?
+        conversation.settle(stop, cancel, { => begin_turn(state, cancel) }) { progress => report_progress(state, progress, cancel) }?
+    } catch {
+        pi_blood.coding_agent.conversation.ConversationError { message } => {
+            let records = state.with { mut s => s.run_failed(message) }
+            write_records(records, cancel)
+            pi_blood.ai.message.StopReason.Error
+        },
+    }
+    let records = state.with { mut s => s.after_run(if cancel.is_cancelled() { .Aborted } else { stop }).records }
+    write_records(records, cancel)
 }
 
 priv fn begin_turn(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, cancel: std.tasks.CancelSource) -> Vec<pi_blood.coding_agent.conversation.Input>

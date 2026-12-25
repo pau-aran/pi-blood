@@ -1,0 +1,65 @@
+/// Extensions in print, JSON and RPC mode, against a scripted model.
+namespace pi_blood.coding_agent.rpc_server
+
+/// What a client sees that plays `script` while the example extensions `names` run.
+priv fn serve_with(names: Vec<str>, move replies: Vec<http.StubReply>, script: Vec<(str, str)>, dir: str) -> Vec<str>
+    needs {
+        http.Client, http.ClientStubCtrl, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals,
+        std.sys.Stdio, std.sys.Stdio.CaptureControl, std.tasks.Tasks, std.test.Asserts,
+    }
+    fails { std.Malformed, std.sys.IoError, pi_blood.ai.provider.SetupError, pi_blood.coding_agent.conversation.ConversationError }
+{
+    let hub = pi_blood.coding_agent.extensions.open_examples(names, pi_blood.coding_agent.extensions.Facts { mode: "rpc" })?
+    defer pi_blood.coding_agent.extensions.close(move hub)
+    let conversation = pi_blood.coding_agent.conversation.start_test(dir)?
+    scope {
+        let attending = fork { hub.attend() }
+        defer std.tasks.Task.cancel(move attending)
+        provide {
+            pi_blood.coding_agent.extensions.Extensions.Running(hub), pi_blood.coding_agent.mcp.Mcp.None, ScriptedClient(script, std.sync.Atomic.new(0u64)),
+            pi_blood.coding_agent.conversation.ScriptedModel(replies),
+        } {
+            run(move conversation)?
+        }
+    }
+    [ "$line\n" for line in std.sys.Stdio.Capture.stdout_text()?.lines() ]
+}
+
+test "in RPC mode a client answers the dialog of an extension, whose hook then blocks a tool call" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !pi_blood.coding_agent.extensions.can_build() { return }
+        provide { std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let records = serve_with(["hello.blood"], [
+                pi_blood.coding_agent.conversation.calls("bash", r#"{"command":"rm -rf nothing"}"#), pi_blood.coding_agent.conversation.calls("greet", r#"{"name":"Bob"}"#),
+                pi_blood.coding_agent.conversation.says("Done"),
+            ], [
+                ("", r#"{"id":"0","type":"prompt","message":"/hello you"}"#),
+                (r#""id":"0""#, r#"{"id":"1","type":"prompt","message":"go"}"#),
+                (r#""method":"confirm""#, r#"{"type":"extension_ui_response","id":"ui-2","confirmed":false}"#),
+                ("agent_settled", r#"{"id":"2","type":"get_commands"}"#),
+            ], "/")?
+            assert records[0] == "{\"type\":\"extension_ui_request\",\"id\":\"ui-1\",\"method\":\"notify\",\"message\":\"Hello you!\",\"notifyType\":\"info\"}\n"
+            assert answer(records, "0").contains(r#""data":{"disposition":"handled"}"#) && answer(records, "1").contains(r#""disposition":"started""#)
+            assert asked(1).contains("Blocked by user") && asked(2).contains("Hello, Bob! You are number 1.")
+            assert answer(records, "2").contains(r#"{"name":"hello","description":"Say hello","source":"extension""#)
+        }
+    }
+}
+
+test "in RPC mode an extension adds to the session, changes prompts and starts a run of its own" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !pi_blood.coding_agent.extensions.can_build() { return }
+        provide { std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let records = serve_with(["notes.blood"], [pi_blood.coding_agent.conversation.says("First"), pi_blood.coding_agent.conversation.says("Second")], [
+                ("", r##"{"id":"0","type":"prompt","message":"# be brief"}"##),
+                (r#""id":"0""#, r#"{"id":"1","type":"prompt","message":"? why"}"#),
+                ("agent_settled", r#"{"id":"2","type":"prompt","message":"/notes"}"#),
+                ("Second", r#"{"id":"3","type":"get_messages"}"#),
+            ], "/")?
+            assert answer(records, "0").contains("handled") && records.any({ record => record.starts_with(r#"{"type":"entry_appended","entry":{"type":"custom""#) && record.contains("be brief") })
+            assert records.any({ record => record.contains(r#""method":"setStatus","statusKey":"notes","statusText":"1 note"}"#) })
+            assert asked(0).contains("Answer in one sentence: why") && asked(0).contains(r#"The user's notes:\n- be brief"#) && !asked(0).contains("? why")
+            assert answer(records, "2").contains("handled") && asked(1).contains("Sum up my notes")
+        }
+    }
+}

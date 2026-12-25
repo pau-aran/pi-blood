@@ -49,10 +49,40 @@ pub struct Request { pub id: Option<std.json.Value>, pub name: str, pub command:
 /// A line that is no command this program serves. Write `record` as the answer.
 pub struct Rejected { pub record: str }
 
+/// What the client says to the model with `c`, and how it is queued during a run. Extensions see it first.
+pub fn Command.said(c: Command) -> Option<(pi_blood.coding_agent.conversation.Input, str)> {
+    match c {
+        .Prompt { input, behavior } => .Some((input.clone(), match behavior { .Some(.Steer) => "steer", .Some(.FollowUp) => "followUp", .None => "" })),
+        .Steer(input) => .Some((input.clone(), "steer")),
+        .FollowUp(input) => .Some((input.clone(), "followUp")),
+        _ => .None,
+    }
+}
+
+/// `r` with `input` in place of what the client said.
+pub fn Request.saying(r: Request, move input: pi_blood.coding_agent.conversation.Input) -> Request {
+    let command: Command = match r.command {
+        .Prompt { behavior, .. } => .Prompt { input, behavior },
+        .Steer(_) => .Steer { input },
+        .FollowUp(_) => .FollowUp { input },
+        other => other.clone(),
+    }
+    Request { command, ..r.clone() }
+}
+
+/// The answer to a message that an extension has taken.
+pub fn Request.handled(r: Request) -> str { r.ok(.Some(disposition("handled"))) }
+
 /// Whether what follows `c` is for another session.
 pub fn Command.changes_session(c: Command) -> bool {
     c is .NewSession { .. } | .SwitchSession { .. } | .Fork { .. } | .Clone
 }
+
+/// Whether the model is not to see the output of a `bash` command.
+pub fn Command.is_excluded(c: Command) -> bool { c is .Bash { exclude, .. } && exclude }
+
+/// Stands for no request at all.
+pub fn no_request() -> Request { Request { id: .None, name: "", command: .Abort } }
 
 /// Whether the entries of the session are all that it takes to answer `c`.
 pub fn Command.reads_session(c: Command) -> bool {
@@ -313,7 +343,7 @@ pub fn state_of(c: pi_blood.coding_agent.conversation.Conversation) -> State {
     let state = State.new(c.model().to_owned(), session, [message.clone() for message in c.messages()])
     state.thinking = c.thinking()
     state.available = c.available_models()
-    state.commands = commands_value(c)
+    state.commands = object([("commands", pi_blood.coding_agent.extensions.list(c.commands()))])
     state.others = history.other_messages() ?? []
     state.spent = history.usage()
     state.compacted = history.last_compaction().is_some()
@@ -322,6 +352,9 @@ pub fn state_of(c: pi_blood.coding_agent.conversation.Conversation) -> State {
     state.all_follow_up = c.settings.follow_up_mode == "all"
     state
 }
+
+/// Whether the client has said something that is still to reach the model.
+pub fn State.has_queued(s: State) -> bool { pending_count(s) > 0 }
 
 /// Whether a run, a compaction or a `bash` command has yet to end.
 pub fn State.is_busy(s: State) -> bool {
@@ -374,7 +407,7 @@ pub fn State.handle(mut s: State, r: Request) -> Step {
 priv fn query(s: State, command: Command) -> Option<std.json.Value> {
     match command {
         .GetState => .Some(state_data(s)),
-        .GetAvailableModels => .Some(object([("models", .List { items: [model_value(model) for model in s.available].items })])),
+        .GetAvailableModels => .Some(object([("models", .List { items: [pi_blood.coding_agent.registry.model_value(model) for model in s.available].items })])),
         .GetAvailableThinkingLevels => .Some(object([("levels", strings(level_names(s.model)))])),
         .GetCommands => .Some(s.commands.clone()),
         .GetMessages => .Some(object([("messages", .List { items: transcript(s).items })])),
@@ -468,6 +501,58 @@ priv fn queue_update(s: State) -> str {
 /// `inputs` are the user messages for the next model request.
 pub struct Turn { pub records: Vec<str>, pub inputs: Vec<pi_blood.coding_agent.conversation.Input> }
 
+/// Starts a run for what extensions have sent.
+pub fn State.start_unasked(mut s: State) { s.running = true }
+
+/// Takes from `fresh` what extensions can have changed: all of the conversation if it has `moved`, and else what
+/// `progress` does not tell of.
+pub fn State.sync(mut s: State, move fresh: State, moved: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.thinking != fresh.thinking { out.push(record("thinking_level_changed", [("level", .Str(fresh.thinking.name()))])) }
+    if !moved && s.session.name != fresh.session.name { out.push(record("session_info_changed", [("name", if fresh.session.name is .Some(name) { .Str(name.clone()) } else { .Null })])) }
+    s.model = fresh.model.clone()
+    s.thinking = fresh.thinking
+    s.available = fresh.available.clone()
+    s.commands = fresh.commands.clone()
+    if moved {
+        s.messages = fresh.messages.clone()
+        s.others = fresh.others.clone()
+        s.spent = fresh.spent.clone()
+        s.compacted = fresh.compacted
+        s.run_messages = []
+    }
+    s.session = SessionInfo { id: fresh.session.id.clone(), file: fresh.session.file.clone(), name: fresh.session.name.clone() }
+    out
+}
+
+/// The record that shows what an extension wants of the user, if the client can do that.
+pub fn ui_request(wish: pi_blood.coding_agent.extensions.Wish) -> Option<str> {
+    let method = match wish.method {
+        "ui.select" | "ui.confirm" | "ui.input" | "ui.editor" | "ui.notify" | "ui.setStatus" | "ui.setWidget" | "ui.setTitle" => wish.method[3..].clone(),
+        "ui.setEditorText" | "ui.pasteToEditor" => "set_editor_text",
+        _ => return .None,
+    }
+    let fields: Vec<(str, std.json.Value)> = [("id", .Str("ui-${wish.id}")), ("method", .Str(method.clone()))]
+    if wish.params is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let value = if keys[i] == "widgetLines" { pi_blood.coding_agent.extensions.plain_lines(values[i]) } else { values[i].clone() }
+            // As in Pi, what is absent clears a status or widget.
+            if !value.is_null() { fields.push((keys[i].clone(), value)) }
+        }
+    }
+    .Some(record("extension_ui_request", fields))
+}
+
+/// The dialog that `line` answers and what it says, if that is what `line` does. `Null` is a dialog that was closed.
+pub fn ui_response(line: [u8]) -> Option<(u64, std.json.Value)> {
+    let value: std.json.Value = (try std.json.Value.parse_bytes(line)).ok()?
+    if opt_str(value, "type") != .Some("extension_ui_response") { return .None }
+    let id = opt_str(value, "id") ?? ""
+    let number: Option<u64> = if id.starts_with("ui-") { try std.num.parse_u64(id[3..]) } else { .None }
+    let given: std.json.Value = if opt_bool(value, "cancelled") { .Null } else if value.get_view("confirmed") is .Some(yes) { yes.to_owned() } else if value.get_view("value") is .Some(text) { text.to_owned() } else { .Null }
+    .Some((number ?? 0, given))
+}
+
 /// Starts a prompt without an RPC `response` record (for `--mode json`).
 pub fn State.start_prompt(mut s: State, input: pi_blood.coding_agent.conversation.Input) {
     s.running = true
@@ -504,7 +589,7 @@ pub fn State.progress(mut s: State, progress: pi_blood.coding_agent.conversation
         .CompactionEnd { reason, outcome } => {
             s.compacting = ""
             let retry = reason is .Overflow && outcome.is_ok()
-            [compaction_end(mut s, reason_name(reason), outcome, aborted, retry)]
+            [compaction_end(mut s, reason.name(), outcome, aborted, retry)]
         },
         .RetryWait(wait) => {
             let out: Vec<str> = []
@@ -527,7 +612,15 @@ pub fn State.progress(mut s: State, progress: pi_blood.coding_agent.conversation
             .Start => record("summarization_retry_attempt_start", [("source", .Str("compaction")), ("reason", .Str(s.compacting.clone()))]),
             .Finished => record("summarization_retry_finished", []),
         }],
-        .Problem(_) => [],
+        .Custom(message) => custom(mut s, message),
+        .EntryAppended(entry) => [record("entry_appended", [("entry", entry.clone())])],
+        .ExtensionFailed(error) => [record("extension_error", [("extensionPath", .Str(error.path.clone())), ("event", .Str(error.event.clone())), ("error", .Str(error.message.clone()))])],
+        .GoesOn => {
+            let out: Vec<str> = []
+            end_run(mut s, mut out)
+            out
+        },
+        .Problem(_) | .Moved => [],
     }
 }
 
@@ -544,6 +637,14 @@ priv fn user(mut s: State, message: pi_blood.ai.message.Message) -> Vec<str> {
     let out: Vec<str> = []
     push_whole(mut s, mut out, message)
     out
+}
+
+/// A message of an extension, which `get_messages` shows as the extension made it.
+priv fn custom(mut s: State, message: std.json.Value) -> Vec<str> {
+    let read = pi_blood.coding_agent.message_json.from_value(message) ?? .None
+    s.others.push(pi_blood.coding_agent.session.OtherMessage { at: s.messages.len(), value: message.clone(), in_context: read.is_some() })
+    if read is .Some(known) { add_message(mut s, known) }
+    [record("message_start", [("message", message.clone())]), record("message_end", [("message", message.clone())])]
 }
 
 /// Records a message that arrives whole.
@@ -777,6 +878,9 @@ pub fn State.session_changed(mut s: State, r: Request, move fresh: State, text: 
     r.ok(.Some(object(move fields)))
 }
 
+/// Answers a session command that an extension has called off.
+pub fn not_moved(r: Request) -> str { r.ok(.Some(object(if r.command is .Fork(_) { [("text", .Str("")), ("cancelled", .Bool(true))] } else { [("cancelled", .Bool(true))] }))) }
+
 /// Answers the commands for the model and the thinking level, once the server has done what they ask.
 pub fn State.model_changed(mut s: State, r: Request, move model: pi_blood.ai.provider.Model, thinking: pi_blood.ai.message.ThinkingLevel, scoped: bool = false) -> Vec<str> {
     let before = s.model.key()
@@ -787,9 +891,9 @@ pub fn State.model_changed(mut s: State, r: Request, move model: pi_blood.ai.pro
         out.push(record("thinking_level_changed", [("level", .Str(thinking.name()))]))
     }
     let data: Option<std.json.Value> = match r.command {
-        .SetModel { .. } => .Some(model_value(s.model)),
+        .SetModel { .. } => .Some(pi_blood.coding_agent.registry.model_value(s.model)),
         .CycleModel => .Some(if s.model.key() == before { .Null } else {
-            object([("model", model_value(s.model)), ("thinkingLevel", .Str(thinking.name())), ("isScoped", .Bool(scoped))])
+            object([("model", pi_blood.coding_agent.registry.model_value(s.model)), ("thinkingLevel", .Str(thinking.name())), ("isScoped", .Bool(scoped))])
         }),
         .CycleThinkingLevel => .Some(if s.model.efforts.is_empty() { .Null } else { object([("level", .Str(thinking.name()))]) }),
         _ => .None,
@@ -811,16 +915,12 @@ pub fn State.session_named(mut s: State, r: Request) -> Vec<str> {
     [record("session_info_changed", [("name", .Str(name.clone()))]), r.ok(.None)]
 }
 
-priv fn reason_name(reason: pi_blood.coding_agent.conversation.CompactionReason) -> str {
-    match reason { .Threshold => "threshold", .Overflow => "overflow" }
-}
-
 /// An overflow ends the agent run, and the retry is a new one.
 priv fn auto_compaction_start(mut s: State, reason: pi_blood.coding_agent.conversation.CompactionReason) -> Vec<str> {
     let out: Vec<str> = []
-    s.compacting = reason_name(reason)
+    s.compacting = reason.name()
     if reason is .Overflow { end_run(mut s, mut out) }
-    out.push(compaction_start(reason_name(reason)))
+    out.push(compaction_start(reason.name()))
     out
 }
 
@@ -921,7 +1021,7 @@ priv fn bash_data(outcome: pi_blood.coding_agent.bash_tool.Outcome) -> std.json.
 
 priv fn state_data(s: State) -> std.json.Value {
     let fields: Vec<(str, std.json.Value)> = [
-        ("model", model_value(s.model)),
+        ("model", pi_blood.coding_agent.registry.model_value(s.model)),
         ("thinkingLevel", .Str(s.thinking.name())),
         ("isStreaming", .Bool(s.running)),
         ("isCompacting", .Bool(s.is_compacting())),
@@ -939,30 +1039,6 @@ priv fn state_data(s: State) -> std.json.Value {
 
 priv fn mode_name(all: bool) -> str {
     if all { "all" } else { "one-at-a-time" }
-}
-
-priv fn model_value(m: pi_blood.ai.provider.Model) -> std.json.Value {
-    object([
-        ("id", .Str(m.id.clone())),
-        ("name", .Str(m.label())),
-        ("api", .Str(m.api.clone())),
-        ("provider", .Str(m.provider.clone())),
-        ("baseUrl", .Str(m.base_url.clone())),
-        ("reasoning", .Bool(!m.efforts.is_empty())),
-        ("input", strings(if m.images { ["text", "image"].to_vec() } else { ["text"].to_vec() })),
-        ("contextWindow", std.json.Value.from_u64(m.context_window)),
-        ("maxTokens", std.json.Value.from_u64(m.max_output)),
-        ("cost", rates_value(m.rates)),
-    ])
-}
-
-priv fn rates_value(rates: pi_blood.ai.provider.Rates) -> std.json.Value {
-    object([
-        ("input", pi_blood.coding_agent.message_json.dollars_value(rates.input)),
-        ("output", pi_blood.coding_agent.message_json.dollars_value(rates.output)),
-        ("cacheRead", pi_blood.coding_agent.message_json.dollars_value(rates.cache_read)),
-        ("cacheWrite", pi_blood.coding_agent.message_json.dollars_value(rates.cache_write)),
-    ])
 }
 
 /// The text of the newest reply that has any.

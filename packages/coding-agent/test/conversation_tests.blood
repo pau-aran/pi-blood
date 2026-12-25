@@ -63,7 +63,7 @@ fn Conversation.run_turn(
     fails { ConversationError }
 {
     let prompts: Vec<str> = [prompt.clone()]
-    provide { pi_blood.coding_agent.mcp.Mcp.None } {
+    provide { pi_blood.coding_agent.extensions.Extensions.None, pi_blood.coding_agent.mcp.Mcp.None } {
         c.run(cancel, { => std.mem.take(mut prompts) }) { progress =>
             if progress is .Agent(event) { on_event(event) }
         }?
@@ -123,20 +123,21 @@ test "the model edits a file and hears how it went" {
 }
 
 test "every advertised tool runs, and disabled tools do not" {
-    provide { std.sys.Host, pi_blood.coding_agent.mcp.Mcp.None } {
+    provide { std.sys.Host, pi_blood.coding_agent.extensions.Extensions.None, pi_blood.coding_agent.mcp.Mcp.None } {
         let cancel = std.tasks.CancelSource.new()
         defer cancel.close()
         let catalog = all_tools()
         let shell = pi_blood.coding_agent.settings.Shell {}
+        let tools = Toolbox { cwd: "/", enabled: catalog.clone(), owned: [], shell, images: pi_blood.coding_agent.images.Rules {} }
         for tool in catalog {
             let call = pi_blood.ai.message.ToolCall { id: "c1", name: tool.name.clone(), arguments: std.json.Value.parse("{}")? }
-            assert execute(call, "/", catalog.view_of(), cancel, shell, pi_blood.coding_agent.images.Rules {}, { _ => () }) is .Some(result) && result.is_error == (tool.name != "ls")
+            assert execute(call, tools, cancel, { _ => () }) is .Some(result) && result.is_error == (tool.name != "ls")
         }
         let call = pi_blood.ai.message.ToolCall { id: "c1", name: "nope", arguments: .Null }
-        assert execute(call, "/", catalog.view_of(), cancel, shell, pi_blood.coding_agent.images.Rules {}, { _ => () }) is .None
-        let only_read = select_tools(["read"])
+        assert execute(call, tools, cancel, { _ => () }) is .None
+        let only_read = select_tools(["read"], [])
         let bash_call = pi_blood.ai.message.ToolCall { id: "c1", name: "bash", arguments: std.json.Value.parse("{}")? }
-        assert execute(bash_call, "/", only_read.view_of(), cancel, shell, pi_blood.coding_agent.images.Rules {}, { _ => () }) is .None
+        assert execute(bash_call, Toolbox { enabled: only_read, ..tools }, cancel, { _ => () }) is .None
     }
 }
 
@@ -297,6 +298,11 @@ priv fn describe(progress: Progress) -> str {
         .RetryEnd { attempt, error } => if error is .Some(reason) { "gave-up$attempt:$reason " } else { "recovered$attempt " },
         .SummaryRetry(step) => match step { .Wait(_) => "summary-wait ", .Start => "summary-again ", .Finished => "summary-done " },
         .Problem(_) => "problem ",
+        .Custom(_) => "custom ",
+        .EntryAppended(_) => "entry ",
+        .ExtensionFailed(_) => "extension-failed ",
+        .GoesOn => "goes-on ",
+        .Moved => "moved ",
     }
 }
 
@@ -311,7 +317,7 @@ priv fn run_long_turn(mut c: Conversation) -> (pi_blood.ai.message.StopReason, s
     let _ = c.run_turn("one", cancel) { _ => () }?
     let prompts: Vec<str> = [pi_blood.coding_agent.compaction.filler(25_000)]
     let reports = ""
-    let stop = provide { pi_blood.coding_agent.mcp.Mcp.None } { c.run(cancel, { => std.mem.take(mut prompts) }) { progress => reports.push(describe(progress)) }? }
+    let stop = provide { pi_blood.coding_agent.extensions.Extensions.None, pi_blood.coding_agent.mcp.Mcp.None } { c.run(cancel, { => std.mem.take(mut prompts) }) { progress => reports.push(describe(progress)) }? }
     (stop, reports)
 }
 
@@ -367,7 +373,7 @@ priv fn openai_says(delta: str, text: str) -> http.StubReply {
 test "a refusal to summarise leaves the conversation whole" {
     let text = "response.output_text.delta"
     let script: Vec<http.StubReply> = [openai_says(text, "First"), openai_says(text, "Second"), openai_says("response.refusal.delta", "I cannot")]
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel(script) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, pi_blood.coding_agent.extensions.Extensions.None, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel(script) } {
         let c = provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("OPENAI_API_KEY", "test-key")])?) } { start(.Some("gpt-6-luna"), "/", .Unsaved, pi_blood.coding_agent.settings.load_settings("/", "/.pi/agent", "/", .Some(false)), pi_blood.coding_agent.registry.load("/.pi/agent", std.sys.Env.snapshot()))? }
         let _ = run_long_turn(mut c)?
         let cancel = std.tasks.CancelSource.new()
@@ -400,7 +406,7 @@ test "a request that stays too long because its summary failed ends the turn" {
 }
 
 test "a steering message reaches the model behind the tool results" {
-    provide { std.sys.Host, std.tasks.PoolTasks, pi_blood.coding_agent.mcp.Mcp.None, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([calls("read", "{}"), says("Done")]) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, pi_blood.coding_agent.extensions.Extensions.None, pi_blood.coding_agent.mcp.Mcp.None, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([calls("read", "{}"), says("Done")]) } {
         let c = start_test("/")?
         let cancel = std.tasks.CancelSource.new()
         defer cancel.close()
@@ -413,7 +419,7 @@ test "a steering message reaches the model behind the tool results" {
 }
 
 test "a cancel between tool rounds leaves waiting messages where they are" {
-    provide { std.sys.Host, std.tasks.PoolTasks, pi_blood.coding_agent.mcp.Mcp.None, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([says("First"), fills_context(), says("Notes")]) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, pi_blood.coding_agent.extensions.Extensions.None, pi_blood.coding_agent.mcp.Mcp.None, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([says("First"), fills_context(), says("Notes")]) } {
         let c = start_test("/")?
         let cancel = std.tasks.CancelSource.new()
         defer cancel.close()
@@ -428,7 +434,7 @@ test "a cancel between tool rounds leaves waiting messages where they are" {
 
 test "compact follows its instructions, builds on the last summary and is saved" {
     let script: Vec<http.StubReply> = [says("First"), says("Second"), says("Notes"), says("Third"), says("More notes")]
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel(script) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, pi_blood.coding_agent.extensions.Extensions.None, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel(script) } {
         let dir = std.r#test.TempDir.with_prefix("conversation")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let c = start_test(dir.path(), .New(dir.path()))?
@@ -451,7 +457,7 @@ test "compact follows its instructions, builds on the last summary and is saved"
 }
 
 test "a cancelled compaction changes nothing" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([says("First"), says("Second"), says("Notes")]) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, pi_blood.coding_agent.extensions.Extensions.None, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([says("First"), says("Second"), says("Notes")]) } {
         let c = start_test("/")?
         let _ = run_long_turn(mut c)?
         let cancel = std.tasks.CancelSource.new()
@@ -465,7 +471,7 @@ test "a cancelled compaction changes nothing" {
 
 test "a session from Pi goes on here, and its entries stay as they were" {
     let script: Vec<http.StubReply> = [says("Here"), says("Notes"), says("Live"), says("Resumed")]
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel(script) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, pi_blood.coding_agent.extensions.Extensions.None, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel(script) } {
         let dir = std.r#test.TempDir.with_prefix("conversation")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = pi_blood.coding_agent.session.copy_of_tree(dir, "")?
@@ -523,7 +529,7 @@ test "the model, the name and a new session are saved" {
 
 test "add_bash_execution saves bashExecution, respects excludeFromContext, and stays aligned with compaction" {
     let script: Vec<http.StubReply> = [says("First"), says("Second"), says("Notes"), says("Live"), says("Resumed")]
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel(script) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, pi_blood.coding_agent.extensions.Extensions.None, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel(script) } {
         let dir = std.r#test.TempDir.with_prefix("conversation")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let c = start_test(dir.path(), .New(dir.path()))?
@@ -582,7 +588,7 @@ fn typed(texts: Vec<str>) -> Vec<Input> { [Input { text: text.clone() } for text
 
 test "a compaction keeps account of files and usage, across compactions" {
     let script: Vec<http.StubReply> = [calls("read", r#"{"path":"a"}"#), calls("write", r#"{"path":"b","content":""}"#), says("First"), says("Second"), stream_blocks([(r#"{"type":"text","text":""}"#, r#"{"type":"text_delta","text":"Notes"}"#)], "end_turn", 500), says("Third"), says("More notes")]
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel(script) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, pi_blood.coding_agent.extensions.Extensions.None, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel(script) } {
         let dir = std.r#test.TempDir.with_prefix("conversation")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let c = start_test(dir.path(), .New(dir.path()))?

@@ -8,7 +8,7 @@ priv const MCP_WAIT_MS: u64 = 60_000
 /// is complete, or that of the signal that ended the run. Call this before starting any task.
 pub fn run(mut conversation: pi_blood.coding_agent.conversation.Conversation, prompts: [pi_blood.coding_agent.conversation.Input]) -> u8
     needs {
-        http.Client, pi_blood.coding_agent.mcp.Mcp, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals,
+        http.Client, pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals,
         std.sys.Stdio, std.tasks.Tasks,
     }
     fails { std.sys.IoError, pi_blood.coding_agent.conversation.ConversationError }
@@ -20,6 +20,11 @@ pub fn run(mut conversation: pi_blood.coding_agent.conversation.Conversation, pr
     pi_blood.coding_agent.ending.until_signal(cancel) {
         provide { InterruptibleOutput(cancel) } {
             let answered = false
+            conversation.meet_extensions("startup")
+            if conversation.catch_up(cancel, complain) {
+                answered = true
+                let _ = conversation.run_inputs(cancel, { => [] }, complain)?
+            }
             for prompt in prompts {
                 if cancel.is_cancelled() { break }
                 if pi_blood.coding_agent.mcp.read_command(prompt.text) is .Some(argument) {
@@ -28,16 +33,23 @@ pub fn run(mut conversation: pi_blood.coding_agent.conversation.Conversation, pr
                 }
                 answered = true
                 let pending: Vec<pi_blood.coding_agent.conversation.Input> = [prompt.clone()]
-                let _ = conversation.run_inputs(cancel, { => std.mem.take(mut pending) }) { _ => () }?
+                let stop = conversation.run_inputs(cancel, { => std.mem.take(mut pending) }, complain)?
+                let _ = conversation.settle(stop, cancel, { => [] }, complain)?
             }
             if answered && !finish(conversation.messages(), cancel) || cancel.is_cancelled() { 1 } else { 0 }
         }
     }?
 }
 
+/// Only the last reply is worth reading, and what went wrong with an extension.
+priv fn complain(progress: pi_blood.coding_agent.conversation.Progress) needs { std.sys.Stdio } {
+    if progress is .ExtensionFailed(error) { std.sys.Stdio.eprintln("Extension error (${error.path}): ${error.message}") }
+}
+
 /// Writes the last reply, or why there is none. Returns whether it is complete.
 priv fn finish(messages: [pi_blood.ai.message.Message], cancel: std.tasks.CancelSource) -> bool needs { std.sys.Stdio } {
-    if messages.is_empty() { return false }
+    // A command of an extension leaves nothing to write.
+    if messages.is_empty() { return true }
     let .Assistant(reply) = messages[messages.len() - 1] else {
         std.sys.Stdio.eprintln("Cancelled before the model replied")
         return false
@@ -54,7 +66,7 @@ priv fn finish(messages: [pi_blood.ai.message.Message], cancel: std.tasks.Cancel
 }
 
 /// `/mcp` is for us and not for the model. Returns whether it worked.
-priv fn run_mcp_command(argument: str, cancel: std.tasks.CancelSource) -> bool needs { pi_blood.coding_agent.mcp.Mcp, std.sys.Process, std.sys.Stdio } {
+priv fn run_mcp_command(argument: str, cancel: std.tasks.CancelSource) -> bool needs { pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Process, std.sys.Stdio } {
     let shown = pi_blood.coding_agent.mcp.run_command(
         argument, { url => std.sys.Stdio.eprintln(pi_blood.coding_agent.mcp.invite(url, false)) }, { => "" }, MCP_WAIT_MS, cancel,
     ) catch {

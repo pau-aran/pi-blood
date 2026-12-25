@@ -10,8 +10,10 @@ pub struct Registry {
     priv env: std.sys.EnvMap,
     /// The object in `auth.json`: a credential for each provider.
     priv stored: std.json.Value,
-    /// The `providers` in `models.json`.
+    /// The `providers` in `models.json`, changed as extensions want.
     priv config: std.json.Value,
+    /// The `providers` as the file has them.
+    priv written: std.json.Value,
     /// What the commands in `auth.json` printed, by provider. They run once.
     priv printed: Map<str, str>,
     /// What providers found in place of a key, or why it is of no use.
@@ -24,7 +26,7 @@ pub fn load(agent_dir: str, env: std.sys.EnvMap) -> Registry needs { std.sys.Fs 
     let stored = read_file(agent_dir, "auth.json", mut warnings)
     let config = member(read_file(agent_dir, "models.json", mut warnings), "providers")
     let models = all_models(config, mut warnings)
-    let r = Registry { warnings, models, given: .None, env: env.clone(), stored, config, printed: Map.new(), sign_ins: [] }
+    let r = Registry { warnings, models, given: .None, env: env.clone(), stored, written: config.clone(), config, printed: Map.new(), sign_ins: [] }
     for provider in pi_blood.ai.provider.providers() {
         let found = provide { std.sys.Env.Fixed(r.env_of(provider.id)) } { try pi_blood.ai.provider.saved_sign_in(provider.id) }
         match found {
@@ -39,6 +41,28 @@ pub fn load(agent_dir: str, env: std.sys.EnvMap) -> Registry needs { std.sys.Fs 
 /// Reads the files again. Commands that printed a key are not run again.
 pub fn Registry.reload(mut r: Registry, agent_dir: str) needs { std.sys.Fs } {
     r = Registry { given: r.given.clone(), printed: r.printed.clone(), ..load(agent_dir, r.env) }
+}
+
+/// Adds the providers of extensions, each with an entry as `models.json` has it, or changes those that are there.
+/// One that lists models has no others. Any that were added before are forgotten.
+pub fn Registry.extend(mut r: Registry, providers: Vec<(str, std.json.Value)>) {
+    r.config = r.written.clone()
+    for (name, entry) in providers {
+        let merged = member(r.config, name)
+        if merged.is_null() { merged = std.json.object().finish() }
+        if entry is .Object { keys, values } {
+            for i in 0..keys.len() { merged = pi_blood.coding_agent.extensions.with_field(merged, keys[i], values[i]) }
+        }
+        r.config = pi_blood.coding_agent.extensions.with_field(if r.config.is_object() { r.config } else { std.json.object().finish() }, name, merged)
+    }
+    let warnings: Vec<str> = []
+    r.models = all_models(r.config, mut warnings)
+    for (name, entry) in providers {
+        let own = pi_blood.coding_agent.extensions.items_in(entry, "models")
+        if own.is_empty() { continue }
+        let ids = [pi_blood.coding_agent.extensions.text_in(model, "id") for model in own]
+        r.models.retain { model => model.provider != name || ids.contains(model.id) }
+    }
 }
 
 priv fn read_file(agent_dir: str, name: str, mut warnings: Vec<str>) -> std.json.Value needs { std.sys.Fs } {

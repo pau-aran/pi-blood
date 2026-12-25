@@ -1,0 +1,403 @@
+/// What extensions have a conversation do.
+namespace pi_blood.coding_agent.conversation
+
+/// Does `method` if that is possible at any time between two requests. `.None` for one that is not known here.
+fn Conversation.act(mut c: Conversation, method: str, params: std.json.Value, report: Progress -> ()) -> Option<pi_blood.coding_agent.extensions.Answer>
+    needs { pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
+{
+    let outcome = try { c.act_plainly(method, params, report)? }
+    match outcome {
+        .Ok(.Some(value)) => .Some(.Done(value)),
+        .Ok(.None) => .None,
+        .Err(ConversationError { message }) => .Some(.Refused(message)),
+    }
+}
+
+fn Conversation.act_plainly(mut c: Conversation, method: str, params: std.json.Value, report: Progress -> ()) -> Option<std.json.Value>
+    needs { pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { ConversationError }
+{
+    let before = c.session.entries.len()
+    match method {
+        "sendMessage" => c.post_message(params, report)?,
+        "sendUserMessage" => {
+            let content = pi_blood.coding_agent.message_json.parts_from(pi_blood.coding_agent.extensions.value_in(params, "content")) catch {
+                pi_blood.coding_agent.message_json.BadMessage { field } => fail ConversationError { message: "The message has a bad $field" },
+            }
+            let images = [part.clone() for part in content if !(part is .Text(_))]
+            let sent = Sent.Prompt { input: Input { text: pi_blood.ai.message.text_of(content), images }, expands: pi_blood.coding_agent.extensions.flag_in(params, "expandPromptTemplates") }
+            if pi_blood.coding_agent.extensions.text_in(params, "deliverAs") == "followUp" { c.outbox.follow_up.push(sent) } else { c.outbox.steering.push(sent) }
+        },
+        "appendEntry" => {
+            let fields: Vec<(str, std.json.Value)> = [("customType", pi_blood.coding_agent.extensions.value_in(params, "customType"))]
+            if params.get_view("data") is .Some(data) && !data.is_null() { fields.push(("data", data.to_owned())) }
+            save(mut c.session, .Own { kind: "custom", fields })?
+        },
+        "appendUsage" => {
+            let fields: Vec<(str, std.json.Value)> = []
+            if params is .Object { keys, values } { for i in 0..keys.len() { fields.push((keys[i].clone(), values[i].clone())) } }
+            save(mut c.session, .Own { kind: "usage", fields })?
+        },
+        "setSessionName" => c.rename(pi_blood.coding_agent.extensions.text_in(params, "name"))?,
+        "setLabel" => {
+            let label = pi_blood.coding_agent.extensions.text_in(params, "label")
+            c.set_label(pi_blood.coding_agent.extensions.text_in(params, "entryId"), if label.is_empty() { .None } else { .Some(label) })?
+        },
+        "setActiveTools" => c.set_active_tools(pi_blood.coding_agent.extensions.texts_in(params, "names")),
+        "setModel" => {
+            let name = "${pi_blood.coding_agent.extensions.text_in(params, "provider")}/${pi_blood.coding_agent.extensions.text_in(params, "id")}"
+            let before = c.chosen()
+            let done: Option<()> = try c.set_model(name)
+            c.tell_choice(before)
+            return .Some(.Bool(done.is_some()))
+        },
+        "setThinkingLevel" => if pi_blood.ai.message.thinking_level(pi_blood.coding_agent.extensions.text_in(params, "level")) is .Some(level) {
+            let before = c.chosen()
+            c.set_thinking(level)?
+            c.tell_choice(before)
+        },
+        "compact" => c.outbox.compaction = .Some(pi_blood.coding_agent.extensions.text_in(params, "customInstructions")),
+        "shutdown" => c.outbox.leaves = true,
+        _ => return .None,
+    }
+    for at in before..c.session.entries.len() {
+        if c.session.entries[at].kind != "custom_message" { report(.EntryAppended(c.session.entries[at].value.clone())) }
+    }
+    c.share()
+    .Some(.Null)
+}
+
+/// Without a run a message joins the conversation at once, unless it is to start one or to wait for the user.
+fn Conversation.post_message(mut c: Conversation, params: std.json.Value, report: Progress -> ())
+    needs { pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { ConversationError }
+{
+    let fields = pi_blood.coding_agent.extensions.value_in(params, "message")
+    if pi_blood.coding_agent.extensions.text_in(fields, "customType").is_empty() { fail ConversationError { message: "A message needs a customType" } }
+    let how = pi_blood.coding_agent.extensions.text_in(params, "deliverAs")
+    if how == "nextTurn" { c.outbox.next_turn.push(.Message(fields)); return }
+    if c.running || pi_blood.coding_agent.extensions.flag_in(params, "triggerTurn") {
+        if how == "followUp" { c.outbox.follow_up.push(.Message(fields)) } else { c.outbox.steering.push(.Message(fields)) }
+        return
+    }
+    let message = own_message(fields, now_ms())
+    let never = std.tasks.CancelSource.new()
+    defer never.close()
+    let _ = start_and_end(message, never)
+    c.append_own(fields, message, report)?
+}
+
+/// Names the session, and tells extensions.
+pub fn Conversation.rename(mut c: Conversation, name: str) needs { pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { ConversationError } {
+    c.set_session_name(name)?
+    c.share()
+    let now = c.session.name()
+    pi_blood.coding_agent.extensions.announce(pi_blood.coding_agent.extensions.event("session_info_changed", if now is .Some(text) { [("name", .Str(text.clone()))] } else { [] }))
+}
+
+/// Offers the model the tools `names`, in this order. Names that nothing has are left out.
+pub fn Conversation.set_active_tools(mut c: Conversation, names: Vec<str>) {
+    c.tools = select_tools(names, c.owned)
+    c.system = c.parts.prompt(c.tools, c.owned, c.cwd)
+}
+
+/// Where a conversation goes with `go`. `Fork` takes a user message and ends before it, `Clone` copies the branch.
+pub enum Trip {
+    New { parent: Option<str> },
+    Resume { path: str, cwd: Option<str> },
+    Import { path: str },
+    ForkFile { path: str },
+    Fork { entry: str },
+    Clone,
+    Reload,
+}
+
+/// How a trip went. `text` is for the editor.
+pub struct Arrival { pub cancelled: bool = false, pub text: str = "" }
+
+/// Goes to another session, or reads everything again, unless an extension objects. The extensions end and
+/// start again on the way. If the trip fails, the conversation and its extensions stay as they were.
+pub fn Conversation.go(mut c: Conversation, trip: Trip) -> Arrival
+    needs { pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { pi_blood.ai.provider.SetupError, ConversationError }
+{
+    let (reason, question) = match trip {
+        .New(_) => ("new", pi_blood.coding_agent.extensions.event("session_before_switch", [("reason", .Str("new"))])),
+        .Resume { path, .. } | .Import(path) => ("resume", pi_blood.coding_agent.extensions.event("session_before_switch", [("reason", .Str("resume")), ("targetSessionFile", .Str(path.clone()))])),
+        .ForkFile(path) => ("fork", pi_blood.coding_agent.extensions.event("session_before_switch", [("reason", .Str("fork")), ("targetSessionFile", .Str(path.clone()))])),
+        .Fork(entry) => ("fork", pi_blood.coding_agent.extensions.event("session_before_fork", [("entryId", .Str(entry.clone())), ("position", .Str("before"))])),
+        .Clone => ("fork", pi_blood.coding_agent.extensions.event("session_before_fork", [("entryId", .Str(c.session.leaf.clone() ?? "")), ("position", .Str("at"))])),
+        .Reload => ("reload", pi_blood.coding_agent.extensions.event("reload")),
+    }
+    if is_called_off(question) { return Arrival { cancelled: true } }
+    let previous = c.session.file()
+    let text = ""
+    match trip {
+        .New(parent) => c.new_session(parent)?,
+        .Resume { path, cwd } => c.switch_session(path, cwd)?,
+        .Import(path) => c.import_session(path)?,
+        .ForkFile(path) => c.fork_file(path)?,
+        .Fork(entry) => text = c.fork(entry)?,
+        .Clone => c.clone_session()?,
+        .Reload => c.reload()?,
+    }
+    c.outbox = Outbox {}
+    c.restart_extensions(reason, previous)
+    Arrival { text }
+}
+
+/// Whether an extension cancels what `question` announces.
+priv fn is_called_off(question: std.json.Value) -> bool needs { pi_blood.coding_agent.extensions.Extensions } {
+    let never = std.tasks.CancelSource.new()
+    defer never.close()
+    let cancelled = false
+    let _ = pi_blood.coding_agent.extensions.consult(question.clone(), never) { answer, _ =>
+        cancelled = pi_blood.coding_agent.extensions.flag_in(answer, "cancel")
+        !cancelled
+    }
+    cancelled
+}
+
+/// Where to look for extensions.
+pub fn places_of(settings: pi_blood.coding_agent.settings.Settings, cwd: str, options: StartOptions) -> pi_blood.coding_agent.extensions.Places needs { std.sys.Env } {
+    pi_blood.coding_agent.extensions.Places {
+        agent_dir: agent_dir(), cwd: cwd.clone(), trusted: settings.trusted, discover: !options.no_extensions, configured: settings.extensions.clone(),
+        project_paths: settings.project_paths.clone(), extra: [pi_blood.coding_agent.settings.resolve_path(home(), cwd, path) for path in options.extension_paths],
+    }
+}
+
+fn Conversation.restart_extensions(mut c: Conversation, reason: str, previous: Option<str>) needs { pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let target: Vec<(str, std.json.Value)> = [("reason", .Str(reason.clone()))]
+    if reason != "reload" && c.session.file() is .Some(path) { target.push(("targetSessionFile", .Str(path))) }
+    pi_blood.coding_agent.extensions.announce(pi_blood.coding_agent.extensions.event("session_shutdown", target))
+    c.share_place()
+    let places = provide { std.sys.Env.Fixed(c.env.clone()) } { places_of(c.settings, c.cwd, c.options) }
+    for error in pi_blood.coding_agent.extensions.Extensions.restart(places) { c.note_load_error(error) }
+    c.meet_extensions(reason, previous)
+}
+
+/// Restarted extensions begin with what is true now, even if there were none before.
+fn Conversation.share_place(c: Conversation) needs { pi_blood.coding_agent.extensions.Extensions } { pi_blood.coding_agent.extensions.Extensions.learn(c.facts()) }
+
+pub fn Conversation.note_load_error(mut c: Conversation, error: pi_blood.coding_agent.extensions.LoadError) {
+    c.warnings.push(error.text())
+    c.issues.push(pi_blood.coding_agent.resources.Issue { kind: .Extension, path: error.path.clone(), message: error.reason.clone(), text: error.text() })
+}
+
+/// Takes what the running extensions have registered, and tells them that the session starts. `reason` is
+/// `startup`, `reload`, `new`, `resume` or `fork`. What they ask for then waits for `catch_up`.
+pub fn Conversation.meet_extensions(mut c: Conversation, reason: str, previous: Option<str> = .None) needs { pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    c.adopt_additions()
+    if !c.has_extensions() { return }
+    c.share()
+    let fields: Vec<(str, std.json.Value)> = [("reason", .Str(reason.clone())), ("cwd", .Str(c.cwd.clone()))]
+    if previous is .Some(path) { fields.push(("previousSessionFile", .Str(path.clone()))) }
+    pi_blood.coding_agent.extensions.announce(pi_blood.coding_agent.extensions.event("session_start", fields))
+    c.discover_resources(if reason == "reload" { "reload" } else { "startup" })
+    // Tools and providers may come as late as this.
+    c.adopt_additions()
+    c.share()
+}
+
+/// Offers the tools and models of the extensions that run now. A tool that was there before stays on or off.
+fn Conversation.adopt_additions(mut c: Conversation) needs { pi_blood.coding_agent.extensions.Extensions } {
+    let next = additions_of(pi_blood.coding_agent.extensions.Extensions.cards())
+    let wanted = [tool.name.clone() for tool in c.tools]
+    let known = [item.tool.spec.name.clone() for item in c.owned]
+    for item in next.tools {
+        let name = item.tool.spec.name.clone()
+        if item.tool.default_active && !known.contains(name) && !wanted.contains(name) { wanted.push(name) }
+    }
+    let options = c.options.clone()
+    options.additions = next.clone()
+    let allowed: Vec<str> = starting_tools(options, wanted) ?? wanted.clone()
+    c.owned = next.tools.clone()
+    c.options.additions = next.clone()
+    c.registry.extend(next.providers)
+    if !next.providers.is_empty() && (try c.registry.model(c.model.key())) is .Ok(found) { c.model = found }
+    c.set_active_tools([name.clone() for name in wanted if allowed.contains(name)])
+}
+
+/// Lets extensions add skills and prompt templates.
+fn Conversation.discover_resources(mut c: Conversation, reason: str) needs { pi_blood.coding_agent.extensions.Extensions, std.sys.Fs } {
+    let never = std.tasks.CancelSource.new()
+    defer never.close()
+    let skills: Vec<str> = []
+    let prompts: Vec<str> = []
+    let themes: Vec<str> = []
+    let _ = pi_blood.coding_agent.extensions.consult(pi_blood.coding_agent.extensions.event("resources_discover", [("cwd", .Str(c.cwd.clone())), ("reason", .Str(reason.clone()))]), never) { answer, _ =>
+        skills.append_move(pi_blood.coding_agent.extensions.texts_in(answer, "skillPaths"))
+        prompts.append_move(pi_blood.coding_agent.extensions.texts_in(answer, "promptPaths"))
+        themes.append_move(pi_blood.coding_agent.extensions.texts_in(answer, "themePaths"))
+        true
+    }
+    let home = c.env.get("HOME") ?? "/"
+    c.found_themes = [pi_blood.coding_agent.settings.resolve_path(home, c.cwd, path) for path in themes]
+    if !skills.is_empty() {
+        let found = pi_blood.coding_agent.skills.load_skills(home, "", c.cwd, false, [], pi_blood.coding_agent.skills.LoadOptions {
+            discover: false, extra_paths: [pi_blood.coding_agent.settings.resolve_path(home, c.cwd, path) for path in skills],
+        })
+        for skill in found.skills {
+            if c.parts.skills.any({ other => other.name == skill.name }) { continue }
+            c.parts.skills.push(skill.clone())
+            if c.settings.enable_skill_commands { c.skills.push(skill.clone()) }
+        }
+        c.warnings.append_cloned(found.warnings)
+        c.issues.append_cloned(found.issues)
+    }
+    if !prompts.is_empty() {
+        let found = pi_blood.coding_agent.prompt_templates.load_templates("", c.cwd, pi_blood.coding_agent.prompt_templates.LoadOptions {
+            discover: false, extra_paths: [pi_blood.coding_agent.settings.resolve_path(home, c.cwd, path) for path in prompts],
+        })
+        for template in found.templates { if !c.templates.any({ other => other.name == template.name }) { c.templates.push(template.clone()) } }
+        c.warnings.append_cloned(found.warnings)
+        c.issues.append_cloned(found.issues)
+    }
+}
+
+/// Tells extensions that the session ends with the program.
+pub fn say_goodbye() needs { pi_blood.coding_agent.extensions.Extensions } {
+    pi_blood.coding_agent.extensions.announce(pi_blood.coding_agent.extensions.event("session_shutdown", [("reason", .Str("quit"))]))
+}
+
+/// Answers a call of the extension whose command runs while there is no run.
+fn Conversation.serve(mut c: Conversation, method: str, params: std.json.Value, cancel: std.tasks.CancelSource, report: Progress -> ()) -> Option<pi_blood.coding_agent.extensions.Answer>
+    needs { http.Client, pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+{
+    // Even what it said before has to come first.
+    if method == "executeTool" {
+        let call = pi_blood.ai.message.ToolCall { id: "command", name: "", arguments: .Null }
+        return .Some(provide { std.sys.Env.Fixed(c.env.clone()) } { run_nested(call, 1, params, c.toolbox(), cancel) })
+    }
+    if c.running && method is "newSession" | "fork" | "navigateTree" | "switchSession" | "reload" { return .Some(.Refused("$method does not work during a run")) }
+    if method == "navigateTree" {
+        let leaving: Leaving = if pi_blood.coding_agent.extensions.flag_in(params, "summarize") { .Summarized(pi_blood.coding_agent.extensions.text_in(params, "customInstructions")) } else { .Quietly }
+        return .Some(match try c.navigate(pi_blood.coding_agent.extensions.text_in(params, "targetId"), leaving, cancel) {
+            .Ok(arrival) => {
+                if !arrival.cancelled { report(.Moved) }
+                .Done(pi_blood.coding_agent.extensions.object([("cancelled", .Bool(arrival.cancelled))]))
+            },
+            .Err(ConversationError { message }) => .Refused(message),
+        })
+    }
+    let trip: Trip = match method {
+        "newSession" => .New(if pi_blood.coding_agent.extensions.text_in(params, "parentSession").is_empty() { .None } else { .Some(pi_blood.coding_agent.extensions.text_in(params, "parentSession")) }),
+        "switchSession" => .Resume { path: pi_blood.coding_agent.extensions.text_in(params, "sessionPath"), cwd: .None },
+        "fork" => if pi_blood.coding_agent.extensions.text_in(params, "position") == "at" { .Clone } else { .Fork(pi_blood.coding_agent.extensions.text_in(params, "entryId")) },
+        "reload" => .Reload,
+        _ => return c.act(method, params, report),
+    }
+    let arrival = c.go(trip) catch {
+        ConversationError { message } => return .Some(.Refused(message)),
+        pi_blood.ai.provider.SetupError { message } => return .Some(.Refused(message)),
+    }
+    if !arrival.cancelled { report(.Moved) }
+    .Some(.Done(pi_blood.coding_agent.extensions.object([("cancelled", .Bool(arrival.cancelled))])))
+}
+
+/// `move_to`, unless an extension objects. One may write the summary of the branch that is left.
+pub fn Conversation.navigate(mut c: Conversation, target: str, leaving: Leaving, cancel: std.tasks.CancelSource) -> Arrival
+    needs { http.Client, pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    fails { ConversationError }
+{
+    let old = c.session.leaf.clone()
+    let instructions = if leaving is .Summarized(text) { text.clone() } else { "" }
+    let wants = leaving is .Summarized { .. }
+    let own: Option<std.json.Value> = .None
+    if !pi_blood.coding_agent.extensions.Extensions.listeners("session_before_tree").is_empty() {
+        let left: Vec<std.json.Value> = if c.session.destination(target) is .Some(there) { [c.session.entries[i].value.clone() for i in c.session.abandoned(there.leaf)] } else { [] }
+        let preparation = pi_blood.coding_agent.extensions.object([
+            ("targetId", .Str(target.clone())), ("oldLeafId", id_or_null(old)), ("entriesToSummarize", pi_blood.coding_agent.extensions.list(left)), ("userWantsSummary", .Bool(wants)),
+            ("customInstructions", .Str(instructions.clone())),
+        ])
+        let cancelled = false
+        let answered = pi_blood.coding_agent.extensions.consult(pi_blood.coding_agent.extensions.event("session_before_tree", [("preparation", preparation)]), cancel) { answer, mut event =>
+            cancelled = pi_blood.coding_agent.extensions.flag_in(answer, "cancel")
+            pi_blood.coding_agent.extensions.take_fields(answer, ["summary", "customInstructions", "label"], mut event)
+            !cancelled
+        }
+        if cancelled { return Arrival { cancelled: true } }
+        if answered.get_view("summary") is .Some(summary) && wants { own = .Some(summary.to_owned()) }
+        if answered.get_view("customInstructions").is_some() { instructions = pi_blood.coding_agent.extensions.text_in(answered, "customInstructions") }
+    }
+    let how: Leaving = if own.is_none() && wants { .Summarized(instructions) } else { .Quietly }
+    let text = c.move_to(target, how, cancel)?
+    if own is .Some(summary) {
+        let details = pi_blood.coding_agent.extensions.value_in(summary, "details")
+        let usage = pi_blood.coding_agent.extensions.value_in(summary, "usage")
+        save(mut c.session, .BranchSummary { from: old.clone() ?? "root", summary: pi_blood.coding_agent.extensions.text_in(summary, "summary"), details, usage })?
+        c.load_messages()?
+    }
+    c.share()
+    let fields: Vec<(str, std.json.Value)> = [("newLeafId", id_or_null(c.session.leaf)), ("oldLeafId", id_or_null(old)), ("fromExtension", .Bool(own.is_some()))]
+    let last = c.session.entries.len()
+    if wants && last > 0 && c.session.entries[last - 1].kind == "branch_summary" { fields.push(("summaryEntry", c.session.entries[last - 1].value.clone())) }
+    pi_blood.coding_agent.extensions.announce(pi_blood.coding_agent.extensions.event("session_tree", fields))
+    Arrival { text }
+}
+
+priv fn id_or_null(id: Option<str>) -> std.json.Value { if id is .Some(text) { .Str(text.clone()) } else { .Null } }
+
+/// Asks the `session_before_compact` handlers. One can call it off, or give the compaction itself.
+fn Conversation.offer_compaction(c: Conversation, plan: pi_blood.coding_agent.compaction.Plan, why: Why, cancel: std.tasks.CancelSource) -> Option<std.json.Value>
+    needs { pi_blood.coding_agent.extensions.Extensions }
+    fails { ConversationError }
+{
+    if pi_blood.coding_agent.extensions.Extensions.listeners("session_before_compact").is_empty() { return .None }
+    let first_kept = summary_len(c) + plan.first_kept
+    let summarized = [pi_blood.coding_agent.message_json.to_value(message) for message in c.messages[summary_len(c)..first_kept]]
+    let preparation: Vec<(str, std.json.Value)> = [
+        ("firstKeptEntryId", .Str(entry_id(c.session, first_kept)?)), ("messagesToSummarize", pi_blood.coding_agent.extensions.list(summarized)),
+        ("tokensBefore", std.json.Value.from_u64(pi_blood.coding_agent.compaction.context_tokens(c.messages.view_of()))), ("isSplitTurn", .Bool(plan.turn_prefix.is_some())),
+    ]
+    if c.summary is .Some(text) { preparation.push(("previousSummary", .Str(text.clone()))) }
+    let branch = [entry.value.clone() for entry in c.session.entries]
+    let cancelled = false
+    let answered = pi_blood.coding_agent.extensions.consult(pi_blood.coding_agent.extensions.event("session_before_compact", [
+        ("preparation", pi_blood.coding_agent.extensions.object(preparation)), ("branchEntries", pi_blood.coding_agent.extensions.list(branch)), ("customInstructions", .Str(why.instructions.clone())),
+        ("reason", .Str(why.reason.clone())), ("willRetry", .Bool(why.will_retry)),
+    ]), cancel) { answer, mut event =>
+        cancelled = pi_blood.coding_agent.extensions.flag_in(answer, "cancel")
+        pi_blood.coding_agent.extensions.take_fields(answer, ["compaction"], mut event)
+        !cancelled
+    }
+    if cancelled {
+        pi_blood.coding_agent.extensions.announce(why.failure("", true, false))
+        fail ConversationError { message: "Compaction cancelled" }
+    }
+    if answered.get_view("compaction") is .Some(own) { .Some(own.to_owned()) } else { .None }
+}
+
+/// Saves the compaction that an extension has made.
+fn Conversation.take_compaction(mut c: Conversation, given: std.json.Value) -> Compacted needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { ConversationError } {
+    let summary = pi_blood.coding_agent.extensions.text_in(given, "summary")
+    let first_kept = pi_blood.coding_agent.extensions.text_in(given, "firstKeptEntryId")
+    if c.session.index_of(first_kept).is_none() { fail no_entry(first_kept) }
+    let details = pi_blood.coding_agent.extensions.value_in(given, "details")
+    let usage = pi_blood.coding_agent.extensions.value_in(given, "usage")
+    let tokens_before = pi_blood.coding_agent.extensions.count_in(given, "tokensBefore")
+    save(mut c.session, .Compaction { summary: summary.clone(), first_kept: first_kept.clone(), tokens_before, details: details.clone(), usage: usage.clone() })?
+    c.load_messages()?
+    Compacted {
+        summary, first_kept_entry_id: first_kept, tokens_before, details, usage: pi_blood.coding_agent.message_json.usage_from(usage), messages: c.messages.clone(),
+        others: c.session.other_messages() ?? [],
+    }
+}
+
+fn Why.failure(why: Why, message: str, aborted: bool, from_extension: bool) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = [("reason", .Str(why.reason.clone())), ("aborted", .Bool(aborted)), ("willRetry", .Bool(why.will_retry)), ("fromExtension", .Bool(from_extension))]
+    if !aborted { fields.push(("errorMessage", .Str(message.clone()))) }
+    pi_blood.coding_agent.extensions.event("session_compact_failed", fields)
+}
+
+fn Conversation.tell_compacted(c: Conversation, outcome: Result<Compacted, ConversationError>, from_extension: bool, why: Why, cancel: std.tasks.CancelSource) needs { pi_blood.coding_agent.extensions.Extensions } {
+    c.share()
+    match outcome {
+        .Err(ConversationError { message }) => pi_blood.coding_agent.extensions.announce(why.failure(message, cancel.is_cancelled(), from_extension)),
+        .Ok(_) => if c.session.last_compaction() is .Some(entry) {
+            pi_blood.coding_agent.extensions.announce(pi_blood.coding_agent.extensions.event("session_compact", [
+                ("compactionEntry", entry.value.clone()), ("fromExtension", .Bool(from_extension)), ("reason", .Str(why.reason.clone())), ("willRetry", .Bool(why.will_retry)),
+            ]))
+        },
+    }
+}

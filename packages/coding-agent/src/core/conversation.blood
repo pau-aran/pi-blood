@@ -37,13 +37,28 @@ pub struct Conversation {
     pub context_paths: Vec<str> = [],
     /// What of `warnings` is about resources that were left out.
     pub issues: Vec<pi_blood.coding_agent.resources.Issue> = [],
+    /// The tools of extensions, on or off.
+    priv owned: Vec<pi_blood.coding_agent.extensions.Owned> = [],
+    /// What the system prompt is made of besides the tools.
+    priv parts: PromptParts,
+    /// The system prompt that an extension wants for this run.
+    priv forced_system: Option<str> = .None,
+    /// Where extensions have themes.
+    priv found_themes: Vec<str> = [],
+    priv outbox: Outbox = Outbox {},
+    /// Whether a run is going on.
+    priv running: bool = false,
     /// What `start` was given, with paths that no longer depend on the directory. As in Pi, the model
     /// and level that it names go before those of the next session as well.
     priv options: StartOptions,
 }
 
 /// The files and directories of `--theme`, resolved, and whether `--no-themes` leaves out all others.
-pub fn Conversation.theme_paths(c: Conversation) -> Vec<str> { c.options.theme_paths.clone() }
+pub fn Conversation.theme_paths(c: Conversation) -> Vec<str> {
+    let paths = c.options.theme_paths.clone()
+    paths.append_cloned(c.found_themes)
+    paths
+}
 
 pub fn Conversation.has_no_themes(c: Conversation) -> bool { c.options.no_themes }
 
@@ -73,6 +88,10 @@ pub struct StartOptions {
     pub models: Option<Vec<str>> = .None,
     /// Tools that stay enabled whatever the settings now say.
     pub kept_tools: Vec<str> = [],
+    /// What the running extensions add.
+    pub additions: Additions = Additions {},
+    pub no_extensions: bool = false,
+    pub extension_paths: Vec<str> = [],
 }
 
 /// Where a conversation is kept. `New` holds the directory for the session file. `Copy` continues a
@@ -100,6 +119,15 @@ pub enum Progress {
     SummaryRetry { step: SummaryRetry },
     /// Something that the user has to look at. The run goes on.
     Problem { message: str },
+    /// An extension has added a message, in JSON as `other_messages` has it.
+    Custom { message: std.json.Value },
+    /// An extension has added this to the session.
+    EntryAppended { entry: std.json.Value },
+    ExtensionFailed { error: pi_blood.coding_agent.extensions.ExtensionError },
+    /// The run was over, but an extension has the model go on.
+    GoesOn,
+    /// A command of an extension has gone to another place or session.
+    Moved,
 }
 
 /// Goes from `Wait` to `Start` for each retry, and then to `Finished`.
@@ -109,19 +137,22 @@ pub enum SummaryRetry { Wait { wait: pi_blood.ai.retry.Wait }, Start, Finished }
 pub fn Progress.compaction_notice(progress: Progress) -> Option<str> {
     match progress {
         .CompactionStart(.Threshold) => .Some("The context is nearly full; compacting it"),
+        .CompactionStart(.Manual) => .Some("An extension has the context compacted"),
         .CompactionStart(.Overflow) => .Some("The context is too long for the model; compacting it"),
         .CompactionEnd { outcome: .Ok(done), .. } => .Some("Replaced older messages with a summary; the context was ${done.tokens_before} tokens"),
         .CompactionEnd { outcome: .Err(reason), .. } => .Some("Could not compact the context: $reason"),
         .RetryWait(wait) => .Some("Trying again in ${(wait.delay_ms + 999) / 1000} s (${wait.attempt} of ${wait.max_attempts})"),
         .SummaryRetry(.Wait(wait)) => .Some("${wait.error}\nAsking for the summary again (${wait.attempt} of ${wait.max_attempts})"),
         .Problem(message) => .Some(message.clone()),
-        .Agent(_) | .User(_) | .RetryEnd { .. } | .SummaryRetry(_) => .None,
+        .ExtensionFailed(error) => .Some(error.text()),
+        .Agent(_) | .User(_) | .RetryEnd { .. } | .SummaryRetry(_) | .Custom(_) | .EntryAppended(_) | .GoesOn | .Moved => .None,
     }
 }
 
-/// `Threshold`: the context is nearly full. `Overflow`: the provider refused it as too long.
+/// `Threshold`: the context is nearly full. `Overflow`: the provider refused it as too long. `Manual`: an
+/// extension wants it.
 @derive(Copy, Eq)
-pub enum CompactionReason { Threshold, Overflow }
+pub enum CompactionReason { Threshold, Overflow, Manual }
 
 /// `messages` is the whole conversation after compaction, and `others` are `Session.other_messages`.
 pub struct Compacted {
@@ -169,11 +200,10 @@ pub fn start(
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
     fails { pi_blood.ai.provider.SetupError, ConversationError }
 {
-    let names = pi_blood.coding_agent.tool_selection.resolve(options.tools, builtin_tool_names(), settings.default_tools) catch {
-        pi_blood.coding_agent.tool_selection.BadSelection { message } => fail ConversationError { message },
-    }
+    let names = starting_tools(options, settings.default_tools)?
     for name in options.kept_tools { if !names.contains(name) { names.push(name.clone()) } }
     let notes: Vec<str> = []
+    registry.extend(options.additions.providers)
     let scope = registry.scope(options.models.clone() ?? settings.enabled_models(), mut notes)
     let kept = options.clone()
     kept.model = model_name.clone()
@@ -186,6 +216,7 @@ pub fn start(
     kept.kept_tools = []
     kept.skill_paths = [pi_blood.coding_agent.settings.resolve_path(home(), cwd, path) for path in options.skill_paths]
     kept.theme_paths = [pi_blood.coding_agent.settings.resolve_path(home(), cwd, path) for path in options.theme_paths]
+    kept.extension_paths = [pi_blood.coding_agent.settings.resolve_path(home(), cwd, path) for path in options.extension_paths]
     kept.prompt_template_paths = [pi_blood.coding_agent.settings.resolve_path(home(), cwd, path) for path in options.prompt_template_paths]
     let pi_blood.coding_agent.context.Context { files, warnings } = if options.no_context_files {
         pi_blood.coding_agent.context.Context { files: [], warnings: [] }
@@ -233,13 +264,15 @@ pub fn start(
     for warning in move overrides.warnings { warnings.push(warning) }
     if options.system_prompt.is_some() { kept.system_prompt = overrides.replace.clone() }
     if !options.append_system_prompt.is_empty() { kept.append_system_prompt = [overrides.append.clone() ?? ""] }
-    let enabled = select_tools(names)
-    let system = pi_blood.coding_agent.context.system_prompt(enabled, files, skills, today(), cwd, overrides.replace, overrides.append)
+    let owned = options.additions.tools.clone()
+    let enabled = select_tools(names, owned)
+    let parts = PromptParts { files: files.clone(), skills: skills.clone(), date: today(), custom: overrides.replace.clone(), append: overrides.append.clone() }
+    let system = parts.prompt(enabled, owned, cwd)
     if !settings.enable_skill_commands { skills = [] }
     let context_paths = overrides.paths.clone()
     for file in files { context_paths.push(file.path.clone()) }
     Conversation {
-        context_paths, issues,
+        context_paths, issues, owned, parts,
         auto_compact: budget.enabled, auto_retry: settings.retry.enabled,
         model, thinking, scope, settings, budget, registry, cwd: cwd.clone(), system, skills, tools: enabled, templates, env: std.sys.Env.snapshot(), messages, summary,
         session, session_dir: .None, approval: .None, warnings, script_warnings, options: kept,
@@ -317,7 +350,8 @@ pub fn Conversation.cwd(c: Conversation) -> str {
 }
 
 /// What the user says, with the images that go along.
-pub struct Input { pub text: str, pub images: Vec<pi_blood.ai.message.Part> = [] }
+/// `received` means that `Conversation.receive` has had it.
+pub struct Input { pub text: str, pub images: Vec<pi_blood.ai.message.Part> = [], pub received: bool = false }
 
 /// `run_inputs` for messages that are only text.
 pub fn Conversation.run(
@@ -326,7 +360,7 @@ pub fn Conversation.run(
     incoming: () -> Vec<str>,
     report: Progress -> (),
 ) -> pi_blood.ai.message.StopReason
-    needs { http.Client, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    needs { http.Client, pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
     fails { ConversationError }
 {
     c.run_inputs(cancel, { => [Input { text: text.clone() } for text in incoming()] }, report)?
@@ -349,30 +383,62 @@ pub fn Conversation.run_inputs(
     incoming: () -> Vec<Input>,
     report: Progress -> (),
 ) -> pi_blood.ai.message.StopReason
-    needs { http.Client, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    needs { http.Client, pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
     fails { ConversationError }
 {
     c.record_thinking()?
+    c.share()
+    let outcome = try c.run_turns(cancel, incoming, report)
+    c.running = false
+    c.forced_system = .None
+    pi_blood.coding_agent.extensions.Extensions.set_busy(false)
+    c.perform_actions(report)
+    c.share()
+    outcome?
+}
+
+/// Where a run stands. An agent run begins again after each failure.
+priv struct Run { open: bool = false, turn: u64 = 0, from: u64 = 0 }
+
+priv fn Conversation.run_turns(
+    mut c: Conversation,
+    cancel: std.tasks.CancelSource,
+    incoming: () -> Vec<Input>,
+    report: Progress -> (),
+) -> pi_blood.ai.message.StopReason
+    needs { http.Client, pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    fails { ConversationError }
+{
     let recovered = false
     let asked = false
+    let run = Run {}
     // The number of the last retry, whether it has been asked for or is waited for.
     let attempt: u64 = 0
     loop {
         if c.auto_compact && c.is_nearly_full() { let _ = c.auto_compact(.Threshold, cancel, report) }
         // The prompt still joins the conversation; what is to steer the run stays with the caller.
-        if asked && cancel.is_cancelled() { return .Aborted }
-        asked = true
-        for input in incoming() {
-            let message = c.add_user_message(input)?
-            report(.User(message))
+        if asked && cancel.is_cancelled() {
+            c.end_agent(mut run, false, cancel)
+            return .Aborted
         }
+        let is_first = !asked
+        asked = true
+        let given = incoming()
+        let drafts = c.take_drafts(given, is_first, cancel, report)?
+        // Extensions have dealt with all of it.
+        if is_first && !given.is_empty() && drafts.is_empty() { return .Stop }
+        c.running = true
+        c.begin_turn(mut run, cancel)
+        for draft in drafts { c.add_draft(draft, cancel, report)? }
         // `switch_session` may have changed the directory since the last run.
         pi_blood.coding_agent.mcp.Mcp.enter(c.cwd, c.settings.trusted)
         let offer = pi_blood.coding_agent.mcp.Mcp.offer(c.messages.view_of(), cancel)
         for problem in offer.problems { report(.Problem(problem.clone())) }
         let stop = c.run_round(offer, cancel) { event => report(.Agent(event.clone())) }?
+        let goes_on = c.end_turn(mut run, stop, cancel, report)?
         if stop is .Error && c.wait_to_retry(attempt, cancel, { wait =>
             attempt = wait.attempt
+            c.end_agent(mut run, true, cancel)
             report(.RetryWait(wait.clone()))
         }) { continue }
         if attempt > 0 {
@@ -381,8 +447,10 @@ pub fn Conversation.run_inputs(
         }
         if c.auto_compact && stop is .Error && !recovered && overflowed(c) {
             recovered = true
+            c.end_agent(mut run, true, cancel)
             if !c.auto_compact(.Overflow, cancel, report) { return stop }
-        } else if !(stop is .ToolUse && c.ends_with_tool_result()) {
+        } else if !(stop is .ToolUse && c.ends_with_tool_result()) && !(goes_on && !(stop is .Error | .Aborted)) && !c.has_drafts(stop, cancel) {
+            c.end_agent(mut run, false, cancel)
             return stop
         }
     }
@@ -408,24 +476,27 @@ priv fn Conversation.last_error(c: Conversation) -> Option<str> {
     .Some(reply.error.clone() ?? "cancelled")
 }
 
-priv fn Conversation.add_user_message(mut c: Conversation, input: Input) -> pi_blood.ai.message.Message
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+/// `input` as the model gets it. With `expands`, skills and prompt templates in it are expanded.
+fn Conversation.user_message(c: Conversation, input: Input, expands: bool) -> pi_blood.ai.message.Message
+    needs { std.sys.Clock, std.sys.Fs }
     fails { ConversationError }
 {
-    let text = pi_blood.coding_agent.skills.expand_skill(input.text, c.skills) catch {
-        std.sys.IoError { path, .. } => fail ConversationError { message: "Cannot read the skill $path" },
-        std.Malformed { .. } => fail ConversationError { message: "The skill is not UTF-8 text" },
-    }
-    if text == input.text { text = pi_blood.coding_agent.prompt_templates.expand(input.text, c.templates) }
+    let text = if expands { c.expanded(input)? } else { input.text.clone() }
     // Providers refuse a text part that is blank.
     let content: Vec<pi_blood.ai.message.Part> = if text.trim().is_empty() && !input.images.is_empty() { [] } else { [.Text(text)] }
     for image in input.images { content.push(image.clone()) }
     pi_blood.coding_agent.images.fit_parts(mut content, c.image_rules().resize)
     content.append_move(pi_blood.coding_agent.pasted_images.attached(input.text, c.image_rules().resize))
-    let message = pi_blood.ai.message.Message.User { content, timestamp: now_ms() }
-    save(mut c.session, .Message(message.clone()))?
-    c.messages.push(message.clone())
-    message
+    .User { content, timestamp: now_ms() }
+}
+
+priv fn Conversation.expanded(c: Conversation, input: Input) -> str needs { std.sys.Fs } fails { ConversationError } {
+    let text = pi_blood.coding_agent.skills.expand_skill(input.text, c.skills) catch {
+        std.sys.IoError { path, .. } => fail ConversationError { message: "Cannot read the skill $path" },
+        std.Malformed { .. } => fail ConversationError { message: "The skill is not UTF-8 text" },
+    }
+    if text == input.text { text = pi_blood.coding_agent.prompt_templates.expand(input.text, c.templates) }
+    text
 }
 
 priv fn now_ms() -> u64 needs { std.sys.Clock } {
@@ -440,10 +511,16 @@ priv fn Conversation.run_round(
     cancel: std.tasks.CancelSource,
     on_event: pi_blood.ai.message.Event -> (),
 ) -> pi_blood.ai.message.StopReason
-    needs { http.Client, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    needs { http.Client, pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
     fails { ConversationError }
 {
     let env = session_env(c)
+    let toolbox = c.toolbox()
+    // What extensions want the model to see in place of the conversation.
+    let shown = c.shown_messages(cancel)
+    let system = c.forced_system.clone() ?? c.system.clone()
+    // Messages that extensions have changed at the last moment, with their places.
+    let changes: Vec<(u64, pi_blood.ai.message.Message)> = []
     let messages = std.mem.take(mut c.messages)
     let session = std.mem.take(mut c.session)
     let saved = messages.len()
@@ -451,7 +528,7 @@ priv fn Conversation.run_round(
     let asked = false
     let replied = false
     let stop = provide { std.sys.Env.Fixed(c.env.clone()) } {
-        pi_blood.agent.run(
+        pi_blood.agent.run_prepared(
             mut messages,
             cancel,
             { history, emit =>
@@ -459,27 +536,42 @@ priv fn Conversation.run_round(
                     asked = true
                     let available = c.tools.clone()
                     available.append_cloned(offer.tools)
-                    ask(c, if offer.section.is_empty() { c.system.clone() } else { "${c.system}\n${offer.section}\n" }, history, available, cancel, emit)
+                    let prompt = if offer.section.is_empty() { system.clone() } else { "$system\n${offer.section}\n" }
+                    asked_openly(c, prompt, shown.clone() ?? history.clone(), available, cancel, emit)
                 }
             },
             { call => order_of(call, c.cwd, c.tools.view_of(), offer.tools.view_of()) },
-            { call, emit => execute_in(env, call, c.cwd, c.tools.view_of(), cancel, c.settings.shell, c.image_rules(), emit) },
+            { call => vetted(call, toolbox.enabled.view_of(), cancel) },
+            { call, emit => execute_in(env, call, toolbox, cancel, emit) },
             { event =>
                 let ended = replied && event is .AssistantEnd(_)
                 replied = replied || event is .AssistantEnd(_)
+                let news = event.clone()
                 if !ended && failure.is_none() && finished_message(event) is .Some(message) {
+                    if finished_result(message, cancel) is .Some(changed) {
+                        message = .ToolResult(changed.clone())
+                        news = .ToolMessage(changed)
+                        changes.push((saved, message.clone()))
+                    }
                     match try save(mut session, .Message(message)) {
-                        .Ok(_) => { saved += 1 },
+                        .Ok(_) => {
+                            saved += 1
+                            pi_blood.coding_agent.extensions.Extensions.learn_entry(session.entries[session.entries.len() - 1].value)
+                        },
                         .Err(e) => {
                             failure = .Some(e)
                             cancel.cancel()
                         },
                     }
                 }
-                if !ended && failure.is_none() { on_event(event) }
+                if !ended && failure.is_none() {
+                    hint_of(event)
+                    on_event(news)
+                }
             },
         )
     }
+    for (at, message) in changes { messages[at] = message.clone() }
     messages.truncate(saved)
     c.messages = messages
     c.session = session
@@ -531,15 +623,16 @@ priv fn overflowed(c: Conversation) -> bool {
 }
 
 /// Compacts and reports it. Returns whether it did. With nothing to summarise it reports nothing.
-priv fn Conversation.auto_compact(
+fn Conversation.auto_compact(
     mut c: Conversation,
     reason: CompactionReason,
     cancel: std.tasks.CancelSource,
     report: Progress -> (),
-) -> bool needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    instructions: str = "",
+) -> bool needs { http.Client, pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
     let .Some(plan) = c.plan_compaction() else { return false }
     report(.CompactionStart(reason))
-    let outcome: Result<Compacted, str> = try { .Ok(c.apply_plan(plan, "", cancel, report)?) } catch {
+    let outcome: Result<Compacted, str> = try { .Ok(c.apply_plan(plan, Why { reason: reason.name(), will_retry: reason == .Overflow, instructions: instructions.clone() }, cancel, report)?) } catch {
         ConversationError { message } => .Err(message),
     }
     let done = outcome.is_ok()
@@ -551,12 +644,11 @@ priv fn Conversation.auto_compact(
 /// `instructions` can direct. When it fails or is cancelled the conversation stays as it was.
 /// `report` hears of the retries.
 pub fn Conversation.compact(mut c: Conversation, instructions: Option<str>, cancel: std.tasks.CancelSource, report: Progress -> ()) -> Compacted
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    needs { http.Client, pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
     fails { ConversationError }
 {
     let .Some(plan) = c.plan_compaction() else { fail ConversationError { message: "There is nothing to compact" } }
-    let extra = if instructions is .Some(text) { "\n\nThe user adds: $text" } else { "" }
-    c.apply_plan(plan, extra, cancel, report)?
+    c.apply_plan(plan, Why { reason: "manual", instructions: instructions.clone() ?? "" }, cancel, report)?
 }
 
 priv fn Conversation.plan_compaction(c: Conversation) -> Option<pi_blood.coding_agent.compaction.Plan> {
@@ -569,11 +661,28 @@ priv fn summary_len(c: Conversation) -> u64 {
     if c.summary.is_some() { 1 } else { 0 }
 }
 
-/// `extra` goes behind the instructions of each summary request.
-priv fn Conversation.apply_plan(mut c: Conversation, plan: pi_blood.coding_agent.compaction.Plan, extra: str, cancel: std.tasks.CancelSource, report: Progress -> ()) -> Compacted
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+/// What a compaction is for, in the words of its events. `instructions` go behind those of each summary request.
+struct Why { reason: str, will_retry: bool = false, instructions: str = "" }
+
+pub fn CompactionReason.name(reason: CompactionReason) -> str { match reason { .Threshold => "threshold", .Overflow => "overflow", .Manual => "manual" } }
+
+/// Lets extensions stop the compaction or write the summary, and tells them how it ends.
+priv fn Conversation.apply_plan(mut c: Conversation, plan: pi_blood.coding_agent.compaction.Plan, why: Why, cancel: std.tasks.CancelSource, report: Progress -> ()) -> Compacted
+    needs { http.Client, pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
     fails { ConversationError }
 {
+    let own = c.offer_compaction(plan, why, cancel)?
+    let from_extension = own.is_some()
+    let outcome = try { if own is .Some(given) { c.take_compaction(given)? } else { c.summarise_plan(plan, why, cancel, report)? } }
+    c.tell_compacted(outcome, from_extension, why, cancel)
+    outcome?
+}
+
+priv fn Conversation.summarise_plan(mut c: Conversation, plan: pi_blood.coding_agent.compaction.Plan, why: Why, cancel: std.tasks.CancelSource, report: Progress -> ()) -> Compacted
+    needs { http.Client, pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    fails { ConversationError }
+{
+    let extra = if why.instructions.is_empty() { "" } else { "\n\nThe user adds: ${why.instructions}" }
     let tokens_before = pi_blood.coding_agent.compaction.context_tokens(c.messages.view_of())
     let history: Option<str> = .None
     let usage = pi_blood.ai.message.Usage {}
@@ -605,7 +714,7 @@ priv struct Summary { text: str, usage: pi_blood.ai.message.Usage }
 
 /// The model's answer to `request`.
 priv fn summarise(c: Conversation, request: pi_blood.ai.message.Message, extra: str, cancel: std.tasks.CancelSource, report: Progress -> ()) -> Summary
-    needs { http.Client, std.sys.Clock, std.sys.Process, std.tasks.Tasks }
+    needs { http.Client, pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Process, std.tasks.Tasks }
     fails { ConversationError }
 {
     let .User { content, timestamp } = request else { fail ConversationError { message: "There is nothing to summarise" } }
@@ -678,6 +787,8 @@ priv enum Record {
     Name { name: str },
     Label { target: str, label: Option<str> },
     BranchSummary { from: str, summary: str, details: std.json.Value, usage: std.json.Value },
+    /// An entry of a kind that extensions add.
+    Own { kind: str, fields: Vec<(str, std.json.Value)> },
 }
 
 priv fn save(mut session: pi_blood.coding_agent.session.Session, record: Record)
@@ -694,6 +805,7 @@ priv fn save(mut session: pi_blood.coding_agent.session.Session, record: Record)
             .Name(name) => session.append_session_info(name)?,
             .Label { target, label } => session.append_label(target, label)?,
             .BranchSummary { from, summary, details, usage } => session.append_branch_summary(from, summary, details, usage)?,
+            .Own { kind, fields } => session.append_fields(kind, fields)?,
         }
     } catch {
         std.sys.IoError { kind, path } => fail ConversationError { message: "Cannot save the session: $path: ${kind.message()}" },
@@ -716,7 +828,7 @@ priv fn ask(
     tools: Vec<pi_blood.ai.message.ToolSpec>,
     cancel: std.tasks.CancelSource,
     emit: pi_blood.ai.message.Event -> (),
-) -> pi_blood.ai.message.Assistant needs { http.Client, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+) -> pi_blood.ai.message.Assistant needs { http.Client, pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
     let ready = c.registry.ready(c.model) catch {
         pi_blood.ai.provider.SetupError { message } => {
             let blank = pi_blood.ai.provider.Request { model: c.model.clone(), api_key: "", messages: [] }
@@ -735,7 +847,7 @@ priv fn ask(
                 timeout_ms: c.settings.retry.provider_timeout_ms,
                 long_cache: c.registry.env_of(c.model.provider).get("PI_CACHE_RETENTION") == .Some("long"),
             }
-            pi_blood.ai.provider.stream(question, emit)
+            overheard(question, cancel, emit)
         }
     }
 }
@@ -762,8 +874,10 @@ priv fn all_tools() -> Vec<pi_blood.ai.message.ToolSpec> {
     ]
 }
 
-priv fn select_tools(names: Vec<str>) -> Vec<pi_blood.ai.message.ToolSpec> {
-    let catalog = all_tools()
+/// The specs of `names`. An extension's tool goes before a built-in one of the same name.
+priv fn select_tools(names: Vec<str>, owned: Vec<pi_blood.coding_agent.extensions.Owned>) -> Vec<pi_blood.ai.message.ToolSpec> {
+    let catalog = [item.tool.spec.clone() for item in owned if item.tool.visible]
+    for tool in all_tools() { if owner_of(owned, tool.name).is_none() { catalog.push(tool.clone()) } }
     let out: Vec<pi_blood.ai.message.ToolSpec> = []
     for name in names {
         for tool in catalog {
@@ -781,27 +895,50 @@ priv fn has_tool(enabled: [pi_blood.ai.message.ToolSpec], name: str) -> bool {
 }
 
 /// `execute` for a task of its own, where the system `Env` is out of reach.
-priv fn execute_in(env: std.sys.EnvMap, call: pi_blood.ai.message.ToolCall, cwd: str, enabled: [pi_blood.ai.message.ToolSpec], cancel: std.tasks.CancelSource,
-    shell: pi_blood.coding_agent.settings.Shell, images: pi_blood.coding_agent.images.Rules, emit: pi_blood.ai.message.Event -> ())
+priv fn execute_in(env: std.sys.EnvMap, call: pi_blood.ai.message.ToolCall, tools: Toolbox, cancel: std.tasks.CancelSource, emit: pi_blood.ai.message.Event -> ())
     -> Option<pi_blood.ai.message.ToolResult>
-    needs { pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process }
+    needs { pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process }
 {
-    provide { std.sys.Env.Fixed(env.clone()) } { execute(call, cwd, enabled, cancel, shell, images, emit) }
+    provide { std.sys.Env.Fixed(env.clone()) } { execute(call, tools, cancel, emit) }
 }
 
-priv fn execute(call: pi_blood.ai.message.ToolCall, cwd: str, enabled: [pi_blood.ai.message.ToolSpec], cancel: std.tasks.CancelSource, shell: pi_blood.coding_agent.settings.Shell,
-    images: pi_blood.coding_agent.images.Rules, emit: pi_blood.ai.message.Event -> ())
+/// What `execute` works with.
+priv struct Toolbox {
+    cwd: str,
+    enabled: Vec<pi_blood.ai.message.ToolSpec>,
+    owned: Vec<pi_blood.coding_agent.extensions.Owned>,
+    shell: pi_blood.coding_agent.settings.Shell,
+    images: pi_blood.coding_agent.images.Rules,
+}
+
+fn Conversation.toolbox(c: Conversation) -> Toolbox {
+    Toolbox { cwd: c.cwd.clone(), enabled: c.tools.clone(), owned: c.owned.clone(), shell: c.settings.shell.clone(), images: c.image_rules() }
+}
+
+/// Runs `call`, and lets extensions change the result.
+priv fn execute(call: pi_blood.ai.message.ToolCall, tools: Toolbox, cancel: std.tasks.CancelSource, emit: pi_blood.ai.message.Event -> ())
     -> Option<pi_blood.ai.message.ToolResult>
-    needs { pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
+    needs { pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
 {
-    if !has_tool(enabled, call.name) {
+    let .Some(result) = execute_plainly(call, tools, cancel, emit) else { return .None }
+    .Some(judged(call, move result, cancel))
+}
+
+priv fn execute_plainly(call: pi_blood.ai.message.ToolCall, tools: Toolbox, cancel: std.tasks.CancelSource, emit: pi_blood.ai.message.Event -> ())
+    -> Option<pi_blood.ai.message.ToolResult>
+    needs { pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    let cwd = tools.cwd
+    let images = tools.images
+    if !has_tool(tools.enabled.view_of(), call.name) {
         let .Some(result) = pi_blood.coding_agent.mcp.Mcp.call(call, cancel) else { return .None }
         pi_blood.coding_agent.images.fit_parts(mut result.content, images.resize)
         return .Some(result)
     }
-    let arguments = (fitted(call, enabled) ?? call.clone()).arguments
+    let arguments = (fitted(call, tools.enabled.view_of()) ?? call.clone()).arguments
+    if owner_of(tools.owned, call.name) is .Some(owner) { return .Some(run_owned(owner, pi_blood.ai.message.ToolCall { arguments, ..call.clone() }, tools, cancel, emit)) }
     let outcome = match call.name {
-        "bash" => return .Some(pi_blood.coding_agent.bash_tool.run(pi_blood.ai.message.ToolCall { arguments, ..call.clone() }, cwd, cancel, shell) { partial => emit(.ToolUpdate { call: call.clone(), partial: partial.clone() }) }),
+        "bash" => return .Some(pi_blood.coding_agent.bash_tool.run(pi_blood.ai.message.ToolCall { arguments, ..call.clone() }, cwd, cancel, tools.shell) { partial => emit(.ToolUpdate { call: call.clone(), partial: partial.clone() }) }),
         "read" => match try pi_blood.coding_agent.file_tools.run_read_image(cwd, arguments, images) {
             .Ok(.Some(content)) => return .Some(pi_blood.ai.message.ToolResult { content, ..call.text_result("", false, now_ms()) }),
             .Ok(.None) => try pi_blood.coding_agent.file_tools.run_read(cwd, arguments),
