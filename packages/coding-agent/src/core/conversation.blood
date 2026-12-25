@@ -11,7 +11,7 @@ pub struct Conversation {
     pub auto_compact: bool,
     /// Whether to ask again after a failure that may pass.
     pub auto_retry: bool,
-    /// What was asked for. The model may not have it.
+    /// One that the model has.
     priv thinking: pi_blood.ai.message.ThinkingLevel,
     pub registry: pi_blood.coding_agent.registry.Registry,
     priv cwd: str,
@@ -33,7 +33,8 @@ pub struct Conversation {
     pub warnings: Vec<str>,
     /// The context files that were read, in the order the model sees them.
     pub context_paths: Vec<str> = [],
-    /// What `start` was given, with paths that no longer depend on the directory.
+    /// What `start` was given, with paths that no longer depend on the directory. As in Pi, the model
+    /// and level that it names go before those of the next session as well.
     priv options: StartOptions,
 }
 
@@ -48,7 +49,9 @@ pub struct StartOptions {
     pub prompt_template_paths: Vec<str> = [],
     pub system_prompt: Option<str> = .None,
     pub append_system_prompt: Vec<str> = [],
-    /// Where to look for the model that `start` is given.
+    /// What `start` was given as its `model_name`.
+    pub model: Option<str> = .None,
+    /// Where to look for that model.
     pub provider: Option<str> = .None,
     /// A key for the provider of the first model.
     pub api_key: Option<str> = .None,
@@ -158,25 +161,16 @@ pub fn start(
         pi_blood.coding_agent.tool_selection.BadSelection { message } => fail ConversationError { message },
     }
     for name in options.kept_tools { if !names.contains(name) { names.push(name.clone()) } }
-    let old: (Option<str>, Option<pi_blood.ai.message.ThinkingLevel>) = match storage {
-        .Resume(session) => (session.model(), session.thinking()),
-        .Copy { session, .. } => (session.model(), session.thinking()),
-        _ => (.None, .None),
-    }
     let notes: Vec<str> = []
     let scope = registry.scope(options.models.clone() ?? settings.enabled_models(), mut notes)
-    let first = first_model(registry, settings, scope, model_name, old.0, options)?
-    let model = first.model
-    let thinking = options.thinking ?? first.thinking ?? old.1 ?? settings.thinking_for("${model.provider}/${model.id}")
+    let kept = options.clone()
+    kept.model = model_name.clone()
+    let session = open_storage(move storage, cwd)?
+    let (model, thinking) = first_choice(registry, settings, scope, session, kept, mut notes)?
     if options.api_key is .Some(key) { registry.use_key(model.provider, key) }
     let budget = budget_for(settings, model)?
     registry.unlock(model.provider)?
-    let (session, messages, summary) = open_storage(move storage, cwd, settings, model, thinking)?
-    let kept = options.clone()
-    // Another session has a model and level of its own.
-    kept.provider = .None
-    kept.api_key = .None
-    kept.thinking = .None
+    let (messages, summary) = begin(mut session, model, thinking)?
     kept.kept_tools = []
     kept.skill_paths = [pi_blood.coding_agent.settings.resolve_path(home(), cwd, path) for path in options.skill_paths]
     kept.prompt_template_paths = [pi_blood.coding_agent.settings.resolve_path(home(), cwd, path) for path in options.prompt_template_paths]
@@ -241,30 +235,37 @@ priv fn today() -> str needs { std.sys.Clock } {
     std.time.format_civil(std.time.local(now) ?? std.time.utc(now), "%F")
 }
 
-/// Also records `model` and `level` in the session when they are not what it has. An old session
-/// without a level is left alone if the settings give that `level` again.
-priv fn open_storage(
-    move storage: Storage, cwd: str, settings: pi_blood.coding_agent.settings.Settings, model: pi_blood.ai.provider.Model, level: pi_blood.ai.message.ThinkingLevel,
-)
-    -> (pi_blood.coding_agent.session.Session, Vec<pi_blood.ai.message.Message>, Option<str>)
+priv fn open_storage(move storage: Storage, cwd: str) -> pi_blood.coding_agent.session.Session
     needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
     fails { ConversationError }
 {
     try {
-        let session = match move storage {
+        match move storage {
             .Unsaved => pi_blood.coding_agent.session.in_memory(cwd)?,
-            .New(dir) => pi_blood.coding_agent.session.create(dir, cwd)?,
+            .New(dir) => pi_blood.coding_agent.session.save_in(pi_blood.coding_agent.session.in_memory(cwd)?, dir)?,
             .Resume(session) => session,
             .Copy { session, dir } => pi_blood.coding_agent.session.save_in(session, dir)?,
         }
+    } catch {
+        std.sys.IoError { kind, path } => fail ConversationError { message: "Cannot use the session $path: ${kind.message()}" },
+        std.os.Errno { .. } => fail ConversationError { message: "Cannot make an id for the session" },
+    }
+}
+
+/// The messages of `session`, and its summary if it was compacted. A new session records `model` and
+/// `level`. An old one goes on without that, unless it says nothing of a level.
+priv fn begin(mut session: pi_blood.coding_agent.session.Session, model: pi_blood.ai.provider.Model, level: pi_blood.ai.message.ThinkingLevel)
+    -> (Vec<pi_blood.ai.message.Message>, Option<str>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { ConversationError }
+{
+    try {
         let context = session.context()?
-        let provider = model.provider.clone()
-        if session.model() != .Some("$provider/${model.id}") { let _ = session.append_model_change(provider, model.id)? }
-        let as_usual = session.thinking().is_none() && !context.is_empty() && level == settings.thinking_for("$provider/${model.id}")
-        if session.thinking() != .Some(level) && !as_usual { let _ = session.append_thinking_change(level)? }
+        let is_old = session.has_context()
+        if !is_old { let _ = session.append_model_change(model.provider, model.id)? }
+        if !is_old || session.thinking().is_none() { let _ = session.append_thinking_change(level)? }
         let summary: Option<str> = if context.is_empty() { .None } else { summary_of(session, context[0].entry_id) }
-        let messages = [item.message.clone() for item in context]
-        (session, messages, summary)
+        ([item.message.clone() for item in context], summary)
     } catch {
         std.sys.IoError { kind, path } => fail ConversationError { message: "Cannot use the session $path: ${kind.message()}" },
         std.os.Errno { .. } => fail ConversationError { message: "Cannot make an id for the session" },
@@ -335,6 +336,7 @@ pub fn Conversation.run_inputs(
     needs { http.Client, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
     fails { ConversationError }
 {
+    c.record_thinking()?
     let recovered = false
     let asked = false
     // The number of the last retry, whether it has been asked for or is waited for.
@@ -797,9 +799,10 @@ priv fn execute(call: pi_blood.ai.message.ToolCall, cwd: str, enabled: [pi_blood
         _ => return .None,
     }
     .Some(match outcome {
-        .Ok(text) => pi_blood.ai.message.ToolResult {
-            structured: if call.name == "read" { .Some(.Str(text.clone())) } else { .None },
-            ..call.text_result(text, false, now_ms())
+        .Ok(done) => pi_blood.ai.message.ToolResult {
+            details: done.details,
+            structured: if call.name == "read" { .Some(.Str(done.text.clone())) } else { .None },
+            ..call.text_result(done.text, false, now_ms())
         },
         .Err(e) => call.text_result(e.message, true, now_ms()),
     })

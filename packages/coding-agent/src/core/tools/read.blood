@@ -13,35 +13,43 @@ pub fn read_spec() -> pi_blood.ai.message.ToolSpec {
     }
 }
 
-pub fn run_read(cwd: str, arguments: std.json.Value) -> str needs { std.sys.Fs } fails { ToolError } {
+pub fn run_read(cwd: str, arguments: std.json.Value) -> ToolOutput needs { std.sys.Fs } fails { ToolError } {
     let path = as_spelled_on_disk(target(cwd, arguments)?)
     let offset = count_argument(arguments, "offset", 1)?
-    let limit = count_argument(arguments, "limit", MAX_LINES)?
+    let limit: Option<u64> = if arguments.get_view("limit") is .Some(value) && !value.is_null() { .Some(count_argument(arguments, "limit", 1)?) } else { .None }
     let text = load_text(path)?.replace("\r\n", "\n")
     if text.starts_with(BOM) { text = text[BOM.len()..].clone() }
     page(text, offset, limit)?
 }
 
-/// Lines `offset..offset + limit` of `text`, cut at the line and byte limits.
-priv fn page(text: str, offset: u64, limit: u64) -> str fails { ToolError } {
+/// Lines `offset..offset + limit` of `text`, cut at the line and byte limits. As in an editor, the
+/// empty line after a last newline counts as a line of the file.
+priv fn page(text: str, offset: u64, limit: Option<u64>) -> ToolOutput fails { ToolError } {
     let lines = text.split("\n")
-    if text.is_empty() || text.ends_with("\n") { lines.truncate(lines.len() - 1) }
     let total = lines.len()
-    if offset > 1 && offset > total {
-        fail ToolError { message: "offset $offset is past the end of the file ($total lines)." }
+    let from = offset - 1
+    if from >= total { fail ToolError { message: "offset $offset is past the end of the file ($total lines)." } }
+    let end = if limit is .Some(count) && count < total - from { from + count } else { total }
+    let bytes = end - from - 1
+    for i in from..end { bytes += lines[i].len() }
+    // The newline that ends the last line starts no line of its own here.
+    let filled = if lines[end - 1].is_empty() { end - 1 } else { end }
+    let count = filled - from
+    if count <= MAX_LINES && bytes <= MAX_BYTES {
+        let out = std.text.join(lines.slice(from, end), "\n")
+        if end < total { out.push("\n\n[Showing lines $offset-$end of $total. Use offset=${end + 1} to continue.]") }
+        return ToolOutput { text: out }
     }
-    let end = std.num.min(total, offset - 1 + std.num.min(limit, MAX_LINES))
-    let (out, next) = fit(lines, offset - 1, end)
-    if next < end && next == offset - 1 {
-        let size = lines[next].len()
-        fail ToolError { message: "Line $offset is $size bytes, over the $MAX_BYTES-byte limit of read. Use bash to read it in pieces." }
-    }
-    if next < total {
+    let line_end = std.num.min(filled, from + MAX_LINES)
+    let (out, next) = fit(lines, from, line_end)
+    let cut = Truncation { by_lines: next == line_end, total_lines: count, total_bytes: bytes, output_lines: next - from, output_bytes: out.len(), max_lines: MAX_LINES }
+    if next == from {
+        cut.first_line_too_long = true
+        out = "[Line $offset is ${lines[from].len()} bytes, over the $MAX_BYTES-byte limit of read. Use bash to read it in pieces.]"
+    } else {
         out.push("\n\n[Showing lines $offset-$next of $total. Use offset=${next + 1} to continue.]")
-    } else if text.ends_with("\n") {
-        out.push("\n")
     }
-    out
+    ToolOutput { text: out, details: limit_details("", .None, .Some(cut)) }
 }
 
 /// Joins `lines[from..end]` while it stays within the byte limit; also returns where it stopped.

@@ -12,41 +12,58 @@ priv fn encode_request(request: pi_blood.ai.provider.Request) -> str fails { std
         o.push("system", list(move system))
     }
     o.push("messages", encode_messages(request, messages))
-    let effort = model.effort(request.thinking)
-    let nova_high = is_nova(model) && effort is .Some(e) && e.value == "high"
-    // Nova refuses a limit at its highest effort. The limits of an unlisted model are not known.
-    if model.flag("sendMaxTokens", true) && !nova_high { o.push("inferenceConfig", field("maxTokens", std.json.Value.from_u64(model.max_output))) }
+    // The others count what they think too, and end a reply that the limit in the catalog is too small for.
+    if is_claude(model) { o.push("inferenceConfig", field("maxTokens", std.json.Value.from_u64(model.max_output))) }
     let tools = encode_tools(request.tools, messages)?
     if !tools.is_empty() { o.push("toolConfig", field("tools", list(move tools))) }
-    if effort is .Some(chosen) { o.push("additionalModelRequestFields", thinking_fields(request, chosen)) }
+    if thinking_fields(request) is .Some(fields) { o.push("additionalModelRequestFields", fields) }
     o.finish().encode()
 }
 
-priv fn is_claude(model: pi_blood.ai.provider.Model) -> bool { model.id.contains("anthropic.claude") }
+/// Whether the id or the name of `model` has one of `parts`. The id of an inference profile says nothing.
+priv fn is_one_of(model: pi_blood.ai.provider.Model, parts: [str]) -> bool {
+    let known = std.text.ascii_lower_str("${model.id} ${model.name}")
+    for mark in [" ", "_", ".", ":"] { known = known.replace(mark, "-") }
+    parts.any { part => known.contains(part) }
+}
 
-priv fn is_nova(model: pi_blood.ai.provider.Model) -> bool { model.id.contains("amazon.nova") }
+priv fn is_claude(model: pi_blood.ai.provider.Model) -> bool { is_one_of(model, ["anthropic-claude", "anthropic/claude"]) || std.text.ascii_lower_str(model.name).contains("claude") }
 
-/// Other models refuse a cache point.
-priv fn caches(model: pi_blood.ai.provider.Model) -> bool { is_claude(model) || is_nova(model) }
+const NEWEST: [str; 6] = ["opus-4-7", "opus-4-8", "opus-5", "sonnet-5", "haiku-5", "fable-5"]
 
-/// Bedrock hands these on to the model, so they are as its own vendor has them.
-priv fn thinking_fields(request: pi_blood.ai.provider.Request, effort: pi_blood.ai.provider.Effort) -> std.json.Value {
-    let off = effort.level is .Off
-    let how = std.json.object()
-    if is_nova(request.model) {
-        how.push("type", .Str(if off { "disabled" } else { "enabled" }))
-        if !off { how.push("maxReasoningEffort", .Str(effort.value.clone())) }
-        return field("reasoningConfig", how.finish())
+/// Nova caches by itself, and other models refuse a cache point.
+priv fn caches(model: pi_blood.ai.provider.Model) -> bool {
+    is_one_of(model, ["claude"]) && is_one_of(model, ["fable-5", "opus-5", "sonnet-5", "haiku-5", "-4-", "claude-3-7-sonnet", "claude-3-5-haiku"])
+}
+
+/// Bedrock hands these on to the model, so they are as its own vendor has them. The regions for the
+/// government take less.
+priv fn thinking_fields(request: pi_blood.ai.provider.Request) -> Option<std.json.Value> {
+    let model = request.model
+    let effort = model.effort(request.thinking)?
+    if !is_claude(model) && !is_one_of(model, ["gpt-"]) {
+        return if effort.named { .Some(field("reasoning_effort", .Str(effort.value))) } else { .None }
     }
-    if !is_claude(request.model) { return field("reasoning_effort", .Str(effort.value.clone())) }
-    let adaptive = request.model.flag("forceAdaptiveThinking")
-    how.push("type", .Str(if off { "disabled" } else if adaptive { "adaptive" } else { "enabled" }))
-    if !off && !adaptive { how.push("budget_tokens", std.json.Value.from_u64(request.budget(effort.level))) }
-    if !off { how.push("display", .Str("summarized")) }
+    if effort.level is .Off { return .None }
+    if !is_claude(model) {
+        let usual = if effort.level is .Minimal { "low" } else { effort.level.name() }
+        if is_one_of(model, ["gpt-oss"]) { return .Some(field("reasoning_effort", .Str(if effort.level > .High { "high" } else { usual }))) }
+        return .Some(field("reasoning", field("effort", .Str(if effort.named { effort.value } else { usual }))))
+    }
+    let government = model.base_url.contains(".us-gov-") || model.id.starts_with("us-gov.") || model.id.starts_with("arn:aws-us-gov:")
+    let newest = is_one_of(model, NEWEST)
+    let adaptive = newest || is_one_of(model, ["opus-4-6", "sonnet-4-6"])
+    let how = std.json.object()
+    how.push("type", .Str(if adaptive { "adaptive" } else { "enabled" }))
+    if !adaptive { how.push("budget_tokens", std.json.Value.from_u64(request.budget(effort.level))) }
+    if !government { how.push("display", .Str("summarized")) }
+    if newest && !government { how.push("block_binding", field("prefix_mismatch_behavior", .Str("drop_block"))) }
     let out = std.json.object()
     out.push("thinking", how.finish())
-    if !off && adaptive { out.push("output_config", field("effort", .Str(effort.value.clone()))) }
-    out.finish()
+    if adaptive { out.push("output_config", field("effort", .Str(if effort.named { effort.value } else if effort.level is .Minimal { "low" } else { effort.level.name() }))) }
+    let beta = if !adaptive { "interleaved-thinking-2025-05-14" } else if newest && !government { "thinking-binding-controls-2026-08-01" } else { "" }
+    if !beta.is_empty() { out.push("anthropic_beta", list([.Str(beta)])) }
+    .Some(out.finish())
 }
 
 /// Bedrock wants a definition of every tool that the conversation called, even if there are none to call now.
@@ -103,7 +120,7 @@ priv fn close_turn(mut turns: Vec<std.json.Value>, role: str, mut parts: Vec<std
 priv fn cache_point(request: pi_blood.ai.provider.Request) -> std.json.Value {
     let point = std.json.object()
     point.push("type", .Str("default"))
-    if request.long_cache && is_claude(request.model) && request.model.flag("supportsLongCacheRetention", true) { point.push("ttl", .Str("1h")) }
+    if request.long_cache { point.push("ttl", .Str("1h")) }
     field("cachePoint", point.finish())
 }
 

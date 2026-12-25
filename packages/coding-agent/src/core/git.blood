@@ -1,0 +1,49 @@
+/// The branch a directory is on, read from git's files.
+namespace pi_blood.coding_agent.git
+
+/// Where git keeps what is checked out for a directory.
+pub struct Head { pub repository: str, pub path: str, pub common: str }
+
+/// The nearest directory above `dir` with a `.git`, which is a file in a linked worktree.
+pub fn head_of(dir: str) -> Option<Head> needs { std.sys.Fs } {
+    for place in pi_blood.coding_agent.context.ancestors(dir) {
+        let git = std.path.join(place, ".git")
+        let .Ok(info) = try std.sys.Fs.stat(git) else { continue }
+        let home = git.clone()
+        if !(info.kind is .Dir) {
+            let text = (try std.sys.Fs.read_text(git)).ok()?
+            let .Ok(target) = try std.text.strip_prefix(text.trim(), "gitdir: ") else { continue }
+            home = std.path.normalize(if std.path.is_abs(target) { target } else { std.path.join(place, target) })
+        }
+        let path = std.path.join(home, "HEAD")
+        if !(std.sys.Fs.exists(path) ?? false) { return .None }
+        let shared = ((try std.sys.Fs.read_text(std.path.join(home, "commondir"))).ok() ?? "").trim()
+        let common = if shared.is_empty() { home } else { std.path.normalize(if std.path.is_abs(shared) { shared } else { std.path.join(home, shared) }) }
+        return .Some(Head { repository: place.clone(), path, common })
+    }
+    .None
+}
+
+/// The branch, or `detached`; empty when `HEAD` cannot be read. A repository with a reftable keeps the
+/// branch where only git can read it.
+pub fn Head.branch(h: Head) -> str needs { std.sys.Fs, std.sys.Process } {
+    let text = ((try std.sys.Fs.read_text(h.path)).ok() ?? "").trim()
+    if text.is_empty() { return "" }
+    let .Ok(branch) = try std.text.strip_prefix(text, "ref: refs/heads/") else { return "detached" }
+    if branch == ".invalid" { h.asked() } else { branch }
+}
+
+priv fn Head.asked(h: Head) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    for word in ["--no-optional-locks", "-C", h.repository.clone(), "symbolic-ref", "--quiet", "--short", "HEAD"] { std.sys.arg(mut cmd, word) }
+    let output: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let said = if output is .Some(done) { done.stdout.trim() } else { "" }
+    if said.is_empty() { "detached" } else { said }
+}
+
+/// Text that changes when the branch does.
+pub fn Head.stamp(h: Head) -> str needs { std.sys.Fs } {
+    let head = (try std.sys.Fs.read_text(h.path)).ok() ?? ""
+    let table = (try std.sys.Fs.read_text(std.path.join(h.common, "reftable/tables.list"))).ok() ?? ""
+    "$head$table"
+}
