@@ -44,8 +44,9 @@ pub fn run(
     // The history leaves out pictures that the terminal cannot show.
     state.pictures.settings = picture_settings(conversation.settings)
     show_history(mut state, conversation.messages())
-    state.thinking = conversation.thinking()
-    state.window = conversation.model().context_window
+    state.status = status_of(conversation)
+    let watched = std.sync.Mutex.new(Watched {})
+    state.branch = branch_at(cwd)
     state.home = pi_blood.coding_agent.conversation.home()
     state.exit_on_close = pick_session
     state.fixed_theme = theme.clone() ?? ""
@@ -64,12 +65,13 @@ pub fn run(
             prompts, latest_cancel, updates, wake =>
                 let first = if pick_session { run_or_wait(mut state, "/resume") } else { submit_prompt(mut state) }
                 if respond(mut state, first, queue, prompts, latest_cancel) is .Quit { 0 } else {
-                    show_view(mut state, exit, queue, prompts, latest_cancel, updates, wake)
+                    watching(watched, updates, wake) { show_view(mut state, exit, queue, prompts, latest_cancel, updates, wake, watched) }
                 }
         }
     }
     let _ = std.sync.Mutex.into_inner(move pending_trust)
     let _ = std.sync.Mutex.into_inner(move queue)
+    let _ = std.sync.Mutex.into_inner(move watched)
     let _ = std.sync.Mutex.into_inner(move shared)
     status?
 }
@@ -97,18 +99,30 @@ priv fn run_prompts(
         let first = prompts.clone()
         let _ = conversation.with { mut c =>
             let all = together(c.settings).steering
+            let gauge = c.gauge()
+            let system = c.system_tokens()
             c.run(cancel, { =>
                 let texts = if first.is_empty() { take_steering(queue, all, reporter) } else { std.mem.take(mut first) }
                 for text in texts { send_pictures(text, reporter) }
                 texts
             }) { progress =>
                 if progress is .Agent(event) { send_update(reporter, .Agent(event.clone())) }
+                let before = gauge
+                match progress {
+                    .User(message) => gauge.add(message, system),
+                    .Agent(.AssistantEnd(reply)) => gauge.add(.Assistant(reply.clone()), system),
+                    .Agent(.ToolMessage(result)) => gauge.add(.ToolResult(result.clone()), system),
+                    .CompactionEnd { outcome: .Ok(_), .. } => gauge.known = false,
+                    _ => {},
+                }
+                if gauge != before { send_update(reporter, .Gauge(gauge)) }
                 if progress.compaction_notice() is .Some(text) { send_update(reporter, .Notice(text)) }
             }?
         }
     } catch {
         pi_blood.coding_agent.conversation.ConversationError { message } => send_update(reporter, .TurnFailed(message)),
     }
+    conversation.with { c => show_status(c, reporter) }
 }
 
 /// Runs `view` beside the worker task, then stops the running turn and waits for the worker.
@@ -169,10 +183,11 @@ priv fn show_view(
     latest_cancel: std.sync.Mutex<std.tasks.CancelSource>,
     updates: std.sync.Channel<Update>,
     wake: terminal.WakeChannel,
+    watched: std.sync.Mutex<Watched>,
 ) -> i32
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys }
 {
-    let config = tui.RunConfig { title: "pi-blood" }
+    let config = tui.RunConfig {}
     let caps = terminal.caps_from_env()
     loop {
         let runtime = tui.Runtime.new<Update>(80, 24, ui.tokens.Theme.Dark, caps, config)
@@ -183,6 +198,8 @@ priv fn show_view(
             mut runtime, mut state, config, wake, updates,
             { mut s, mut v =>
                 draw_view(mut s, mut v)
+                write_aside(new_title(mut s))
+                watch_for(watched, s)
                 picture_frame(mut s, updates, wake)
             },
             { mut s, move update =>
@@ -195,6 +212,7 @@ priv fn show_view(
                 if exits { tui.Action.Quit } else { respond(mut s, next_submission(mut s), queue, prompts, latest_cancel) }
             },
             { mut s, event, input =>
+                s.now_ms = std.sys.Clock.now() / 1_000_000
                 note_event(mut s, event)
                 let request = handle_input(mut s, event, input)
                 if request is .Copy(text) { copy_text(text) }

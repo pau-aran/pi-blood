@@ -1,0 +1,124 @@
+/// The diff of an edit, as the `edit` tool's details carry it and the interactive screen shows it.
+namespace pi_blood.coding_agent.file_tools
+
+/// Unchanged lines around each change.
+const CONTEXT_LINES: u64 = 4
+
+/// `diff` for people, `patch` in the unified format, and the first changed line of the new text.
+/// Both texts have LF line endings.
+priv fn edit_details(path: str, before: str, after: str) -> std.json.Value {
+    let patch = unified_patch(path, before, after)
+    let (diff, first) = numbered_diff(patch, before.split("\n").len(), after.split("\n").len(), before)
+    let details = std.json.object()
+    details.push("diff", .Str(diff))
+    details.push("patch", .Str(patch))
+    if first is .Some(line) { details.push("firstChangedLine", std.json.Value.from_u64(line)) }
+    details.finish()
+}
+
+/// The change in the unified format, or only the two file names when there is none.
+priv fn unified_patch(path: str, before: str, after: str) -> str {
+    let (old, new) = (whole_lines(before), whole_lines(after))
+    let changes = list_diff(old, new)
+    let out = "--- $path\n+++ $path\n"
+    let first: u64 = 0
+    while first < changes.len() {
+        let last = first
+        // Changes whose context touches share a hunk.
+        while last + 1 < changes.len() && changes[last + 1].old_from - changes[last].old_to <= 2 * CONTEXT_LINES { last += 1 }
+        let lead = std.num.min(changes[first].old_from, CONTEXT_LINES)
+        let old_to = std.num.min(old.len(), changes[last].old_to + CONTEXT_LINES)
+        let new_to = std.num.min(new.len(), changes[last].new_to + CONTEXT_LINES)
+        out.push("@@ -${hunk_range(changes[first].old_from - lead, old_to)} +${hunk_range(changes[first].new_from - lead, new_to)} @@\n")
+        let at = changes[first].old_from - lead
+        for i in first..=last {
+            push_lines(mut out, " ", old, at, changes[i].old_from)
+            push_lines(mut out, "-", old, changes[i].old_from, changes[i].old_to)
+            push_lines(mut out, "+", new, changes[i].new_from, changes[i].new_to)
+            at = changes[i].old_to
+        }
+        push_lines(mut out, " ", old, at, old_to)
+        first = last + 1
+    }
+    out
+}
+
+/// Each line with the newline that ends it, so that a last line without one is another line.
+priv fn whole_lines(text: str) -> Vec<str> {
+    let parts = text.split("\n")
+    let lines: Vec<str> = []
+    for i in 0..parts.len() {
+        if i + 1 < parts.len() { lines.push("${parts[i]}\n") } else if !parts[i].is_empty() { lines.push(parts[i].clone()) }
+    }
+    lines
+}
+
+/// A side of a hunk that has no lines names the line before it.
+priv fn hunk_range(from: u64, to: u64) -> str {
+    match to - from {
+        0 => "$from,0",
+        1 => "${from + 1}",
+        count => "${from + 1},$count",
+    }
+}
+
+priv fn push_lines(mut out: str, mark: str, lines: [str], from: u64, to: u64) {
+    for line in lines[from..to] {
+        out.push(mark)
+        out.push(line)
+        if !line.ends_with("\n") { out.push("\n\\ No newline at end of file\n") }
+    }
+}
+
+/// The hunks of `patch` with a line number in every row, and a row of dots for each run of lines left
+/// out. Removed lines carry the number they had, the others the one they have now or kept.
+priv fn numbered_diff(patch: str, old_count: u64, new_count: u64, before: str) -> (str, Option<u64>) {
+    let width = "${std.num.max(old_count, new_count)}".len()
+    let skipped = " ${" ".repeat(width)} ..."
+    let last = if before.is_empty() || before.ends_with("\n") { old_count - 1 } else { old_count }
+    let rows: Vec<str> = []
+    let first: Option<u64> = .None
+    let (old_line, new_line): (u64, u64) = (1, 1)
+    for line in patch.split("\n")[2..] {
+        if line.starts_with("@@ ") {
+            let (old_start, new_start) = hunk_starts(line)
+            if old_start > old_line { rows.push(skipped.clone()) }
+            old_line = old_start
+            new_line = new_start
+            continue
+        }
+        let text = if line.is_empty() { "" } else { line[1..].clone() }
+        if line.starts_with("+") {
+            if first.is_none() { first = .Some(new_line) }
+            rows.push("+${padded(new_line, width)} $text")
+            new_line += 1
+        } else if line.starts_with("-") {
+            if first.is_none() { first = .Some(new_line) }
+            rows.push("-${padded(old_line, width)} $text")
+            old_line += 1
+        } else if line.starts_with(" ") {
+            rows.push(" ${padded(old_line, width)} $text")
+            old_line += 1
+            new_line += 1
+        }
+    }
+    if !rows.is_empty() && old_line <= last { rows.push(skipped) }
+    (std.text.join(rows, "\n"), first)
+}
+
+/// The first old and new line of a hunk. A side without lines is counted from the line before it.
+priv fn hunk_starts(header: str) -> (u64, u64) {
+    let words = header.split(" ")
+    (hunk_start(words[1]), hunk_start(words[2]))
+}
+
+priv fn hunk_start(range: str) -> u64 {
+    let parts = range[1..].clone().split(",")
+    let start = std.num.parse_u64(parts[0]) ?? 1
+    if parts.len() > 1 && parts[1] == "0" { start + 1 } else { start }
+}
+
+priv fn padded(number: u64, width: u64) -> str {
+    let digits = "$number"
+    "${" ".repeat(width - digits.len())}$digits"
+}

@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+"""Writes packages/ai/src/catalog_data.blood from the model catalog of an installed Pi.
+
+usage: tools/catalog.py <pi-ai package directory> <output file>
+
+Only the facts are taken: which models a provider has, their limits, prices, levels and flags."""
+import json, re, sys, os
+
+# Sign-ins only, and other people's protocols: not supported here.
+SKIP = {"github-copilot", "google-ai-ultra", "openai-codex", "radius", "typesafe"}
+LETTERS = [("off", "o"), ("minimal", "n"), ("low", "l"), ("medium", "m"), ("high", "h"), ("xhigh", "x"), ("max", "X")]
+
+def number(n):
+    return repr(n) if n % 1 else str(int(n))
+
+def rates(c):
+    out = [number(c[k]) for k in ("input", "output", "cacheRead", "cacheWrite")]
+    while len(out) > 1 and out[-1] == "0": out.pop()
+    return " ".join(out)
+
+def levels(m):
+    if not m["reasoning"]: return ""
+    known = m.get("thinkingLevelMap") or {}
+    out = []
+    for name, letter in LETTERS:
+        if name in known:
+            if known[name] is None: continue
+            # Only Bedrock's API needs to know that the model names a level as everyone does.
+            plain = known[name] == name and name not in ("off", "minimal")
+            out.append(letter + ("=" if m["api"].startswith("bedrock") else "") if plain else f"{letter}={known[name]}")
+        elif name not in ("xhigh", "max"): out.append(letter)
+    return ",".join(out)
+
+def flags(m):
+    compat = dict(m.get("compat") or {})
+    if "allowedFallbackModels" in compat:
+        compat["allowedFallbackModels"] = [{"model": f["model"]} for f in compat["allowedFallbackModels"]]
+    return json.dumps(compat, separators=(",", ":")) if compat else ""
+
+def main(package, target):
+    data = os.path.join(package, "dist/providers/data")
+    seen, out = [], []
+    for provider in sorted(name[:-5] for name in os.listdir(data) if name.endswith(".json") and name[0] != "."):
+        name = provider + ".json"
+        if provider in SKIP: continue
+        lines, place = [], None
+        groups = json.load(open(os.path.join(data, name)))
+        for group in (g for g in groups.values() if isinstance(g, dict)):
+            for m in group.values():
+                if m["type"] != "chat": continue
+                here = f">{m['api']} {m['baseUrl']}" + "".join(f" {k}={v}" for k, v in (m.get("headers") or {}).items())
+                if here != place: lines.append(here); place = here
+                compat = flags(m)
+                if compat and compat not in seen: seen.append(compat)
+                tiers = "/".join(f"{t['inputTokensAbove']} {rates(t)}" for t in m["cost"].get("tiers", []))
+                fields = [m["id"], "" if m["name"] == m["id"] else m["name"], str(m["contextWindow"]), str(m["maxTokens"]), rates(m["cost"]), tiers,
+                          "i" if "image" in m["input"] else "", levels(m), str(seen.index(compat) + 1) if compat else ""]
+                assert not any("|" in f or "\n" in f or '"#' in f for f in fields), fields
+                lines.append("|".join(fields).rstrip("|"))
+        out.append((provider, lines))
+    with open(target, "w") as f:
+        f.write("/// Written by tools/catalog.py from the catalog of Pi 1.11.0: change that, not this.\n")
+        f.write("namespace pi_blood.ai.provider\n\n")
+        f.write("/// The flags of the models, which refer to them by number, from 1.\n")
+        f.write(f"priv const FLAG_SETS: [str; {len(seen)}] = [\n")
+        for s in seen: f.write(f'    r#"{s}"#,\n')
+        f.write("]\n\n/// The models of each provider. A line with `>` has the API, the address and the headers of those below it.\n")
+        f.write("/// The others have the id, name, context window, longest reply, rates, rates for long prompts, `i` for\n/// images, thinking levels and flags.\n")
+        f.write(f"priv const MODEL_LINES: [(str, str); {len(out)}] = [\n")
+        for provider, lines in out:
+            f.write(f'    ("{provider}", r#"' + "\n".join(lines) + '"#),\n')
+        f.write("]\n")
+
+main(sys.argv[1], sys.argv[2])

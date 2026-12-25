@@ -17,7 +17,22 @@ if pid == 0:
         env["PI_OFFLINE"]="1"; env["PI_SKIP_VERSION_CHECK"]="1"; os.execve("/usr/bin/env", ["env", "node", os.environ["REAL_PI"], "--model", "demo/demo-1", "--no-session", "--approve"], env)
     os.execve(os.environ.get("PI_BLOOD", S + "/pi_blood"), ["pi_blood", "--model", "demo/demo-1", "--no-session", "--approve"], env)
 fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
-screen = pyte.Screen(COLS, ROWS); stream = pyte.ByteStream(screen)
+class Screen(pyte.Screen):
+    """pyte ignores CSI S and CSI T, which move the rows of the scroll region; terminals do not. pi_blood
+    sends them when the transcript scrolls, so without these a partial update looks garbled or blank."""
+    def scroll_up(self, n=1, **_): self.roll(n or 1)
+    def scroll_down(self, n=1, **_): self.roll(-(n or 1))
+    def roll(self, by):
+        top, bottom = self.margins or (0, self.lines - 1)
+        old = {y: self.buffer.pop(y, None) for y in range(top, bottom + 1)}
+        for y in range(top, bottom + 1):
+            if top <= y + by <= bottom:
+                if old[y + by] is not None: self.buffer[y] = old[y + by]
+            else:
+                for x in range(self.columns): self.buffer[y][x] = self.cursor.attrs._replace(data=" ")
+pyte.Stream.csi = dict(pyte.Stream.csi, S="scroll_up", T="scroll_down")
+pyte.Stream.events = pyte.Stream.events | {"scroll_up", "scroll_down"}
+screen = Screen(COLS, ROWS); stream = pyte.ByteStream(screen)
 def pump(t):
     end = time.time() + t
     while time.time() < end:
@@ -27,12 +42,7 @@ def pump(t):
             except OSError: return
             # answer terminal queries minimally
             stream.feed(data)
-def repaint():
-    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS - 1, 0, 0)); os.kill(pid, 28); pump(0.4)
-    screen.reset()
-    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0)); os.kill(pid, 28); pump(0.6)
 def dump(name):
-    repaint()
     rows = []
     for y in range(ROWS):
         line = screen.buffer[y]; rows.append([[line[x].data, line[x].fg, line[x].bg, line[x].bold, line[x].italics, line[x].underscore, line[x].reverse] for x in range(COLS)])
