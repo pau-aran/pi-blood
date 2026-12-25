@@ -1,0 +1,156 @@
+/// The session, the model and the run.
+namespace pi_blood.extension
+
+/// When a message that is sent during a run reaches the model: before its next reply, once it has finished, or
+/// with the user's next prompt.
+@derive(Copy, Eq)
+pub enum Delivery { Steer, FollowUp, NextTurn }
+
+priv fn delivery_name(delivery: Delivery) -> str { match delivery { .Steer => "steer", .FollowUp => "followUp", .NextTurn => "nextTurn" } }
+
+/// A message of the extension's own type.
+pub struct CustomMessage {
+    pub custom_type: str,
+    pub content: str,
+    /// Whether the user sees it.
+    pub display: bool = true,
+    /// For the extension; the model does not see it.
+    pub details: std.json.Value = .Null,
+}
+
+/// Adds `message` to the conversation. The model reads it as the user's. With `trigger_turn` it starts a run if
+/// there is none.
+pub fn Pi.send_message(pi: Pi, message: CustomMessage, delivery: Delivery = .Steer, trigger_turn: bool = false) needs { std.sys.Stdio } {
+    let fields: Vec<(str, std.json.Value)> = [
+        ("customType", .Str(message.custom_type.clone())), ("content", .Str(message.content.clone())), ("display", .Bool(message.display)),
+    ]
+    if !message.details.is_null() { fields.push(("details", message.details.clone())) }
+    pi.tell("sendMessage", object([("message", object(fields)), ("deliverAs", .Str(delivery_name(delivery))), ("triggerTurn", .Bool(trigger_turn))]))
+}
+
+/// Sends `text` as if the user had written it, and starts a run if there is none. With `expand`, commands, skills
+/// and prompt templates in it work.
+pub fn Pi.send_user_message(pi: Pi, text: str, delivery: Option<Delivery> = .None, expand: bool = false) needs { std.sys.Stdio } {
+    let fields: Vec<(str, std.json.Value)> = [("content", .Str(text.clone())), ("expandPromptTemplates", .Bool(expand))]
+    if delivery is .Some(when) { fields.push(("deliverAs", .Str(delivery_name(when)))) }
+    pi.tell("sendUserMessage", object(fields))
+}
+
+/// Keeps `data` in the session. The model does not see it.
+pub fn Pi.append_entry(pi: Pi, custom_type: str, data: std.json.Value) needs { std.sys.Stdio } {
+    pi.tell("appendEntry", object([("customType", .Str(custom_type.clone())), ("data", data.clone())]))
+}
+
+/// Counts model usage that the messages of the session do not have. `record` is as in Pi's `appendUsage`.
+pub fn Pi.append_usage(pi: Pi, record: std.json.Value) needs { std.sys.Stdio } { pi.tell("appendUsage", record) }
+
+pub fn Pi.set_session_name(pi: Pi, name: str) needs { std.sys.Stdio } { pi.tell("setSessionName", object([("name", .Str(name.clone()))])) }
+
+pub fn Pi.get_session_name(mut pi: Pi) -> str needs { std.sys.Stdio } { pi.ask("getSessionName").as_str() ?? "" }
+
+/// Marks an entry for `/tree`; an empty label removes the mark.
+pub fn Pi.set_label(pi: Pi, entry_id: str, label: str) needs { std.sys.Stdio } {
+    pi.tell("setLabel", object([("entryId", .Str(entry_id.clone())), ("label", if label.is_empty() { .Null } else { .Str(label.clone()) })]))
+}
+
+/// Every entry of the session, as its file has them.
+pub fn Pi.get_entries(mut pi: Pi) -> Vec<std.json.Value> needs { std.sys.Stdio } { items_of(pi.ask("session.getEntries")) }
+
+/// The entries from the first to the current one.
+pub fn Pi.get_branch(mut pi: Pi) -> Vec<std.json.Value> needs { std.sys.Stdio } { items_of(pi.ask("session.getBranch")) }
+
+pub fn Pi.get_leaf_id(mut pi: Pi) -> str needs { std.sys.Stdio } { pi.ask("session.getLeafId").as_str() ?? "" }
+
+pub fn Pi.get_label(mut pi: Pi, entry_id: str) -> str needs { std.sys.Stdio } { pi.ask("session.getLabel", object([("entryId", .Str(entry_id.clone()))])).as_str() ?? "" }
+
+pub fn Pi.get_session_id(mut pi: Pi) -> str needs { std.sys.Stdio } { pi.ask("session.getSessionId").as_str() ?? "" }
+
+/// Empty if the session is not saved.
+pub fn Pi.get_session_file(mut pi: Pi) -> str needs { std.sys.Stdio } { pi.ask("session.getSessionFile").as_str() ?? "" }
+
+/// All commands that are not built in, with `name`, `description`, `source` and `sourceInfo`.
+pub fn Pi.get_commands(mut pi: Pi) -> Vec<std.json.Value> needs { std.sys.Stdio } { items_of(pi.ask("getCommands")) }
+
+pub fn Pi.get_active_tools(mut pi: Pi) -> Vec<str> needs { std.sys.Stdio } { [name.as_str() ?? "" for name in items_of(pi.ask("getActiveTools"))] }
+
+/// All tools with `name`, `description`, `parameters`, `exposure` and `sourceInfo`.
+pub fn Pi.get_all_tools(mut pi: Pi) -> Vec<std.json.Value> needs { std.sys.Stdio } { items_of(pi.ask("getAllTools")) }
+
+/// The tools that the model may call from its next request on. Names that do not exist are left out.
+pub fn Pi.set_active_tools(pi: Pi, names: Vec<str>) needs { std.sys.Stdio } { pi.tell("setActiveTools", object([("names", texts(names))])) }
+
+/// Runs another tool as if the model had called it, and returns its `content`, `details` and `isError`.
+/// Hooks of this same extension do not run for the call, because it is busy with it.
+pub fn Pi.execute_tool(mut pi: Pi, name: str, params: std.json.Value) -> std.json.Value needs { std.sys.Stdio } {
+    pi.ask("executeTool", object([("name", .Str(name.clone())), ("params", params.clone())]))
+}
+
+/// The model in use, with `provider`, `id`, `name`, `contextWindow` and so on.
+pub fn Pi.get_model(mut pi: Pi) -> std.json.Value needs { std.sys.Stdio } { pi.ask("getModel") }
+
+/// The models that have a key.
+pub fn Pi.get_available_models(mut pi: Pi) -> Vec<std.json.Value> needs { std.sys.Stdio } { items_of(pi.ask("getAvailableModels")) }
+
+/// Whether that worked; it does not without a key for the model.
+pub fn Pi.set_model(mut pi: Pi, provider: str, id: str) -> bool needs { std.sys.Stdio } {
+    pi.ask("setModel", object([("provider", .Str(provider.clone())), ("id", .Str(id.clone()))])).as_bool() ?? false
+}
+
+pub fn Pi.get_thinking_level(mut pi: Pi) -> str needs { std.sys.Stdio } { pi.ask("getThinkingLevel").as_str() ?? "off" }
+
+pub fn Pi.set_thinking_level(pi: Pi, level: str) needs { std.sys.Stdio } { pi.tell("setThinkingLevel", object([("level", .Str(level.clone()))])) }
+
+/// How full the context is: `tokens`, `contextWindow` and `percent`.
+pub fn Pi.get_context_usage(mut pi: Pi) -> std.json.Value needs { std.sys.Stdio } { pi.ask("getContextUsage") }
+
+pub fn Pi.get_system_prompt(mut pi: Pi) -> str needs { std.sys.Stdio } { pi.ask("getSystemPrompt").as_str() ?? "" }
+
+/// The settings in use, global and project settings merged.
+pub fn Pi.get_settings(mut pi: Pi) -> std.json.Value needs { std.sys.Stdio } { pi.ask("getSettings") }
+
+pub fn Pi.is_project_trusted(mut pi: Pi) -> bool needs { std.sys.Stdio } { pi.ask("isProjectTrusted").as_bool() ?? false }
+
+/// Whether no run is going on.
+pub fn Pi.is_idle(mut pi: Pi) -> bool needs { std.sys.Stdio } { pi.ask("isIdle").as_bool() ?? true }
+
+pub fn Pi.has_pending_messages(mut pi: Pi) -> bool needs { std.sys.Stdio } { pi.ask("hasPendingMessages").as_bool() ?? false }
+
+/// Ends the current run.
+pub fn Pi.abort(pi: Pi) needs { std.sys.Stdio } { pi.tell("abort", .Null) }
+
+/// Ends pi_blood once it is idle.
+pub fn Pi.shutdown(pi: Pi) needs { std.sys.Stdio } { pi.tell("shutdown", .Null) }
+
+/// Compacts the context once the run has ended.
+pub fn Pi.compact(pi: Pi, instructions: str = "") needs { std.sys.Stdio } { pi.tell("compact", object([("customInstructions", .Str(instructions.clone()))])) }
+
+/// Tells the other extensions, which get an event named `channel` if they asked for it with `on`.
+pub fn Pi.emit(pi: Pi, channel: str, data: std.json.Value) needs { std.sys.Stdio } {
+    pi.tell("events.emit", object([("channel", .Str(channel.clone())), ("data", data.clone())]))
+}
+
+/// Starts a new session. This and the functions below work only while a `command` is handled. They answer
+/// whether it was done: an extension can call it off.
+pub fn Pi.new_session(mut pi: Pi, parent_session: str = "") -> bool needs { std.sys.Stdio } fails { Refused } {
+    done(pi.call("newSession", object([("parentSession", .Str(parent_session.clone()))]))?)
+}
+
+/// Starts a new session from the prompt `entry_id`, or with `at` from the whole path up to that entry.
+pub fn Pi.fork(mut pi: Pi, entry_id: str, at: bool = false) -> bool needs { std.sys.Stdio } fails { Refused } {
+    done(pi.call("fork", object([("entryId", .Str(entry_id.clone())), ("position", .Str(if at { "at" } else { "before" }))]))?)
+}
+
+/// Goes to another point of the session, with a summary of the branch that is left if `summarize`.
+pub fn Pi.navigate_tree(mut pi: Pi, entry_id: str, summarize: bool = false, instructions: str = "") -> bool needs { std.sys.Stdio } fails { Refused } {
+    done(pi.call("navigateTree", object([("targetId", .Str(entry_id.clone())), ("summarize", .Bool(summarize)), ("customInstructions", .Str(instructions.clone()))]))?)
+}
+
+/// Goes on in the session file `path`.
+pub fn Pi.switch_session(mut pi: Pi, path: str) -> bool needs { std.sys.Stdio } fails { Refused } {
+    done(pi.call("switchSession", object([("sessionPath", .Str(path.clone()))]))?)
+}
+
+/// Reads extensions, skills, prompts and themes again once this command has ended.
+pub fn Pi.reload(mut pi: Pi) needs { std.sys.Stdio } fails { Refused } { let _ = pi.call("reload", .Null)? }
+
+priv fn done(answer: std.json.Value) -> bool { !flag_in(answer, "cancelled") }

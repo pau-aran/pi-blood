@@ -158,6 +158,8 @@ pub struct Themes {
     pub setting: str,
     /// Whether the terminal's background is light.
     pub light: bool = false,
+    /// The files that hold no theme that can be used.
+    pub issues: Vec<pi_blood.coding_agent.resources.Issue> = [],
 }
 
 pub fn built_in() -> Themes {
@@ -171,7 +173,15 @@ priv fn shipped(text: str) -> Theme {
 
 /// Where themes are looked for, apart from the built-in ones. `configured` is the `themes` setting,
 /// resolved; `project` is the project's directory, given only when it is trusted.
-pub struct Places { pub agent: str, pub project: Option<str>, pub configured: Vec<str> }
+pub struct Places {
+    pub agent: str,
+    pub project: Option<str>,
+    pub configured: Vec<str>,
+    /// Files and directories of `--theme`, resolved.
+    pub given: Vec<str> = [],
+    /// Whether `given` is all.
+    pub only_given: bool = false,
+}
 
 /// The built-in themes and those in `places`. `setting` is the `theme` setting. What cannot be used is
 /// left out with a warning.
@@ -184,16 +194,22 @@ pub fn load_themes(places: Places, setting: str, mut warnings: Vec<str>) -> Them
         roots.push((try std.text.strip_prefix(rule, "+")).ok() ?? rule.clone())
     }
     let seen = Set.new<str>()
+    if places.only_given { roots = [] }
     for root in roots {
         for file in files_in(root) {
             if !pi_blood.coding_agent.skills.included(file, places.configured) || !seen.insert(file.clone()) { continue }
-            add_theme(mut themes, file, mut warnings)
+            add_theme(mut themes, file)
+        }
+    }
+    for path in places.given {
+        match try std.sys.Fs.stat(path) {
+            .Err(_) => reject(mut themes, path, "does not exist"),
+            .Ok(info) if info.kind is .File && !path.ends_with(".json") => reject(mut themes, path, "not a JSON file"),
+            .Ok(_) => for file in files_in(path) { if seen.insert(file.clone()) { add_theme(mut themes, file) } },
         }
     }
     if !setting.trim().is_empty() { themes.setting = setting.trim() }
-    for name in themes.setting.split("/") {
-        if themes.find(name).is_none() { warnings.push("There is no theme \"$name\"") }
-    }
+    for issue in themes.issues { warnings.push(issue.text.clone()) }
     themes
 }
 
@@ -205,22 +221,28 @@ priv fn files_in(root: str) -> Vec<str> needs { std.sys.Fs } {
     files
 }
 
-priv fn add_theme(mut themes: Themes, file: str, mut warnings: Vec<str>) needs { std.sys.Fs } {
+priv fn add_theme(mut themes: Themes, file: str) needs { std.sys.Fs } {
     try {
         let theme = parse_theme(std.sys.Fs.read_text(file)?)?
         if theme.name == "system" {
-            warnings.push("$file: the theme name \"system\" is reserved")
-        } else if themes.find(theme.name).is_some() {
-            warnings.push("$file: there is already a theme \"${theme.name}\"")
+            reject(mut themes, file, "the theme name \"system\" is reserved")
+        } else if themes.find(theme.name) is .Some(at) {
+            let winner = themes.all[at].path.clone()
+            let text = "$file: there is already a theme \"${theme.name}\""
+            themes.issues.push(pi_blood.coding_agent.resources.Issue { kind: .Theme, path: file.clone(), message: text.clone(), name: theme.name.clone(), winner: if winner.is_empty() { "<builtin>" } else { winner }, text })
         } else {
             theme.path = file.clone()
             themes.all.push(theme)
         }
     } catch {
-        BadTheme { reason } => warnings.push("$file: $reason"),
-        std.sys.IoError { kind, .. } => warnings.push("$file: ${kind.message()}"),
-        std.Malformed { .. } => warnings.push("$file: not UTF-8"),
+        BadTheme { reason } => reject(mut themes, file, reason),
+        std.sys.IoError { kind, .. } => reject(mut themes, file, kind.message()),
+        std.Malformed { .. } => reject(mut themes, file, "not UTF-8"),
     }
+}
+
+priv fn reject(mut themes: Themes, file: str, reason: str) {
+    themes.issues.push(pi_blood.coding_agent.resources.Issue { kind: .Theme, path: file.clone(), message: reason.clone(), text: "$file: $reason" })
 }
 
 pub fn Themes.find(t: Themes, name: str) -> Option<u64> { t.all.find_index({ theme => theme.name == name }) }
@@ -238,10 +260,18 @@ pub fn Themes.renew(mut t: Themes, theme: Theme) {
 }
 
 /// The theme in use: `system` when what is set does not exist.
-pub fn Themes.current(t: Themes) -> Theme {
+pub fn Themes.current(t: Themes) -> Theme { t.all[t.find(t.wanted()) ?? 0].clone() }
+
+/// The name of the theme for this terminal, whether there is one or not.
+priv fn Themes.wanted(t: Themes) -> str {
     let names = t.setting.split("/")
-    let name = if names.len() == 2 && !t.light { names[1].clone() } else { names[0].clone() }
-    t.all[t.find(name) ?? 0].clone()
+    if names.len() == 2 && !t.light { names[1].clone() } else { names[0].clone() }
+}
+
+/// The name that `current` found no theme for.
+pub fn Themes.missing(t: Themes) -> Option<str> {
+    let name = t.wanted()
+    if t.find(name).is_none() { .Some(name) } else { .None }
 }
 
 /// What `COLORFGBG` says about the background, such as `15;0` for white on black.

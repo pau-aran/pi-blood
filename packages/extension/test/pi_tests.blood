@@ -1,0 +1,68 @@
+namespace pi_blood.extension
+
+/// What an extension that `handle` makes writes for `input`.
+priv fn answers(input: Vec<str>, handle: (Event, mut Pi) -> Reply) -> Vec<str> needs { std.sys.Clock, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let start = r#"{"type":"start","protocol":1,"path":"/x.blood","cwd":"/work","mode":"rpc","hasUI":true}"#
+    let channel = std.sync.Channel.unbounded<str>()
+    pass_on(channel, start)
+    for line in input { pass_on(channel, line) }
+    std.sync.Channel.close(channel)
+    answer(std.sync.Shared.new(move channel), handle)
+    std.sys.Stdio.CaptureControl.stdout_text()?.lines()
+}
+
+test "an event is answered once, and lines that are not JSON are skipped" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let wrote = answers(["hm", r#"{"type":"event","id":4,"event":{"type":"input","text":"a"}}"#]) { event, mut pi =>
+            assert pi.mode == "rpc" && pi.has_ui && pi.cwd == "/work" && pi.path == "/x.blood"
+            transform("${event.name} ${event.text("text")}")
+        }?
+        assert wrote == [r#"{"type":"result","id":4,"value":{"action":"transform","text":"input a"}}"#]
+    }
+}
+
+test "a call waits for its own response, and later events are kept until then" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let input: Vec<str> = [
+            r#"{"type":"event","id":1,"event":{"type":"command","name":"a"}}"#, r#"{"type":"event","id":2,"event":{"type":"command","name":"b"}}"#,
+            r#"{"type":"response","id":1,"value":true}"#, r#"{"type":"response","id":2,"error":"no such theme"}"#,
+        ]
+        let wrote = answers(input) { event, mut pi =>
+            if event.is_command("a") {
+                pi.notify(if pi.confirm("Go?", "Now") { "yes" } else { "no" })
+                .None
+            } else {
+                pi.set_theme("x") catch { Refused { message } => return .Error(message) }
+                .None
+            }
+        }?
+        assert wrote == [
+            r#"{"type":"call","id":1,"method":"ui.confirm","params":{"title":"Go?","message":"Now"}}"#,
+            r#"{"type":"call","method":"ui.notify","params":{"message":"yes","notifyType":"info"}}"#, r#"{"type":"result","id":1}"#,
+            r#"{"type":"call","id":2,"method":"ui.setTheme","params":{"name":"x"}}"#, r#"{"type":"result","id":2,"error":"no such theme"}"#,
+        ]
+    }
+}
+
+test "a cancelled event is known to be, and the next one is not" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let input: Vec<str> = [r#"{"type":"event","id":1,"event":{"type":"tool"}}"#, r#"{"type":"cancel","id":1}"#, r#"{"type":"event","id":2,"event":{"type":"tool"}}"#]
+        let seen: Vec<str> = []
+        // The end of the input cancels as well, so only the first event asks.
+        let _ = answers(input) { _, mut pi =>
+            seen.push("${pi.cancelled}")
+            if seen.len() == 1 { seen.push("${pi.is_cancelled()}") }
+            .None
+        }?
+        assert seen == ["false", "true", "false"]
+    }
+}
+
+test "results carry only the fields that say something" {
+    let result = ToolResult { content: [text_part("a")], details: .Null, terminate: true }
+    assert answer_to(3, result.reply()).encode() == r#"{"type":"result","id":3,"value":{"content":[{"type":"text","text":"a"}],"terminate":true}}"#
+    assert answer_to(1, .None).encode() == r#"{"type":"result","id":1}"#
+    assert schema([("a", string("A")), ("b", number("B"))], ["b"]).encode()
+        == r#"{"type":"object","properties":{"a":{"type":"string","description":"A"},"b":{"type":"number","description":"B"}},"required":["a"]}"#
+    assert with_field(object([("a", .Bool(true)), ("b", .Null)]), "a", .Str("x")).encode() == r#"{"a":"x","b":null}"#
+}

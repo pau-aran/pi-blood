@@ -1,0 +1,53 @@
+/// How print, JSON and RPC modes end when a signal asks them to.
+namespace pi_blood.coding_agent.ending
+
+const POLL_NS: u64 = 50_000_000
+
+/// Runs `body`, and returns its status or that of the signal that ended it. SIGINT, SIGTERM and
+/// SIGHUP cancel `cancel`, and so does a reader that closes stdout; a second signal ends the program at
+/// once. Call it before starting any other task, as `bash_tool.cancel_on_interrupt` asks.
+@inline
+pub fn until_signal(cancel: std.tasks.CancelSource, body: () -> u8 fails E) -> u8
+    needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Signals, std.tasks.Tasks }
+    fails { std.sys.IoError, E }
+{
+    let watcher = pi_blood.coding_agent.bash_tool.watch_signals()?
+    defer std.sys.Signals.close(move watcher)?
+    let done = std.sync.Atomic.new(false)
+    let caught = std.sync.Atomic.new(0u64)
+    let status = scope {
+        let watching = fork { watch(done, caught, cancel)? }
+        defer std.tasks.Task.cancel(move watching)
+        defer done.store(true, .Release)
+        body()?
+    }
+    let signal = caught.load(.Acquire)
+    if signal == 0 { status } else { signal.to_u8() }
+}
+
+/// The exit status of a program that ended because of `signal`.
+pub fn status_of(signal: std.sys.Signal) -> u8 {
+    match signal { .Hup => 129, .Int => 130, _ => 143 }
+}
+
+/// Ends the program without waiting for its tasks. Only the commands it started have to go first.
+pub fn exit_now(signal: std.sys.Signal) needs { std.sys.Fs, std.sys.Process } {
+    pi_blood.coding_agent.bash_tool.kill_children(std.sys.Process.pid().to_u64())
+    std.sys.Process.exit(status_of(signal))
+}
+
+priv fn watch(done: std.sync.Atomic<bool>, caught: std.sync.Atomic<u64>, cancel: std.tasks.CancelSource)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Signals }
+    fails { std.sys.IoError }
+{
+    let watcher = pi_blood.coding_agent.bash_tool.watch_signals()?
+    defer std.sys.Signals.close(move watcher)?
+    while !done.load(.Acquire) {
+        if std.sys.Signals.wait(watcher, .Some(POLL_NS))? is .Some(signal) {
+            if caught.swap(status_of(signal).to_u64(), .AcqRel) != 0 { exit_now(signal) }
+            cancel.cancel()
+        }
+        // With no requested events, poll reports only errors and hangups.
+        if std.os.term_poll(1, 0, 0) > 0 { cancel.cancel() }
+    }
+}

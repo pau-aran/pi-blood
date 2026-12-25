@@ -3,40 +3,59 @@ namespace pi_blood.coding_agent.interactive
 test "/scoped-models limits and orders what the model keys go through" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
         // None, then two of them, the second of which goes to the top.
-        let steps: Vec<str> = ["/scoped-models\r", "\u{18}", "sonnet 5-6\r", "\u{15}fable 5-2\r", "\u{15}", "\u{1b}[27u", "\u{10}", "\u{10}", "/scoped-models\r"]
+        let steps: Vec<str> = ["/scoped-models\r", "\u{18}", "sonnet 5-6\r", "\u{15}fable 5-2\r", "\u{15}\u{1b}[B", "\u{1b}[1;3A", "\u{1b}[27u", "\u{10}", "\u{10}", "/scoped-models\r"]
         let screens = run_keys([], steps, "/")?
-        assert screens[0].contains("▸ ● anthropic/claude-") && !screens[0].contains("○")
-        assert screens[1].contains("▸ ○ anthropic/claude-") && !screens[1].contains("●")
-        assert screens[2].contains("● anthropic/claude-sonnet-5-6")
-        assert screens[5].contains("The model keys go through 2 models")
-        let first = screens[6].contains("The model is now anthropic/claude-sonnet-5-6")
-        assert first || screens[6].contains("The model is now anthropic/claude-fable-5-2")
-        assert screens[7].contains("The model is now anthropic/claude-sonnet-5-6") && screens[7].contains("The model is now anthropic/claude-fable-5-2")
-        assert screens[8].contains("● anthropic/claude-sonnet-5-6") && screens[8].contains("○ anthropic/")
+        assert screens[0].contains("→ ✓ claude-") && screens[0].contains("all enabled") && screens[0].contains("  (1/18)")
+        assert screens[1].contains("→   claude-") && !screens[1].contains("✓") && screens[1].contains("0/18 enabled (unsaved)")
+        assert screens[2].contains("→ ✓ claude-sonnet-5-6 [anthropic]") && screens[2].contains("(unsaved)")
+        assert screens[4].contains("  ✓ claude-sonnet-5-6 [anthropic]\n→ ✓ claude-fable-5-2 [anthropic]")
+        assert screens[5].contains("→ ✓ claude-fable-5-2 [anthropic]\n  ✓ claude-sonnet-5-6 [anthropic]")
+        assert !screens[6].contains("[anthropic]")
+        assert screens[7].contains("The model is now anthropic/claude-fable-5-2")
+        assert screens[8].contains("The model is now anthropic/claude-sonnet-5-6")
+        assert screens[9].contains("  ✓ claude-sonnet-5-6 [anthropic]\n    claude-")
     }
 }
 
-priv fn scope_screen() -> Screen {
-    let screen = open_screen(100, 20)
-    let models = [ScopedModel { name: name.clone(), title: "", is_on: false } for name in ["a/one", "a/two", "b/one"]]
-    models[1].level = "high"
-    let d = Dialog { scope: ModelScope { before: models.clone(), models }, ..new_dialog(.Scope, pi_blood.tui.new_picker("Models", [], true), []) }
-    refresh_scope(mut d, .None)
+priv fn scope_screen(enabled: Option<Vec<str>>) -> Screen {
+    let screen = open_screen(100, 30)
+    let models: Vec<ScopedModel> = [
+        ScopedModel { provider: "a", id: "one", title: "One" }, ScopedModel { provider: "a", id: "two", title: "The Second", level: "high" },
+        ScopedModel { provider: "b", id: "one", title: "" },
+    ]
+    let d = Dialog { scope: ModelScope { models, enabled: enabled.clone() }, ..new_dialog(.Scope, pi_blood.tui.new_picker("", []), []) }
+    refresh_scope(mut d)
     apply_update(mut screen.state, .Open(d))
+    redraw(mut screen)
     screen
 }
 
 test "models are switched by provider or by match, moved and saved" {
-    let screen = scope_screen()
-    assert send_keys(mut screen, "\u{10}\u{1b}[1;3B") == []
-    assert screen.app.contains("   ● a/two:high") && screen.app.contains(" ▸ ● a/one") && screen.app.contains("○ b/one")
-    assert send_keys(mut screen, "\u{13}") == [Request.Submit("/scoped-models --save a/two:high\na/one")]
+    let screen = scope_screen(.Some([]))
+    assert send_keys(mut screen, "\u{10}") == [Request.Submit("/scoped-models --set a/one\na/two:high")]
+    assert screen.app.contains("→ ✓ one [a]\n  ✓ two (The Second) [a]\n    one [b]\n\n  Model Name: One")
+    // What happens while the last change is on its way takes the place of what waits.
+    assert send_keys(mut screen, "\u{1b}[1;3B") == [] && screen.state.after_turn == ["/scoped-models --set a/two:high\na/one"]
+    assert screen.app.contains("  ✓ two (The Second) [a]\n→ ✓ one [a]")
+    assert screen.app.contains("Alt+Up/Alt+Down reorder · Ctrl+S save") && screen.app.contains("2/3 enabled (unsaved)")
+    assert send_keys(mut screen, "\u{13}") == [] && screen.state.after_turn == ["/scoped-models --save a/two:high\na/one"]
+    assert !screen.app.contains("(unsaved)") && screen.state.dialog.is_some()
 }
 
-test "closing the list of models without a change asks for nothing" {
-    let screen = scope_screen()
-    assert send_keys(mut screen, "one\u{1}\u{18}\u{1b}[27u") == []
-    assert screen.state.dialog.is_none()
+test "without a limit switching one off leaves the others on, and nothing can be moved" {
+    let screen = scope_screen(.None)
+    assert send_keys(mut screen, "\u{1b}[1;3B") == [] && screen.app.contains("· all enabled")
+    assert send_keys(mut screen, "\r") == [Request.Submit("/scoped-models --set a/two:high\nb/one")]
+    assert screen.app.contains("→ ✓ two (The Second) [a]\n  ✓ one [b]\n    one [a]")
+    let _ = send_keys(mut screen, "\u{1}")
+    assert screen.app.contains("· all enabled (unsaved)")
+}
+
+test "Ctrl+C clears what is searched for before it closes the list" {
+    let screen = scope_screen(.None)
+    assert send_keys(mut screen, "two\u{3}") == []
+    assert screen.app.contains("one [b]") && screen.state.dialog.is_some()
+    assert send_keys(mut screen, "two\u{1b}[27u") == [] && screen.state.dialog.is_none()
 }
 
 test "saving the models writes the setting" {
@@ -50,10 +69,10 @@ test "saving the models writes the setting" {
         defer std.sync.Channel.release(move updates)
         let reporter = Reporter { updates: updates.sink(), waker: wake.waker() }
         defer close_reporter(move reporter)
-        assert run_scope_command(mut c, "--save anthropic/claude-sonnet-5-6:low", reporter)? == "The model keys go through 1 model, also in new sessions"
+        assert run_scope_command(mut c, "--save anthropic/claude-sonnet-5-6:low", reporter)? .starts_with("Saved")
         assert c.settings.enabled_models() == ["anthropic/claude-sonnet-5-6:low"]
         let scope = model_scope(c)
-        assert scope.models[0].level == "low" && scope.models[0].is_on && !scope.models[1].is_on
-        assert run_scope_command(mut c, "--set", reporter)? == "The model keys go through all models" && !c.has_scope()
+        assert scope.enabled == .Some(["anthropic/claude-sonnet-5-6"]) && scope_names(scope) == "anthropic/claude-sonnet-5-6:low"
+        assert run_scope_command(mut c, "--set", reporter)? == "" && !c.has_scope()
     }
 }
