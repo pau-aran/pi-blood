@@ -80,7 +80,8 @@ account files do not work.
 
 Without a token, `amazon-bedrock` signs with the access keys of `AWS_PROFILE`, of the environment or of the
 default profile, or with the credentials of an EKS or ECS role. The region is `AWS_REGION`, then
-`AWS_DEFAULT_REGION`, then the profile's, then `us-east-1`.
+`AWS_DEFAULT_REGION`, then the profile's, then `us-east-1`. `AWS_BEDROCK_FORCE_CACHE=1` caches the prompt of a model
+that is not recognised as Claude, and `AWS_BEDROCK_SKIP_AUTH=1` is for a proxy that signs by itself.
 
 Keys can also be in a file, and other models added: see [Models and keys](#models-and-keys).
 
@@ -437,7 +438,7 @@ variables that count for this provider only. Sign-ins that Pi saved there are le
 
 `pi_blood auth login <provider>` asks for a key and saves it there, readable only by you, and `pi_blood auth logout <provider>`
 removes it. `pi_blood auth check --provider <provider>` prints `ready`, `not_ready` or `invalid` and exits with 0, 1 or 2;
-with `--json` it prints JSON. `pi_blood auth print-api-key --provider <provider>` prints the key. Both take `--model` too.
+with `--json` it prints Pi's JSON, and with `--credentials` the key. `pi_blood auth print-api-key --provider <provider>` prints the key. Both take `--model` too.
 `ANTHROPIC_AUTH_TOKEN` is sent as a bearer token.
 
 `models.json` in the same directory adds servers that speak a known API, and changes built-in providers:
