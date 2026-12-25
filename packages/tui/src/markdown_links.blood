@@ -1,0 +1,316 @@
+/// Links, addresses and HTML tags in Markdown.
+namespace pi_blood.tui
+
+/// The `]` that closes the `[` at `at`. Brackets may be nested once.
+priv fn label_end(text: str, at: u64) -> Option<u64> {
+    let depth: u64 = 0
+    let i = at + 1
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '\\' { i += 2; continue }
+        if c == '`' {
+            // Code in a label ends at the next backticks, however many.
+            let n = run_of(text, i, '`')
+            let close = i + n
+            while close < text.len() && text.byte(close) != '`' { close += 1 }
+            if close == text.len() {
+                if n >= 2 && byte_at(text, i + n) == ']' { close = i + n } else { return .None }
+            }
+            i = close + run_of(text, close, '`')
+            continue
+        }
+        if c == '[' {
+            depth += 1
+            if depth > 1 { return .None }
+        }
+        if c == ']' {
+            if depth == 0 { return .Some(i) }
+            depth -= 1
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The link or the image at `at`, and where it ends.
+priv fn read_link(text: str, at: u64, mut state: InlineState) -> Option<(Span, u64)> {
+    let is_image = text.byte(at) == '!'
+    let open = if is_image { at + 1 } else { at }
+    let close = label_end(text, open)?
+    let direct: Option<(str, u64)> = if byte_at(text, close + 1) == '(' { address_part(text, close + 1) } else { .None }
+    let (address, end) = (direct ?? defined_address(text, open, close, state.definitions)?)
+    let name = text[open + 1..close].clone().replace("\\[", "[").replace("\\]", "]")
+    if is_image { return .Some((.Text(name), end)) }
+    state.in_link = true
+    let had_link = std.mem.replace(mut state.saw_link, false)
+    let spans = spans_of(name, mut state)
+    let holds_link = state.saw_link
+    state.in_link = false
+    state.saw_link = had_link
+    // The inner one of two links counts.
+    if holds_link { return .None }
+    state.saw_link = true
+    .Some((.Link { spans, name, address }, end))
+}
+
+/// The address in the parentheses that open at `at`, and where they end. A title is passed over.
+priv fn address_part(text: str, at: u64) -> Option<(str, u64)> {
+    let i = skip_space(text, at + 1)
+    let from = i
+    let address = ""
+    if byte_at(text, i) == '<' {
+        i += 1
+        while i < text.len() && text.byte(i) != '>' {
+            if text.byte(i) == '\n' || text.byte(i) == '<' { return .None }
+            i += if text.byte(i) == '\\' { 2 } else { 1 }
+        }
+        if i >= text.len() { return .None }
+        address = text[from + 1..i].clone()
+        i += 1
+    } else {
+        let depth: u64 = 0
+        while i < text.len() {
+            let c = text.byte(i)
+            if c <= ' ' { break }
+            if c == '\\' && i + 1 < text.len() && is_escapable(text.byte(i + 1)) { i += 2; continue }
+            if c == '(' { depth += 1 }
+            if c == ')' {
+                if depth == 0 { break }
+                depth -= 1
+            }
+            i += 1
+        }
+        if depth > 0 { return .None }
+        address = text[from..i].clone()
+    }
+    let after = skip_space(text, i)
+    if after > i && title_end(text, after) is .Some(end) { after = skip_space(text, end) }
+    if byte_at(text, after) != ')' { return .None }
+    .Some((without_escapes(address), after + 1))
+}
+
+priv fn skip_space(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == '\t' || text.byte(i) == '\n') { i += 1 }
+    i
+}
+
+priv fn title_end(text: str, at: u64) -> Option<u64> {
+    let open = byte_at(text, at)
+    if open != '"' && open != '\'' && open != '(' { return .None }
+    let close: u8 = if open == '(' { ')' } else { open }
+    let i = at + 1
+    while i < text.len() {
+        if text.byte(i) == '\\' { i += 2; continue }
+        if text.byte(i) == close { return .Some(i + 1) }
+        i += 1
+    }
+    .None
+}
+
+priv fn without_escapes(text: str) -> str {
+    if !text.contains("\\") { return text.clone() }
+    let out = ""
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        if text.byte(at) == '\\' && at + 1 < text.len() && is_escapable(text.byte(at + 1)) {
+            out.push(text[from..at])
+            from = at + 1
+            at += 2
+        } else {
+            at += 1
+        }
+    }
+    out.push(text[from..])
+    out
+}
+
+/// The address of `[name][label]` or `[label]`, whose first `]` is at `close`, and where it ends.
+priv fn defined_address(text: str, open: u64, close: u64, definitions: Vec<Definition>) -> Option<(str, u64)> {
+    if definitions.is_empty() { return .None }
+    let label = text[open + 1..close].clone()
+    let end = close + 1
+    if byte_at(text, end) == '[' {
+        let second = label_end(text, end)?
+        if second > end + 1 { label = text[end + 1..second].clone() }
+        end = second + 1
+    }
+    let wanted = label_key(label)
+    for known in definitions {
+        if known.label == wanted { return .Some((known.address.clone(), end)) }
+    }
+    .None
+}
+
+/// Labels are compared without regard to case and spaces.
+priv fn label_key(label: str) -> str { std.text.lower(std.text.join(std.text.split_whitespace(label), " ")) }
+
+/// `<https://...>` or `<name@host>`: the address, and where it ends.
+priv fn bracketed_address(text: str, at: u64) -> Option<(str, u64)> {
+    let close = at + 1
+    while close < text.len() && text.byte(close) > ' ' && text.byte(close) != '<' && text.byte(close) != '>' { close += 1 }
+    if byte_at(text, close) != '>' { return .None }
+    let inner = text[at + 1..close].clone()
+    let scheme: u64 = 0
+    while scheme < inner.len() && (std.text.is_ascii_alnum(inner.byte(scheme)) || inner.byte(scheme) == '+' || inner.byte(scheme) == '.' || inner.byte(scheme) == '-') { scheme += 1 }
+    if scheme >= 2 && scheme <= 32 && std.text.is_ascii_alpha(inner.byte(0)) && byte_at(inner, scheme) == ':' { return .Some((inner, close + 1)) }
+    if email_end(inner, 0) == .Some(inner.len()) { return .Some(("mailto:$inner", close + 1)) }
+    .None
+}
+
+/// What may stand before the `@` of an address in text.
+priv fn is_local(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '.' || c == '_' || c == '+' || c == '-' }
+
+/// The end of the mail address that starts at `at`. Its last letter or digit has no `-` or `_` after it.
+priv fn email_end(text: str, at: u64) -> Option<u64> {
+    let i = at
+    while i < text.len() && is_local(text.byte(i)) { i += 1 }
+    if i == at || byte_at(text, i) != '@' { return .None }
+    let dot = i + 1
+    while dot < text.len() && is_host(text.byte(dot)) { dot += 1 }
+    if dot == i + 1 { return .None }
+    let best: Option<u64> = .None
+    while byte_at(text, dot) == '.' {
+        let end = dot + 1
+        while end < text.len() && is_host(text.byte(end)) {
+            end += 1
+            let next = byte_at(text, end)
+            if std.text.is_ascii_alnum(text.byte(end - 1)) && next != '-' && next != '_' { best = .Some(end) }
+        }
+        if !std.text.is_ascii_alnum(text.byte(end - 1)) { break }
+        dot = end
+    }
+    best
+}
+
+priv fn is_host(c: u8) -> bool { is_word(c) || c == '-' }
+
+/// Whether `http://`, `https://`, `ftp://` or `www.` is at `at`.
+priv fn starts_address(text: str, at: u64) -> bool { scheme_len(text, at) > 0 }
+
+priv fn scheme_len(text: str, at: u64) -> u64 {
+    if has_at(text, at, "www.") { return 4 }
+    let i = at
+    while i < text.len() && i < at + 5 && std.text.is_ascii_alpha(text.byte(i)) { i += 1 }
+    if !has_at(text, i, "://") { return 0 }
+    let scheme = std.text.ascii_lower_str(text[at..i].clone())
+    if scheme is "http" | "https" | "ftp" { i + 3 - at } else { 0 }
+}
+
+/// An address or a mail address that stands in the text, and where it ends.
+priv fn bare_address(text: str, at: u64) -> Option<(str, u64)> {
+    let scheme = scheme_len(text, at)
+    if scheme == 0 {
+        if !is_local(text.byte(at)) { return .None }
+        let end = email_end(text, at)?
+        return .Some(("mailto:${text[at..end]}", end))
+    }
+    let first = byte_at(text, at + scheme)
+    if !std.text.is_ascii_alnum(first) && first != '-' { return .None }
+    let end = at + scheme
+    while end < text.len() {
+        let c = char_after(text, end)
+        if c == '<' || kind_of(c) == .Space || is_cjk_mark(c) { break }
+        end += std.text.scalar_len(text.byte(end))
+    }
+    end = at + without_tail(text[at..end].clone())
+    let address = text[at..end].clone()
+    .Some((if address.starts_with("www.") { "http://$address" } else { address }, end))
+}
+
+/// How much of an address is left without the punctuation of the sentence around it.
+priv fn without_tail(address: str) -> u64 {
+    let end = address.len()
+    let before = end + 1
+    while end != before {
+        before = end
+        let i: u64 = 0
+        while i < end {
+            let c = address.byte(i)
+            if c == '(' {
+                let close = i
+                while close < end && address.byte(close) != ')' { close += 1 }
+                if close == end { end = i; break }
+                i = close
+            }
+            if c == '&' {
+                let name = i + 1
+                while name < end && std.text.is_ascii_alnum(address.byte(name)) { name += 1 }
+                if name > i + 1 && name + 1 == end && address.byte(name) == ';' { end = i; break }
+            }
+            i += 1
+        }
+        // A closing parenthesis belongs to the address if one opens in it.
+        if end > 0 && is_sentence_mark(address, end - 1) { end -= 1 }
+    }
+    end
+}
+
+priv fn is_sentence_mark(address: str, at: u64) -> bool {
+    let c = address.byte(at)
+    if c == ')' {
+        let opened: i64 = 0
+        for i in 0..at {
+            if address.byte(i) == '(' { opened = 1 }
+            if address.byte(i) == ')' { opened = 0 }
+        }
+        return opened == 0
+    }
+    c == '?' || c == '!' || c == '.' || c == ',' || c == ':' || c == ';' || c == '*' || c == '_' || c == '\'' || c == '"' || c == '~'
+}
+
+/// The end of the HTML tag or comment at `at`.
+priv fn tag_end(text: str, at: u64) -> Option<u64> {
+    if has_at(text, at, "<!--") {
+        if has_at(text, at + 4, ">") { return .Some(at + 5) }
+        if has_at(text, at + 4, "->") { return .Some(at + 6) }
+        return after(text, "-->", at + 4)
+    }
+    if has_at(text, at, "<?") { return after(text, "?>", at + 2) }
+    if has_at(text, at, "<![CDATA[") { return after(text, "]]>", at + 9) }
+    if has_at(text, at, "<!") {
+        let i = at + 2
+        while i < text.len() && std.text.is_ascii_alpha(text.byte(i)) { i += 1 }
+        return if i > at + 2 && kind_of(char_after(text, i)) == .Space { after(text, ">", i) } else { .None }
+    }
+    let is_closing = byte_at(text, at + 1) == '/'
+    let i = if is_closing { at + 2 } else { at + 1 }
+    if !std.text.is_ascii_alpha(byte_at(text, i)) { return .None }
+    while i < text.len() && (is_word(text.byte(i)) || text.byte(i) == '-' || (is_closing && text.byte(i) == ':')) { i += 1 }
+    if is_closing {
+        i = skip_space(text, i)
+        return if byte_at(text, i) == '>' { .Some(i + 1) } else { .None }
+    }
+    while true {
+        let next = skip_space(text, i)
+        if byte_at(text, next) == '>' { return .Some(next + 1) }
+        if has_at(text, next, "/>") { return .Some(next + 2) }
+        if next == i { return .None }
+        i = attribute_end(text, next)?
+    }
+    .None
+}
+
+priv fn after(text: str, end: str, from: u64) -> Option<u64> {
+    if from > text.len() { return .None }
+    let at = (try text.find_from(end, from)).ok()?
+    .Some(at + end.len())
+}
+
+/// The end of `name`, `name=value` or `name="value"`.
+priv fn attribute_end(text: str, at: u64) -> Option<u64> {
+    let c = byte_at(text, at)
+    if !std.text.is_ascii_alpha(c) && c != ':' && c != '_' { return .None }
+    let i = at + 1
+    while i < text.len() && (is_word(text.byte(i)) || text.byte(i) == '.' || text.byte(i) == ':' || text.byte(i) == '-') { i += 1 }
+    let equals = skip_space(text, i)
+    if byte_at(text, equals) != '=' { return .Some(i) }
+    let value = skip_space(text, equals + 1)
+    let quote = byte_at(text, value)
+    if quote == '"' { return after(text, "\"", value + 1) }
+    if quote == '\'' { return after(text, "'", value + 1) }
+    i = value
+    while i < text.len() && text.byte(i) > ' ' && !(text.byte(i) is '"' | '\'' | '=' | '<' | '>' | '`') { i += 1 }
+    if i == value { .None } else { .Some(i) }
+}
