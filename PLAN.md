@@ -93,8 +93,8 @@ milestone is done when every documented item in its pages has a test or is liste
 
 - **Commands.** `/share` and `/bug` upload to Pi's own services or a GitHub account. `/login` and `/logout`:
   subscription sign-in is an open decision. `/changelog` and `/llama`: Pi's release notes, and a provider that is
-  out of scope. `/debug` writes a
-  file for Pi's developers. `!` commands typed during a turn wait for its end, where Pi runs them beside it.
+  out of scope. `/debug` writes a file for Pi's developers. `!` commands typed during a turn wait for its end,
+  where Pi runs them beside it.
 - **Keys.** The Windows and WSL defaults: Windows is out of scope, and WSL is not told apart. The actions
   `tui.input.copy` and `tui.altScreen.search*`: the view has no selection or search of its own. Ctrl-V pastes no
   images or files on macOS, which has no command for them, and takes only the formats that models do.
@@ -112,7 +112,6 @@ milestone is done when every documented item in its pages has a test or is liste
   codemode, so `codemode` tools are found with `tool_search`.
 - **Servers from extensions, tool annotations for permission extensions, and replacing the MCP support by an
   extension.** They wait for extensions.
-- **`/reload`.** `mcp.json` is read at the start and when a session moves to another directory.
 - **Prompts, sampling and elicitation.** Pi's MCP page describes no use of server prompts, and Pi refuses the
   other two as well.
 - **`2026-07-28` extensions and servers started elsewhere (`PipeTransport`).** Pi's package has them for other
