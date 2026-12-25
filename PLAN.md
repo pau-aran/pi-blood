@@ -97,8 +97,8 @@ milestone is done when every documented item in its pages has a test or is liste
 
 - **Commands.** `/share` and `/bug` upload to Pi's own services or a GitHub account. `/login` and `/logout`:
   subscription sign-in is an open decision. `/changelog` and `/llama`: Pi's release notes, and a provider that is
-  out of scope. `/debug` writes a
-  file for Pi's developers. `!` commands typed during a turn wait for its end, where Pi runs them beside it.
+  out of scope. `/debug` writes a file for Pi's developers. `!` commands typed during a turn wait for its end,
+  where Pi runs them beside it.
 - **Keys.** The Windows and WSL defaults: Windows is out of scope, and WSL is not told apart. The actions
   `tui.input.copy` and `tui.altScreen.search*`: the view has no selection or search of its own. Ctrl-V pastes no
   images or files on macOS, which has no command for them, and takes only the formats that models do.
