@@ -31,18 +31,38 @@ pub fn needs_approval(home: str, cwd: str) -> bool needs { std.sys.Fs } {
     false
 }
 
-/// Pi 1.11 stores canonical directory names as keys and approvals as booleans.
+/// Pi 1.11 stores canonical directory names as keys, and approvals as booleans. Null decides nothing.
 pub fn saved_decision(agent: str, cwd: str, mut warnings: Vec<str>) -> Option<bool> needs { std.sys.Fs } {
-    let decisions = pi_blood.coding_agent.settings.read_object(std.path.join(agent, "trust.json")) catch {
+    let decisions = read_decisions(agent) catch {
         pi_blood.coding_agent.settings.InvalidSetting { message } => { warnings.push(message); return .Some(false) },
     }
     let dir = (try std.sys.Fs.resolve(cwd)).ok()?
     for path in pi_blood.coding_agent.context.ancestors(dir) {
-        if decisions.get_view(path) is .Some(entry) { return .Some(entry.as_bool() ?? false) }
+        if decisions.get_view(path).and_then({ move entry => entry.as_bool() }) is .Some(trusted) { return .Some(trusted) }
     }
     .None
 }
 
+priv fn read_decisions(agent: str) -> std.json.Value needs { std.sys.Fs } fails { pi_blood.coding_agent.settings.InvalidSetting } {
+    let path = std.path.join(agent, "trust.json")
+    let decisions = pi_blood.coding_agent.settings.read_object(path)?
+    if decisions is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !(values[i] is .Bool(_) | .Null) { fail pi_blood.coding_agent.settings.InvalidSetting { message: "$path: the decision for ${keys[i]} must be true, false or null" } }
+        }
+    }
+    decisions
+}
+
+/// Keeps the file in the order of the names, as Pi does.
 pub fn save_decision(agent: str, cwd: str, trusted: bool) needs { std.sys.Fs } fails { pi_blood.coding_agent.settings.InvalidSetting, std.sys.IoError } {
-    pi_blood.coding_agent.settings.write_setting(std.path.join(agent, "trust.json"), std.sys.Fs.resolve(cwd)?, .Bool(trusted), "\n")?
+    let decided: Vec<(str, std.json.Value)> = [(std.sys.Fs.resolve(cwd)?, .Bool(trusted))]
+    if read_decisions(agent)? is .Object { keys, values } {
+        for i in 0..keys.len() { if keys[i] != decided[0].0 { decided.push((keys[i].clone(), values[i].clone())) } }
+    }
+    decided.sort_by { a, b => a.0.cmp(b.0) }
+    let out = std.json.object()
+    for (path, decision) in decided { out.push(path, decision) }
+    std.sys.Fs.make_dir_all(agent)?
+    pi_blood.coding_agent.settings.replace_file(std.path.join(agent, "trust.json"), "${std.json.encode_pretty(out.finish())}\n")?
 }
