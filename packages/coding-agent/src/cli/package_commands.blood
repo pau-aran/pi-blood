@@ -148,9 +148,22 @@ priv fn mistake_of(r: Request) -> str {
     ""
 }
 
+/// The settings, with those of the project if it is trusted. In a terminal the user is asked about a project that nobody has
+/// decided on, but not by `update`: as in Pi that takes only a decision that is saved.
+priv fn settings_for(r: Request, home: str, agent_dir: str, cwd: str) -> pi_blood.coding_agent.settings.Settings
+    needs { pi_blood.coding_agent.interactive.Terminal, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { pi_blood.coding_agent.settings.InvalidSetting, std.sys.IoError }
+{
+    let settings = pi_blood.coding_agent.settings.load_settings(home, agent_dir, cwd, r.approval)
+    if !settings.ask || r.command == "update" || !pi_blood.coding_agent.trust.needs_approval(home, cwd) { return settings }
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) { return settings }
+    let once = pi_blood.coding_agent.interactive.ask_about_trust(agent_dir, cwd, settings)?
+    pi_blood.coding_agent.settings.load_settings(home, agent_dir, cwd, if once { Option<bool>.Some(true) } else { .None })
+}
+
 /// Runs `command` with `words`, what follows it, and returns the exit status.
 pub fn run(command: str, words: Vec<str>, home: str, agent_dir: str, cwd: str) -> u8
-    needs { pi_blood.coding_agent.interactive.Terminal, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    needs { pi_blood.coding_agent.interactive.Terminal, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
 {
     let r = parse(if command == "uninstall" { "remove" } else { command }, words)
     if r.help {
@@ -159,9 +172,14 @@ pub fn run(command: str, words: Vec<str>, home: str, agent_dir: str, cwd: str) -
     }
     let mistake = mistake_of(r)
     if !mistake.is_empty() { return complain(mistake) }
-    let settings = pi_blood.coding_agent.settings.load_settings(home, agent_dir, cwd, r.approval)
+    let settings = settings_for(r, home, agent_dir, cwd) catch {
+        pi_blood.coding_agent.settings.InvalidSetting { message } => return complain(message),
+        std.sys.IoError { kind, path } => return complain("$path: ${kind.message()}"),
+    }
     for warning in settings.warnings { std.sys.Stdio.eprintln("Warning: $warning") }
-    let trusted = settings.trusted || r.approval.is_none() && !pi_blood.coding_agent.trust.needs_approval(home, cwd)
+    let by_policy = r.command == "update" && settings.default_project_trust == "always"
+    let is_trusted = settings.trusted && !(by_policy && r.approval.is_none() && pi_blood.coding_agent.trust.saved_decision(agent_dir, cwd, mut settings.warnings).is_none())
+    let trusted = is_trusted || r.approval.is_none() && !pi_blood.coding_agent.trust.needs_approval(home, cwd)
     if r.local && !trusted { return complain("This project is not trusted. Use --approve to change its packages.") }
     let manager = pi_blood.coding_agent.packages.Manager {
         places: pi_blood.coding_agent.packages.Places { home: home.clone(), agent: agent_dir.clone(), cwd: cwd.clone() }, loud: true,
