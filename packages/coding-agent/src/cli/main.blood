@@ -29,6 +29,14 @@ pub struct Args {
     approve: bool,
     @cli.Command(help: "Skip protected project settings and resources for this run")
     no_approve: bool,
+    @cli.Command(short: "t", value_name: "LIST", last_wins: true, allow_hyphen_values: true, help: "Comma-separated tools or * patterns, or +name/-name changes to defaults")
+    tools: Option<str>,
+    @cli.Command(long: "exclude-tools", value_name: "LIST", last_wins: true, help: "Comma-separated tool names or * patterns to disable (-xt)")
+    exclude_tools: Option<str>,
+    @cli.Command(long: "no-builtin-tools", help: "Disable default built-in tools (-nbt)")
+    no_builtin_tools: bool,
+    @cli.Command(long: "no-tools", help: "Disable all tools (-nt)")
+    no_tools: bool,
     @cli.Command(positional: true, help: "What to ask; piped stdin goes in front of it")
     prompt: Option<str>,
 }
@@ -38,9 +46,65 @@ priv struct Refused { reason: str }
 
 pub fn main() -> u8 {
     provide { http.Client.Host, pi_blood.coding_agent.interactive.Terminal } {
-        try { run(cli.try_parse_env_as<Args>("pi_blood", "0.1.0")?) } catch {
+        try { run(parse_args(std.os.args())?) } catch {
             usage => cli.report(usage),
         }
+    }
+}
+
+priv fn parse_args(words: Vec<str>) -> Args fails { cli.Usage } {
+    cli.parse_versioned<Args>("pi_blood", "0.1.0", normalize_args(words))?
+}
+
+/// Rewrites Pi's multi-letter short tool flags (`-xt`, `-nbt`, `-nt`) before `--`.
+priv fn normalize_args(words: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let expect_value = false
+    let literal = false
+    for word in words {
+        if literal || expect_value {
+            expect_value = false
+            out.push(word.clone())
+            continue
+        }
+        if word == "--" {
+            literal = true
+            out.push(word.clone())
+            continue
+        }
+        let rewritten = rewrite_tool_flag(word)
+        expect_value = takes_value(rewritten)
+        out.push(rewritten)
+    }
+    out
+}
+
+priv fn rewrite_tool_flag(word: str) -> str {
+    if word == "-xt" { return "--exclude-tools" }
+    if word.starts_with("-xt=") { return "--exclude-tools${word[3..]}" }
+    if word == "-nbt" { return "--no-builtin-tools" }
+    if word == "-nt" { return "--no-tools" }
+    word.clone()
+}
+
+priv fn takes_value(flag: str) -> bool {
+    flag == "-t" || flag == "--tools" || flag == "--exclude-tools" || flag == "--mode" || flag == "--model" || flag == "--session"
+        || flag == "--session-id" || flag == "--fork" || flag == "--session-dir" || flag == "-n" || flag == "--name" || flag == "--export"
+}
+
+priv fn selected_tools(args: Args) -> Vec<str> fails { Refused } {
+    let selection = pi_blood.coding_agent.tool_selection.Selection {
+        tools: args.tools.clone(),
+        exclude_tools: args.exclude_tools.clone(),
+        no_builtin_tools: args.no_builtin_tools,
+        no_tools: args.no_tools,
+    }
+    pi_blood.coding_agent.tool_selection.resolve(
+        selection,
+        pi_blood.coding_agent.conversation.builtin_tool_names(),
+        pi_blood.coding_agent.conversation.default_tool_names(),
+    ) catch {
+        pi_blood.coding_agent.tool_selection.BadSelection { message } => fail Refused { reason: message },
     }
 }
 
@@ -127,12 +191,13 @@ priv fn open_conversation(args: Args) -> pi_blood.coding_agent.conversation.Conv
 {
     let name = (args.name.clone() ?? "").replace("\n", " ").trim()
     if args.name.is_some() && name.is_empty() { fail Refused { reason: "--name needs a name" } }
+    let tools = selected_tools(args)?
     let here = std.sys.Fs.resolve(".")?
     let session_dir = given_session_dir(args, here)
     let Choice { cwd, storage } = choose_storage(args, session_store(session_dir, here), here)?
     let settings = configuration(args, cwd)?
     let registry = pi_blood.coding_agent.registry.load(pi_blood.coding_agent.conversation.agent_dir(), std.sys.Env.snapshot())
-    let conversation = pi_blood.coding_agent.conversation.start(args.model, cwd, move storage, move settings, move registry)?
+    let conversation = pi_blood.coding_agent.conversation.start(args.model, cwd, move storage, move settings, move registry, .Some(tools))?
     conversation.session_dir = session_dir
     conversation.approval = approval(args)
     if !name.is_empty() { conversation.set_session_name(name)? }

@@ -1,0 +1,100 @@
+namespace pi_blood.coding_agent.grep_tool
+
+priv fn call(dir: str, arguments: str) -> str needs { std.sys.Fs } fails { std.json.Bad } {
+    let value = std.json.Value.parse(arguments)?
+    try { run(dir, value)? } catch {
+        pi_blood.coding_agent.file_tools.ToolError { message } => "ERR $message",
+    }
+}
+
+test "grep searches directories and single files with regex, literal, ignoreCase and glob" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("grep")?
+        defer std.r#test.TempDir.close(move dir)?
+        std.sys.Fs.make_dir_all(dir.join("src/sub")?)?
+        std.sys.Fs.make_dir_all(dir.join("ignored_dir")?)?
+        std.sys.Fs.make_dir_all(dir.join(".git")?)?
+        std.sys.write_text(dir.join(".gitignore")?, "ignored.txt\nignored_dir/\n")?
+        std.sys.write_text(dir.join("ignored.txt")?, "needle here\n")?
+        std.sys.write_text(dir.join("ignored_dir/x.ts")?, "needle here\n")?
+        std.sys.write_text(dir.join(".git/config")?, "needle here\n")?
+        std.sys.write_text(dir.join(".env")?, "NEEDLE=1\n")?
+        std.sys.write_text(dir.join("src/a.ts")?, "const x = 1\r\n// needle a.b\r\n")?
+        std.sys.write_text(dir.join("src/sub/b.ts")?, "Needle two\n")?
+        std.sys.write_text(dir.join("src/note.md")?, "needle in md\n")?
+        std.sys.Fs.write(dir.join("bin.dat")?, b"needle\x00binary")?
+
+        let hits = call(dir.path(), r#"{"pattern":"needle"}"#)?
+        assert hits == "src/a.ts:2: // needle a.b\nsrc/note.md:1: needle in md"
+        assert !hits.contains("ignored") && !hits.contains(".git") && !hits.contains("bin.dat")
+
+        let ci = call(dir.path(), r#"{"pattern":"needle","ignoreCase":true}"#)?
+        assert ci == ".env:1: NEEDLE=1\nsrc/a.ts:2: // needle a.b\nsrc/note.md:1: needle in md\nsrc/sub/b.ts:1: Needle two"
+
+        let only_ts = call(dir.path(), r#"{"pattern":"needle","ignoreCase":true,"glob":"*.ts"}"#)?
+        assert only_ts == "src/a.ts:2: // needle a.b\nsrc/sub/b.ts:1: Needle two"
+
+        let sub_ts = call(dir.path(), r#"{"pattern":"needle","ignoreCase":true,"glob":"src/sub/*.ts"}"#)?
+        assert sub_ts == "src/sub/b.ts:1: Needle two"
+
+        let single = call(dir.path(), r#"{"pattern":"a.b","literal":true,"path":"src/a.ts"}"#)?
+        assert single == "a.ts:2: // needle a.b"
+        assert call(dir.path(), r#"{"pattern":"a.c","literal":true,"path":"src/a.ts"}"#)? == "No matches found"
+        assert call(dir.path(), r#"{"pattern":"a.b","path":"src/a.ts"}"#)? == "a.ts:2: // needle a.b"
+    }
+}
+
+test "grep formats context lines without duplicates and marks overlapping matches" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("grep-ctx")?
+        defer std.r#test.TempDir.close(move dir)?
+        std.sys.write_text(dir.join("f.txt")?, "one\ntwo HIT\nthree\nfour HIT\nfive\nsix\n")?
+
+        let out = call(dir.path(), r#"{"pattern":"HIT","context":1,"path":"f.txt"}"#)?
+        assert out == "f.txt-1- one\nf.txt:2: two HIT\nf.txt-3- three\nf.txt:4: four HIT\nf.txt-5- five"
+
+        let wide = call(dir.path(), r#"{"pattern":"HIT","context":2,"path":"f.txt"}"#)?
+        assert wide == "f.txt-1- one\nf.txt:2: two HIT\nf.txt-3- three\nf.txt:4: four HIT\nf.txt-5- five\nf.txt-6- six"
+    }
+}
+
+test "grep enforces match limit, 50KB cap, 500-char line truncation and argument validation" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("grep-lim")?
+        defer std.r#test.TempDir.close(move dir)?
+        std.sys.write_text(dir.join("a.txt")?, "hit 1\nhit 2\n")?
+        std.sys.write_text(dir.join("b.txt")?, "hit 3\n")?
+
+        assert call(dir.path(), r#"{"pattern":"hit","limit":2}"#)?
+            == "a.txt:1: hit 1\na.txt:2: hit 2\n\n[2 matches limit reached. Use limit=4 for more, or refine pattern]"
+        assert call(dir.path(), r#"{"pattern":"hit","limit":3}"#)?
+            == "a.txt:1: hit 1\na.txt:2: hit 2\nb.txt:1: hit 3"
+
+        let long = ""
+        for _ in 0..510 { long.push("é") }
+        std.sys.write_text(dir.join("long.txt")?, "$long\n")?
+        let cut = call(dir.path(), r#"{"pattern":"é","path":"long.txt"}"#)?
+        assert cut.contains("... [truncated]")
+        assert cut.contains("[Some lines truncated to 500 chars. Use read tool to see full lines]")
+
+        let big = ""
+        let pad = ""
+        for _ in 0..400 { pad.push("x") }
+        for i in 0..200 { big.push("hit $i $pad\n") }
+        std.sys.write_text(dir.join("big.txt")?, big)?
+        let capped = call(dir.path(), r#"{"pattern":"hit","path":"big.txt","limit":500}"#)?
+        assert capped.contains("[50KB limit reached]")
+
+        assert call(dir.path(), r#"{"pattern":"[bad"}"#)?.starts_with("ERR Invalid regex pattern:")
+        assert call(dir.path(), r#"{"pattern":"x","path":"missing"}"#)?.starts_with("ERR Path not found: ")
+        assert call(dir.path(), "{}")? == "ERR pattern must be a non-empty string."
+        assert call(dir.path(), r#"{"pattern":"x","limit":0}"#)? == "ERR limit must be a positive integer."
+        assert call(dir.path(), r#"{"pattern":"x","context":-1}"#)? == "ERR context must be a non-negative integer."
+        assert call(dir.path(), r#"{"pattern":"x","ignoreCase":"yes"}"#)? == "ERR ignoreCase must be a boolean."
+    }
+}
+
+test "grep spec is valid JSON Schema requiring pattern" {
+    let schema = std.json.Value.parse(spec().parameters)?
+    assert schema.get("required")?.encode() == r#"["pattern"]"#
+}
