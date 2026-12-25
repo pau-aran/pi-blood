@@ -1,0 +1,56 @@
+namespace pi_blood.coding_agent.registry
+
+/// The built-in providers and two proxies that share a model. `keys` are the variables that are set.
+priv fn proxies(keys: Vec<(str, str)>) -> Registry fails { std.sys.IoError, std.Malformed } {
+    with_models(r#"{"providers":{"one":{"baseUrl":"http://1","api":"openai-completions","apiKey":"$ONE","models":[{"id":"org/big:7b","name":"Big Model"},{"id":"mini:high"}]},
+        "two":{"baseUrl":"http://2","api":"openai-completions","apiKey":"$TWO","models":[{"id":"org/big:7b"}]}}}"#, keys)?
+}
+
+priv fn chosen(r: Registry, pattern: str, provider: Option<str> = .None) -> str {
+    try { shown(r.choose(pattern, provider)?) } catch { pi_blood.ai.provider.SetupError { message } => "! $message" }
+}
+
+priv fn shown(choice: Choice) -> str {
+    let level = if choice.thinking is .Some(level) { " ${level.name()}" } else { "" }
+    "${choice.model.provider}/${choice.model.id}$level"
+}
+
+test "a pattern is an exact id, or a part of one, with a level after it" {
+    let r = proxies([("ONE", "k")])?
+    for (pattern, want) in [
+        ("sonnet:high", "anthropic/claude-sonnet-5-6 high"), ("Claude-Opus-5", "anthropic/claude-opus-5"), ("anthropic/opus", "anthropic/claude-opus-5-6"),
+        ("opus56:max", "anthropic/claude-opus-5-6 max"), ("claude-next:low", "anthropic/claude-next low"), ("openai/ft:gpt", "openai/ft:gpt"),
+        ("mini:high", "one/mini:high"), ("mini:high:low", "one/mini:high low"), ("big model", "one/org/big:7b"), ("org/big:7b", "one/org/big:7b"),
+        ("two/org/big:7b:off", "two/org/big:7b off"), ("zzz", "! No model matches \"zzz\"; --list-models shows those with a key"),
+    ] { assert chosen(r, pattern) == want }
+}
+
+test "--provider narrows the search, and a choice between providers is the user's" {
+    let r = proxies([("ONE", "a"), ("TWO", "b")])?
+    assert chosen(r, "big") == "! Several providers have \"big\": one, two. Choose one with --provider"
+    assert chosen(r, "big", .Some("two")) == "two/org/big:7b" && chosen(r, "two/org/big:7b", .Some("two")) == "two/org/big:7b"
+    assert chosen(r, "claude-next:high", .Some("anthropic")) == "anthropic/claude-next high"
+    assert chosen(r, "opus", .Some("two")).starts_with("! No model matches") && chosen(r, "opus", .Some("three")) == "! No models have the provider \"three\""
+}
+
+priv fn scoped(r: Registry, patterns: Vec<str>) -> (str, str) {
+    let warnings: Vec<str> = []
+    let found = [shown(choice) for choice in r.scope(patterns, mut warnings)]
+    (std.text.join(found, ", "), std.text.join(warnings, "; "))
+}
+
+test "a scope takes globs and patterns, from providers with a key" {
+    let r = proxies([("ONE", "a"), ("TWO", "b"), ("OPENAI_API_KEY", "c")])?
+    assert scoped(r, ["GPT-6.*:low", "org/big:7b", "gpt-6-luna"]).0 == "openai/gpt-6.3-astra low, openai/gpt-6.2-sol low, openai/gpt-6.1-terra low, one/org/big:7b, two/org/big:7b, openai/gpt-6-luna"
+    assert scoped(r, ["big"]).1 == "Several providers have \"big\", and all are used: one, two"
+    assert scoped(r, ["two/org/*", "opus"]) == ("two/org/big:7b", "No available model matches \"opus\"")
+}
+
+test "the table lists models with a key" {
+    let r = proxies([("ONE", "a")])?
+    assert r.model_table("") == "provider  model       context  max out  thinking  images\none       org/big:7b  128K     16K      no        no\none       mini:high   128K     16K      no        no\n"
+    assert r.model_table("mini").contains("mini:high") && !r.model_table("mini").contains("org/big")
+    assert r.model_table("zzz") == "No model matches \"zzz\"\n"
+    assert proxies([])?.model_table("").starts_with("No provider has a key.")
+    assert token_count(999) == "999" && token_count(1_000_000) == "1M" && token_count(1_048_576) == "1.04M" && token_count(1_200_000) == "1.2M"
+}

@@ -195,6 +195,22 @@ minutes, at a higher price.
 
 ## Models and keys
 
+Choose the model with these flags. A pattern is an id, with or without its provider, or part of an id or name;
+`:high` or another thinking level can follow it.
+
+| Flag | Use |
+|---|---|
+| `--model <pattern>` | The model to use, such as `sonnet:high` |
+| `--provider <name>` | Look for `--model` at this provider only |
+| `--thinking <level>` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`, or the closest that the model has |
+| `--models <patterns>` | Comma-separated patterns, also with `*`, to start with and cycle through |
+| `--api-key <key>` | A key for this run only, for the provider of `--model` or `--models` |
+| `--list-models [search]` | List the models that have a key |
+
+Without them, a resumed session keeps its model and level, and a new one takes `defaultProvider`, `defaultModel`,
+`defaultThinkingLevel`, `modelThinkingLevels` and `enabledModels` from the settings. `thinkingBudgets` sets the tokens for
+models that take a number.
+
 `auth.json` in the agent directory, `~/.pi/agent`, holds keys that go before those in the environment:
 
 ```json

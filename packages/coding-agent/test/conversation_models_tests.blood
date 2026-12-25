@@ -1,0 +1,80 @@
+namespace pi_blood.coding_agent.conversation
+
+/// The first model and level with `settings` in `settings.json` and `keys` in the environment, and the warnings.
+priv fn started(settings: str, keys: Vec<(str, str)>, name: Option<str>, options: StartOptions, move storage: Storage = .Unsaved) -> str
+    needs { std.sys.Clock, std.sys.Process, std.sys.Random }
+    fails { std.Malformed, std.sys.IoError }
+{
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from(keys)?) } {
+        std.sys.Fs.make_dir_all("/.pi/agent")?
+        std.sys.write_text("/.pi/agent/settings.json", settings)?
+        try {
+            let c = start(name, "/", move storage, pi_blood.coding_agent.settings.load_settings("/", "/.pi/agent", "/", .Some(false)), pi_blood.coding_agent.registry.load("/.pi/agent", std.sys.Env.snapshot()), options)?
+            let lines: Vec<str> = ["${c.model().provider}/${c.model().id} ${c.thinking().name()}"]
+            lines.append_cloned(c.warnings)
+            std.text.join(lines, "\n")
+        } catch {
+            pi_blood.ai.provider.SetupError { message } | ConversationError { message } => "! $message",
+        }
+    }
+}
+
+test "the first model comes from the flag, the settings, the scope, or whoever has a key" {
+    provide { std.sys.Host } {
+        let all: Vec<(str, str)> = [("ANTHROPIC_API_KEY", "a"), ("OPENAI_API_KEY", "o"), ("GEMINI_API_KEY", "g")]
+        let google: Vec<(str, str)> = [("GEMINI_API_KEY", "g")]
+        let none = StartOptions {}
+        assert started("{}", all, .None, none)? == "anthropic/claude-opus-5-6 medium"
+        assert started("{}", google, .None, none)? == "google/gemini-4-argon medium"
+        assert started("{}", [], .None, none)? == "! ANTHROPIC_API_KEY is not set, and anthropic models need it"
+        assert started(r#"{"defaultProvider":"openai"}"#, all, .None, none)? == "openai/gpt-6.3-astra medium"
+        assert started(r#"{"defaultProvider":"openai"}"#, google, .None, none)? == "! OPENAI_API_KEY is not set, and openai models need it"
+        let scoped = r#"{"defaultModel":"claude-haiku-5-5","enabledModels":["gpt-6-luna:low","haiku:high"]}"#
+        assert started(scoped, all, .None, none)? == "anthropic/claude-haiku-5-5 high"
+        assert started(scoped, all, .None, StartOptions { models: .Some(["luna", "opus-9"]) })? == "openai/gpt-6-luna medium\nNo available model matches \"opus-9\""
+        assert started(scoped, all, .Some("sonnet"), none)? == "anthropic/claude-sonnet-5-6 medium"
+    }
+}
+
+test "the level comes from the flag, the pattern, the session, or the settings, as far as the model has it" {
+    provide { std.sys.Host } {
+        let key: Vec<(str, str)> = [("ANTHROPIC_API_KEY", "a"), ("OPENAI_API_KEY", "o")]
+        let settings = r#"{"defaultThinkingLevel":"low","modelThinkingLevels":{"anthropic/claude-opus-5-6":"xhigh"}}"#
+        let high = StartOptions { thinking: .Some(.High) }
+        assert started(settings, key, .None, StartOptions {})? == "anthropic/claude-opus-5-6 xhigh"
+        assert started(settings, key, .Some("sonnet"), StartOptions {})? == "anthropic/claude-sonnet-5-6 low"
+        assert started(settings, key, .Some("sonnet:max"), high)? == "anthropic/claude-sonnet-5-6 high"
+        assert started(settings, key, .Some("openai/unlisted:max"), StartOptions {})?.starts_with("openai/unlisted ")
+        let session = pi_blood.coding_agent.session.in_memory("/")?
+        let _ = session.append_model_change("anthropic", "claude-haiku-5-5")?
+        let _ = session.append_thinking_level_change("minimal")?
+        assert started(settings, key, .None, StartOptions {}, .Resume(session.clone()))? == "anthropic/claude-haiku-5-5 minimal"
+        assert started(settings, key, .None, high, .Resume(session.clone()))? == "anthropic/claude-haiku-5-5 high"
+    }
+}
+
+test "a key from the command line goes to its provider only" {
+    provide { std.sys.Host } {
+        let options = StartOptions { api_key: .Some("k") }
+        assert started("{}", [], .Some("gpt-6-luna"), options)? == "openai/gpt-6-luna medium"
+        let c = start_test("/")?
+        c.registry.use_key("anthropic", "k")
+        let switched: Option<()> = try c.set_model("openai/gpt-6-luna")
+        assert switched.is_none() && c.model().provider == "anthropic"
+    }
+}
+
+test "cycling goes through the scope, and levels through those of the model" {
+    provide { std.sys.Host } {
+        let c = start_test("/")?
+        c.scope = c.registry.scope(["opus-5-6", "haiku:low"], mut c.warnings)
+        assert c.cycle_model()? && c.model().id == "claude-haiku-5-5" && c.thinking() == .Low
+        assert c.cycle_model()? && c.model().id == "claude-opus-5-6" && c.thinking() == .Low
+        assert c.cycle_thinking()? && c.thinking() == .Medium
+        c.pick_model("sonnet:max")?
+        assert c.model().id == "claude-sonnet-5-6" && c.thinking() == .Max && c.history().thinking() == .Some(.Max)
+        assert c.registry.key("anthropic")? == "test-key"
+        c.scope = [c.scope[0].clone()]
+        assert !c.cycle_model()?
+    }
+}
