@@ -152,9 +152,12 @@ model gets to see; with `!!` it does not. Copying uses `pbcopy`, `wl-copy`, `xcl
 with `PI_CLIPBOARD_OSC52=1` and where those are missing, it also asks the terminal, by OSC 52.
 
 The view is laid out as Pi's is. A header stays above the conversation: Pi's mark in three reds, the
-version and the first keys, then the context files, skills, prompt templates and themes that were loaded.
-The key for full tool output also lists every key there. `quietStartup` set to `true` hides the header,
-and `"header"` keeps it without the lists. Prompts and tool results sit on tinted panels. A command is
+version and the first keys, then the context files, skills and prompt templates that were loaded, by name.
+The key for full tool output, ctrl+o, also opens the header: every key, one to a line, and each file with its
+full path below where it comes from. Skills, templates and themes that were left out, or look wrong, are listed
+below with the reason. `quietStartup` set to `true` hides all but those, and `"header"` keeps the mark and the
+keys without the lists. A settings or key file that cannot be read, a theme that does not exist and a project
+that is not trusted are told of in the conversation. Prompts and tool results sit on tinted panels. A command is
 shown as `$ command` with how long it took; a file that was read shows only its path until full output is
 on. A fenced code block keeps its fences and is colored when it names a language. The editor is between two rules in the color of the thinking level, and the upper one says when a
 turn runs. Below, one row shows the directory and the next the tokens sent (`↑`), received (`↓`), read
