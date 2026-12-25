@@ -1,0 +1,68 @@
+namespace pi_blood.coding_agent.interactive
+
+/// Runs `/trust <answer>` and returns what it says, with the screen after it.
+priv fn trust_with(c: pi_blood.coding_agent.conversation.Conversation, answer: str) -> (str, Screen)
+    needs { std.sys.Fs, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys }
+{
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let updates = std.sync.Channel.new<Update>(4)
+    defer std.sync.Channel.release(move updates)
+    let reporter = Reporter { updates: updates.sink(), waker: wake.waker() }
+    defer close_reporter(move reporter)
+    let said = run_trust_command(c, answer, reporter) catch {
+        pi_blood.coding_agent.conversation.ConversationError { message } => message.clone(),
+        std.sys.IoError { path, .. } => path.clone(),
+    }
+    let screen = open_screen(70, 24)
+    while updates.try_recv() is .Ok(update) { apply_update(mut screen.state, update) }
+    redraw(mut screen)
+    (said, screen)
+}
+
+test "/trust shows the decision and saves another" {
+    provide { std.sys.Host, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let dir = std.r#test.TempDir.with_prefix("trust")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = pi_blood.coding_agent.conversation.start_with(dir.path(), dir.path())?
+        let (_, screen) = trust_with(c, "")
+        assert screen.app.contains("\n\n Project trust\n") && screen.app.contains("\n Saved decision: none\n This session: ")
+        assert screen.app.contains("\n →   Trust\n") && screen.app.contains("\n     Do not trust\n\n ↑↓ navigate  enter save  escape/ctrl+c cancel\n")
+        let sent = send_keys(mut screen, "\r")
+        assert sent.len() == 1 && sent[0] == .Submit("/trust yes") && screen.state.dialog.is_none()
+        let (said, _) = trust_with(c, "yes")
+        assert said == "Saved: the project is trusted, from the next start on"
+        let (_, again) = trust_with(c, "")
+        assert again.app.contains("\n Saved decision: trusted") && again.app.contains("\n → ✓ Trust\n")
+        let _ = send_keys(mut again, "\u{1b}[27u")
+        assert again.state.dialog.is_none() && !again.app.contains("Saved decision")
+    }
+}
+
+test "the answers name the folder above, and at the start also those for once" {
+    let later = [answer.0.clone() for answer in trust_answers("/up/work", false)]
+    assert later == ["Trust", "Trust the folder above (/up)", "Do not trust"]
+    let first = [answer.1.clone() for answer in trust_answers("/up/work", true)]
+    assert first == [TRUST, TRUST_PARENT, TRUST_ONCE, DISTRUST, ""]
+}
+
+test "the question at the start answers with Enter and leaves with Escape" {
+    let q = TrustQuestion { dialog: trust_question("/up/work", "/up/work"), keys: default_keybindings(), theme: dark_theme() }
+    let rows = [std.text.join([piece.text.clone() for piece in row], "") for row in trust_question_rows(q, 60, 30)]
+    assert rows[2] == " Trust this project?" && rows[3] == " /up/work"
+    assert rows.contains(" → Trust") && rows.contains("   Do not trust (only this time)")
+    for _ in 0..2 { let _ = answer_trust(mut q, terminal.Event.Key { code: terminal.KEY_DOWN, mods: 0, kind: terminal.KEY_PRESS }) }
+    assert q.answer.is_empty()
+    assert answer_trust(mut q, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }) is .Quit
+    assert q.answer == TRUST_ONCE
+}
+
+test "a project trusted once is so for this run and this directory only" {
+    provide { std.sys.Host } {
+        let c = pi_blood.coding_agent.conversation.start_test("/")?
+        c.trusted_once = "/up/work"
+        assert c.approval_in("/up/work") == .Some(true) && c.approval_in("/up").is_none()
+        c.approval = .Some(false)
+        assert c.approval_in("/up/work") == .Some(false)
+    }
+}

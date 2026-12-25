@@ -1,0 +1,170 @@
+/// What `/tree` looks like.
+namespace pi_blood.coding_agent.interactive
+
+/// The rows of the list for a screen with `height` of them.
+priv fn tree_size(height: u64) -> u64 { std.num.max(height / 2, 5) }
+
+priv fn tree_panel(mut p: Page, d: Dialog) {
+    let muted = p.theme.style("muted")
+    p.blank()
+    p.rule()
+    p.push([part("   Session Tree", tui.Style { bold: true })])
+    for line in help_lines(tree_help(p.keys), p.width) { p.push([part(line, muted)]) }
+    let query = pi_blood.tui.one_line(d.picker.query.text())
+    let search: Vec<pi_blood.tui.StyledText> = [part("  ", tui.Style {}), part("Type to search:", muted), part(" ", tui.Style {}), part(query, p.theme.style("accent"))]
+    if d.picker.question.is_none() {
+        search = clip_row(search, p.width.saturating_sub(1), "")
+        search.push(part(" ", tui.Style { reverse: true }))
+    }
+    p.push(clip_row(search, p.width, ""))
+    p.rule()
+    p.blank()
+    if d.picker.question is .Some(q) {
+        p.push([part("  Label (empty takes it away):", muted)])
+        let line: Vec<pi_blood.tui.StyledText> = [part("  ", tui.Style {})]
+        line.append_move(pi_blood.tui.input_row(q.input, p.width.saturating_sub(2), tui.Style {}))
+        p.push(line)
+        let keys: Vec<pi_blood.tui.StyledText> = [part("  ", tui.Style {})]
+        keys.append_move(p.key("tui.select.confirm", "save"))
+        keys.push(part("  ", tui.Style {}))
+        keys.append_move(p.key("tui.select.cancel", "cancel"))
+        p.push(clip_row(keys, p.width, ""))
+    } else {
+        tree_rows(mut p, d)
+    }
+    p.blank()
+    p.rule()
+}
+
+priv fn tree_rows(mut p: Page, d: Dialog) {
+    let muted = p.theme.style("muted")
+    let x = tree_shape(d.tree, d.picker.query.text())
+    if x.rows.is_empty() { p.push([part("  No entry matches", muted)]) }
+    let is_active = active_path(d.tree)
+    let (start, end) = d.picker.window()
+    let bodies: Vec<Vec<pi_blood.tui.StyledText>> = []
+    let widest: u64 = 0
+    // Where the text of the selected row starts.
+    let anchor: u64 = 0
+    for at in start..end {
+        let (body, text_at) = tree_row(p, d.tree, x.rows[at], is_active[x.rows[at].node], at == d.picker.position())
+        widest = std.num.max(widest, row_columns(body))
+        if at == d.picker.position() { anchor = text_at }
+        bodies.push(body)
+    }
+    let room = p.width.saturating_sub(2)
+    let shift = tree_shift(widest, anchor, room)
+    let ground = tui.Style { background: p.theme.color("selectedBg") }
+    for i in 0..bodies.len() {
+        let is_selected = start + i == d.picker.position()
+        let row: Vec<pi_blood.tui.StyledText> = [part(if is_selected { "› " } else { "  " }, p.theme.style("accent"))]
+        row.append_move(clip_row(without_columns(bodies[i], shift), room, ""))
+        p.push(if is_selected { [part(piece.text, tui.Style { background: ground.background, ..piece.style }) for piece in row] } else { row })
+    }
+    let switches = if d.tree.filter == .Default { "" } else { " [${if d.tree.filter == .LabeledOnly { "labeled" } else if d.tree.filter == .UserOnly { "user" } else { filter_name(d.tree.filter) }}]" }
+    if d.tree.with_times { switches.push(" [+label time]") }
+    let place = if x.rows.is_empty() { 0 } else { d.picker.position() + 1 }
+    p.push([part(pi_blood.tui.cut("  ($place/${x.rows.len()})$switches", p.width), muted)])
+}
+
+/// The row without the cursor, and the column where its text starts.
+priv fn tree_row(p: Page, t: TreeView, row: TreeRow, is_active: bool, is_selected: bool) -> (Vec<pi_blood.tui.StyledText>, u64) {
+    let node = t.nodes[row.node].clone()
+    let accent = p.theme.style("accent")
+    let lead = if node.is_folded && row.has_connector { row.lead.replace("⊟", "⊞").replace("─", "⊞") } else { row.lead.clone() }
+    let parts: Vec<pi_blood.tui.StyledText> = [part(lead, p.theme.style("dim"))]
+    if node.is_folded && !row.has_connector { parts.push(part("⊞ ", accent)) }
+    if is_active { parts.push(part("• ", accent)) }
+    let anchor = row_columns(parts)
+    if !node.label.is_empty() {
+        parts.push(part("[${pi_blood.tui.one_line(node.label)}] ", p.theme.style("warning")))
+        if t.with_times { parts.push(part("${node.labelled_at} ", p.theme.style("muted"))) }
+    }
+    if !node.text.head.is_empty() {
+        parts.push(part("${pi_blood.tui.one_line(node.text.head)} ", tui.Style { bold: is_selected, ..p.theme.style(node.text.head_role) }))
+    }
+    parts.push(part(pi_blood.tui.one_line(node.text.body), tui.Style { bold: is_selected, ..p.theme.style(node.text.body_role) }))
+    (parts, anchor)
+}
+
+/// How far to the left the rows move, so that enough of the selected one is on screen in a deep tree.
+priv fn tree_shift(widest: u64, anchor: u64, room: u64) -> u64 {
+    let most = widest.saturating_sub(room)
+    let needed = std.num.clamp(room / 3, 4, 20)
+    if most == 0 || anchor + needed <= room { return 0 }
+    std.num.min(most, anchor.saturating_sub(std.num.clamp(room / 4, 2, 12)))
+}
+
+priv fn row_columns(row: Vec<pi_blood.tui.StyledText>) -> u64 {
+    let total: u64 = 0
+    for piece in row { total += columns(piece.text) }
+    total
+}
+
+/// `row` from column `from` on.
+priv fn without_columns(row: Vec<pi_blood.tui.StyledText>, from: u64) -> Vec<pi_blood.tui.StyledText> {
+    let left = from
+    let rest: Vec<pi_blood.tui.StyledText> = []
+    for piece in row {
+        let gone = pi_blood.tui.cut(piece.text, left)
+        left = left.saturating_sub(columns(gone))
+        if gone.len() < piece.text.len() { rest.push(part(piece.text[gone.len()..].clone(), piece.style)) }
+    }
+    rest
+}
+
+/// The keys of the tree, each with what it does.
+priv fn tree_help(keys: Keybindings) -> Vec<str> {
+    let filters = [action.clone() for (_, action, _) in TREE_FILTERS]
+    let items: Vec<(Vec<str>, str, bool)> = [
+        (["tui.select.up", "tui.select.down"], "move", false), (["tui.editor.cursorLeft", "tui.editor.cursorRight"], "page", false),
+        (["app.tree.foldOrUp", "app.tree.unfoldOrDown"], "branch", false), (["app.message.copy"], "copy", false),
+        (["app.tree.editLabel"], "label", false), (["app.tree.toggleLabelTimestamp"], "label time", false),
+        (filters, "filters", true), (["app.tree.filter.cycleForward", "app.tree.filter.cycleBackward"], "cycle", true),
+    ]
+    let help: Vec<str> = []
+    for (actions, meaning, meaning_first) in items {
+        let shown = short_keys(keys, actions)
+        help.push(if shown.is_empty() { meaning.clone() } else if meaning_first { "$meaning $shown" } else { "$shown $meaning" })
+    }
+    help
+}
+
+/// The first key of each action, with what they all start with said once, and arrows as such.
+priv fn short_keys(keys: Keybindings, actions: Vec<str>) -> str {
+    let names: Vec<str> = []
+    for action in actions {
+        let all = keys.names.get_cloned(action) ?? []
+        if !all.is_empty() { names.push(all[0].clone()) }
+    }
+    if names.is_empty() { return "" }
+    let start = names[0][..(try std.text.rfind(names[0], "+")).ok().map({ move at => at + 1 }) ?? 0].clone()
+    if names.len() > 1 && !start.is_empty() && names.all({ name => name.starts_with(start) && !name[start.len()..].contains("+") }) {
+        names = [if i == 0 { names[i].clone() } else { names[i][start.len()..].clone() } for i in 0..names.len()]
+    }
+    let shown: Vec<str> = []
+    for name in names {
+        let words: Vec<str> = []
+        for word in name.split("+") {
+            words.push(match word { "up" => "↑", "down" => "↓", "left" => "←", "right" => "→", "pageUp" => "pgup", "pageDown" => "pgdn", other => other.clone() })
+        }
+        shown.push(std.text.join(words, "+"))
+    }
+    std.text.join(shown, "/")
+}
+
+/// As many of `items` on each line as fit.
+priv fn help_lines(items: Vec<str>, width: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    let line = ""
+    for item in items {
+        let longer = if line.is_empty() { "  $item" } else { "$line · $item" }
+        if !line.is_empty() && columns(longer) > width {
+            lines.push(std.mem.replace(mut line, "  $item"))
+        } else {
+            line = longer
+        }
+    }
+    lines.push(line)
+    [pi_blood.tui.cut(text, width) for text in lines]
+}
