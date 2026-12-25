@@ -427,7 +427,7 @@ different from Pi. [examples/extensions](examples/extensions) has a tool, comman
 | `--mode <mode>` | `text`, the default; `json`: write events as JSON lines; `rpc`: serve JSON commands on stdin; a prompt on the command line is passed over |
 | `--model <id>` | `<provider>/<id>`, an id, or part of one; defaults to the resumed model, then settings, then the usual model of the first provider with a key |
 | `-c`, `--continue` | Continue the newest session of the current directory |
-| `-r`, `--resume` | Choose the session to continue from all saved ones |
+| `-r`, `--resume` | Choose the session to continue from all saved ones, also before `-p`, `--mode json` and `--mode rpc`; the list is then on stderr |
 | `--session <path or id>` | Continue a session in the directory it belongs to. The start of an id is enough |
 | `--session-id <id>` | Continue the session of the current directory with this id, or start it |
 | `--fork <path or id>` | Copy a session into a new one in the current directory; `--session-id` can choose its id |
