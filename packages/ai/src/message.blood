@@ -1,7 +1,102 @@
 namespace pi_blood.ai.message
 
-/// `signature` is as in `Block`.
-pub struct ToolCall { pub id: str, pub name: str, pub arguments: std.json.Value, pub signature: str = "" }
+/// `signature` is as in `Block`. `problem` is why the `arguments` that the model wrote could not be
+/// used, empty if they could; they are an empty object then.
+pub struct ToolCall { pub id: str, pub name: str, pub arguments: std.json.Value, pub signature: str = "", pub problem: str = "" }
+
+/// `call` with the arguments that came as `text`, or its own if there is no text.
+pub fn written_call(call: ToolCall, text: str) -> ToolCall {
+    if text.trim().is_empty() { return call.clone() }
+    let problem = try {
+        let value = std.json.Value.parse(text)?
+        if value.is_object() { return ToolCall { arguments: value, ..call.clone() } }
+        "The arguments must be a JSON object"
+    } catch {
+        std.json.Bad { at, expected, .. } => {
+            let value = std.json.Value.parse(repaired(text)) ?? .Null
+            if value.is_object() { return ToolCall { arguments: value, ..call.clone() } }
+            "The arguments are not valid JSON: expected $expected at byte $at"
+        },
+    }
+    ToolCall { arguments: std.json.object().finish(), problem: "$problem\n\nReceived arguments:\n$text", ..call.clone() }
+}
+
+/// What can be read of arguments that broke off in the middle of `text`: everything up to the last
+/// place where closing what is open makes JSON.
+pub fn cut_arguments(text: str) -> std.json.Value {
+    let end = text.len()
+    while end > 0 {
+        let value = std.json.Value.parse(closed(text[..end].clone())) ?? .Null
+        if value.is_object() { return value }
+        end -= 1
+        while end > 0 && !(text.byte(end - 1) is '{' | '[' | '"' | '}' | ']') && text.byte(end) != ',' { end -= 1 }
+    }
+    std.json.object().finish()
+}
+
+/// `text` with its open string, lists and objects closed.
+priv fn closed(text: str) -> str {
+    let open: Vec<str> = []
+    let inside = false
+    let skip = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if skip {
+            skip = false
+        } else if inside {
+            if b == '\\' { skip = true }
+            if b == '"' { inside = false }
+        } else {
+            match b {
+                '"' => inside = true,
+                '{' => open.push("}"),
+                '[' => open.push("]"),
+                '}' | ']' => if !open.is_empty() { open.truncate(open.len() - 1) },
+                _ => {},
+            }
+        }
+    }
+    let out = text.clone()
+    if inside { out.push("\"") }
+    open.reverse()
+    for close in open { out.push(close) }
+    out
+}
+
+/// `text` with what models get wrong inside JSON strings put right: control characters that are not
+/// escaped, and backslashes before a character that needs none.
+priv fn repaired(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let inside = false
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        at += 1
+        if b == '\\' && inside {
+            let next = if at < text.len() { text.byte(at) } else { ' ' }
+            let hex = next == 'u' && at + 4 < text.len()
+            if hex { for i in at + 1..at + 5 { hex = hex && is_hex(text.byte(i)) } }
+            out.push_byte('\\')
+            if hex || next is '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' {
+                out.push_byte(next)
+                at += 1
+            } else {
+                out.push_byte('\\')
+            }
+            continue
+        }
+        if b == '"' { inside = !inside }
+        if inside && b < 32 { out.push_bytes(std.bytes.of_str(control_escape(b))) } else { out.push_byte(b) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn is_hex(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') }
+
+priv fn control_escape(b: u8) -> str {
+    let digits = "0123456789abcdef"
+    "\\u00${digits[(b / 16).to_u64()..(b / 16).to_u64() + 1]}${digits[(b % 16).to_u64()..(b % 16).to_u64() + 1]}"
+}
 
 /// `signature` is provider replay data, empty if there is none: keep it unchanged.
 pub enum Block {
@@ -34,13 +129,13 @@ pub struct Cost {
 }
 
 /// Tokens. `cache_write_1h` is the part of `cache_write` that is kept for an hour, and `reasoning`
-/// the part of `output` that was thinking, if the provider tells.
+/// the part of `output` that was thinking. Both are only there if the provider tells them.
 pub struct Usage {
     pub input: u64 = 0,
     pub output: u64 = 0,
     pub cache_read: u64 = 0,
     pub cache_write: u64 = 0,
-    pub cache_write_1h: u64 = 0,
+    pub cache_write_1h: Option<u64> = .None,
     pub reasoning: Option<u64> = .None,
     pub cost: Cost = Cost {},
 }
@@ -54,13 +149,14 @@ pub fn Usage.add(mut u: Usage, more: Usage) {
     u.output += more.output
     u.cache_read += more.cache_read
     u.cache_write += more.cache_write
-    u.cache_write_1h += more.cache_write_1h
+    if more.cache_write_1h is .Some(tokens) { u.cache_write_1h = .Some((u.cache_write_1h ?? 0) + tokens) }
     if more.reasoning is .Some(tokens) { u.reasoning = .Some((u.reasoning ?? 0) + tokens) }
     u.cost.input += more.cost.input
     u.cost.output += more.cost.output
     u.cost.cache_read += more.cost.cache_read
     u.cost.cache_write += more.cost.cache_write
     u.cost.total += more.cost.total
+    if more.cost.from_provider is .Some(known) { u.cost.from_provider = .Some(known && u.cost.from_provider == .Some(true)) }
 }
 
 /// How much the model thinks before it answers.
@@ -100,7 +196,8 @@ pub struct Refusal { pub wait_ms: Option<u64> = .None }
 /// `retryable` is whether the `error` may be gone when asked again, and `refusal` is there if the
 /// provider did not even begin and may do so later; neither is saved. `response_id`,
 /// `response_model` and `raw_stop` are the provider's own words, the model only if it has another
-/// name than was asked for. `duration_ms` is how long the whole reply took.
+/// name than was asked for. `effort` is what the provider calls the thinking level, if each reply of a
+/// conversation can have its own. `duration_ms` is how long the whole reply took.
 pub struct Assistant {
     pub content: Vec<Block>,
     pub api: str,
@@ -116,6 +213,7 @@ pub struct Assistant {
     pub response_id: Option<str> = .None,
     pub response_model: Option<str> = .None,
     pub raw_stop: Option<str> = .None,
+    pub effort: Option<str> = .None,
     pub duration_ms: Option<u64> = .None,
 }
 
@@ -126,12 +224,14 @@ pub fn Assistant.identify(mut a: Assistant, id: Option<str>, model: Option<str> 
 }
 
 /// `details` is the tool's own data for the user interface. The model does not see it.
-/// `duration_ms` is how long the tool ran, if it did.
+/// `structured` is the same result for programs; it is not saved. `duration_ms` is how long the tool
+/// ran, if it did.
 pub struct ToolResult {
     pub call_id: str,
     pub tool_name: str,
     pub content: Vec<Part>,
     pub details: Option<std.json.Value> = .None,
+    pub structured: Option<std.json.Value> = .None,
     pub is_error: bool,
     pub timestamp: u64,
     pub duration_ms: Option<u64> = .None,
@@ -152,13 +252,33 @@ pub fn user_message(text: str, timestamp: u64) -> Message {
     .User { content: [.Text(text.clone())], timestamp }
 }
 
-/// `parameters` is a JSON Schema document.
-pub struct ToolSpec { pub name: str, pub description: str, pub parameters: str }
+/// `parameters` is a JSON Schema document. `strict` is whether to hold the model to it where the provider
+/// can, which makes it give every property: null for one that it leaves out.
+pub struct ToolSpec { pub name: str, pub description: str, pub parameters: str, pub strict: bool = false }
+
+@derive(Copy, Eq)
+pub enum BlockKind { Text, Thinking, Call }
+
+pub fn Block.kind(b: Block) -> BlockKind {
+    match b { .Text { .. } => .Text, .Thinking { .. } => .Thinking, .Call(_) => .Call }
+}
+
+/// How a reply comes in. `at` is the place of a block in the content of the reply.
+pub enum Step {
+    /// The provider has begun to answer. The reply is still empty.
+    Open { reply: Assistant },
+    Start { at: u64, block: Block },
+    /// More text, or more of the JSON of a call's arguments.
+    Delta { at: u64, kind: BlockKind, text: str },
+    End { at: u64, block: Block },
+}
 
 /// What the agent loop reports to print, interactive and RPC modes.
 pub enum Event {
     TextDelta { text: str },
     ThinkingDelta { text: str },
+    /// The same reply as the deltas above, block by block, with what it took so far.
+    Step { step: Step, usage: Usage },
     AssistantEnd { message: Assistant },
     ToolStart { call: ToolCall },
     /// What a running tool has so far, in place of any earlier `partial`.

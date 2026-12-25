@@ -13,11 +13,12 @@ priv struct Preferences {
     priv double_escape: str,
     priv startup: Startup = .Full,
     priv auto_compact: bool = true,
-    /// The context files the model has read.
-    priv context: Vec<str> = [],
+    priv resources: Resources = Resources {},
+    /// Whether the project has resources that were left out because it is not trusted.
+    priv untrusted: bool = false,
     /// Whether the user has just chosen the theme, which then goes before the one from the command line.
     priv chose_theme: bool = false,
-    /// Those of the conversation as well.
+    /// Those of the conversation as well, apart from what `resources` tells.
     priv warnings: Vec<str>,
 }
 
@@ -28,10 +29,15 @@ priv fn load_preferences(c: pi_blood.coding_agent.conversation.Conversation) -> 
     let places = pi_blood.coding_agent.theme.Places {
         agent, project: if c.settings.trusted { .Some(c.cwd()) } else { .None }, configured: c.settings.themes.clone(),
     }
+    let themes = pi_blood.coding_agent.theme.load_themes(places, c.settings.theme, mut warnings)
+    let known: Vec<str> = [issue.text.clone() for issue in c.issues]
+    for issue in themes.issues { known.push(issue.text.clone()) }
     Preferences {
-        keys, themes: pi_blood.coding_agent.theme.load_themes(places, c.settings.theme, mut warnings), commands: resource_commands(c),
+        keys, themes, commands: resource_commands(c),
         visible_choices: visible_choices(c.settings), external_editor: external_editor(c.settings), pictures: picture_settings(c.settings), hide_thinking: hides_thinking(c.settings),
-        double_escape: double_escape(c.settings), startup: startup_of(c.settings), auto_compact: c.auto_compact, context: c.context_paths.clone(), warnings,
+        double_escape: double_escape(c.settings), startup: startup_of(c.settings), auto_compact: c.auto_compact, resources: resources_of(c),
+        untrusted: !c.settings.trusted && pi_blood.coding_agent.trust.needs_approval(pi_blood.coding_agent.conversation.home(), c.cwd()),
+        warnings: [warning.clone() for warning in warnings if !known.contains(warning)],
     }
 }
 
@@ -45,16 +51,24 @@ priv fn apply_preferences(mut s: ViewState, p: Preferences) {
     s.double_escape = p.double_escape.clone()
     s.startup = p.startup
     s.auto_compact = p.auto_compact
-    s.context = p.context.clone()
     // The terminal may have said by now whether its background is light.
     s.themes = pi_blood.coding_agent.theme.Themes { light: s.themes.light, ..p.themes.clone() }
-    show_warnings(mut s, p.warnings)
+    set_resources(mut s, p.resources)
     if p.chose_theme { s.fixed_theme = "" }
     if !s.fixed_theme.is_empty() {
         s.themes.setting = s.fixed_theme.clone()
-        for name in s.fixed_theme.split("/") {
-            if s.themes.find(name).is_none() { show_warnings(mut s, ["There is no theme \"$name\""]) }
-        }
+    }
+    if s.themes.missing() is .Some(name) {
+        s.transcript.push(Entry { kind: .Error, text: "There is no theme \"$name\" to use, so this is the system theme." })
+    }
+    show_warnings(mut s, p.warnings)
+    if p.untrusted {
+        s.transcript.push(Entry { kind: .Warning, text: "This project is not trusted, so what it has in .pi is left out. /trust saves a decision for the next start." })
     }
     apply_theme(mut s)
+}
+
+priv fn set_resources(mut s: ViewState, resources: Resources) {
+    s.resources = resources.clone()
+    for issue in s.themes.issues { s.resources.issues.push(issue.clone()) }
 }

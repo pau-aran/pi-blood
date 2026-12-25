@@ -145,6 +145,15 @@ priv fn call_block() -> pi_blood.ai.message.Block {
     .Call { call: pi_blood.ai.message.ToolCall { id: "c1", name: "bash", arguments: .Null } }
 }
 
+priv fn step(step: pi_blood.ai.message.Step, output: u64 = 0) -> pi_blood.ai.message.Event {
+    .Step { step: step.clone(), usage: pi_blood.ai.message.Usage { output } }
+}
+
+/// The event that begins a reply.
+priv fn opened() -> pi_blood.ai.message.Event {
+    step(.Open(pi_blood.ai.provider.unfinished_reply("anthropic-messages", "anthropic", "m", 2)))
+}
+
 /// The records of a call that ends and whose result joins the conversation.
 priv fn finish_call(mut s: State) -> Vec<str> {
     let result = pi_blood.ai.message.ToolResult { call_id: "c1", tool_name: "bash", content: [.Text("x")], is_error: false, timestamp: 3 }
@@ -165,11 +174,26 @@ test "a turn with a tool call is encoded in the documented order" {
     let s = idle()
     let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
     assert shape(start_turn(mut s, 1)) == "agent_start turn_start message_start:user message_end:user"
-    assert shape(event(mut s, .ThinkingDelta { text: "hm" })) == "message_start:assistant message_update:thinking_start message_update:thinking_delta"
-    assert shape(event(mut s, .TextDelta { text: "o" })) == "message_update:thinking_end message_update:text_start message_update:text_delta"
-    let ended = event(mut s, reply([.Thinking { text: "hm", signature: "", redacted: false }, .Text { text: "o" }, call_block()], .ToolUse))
-    assert shape(ended) == "message_update:text_end message_update:toolcall_start message_update:toolcall_delta message_update:toolcall_end message_end:assistant"
-    assert ended[1].contains(r#""contentIndex":2,"id":"c1","toolName":"bash""#)
+    let start = event(mut s, opened())
+    assert shape(start) == "message_start:assistant"
+    assert start[0].contains(r#""content":[],"api":"anthropic-messages","provider":"anthropic","model":"m","usage":{"input":0,"#)
+    assert start[0].ends_with("\"stopReason\":\"pending\",\"timestamp\":2}}\n")
+    assert event(mut s, .ThinkingDelta { text: "hm" }).is_empty() && event(mut s, .TextDelta { text: "o" }).is_empty()
+    let thought = pi_blood.ai.message.Block.Thinking { text: "hm", signature: "sig", redacted: false }
+    let updates: Vec<str> = []
+    for (known, want) in [
+        (step(.Start { at: 0, block: thought.clone() }), r#""type":"thinking_start","contentIndex":0}"#),
+        (step(.Delta { at: 0, kind: .Thinking, text: "hm" }), r#""type":"thinking_delta","contentIndex":0,"delta":"hm"}"#),
+        (step(.End { at: 0, block: thought }), r#""type":"thinking_end","contentIndex":0,"content":"hm"}"#),
+        (step(.Start { at: 1, block: call_block() }), r#""type":"toolcall_start","contentIndex":1,"id":"c1","toolName":"bash"}"#),
+        (step(.Delta { at: 1, kind: .Call, text: "{}" }), r#""type":"toolcall_delta","contentIndex":1,"delta":"{}"}"#),
+        (step(.End { at: 1, block: call_block() }, 9), r#""type":"toolcall_end","contentIndex":1,"toolCall":{"type":"toolCall","id":"c1","name":"bash","arguments":null}}"#),
+    ] {
+        updates.append_move(event(mut s, known))
+        assert updates[updates.len() - 1].ends_with("\"assistantMessageEvent\":{$want}\n")
+    }
+    assert updates.len() == 6 && updates[0].contains(r#""usage":{"input":0,"output":0,"#) && updates[5].contains(r#""usage":{"input":0,"output":9,"#)
+    assert shape(event(mut s, reply([.Thinking { text: "hm", signature: "", redacted: false }, call_block()], .ToolUse))) == "message_end:assistant"
     assert shape(event(mut s, .ToolStart { call: pi_blood.ai.message.ToolCall { id: "c1", name: "bash", arguments: .Null } })) == "tool_execution_start"
     assert shape(finish_call(mut s)) == "tool_execution_end message_start:toolResult message_end:toolResult turn_end"
     assert shape(start_turn(mut s, 4)) == "turn_start"
@@ -283,7 +307,7 @@ test "a failed reply ends the run and a queued message starts another" {
     let _ = send(mut s, r#"{"type":"follow_up","message":"later"}"#)
     let failed = s.run_failed("Cannot save")
     assert shape(failed) == "message_start:assistant message_end:assistant turn_end"
-    assert failed[0].contains(r#""stopReason":"error","errorMessage":"Cannot save""#)
+    assert failed[0].contains(r#""errorMessage":"Cannot save"}"#)
     assert s.messages.len() == 1
     let step = s.after_run(.Error)
     assert step.execute && shape(step.records) == "agent_end"
@@ -354,7 +378,7 @@ test "a bash response reports the exit code, cancellation and truncation" {
         assert bash_records(mut s, "exit 3", false)[0].contains(r#""data":{"output":"","exitCode":3,"cancelled":false,"truncated":false}"#)
         assert bash_records(mut s, "echo no", true)[0].contains(r#""data":{"output":"","cancelled":true,"truncated":false}"#)
         let killed = bash_records(mut s, r#"echo out; kill -9 $$"#, false)
-        assert killed[0].contains(r#""delta":"out\n""#) && killed[1].contains(r#""success":false,"error":"out\n\nCommand killed by signal 9""#)
+        assert killed[0].contains(r#""delta":"out\n""#) && killed[1].contains(r#""success":false,"error":"out\n\n\nCommand killed by signal 9""#)
         let silent = bash_records(mut s, "true", false)
         assert silent.len() == 1 && silent[0].contains(r#""output":"","exitCode":0"#)
         let records = bash_records(mut s, "seq 3000; exit 1", false)
@@ -500,31 +524,6 @@ test "an excluded bash command stays pending for saving, and get_messages says t
     assert send(mut s, r#"{"type":"get_state"}"#).records[0].contains(r#""messageCount":1"#)
     let pending = s.take_pending_bash()
     assert pending.len() == 1 && pending[0].exclude_from_context && pending[0].to_message() is .None
-}
-
-/// The content index of each update, with its type.
-priv fn indexes(records: Vec<str>) -> str {
-    let found: Vec<str> = []
-    for line in records {
-        let update = (std.json.Value.parse(line) ?? .Null).get_view("assistantMessageEvent").map({ move at => at.to_owned() }) ?? .Null
-        if update.get_view("contentIndex") is .Some(index) { found.push("${text_of(update, ["type"])}:${index.encode()}") }
-    }
-    std.text.join(found, " ")
-}
-
-test "content indexes count blocks that streamed nothing" {
-    let s = idle()
-    let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
-    let _ = start_turn(mut s, 1)
-    // A redacted block, two thinking blocks, a call and text.
-    assert indexes(event(mut s, .ThinkingDelta { text: "" })) == ""
-    assert indexes(event(mut s, .ThinkingDelta { text: "a" })) == "thinking_start:1 thinking_delta:1"
-    assert indexes(event(mut s, .ThinkingDelta { text: "" })) == "thinking_end:1"
-    assert indexes(event(mut s, .ThinkingDelta { text: "b" })) == "thinking_start:2 thinking_delta:2"
-    assert indexes(event(mut s, .ThinkingDelta { text: "" })) == "thinking_end:2"
-    assert indexes(event(mut s, .ThinkingDelta { text: "" })) == ""
-    assert indexes(event(mut s, .TextDelta { text: "c" })) == "text_start:4 text_delta:4"
-    assert indexes(event(mut s, .ThinkingDelta { text: "" })) == "text_end:4"
 }
 
 priv fn user_text(message: pi_blood.ai.message.Message) -> str {

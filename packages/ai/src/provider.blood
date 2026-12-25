@@ -63,7 +63,24 @@ pub fn stream(
     on_event: pi_blood.ai.message.Event -> () fails E,
 ) -> pi_blood.ai.message.Assistant needs { http.Client, std.sys.Clock } fails E {
     let started = std.sys.Clock.now()
-    let reply = match request.model.api {
+    let blank = pi_blood.ai.message.Assistant { stop: .Stop, error: .None, ..new_reply(request) }
+    let steps = pi_blood.ai.reply_stream.follower()
+    let reply = stream_api(request) { event =>
+        for known in steps.follow(event, blank) { on_event(priced(request.model, known))? }
+    }?
+    for event in steps.finish(reply, blank) { on_event(event)? }
+    reply.retryable = reply.stop is .Error && (reply.retryable || pi_blood.ai.failure.may_pass(reply.error.clone() ?? ""))
+    set_price(mut reply.usage, request.model)
+    reply.thinking = .Some(if request.model.effort(request.thinking) is .Some(effort) { effort.level } else { .Off })
+    reply.duration_ms = .Some((std.sys.Clock.now() - started) / 1_000_000)
+    reply
+}
+
+priv fn stream_api(
+    request: Request,
+    on_event: pi_blood.ai.message.Event -> () fails E,
+) -> pi_blood.ai.message.Assistant needs { http.Client, std.sys.Clock } fails E {
+    match request.model.api {
         "anthropic-messages" => pi_blood.ai.anthropic.stream(request, on_event)?,
         "google-generative-ai" => pi_blood.ai.google.stream(request, on_event)?,
         "bedrock-converse-stream" => pi_blood.ai.bedrock.stream(request, on_event)?,
@@ -73,11 +90,21 @@ pub fn stream(
         "openai-responses" | "azure-openai-responses" => pi_blood.ai.openai.stream(request, on_event)?,
         other => pi_blood.ai.message.Assistant { error: .Some("no support for the API $other"), retryable: false, ..new_reply(request) },
     }
-    if reply.stop is .Error { reply.retryable = reply.retryable || pi_blood.ai.failure.may_pass(reply.error.clone() ?? "") } else { reply.retryable = false }
-    reply.duration_ms = .Some((std.sys.Clock.now() - started) / 1_000_000)
-    reply.usage.cost = request.model.cost(reply.usage)
-    reply.thinking = if request.model.effort(request.thinking) is .Some(effort) { .Some(effort.level) } else { .None }
-    reply
+}
+
+priv fn priced(model: Model, event: pi_blood.ai.message.Event) -> pi_blood.ai.message.Event {
+    let .Step { step, usage } = event else { return event.clone() }
+    let known = usage.clone()
+    set_price(mut known, model)
+    .Step { step: step.clone(), usage: known }
+}
+
+/// Usage that has not been reported has no price. A `total` that the provider billed stays.
+priv fn set_price(mut usage: pi_blood.ai.message.Usage, model: Model) {
+    if usage.total_tokens() == 0 { return }
+    let billed = usage.cost
+    usage.cost = model.cost(usage)
+    if billed.from_provider == .Some(true) { usage.cost = pi_blood.ai.message.Cost { total: billed.total, from_provider: .Some(true), ..usage.cost } }
 }
 
 /// An unfinished reply to `request`, from now. If it stays that way the connection was lost.
@@ -91,118 +118,28 @@ pub fn new_reply(request: Request) -> pi_blood.ai.message.Assistant needs { std.
 /// Why a request brought no complete reply. `retryable` is as in `Assistant`.
 pub struct Failure { pub stop: pi_blood.ai.message.StopReason, pub error: str, pub retryable: bool = false, pub refusal: Option<pi_blood.ai.message.Refusal> = .None }
 
-/// The messages of `request` as its API accepts them back, whatever a resumed session holds: thinking
-/// only from the same provider and API and, but for Mistral, signed, images only for a model that sees them, arguments that are
-/// objects, no blank text, and every call followed at once by its result. A reply that failed or was
-/// aborted keeps only its text, and one that was asked again nothing. The same messages always give
-/// the same result, because prompt caches and thinking are only good for as long as what comes before
-/// them stays the same.
-pub fn replayable(request: Request) -> Vec<pi_blood.ai.message.Message> {
-    let messages = request.messages.view_of()
-    let out: Vec<pi_blood.ai.message.Message> = []
-    let taken = std.Set.new<str>()
-    for i in 0..messages.len() {
-        match messages[i] {
-            .User { content, timestamp } => {
-                let kept = replay_parts(content, request.model.images)
-                if !kept.is_empty() { out.push(.User { content: kept, timestamp }) }
-            },
-            .Assistant(reply) => if !asked_again(reply, messages[i + 1..]) { push_turn(mut out, mut taken, replay_blocks(reply, request.model), reply, messages[i + 1..], request.model.images) },
-            // Goes in behind its call.
-            .ToolResult(_) => {},
-        }
-    }
-    out
-}
+/// Whether OpenRouter serves the model, under whatever name or address.
+pub fn is_open_router(model: Model) -> bool { model.provider == "openrouter" || model.base_url.contains("openrouter.ai") }
 
-/// Whether `reply` failed and the next one, in `later` or being asked for now, takes its place. No
-/// model saw it then, and Anthropic takes no request that ends with a reply.
-priv fn asked_again(reply: pi_blood.ai.message.Assistant, later: [pi_blood.ai.message.Message]) -> bool {
-    reply.stop is .Error | .Aborted && (later.is_empty() || later[0] is .Assistant(_))
-}
-
-/// Anthropic rejects blank text.
-priv fn replay_parts(content: Vec<pi_blood.ai.message.Part>, images: bool) -> Vec<pi_blood.ai.message.Part> {
-    let shown: Vec<pi_blood.ai.message.Part> = if images { content.clone() } else { [.Text(pi_blood.ai.message.text_of(content))] }
-    shown.filter { part => !(part is .Text(text) && text.trim().is_empty()) }
-}
-
-/// `content` is what `reply` keeps, and `later` is where the results are. A turn
-/// with nothing left is skipped: Anthropic rejects empty messages. `taken` holds the call ids in `out`.
-priv fn push_turn(
-    mut out: Vec<pi_blood.ai.message.Message>,
-    mut taken: std.Set<str>,
-    content: Vec<pi_blood.ai.message.Block>,
-    reply: pi_blood.ai.message.Assistant,
-    later: [pi_blood.ai.message.Message],
-    images: bool,
-) {
-    if content.is_empty() { return }
-    let blocks: Vec<pi_blood.ai.message.Block> = []
-    let results: Vec<pi_blood.ai.message.Message> = []
-    for block in content {
-        if block is .Call(call) {
-            let id = replay_id(mut taken, call.id)
-            let result = result_of(call, later)
-            result.content = replay_parts(result.content, images)
-            result.call_id = id.clone()
-            results.push(.ToolResult(result))
-            blocks.push(.Call(pi_blood.ai.message.ToolCall { id, ..call.clone() }))
+/// Takes over what OpenRouter says it charged, which with a key of the user's own is only its fee.
+/// Anything incomplete is ignored.
+/// https://openrouter.ai/docs/use-cases/usage-accounting
+pub fn read_billed(mut usage: pi_blood.ai.message.Usage, data: std.json.Cursor) {
+    let billed = try {
+        let fee = data.field("cost")?.as_f64()?
+        if data.field("is_byok")?.as_bool()? {
+            let details = data.field("cost_details")?
+            let upstream = if details.opt_field("upstream_inference_cost")? is .Some(cost) { cost.as_f64()? } else {
+                details.field("upstream_inference_prompt_cost")?.as_f64()? + details.field("upstream_inference_completions_cost")?.as_f64()?
+            }
+            fee + upstream
         } else {
-            blocks.push(block.clone())
+            fee
         }
-    }
-    out.push(.Assistant(pi_blood.ai.message.Assistant { content: blocks, ..reply.clone() }))
-    out.append_move(move results)
-}
-
-priv fn replay_blocks(reply: pi_blood.ai.message.Assistant, model: Model) -> Vec<pi_blood.ai.message.Block> {
-    let whole = !(reply.stop is .Error | .Aborted)
-    let same = reply.api == model.api && reply.provider == model.provider
-    let blocks: Vec<pi_blood.ai.message.Block> = []
-    for block in reply.content {
-        match block {
-            .Text { text, .. } => if !text.trim().is_empty() { blocks.push(block.clone()) },
-            .Thinking { signature, .. } => if whole && same && (!signature.is_empty() || model.api == "mistral-conversations") { blocks.push(block.clone()) },
-            .Call(call) => if whole { blocks.push(.Call(replay_call(call))) },
-        }
-    }
-    // OpenAI rejects reasoning that nothing follows.
-    while !blocks.is_empty() && blocks[blocks.len() - 1] is .Thinking { .. } { blocks.truncate(blocks.len() - 1) }
-    blocks
-}
-
-priv fn replay_call(call: pi_blood.ai.message.ToolCall) -> pi_blood.ai.message.ToolCall {
-    let arguments = if call.arguments.is_object() { call.arguments.clone() } else { std.json.object().finish() }
-    pi_blood.ai.message.ToolCall { arguments, ..call.clone() }
-}
-
-/// Another provider's call id can break the rules here: Anthropic takes only `[a-zA-Z0-9_-]`,
-/// OpenAI at most 64 characters. An id that is `taken` once it fits gets a number.
-priv fn replay_id(mut taken: std.Set<str>, id: str) -> str {
-    let bytes = std.bytes.Bytes.new()
-    for i in 0..std.num.min(id.len(), 64) {
-        let b = id.byte(i)
-        bytes.push_byte(if std.text.is_ascii_alnum(b) || b == '-' { b } else { '_' })
-    }
-    let fitting = std.text.from_utf8_lossy(bytes)
-    let out = fitting.clone()
-    let uses: u64 = 1
-    while !taken.insert(out.clone()) {
-        uses += 1
-        let suffix = "_$uses"
-        out = "${fitting[..std.num.min(fitting.len(), 64 - suffix.len())]}$suffix"
-    }
-    out
-}
-
-/// The result of `call` from before the next reply. A session that ended during the call has none.
-priv fn result_of(call: pi_blood.ai.message.ToolCall, later: [pi_blood.ai.message.Message]) -> pi_blood.ai.message.ToolResult {
-    for m in later {
-        if m is .Assistant(_) { break }
-        if m is .ToolResult(result) && result.call_id == call.id { return result.clone() }
-    }
-    call.text_result("No result was recorded for this call", true, 0)
+    } catch { std.json.Bad { .. } => return }
+    if billed < 0.0 { return }
+    usage.cost.total = billed
+    usage.cost.from_provider = .Some(true)
 }
 
 /// A reply that counts as failed until its stop reason arrives, so a truncated stream is an error.
@@ -229,12 +166,45 @@ pub fn exchange(
     body: str,
     on_sse: http.SseEvent -> bool fails E,
 ) needs { http.Client } fails { Failure, E } {
+    exchange_from(request, path, headers, body) { arrival =>
+        match arrival { .Open => false, .Event(event) => on_sse(event)? }
+    }?
+}
+
+/// `Open` comes once, when the provider has accepted the request.
+pub enum Arrival { Open, Event { event: http.SseEvent } }
+
+/// As `exchange`, for a module that has to know when the reply begins.
+pub fn exchange_from(
+    request: Request,
+    path: str,
+    headers: Vec<(str, str)>,
+    body: str,
+    on_arrival: Arrival -> bool fails E,
+) needs { http.Client } fails { Failure, E } {
     let sse = http.SseParser.new()
-    exchange_bytes(request, path, headers, body) { chunk => read_events(request.model.provider, mut sse, chunk, on_sse)? }?
+    let opened = false
+    exchange_opened(request, path, headers, body) { chunk =>
+        if opened { read_events(request.model.provider, mut sse, chunk, on_arrival)? } else {
+            opened = true
+            on_arrival(.Open)?
+        }
+    }?
 }
 
 /// As `exchange`, for a reply that is not server-sent events.
 pub fn exchange_bytes(
+    request: Request,
+    path: str,
+    headers: Vec<(str, str)>,
+    body: str,
+    on_chunk: [u8] -> bool fails E,
+) needs { http.Client } fails { Failure, E } {
+    exchange_opened(request, path, headers, body) { chunk => !chunk.is_empty() && on_chunk(chunk)? }?
+}
+
+/// The first chunk is empty, once the provider has accepted the request.
+priv fn exchange_opened(
     request: Request,
     path: str,
     headers: Vec<(str, str)>,
@@ -256,7 +226,7 @@ pub fn exchange_bytes(
     let (status, reply_headers, handle) = http.OpenedResponse.into_parts(move opened)
     defer http.Client.close_body_quiet(move handle)
     if status != 200 { fail read_error(name, status, reply_headers, mut handle)? }
-    let done = false
+    let done = on_chunk([])?
     while !done {
         let chunk = http.Client.read_body(mut handle, 16_384) catch { e => fail client_failure(e) }
         done = on_chunk(chunk.data)? || chunk.done
@@ -282,12 +252,12 @@ priv fn prepared(request: Request, move ask: http.ClientRequest, headers: Vec<(s
     out
 }
 
-/// Whether `on_sse` has seen enough.
+/// Whether `on_arrival` has seen enough.
 priv fn read_events(
     name: str,
     mut sse: http.SseParser,
     chunk: [u8],
-    on_sse: http.SseEvent -> bool fails E,
+    on_arrival: Arrival -> bool fails E,
 ) -> bool fails { Failure, E } {
     let at: u64 = 0
     loop {
@@ -295,7 +265,7 @@ priv fn read_events(
             http.BadReply { .. } => fail Failure { stop: .Error, error: "$name sent a malformed event stream" },
         }
         let .Some(event) = next else { return false }
-        if on_sse(event)? { return true }
+        if on_arrival(.Event(event.clone()))? { return true }
     }
 }
 

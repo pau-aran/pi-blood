@@ -33,6 +33,8 @@ pub struct Conversation {
     pub warnings: Vec<str>,
     /// The context files that were read, in the order the model sees them.
     pub context_paths: Vec<str> = [],
+    /// What of `warnings` is about resources that were left out.
+    pub issues: Vec<pi_blood.coding_agent.resources.Issue> = [],
     /// What `start` was given, with paths that no longer depend on the directory. As in Pi, the model
     /// and level that it names go before those of the next session as well.
     priv options: StartOptions,
@@ -179,7 +181,7 @@ pub fn start(
     } else {
         pi_blood.coding_agent.context.load_context(agent_dir(), cwd)
     }
-    let pi_blood.coding_agent.skills.Skills { skills, warnings: skill_warnings } = pi_blood.coding_agent.skills.load_skills(
+    let pi_blood.coding_agent.skills.Skills { skills, warnings: skill_warnings, issues } = pi_blood.coding_agent.skills.load_skills(
         home(),
         agent_dir(),
         cwd,
@@ -187,14 +189,14 @@ pub fn start(
         settings.skills,
         pi_blood.coding_agent.skills.LoadOptions {
             discover: !options.no_skills,
-            extra_paths: kept.skill_paths.clone(),
+            extra_paths: kept.skill_paths.clone(), project_paths: settings.project_paths.clone(),
         },
     )
     for warning in settings.warnings { warnings.push(warning.clone()) }
     for warning in registry.warnings { warnings.push(warning.clone()) }
     for warning in move notes { warnings.push(warning) }
     for warning in move skill_warnings { warnings.push(warning) }
-    let pi_blood.coding_agent.prompt_templates.PromptTemplates { templates, warnings: template_warnings } =
+    let pi_blood.coding_agent.prompt_templates.PromptTemplates { templates, warnings: template_warnings, issues: template_issues } =
         pi_blood.coding_agent.prompt_templates.load_templates(
             agent_dir(),
             cwd,
@@ -202,10 +204,11 @@ pub fn start(
                 trust_project: settings.trusted,
                 discover: !options.no_prompt_templates,
                 configured: settings.prompts.clone(),
-                extra_paths: kept.prompt_template_paths.clone(),
+                extra_paths: kept.prompt_template_paths.clone(), project_paths: settings.project_paths.clone(),
             },
         )
     for warning in move template_warnings { warnings.push(warning) }
+    for issue in move template_issues { issues.push(issue) }
     let overrides = pi_blood.coding_agent.system_prompt.load_overrides(
         agent_dir(),
         cwd,
@@ -221,9 +224,10 @@ pub fn start(
     let enabled = select_tools(names)
     let system = pi_blood.coding_agent.context.system_prompt(enabled, files, skills, today(), cwd, overrides.replace, overrides.append)
     if !settings.enable_skill_commands { skills = [] }
-    let context_paths = [file.path.clone() for file in files]
+    let context_paths = overrides.paths.clone()
+    for file in files { context_paths.push(file.path.clone()) }
     Conversation {
-        context_paths,
+        context_paths, issues,
         auto_compact: budget.enabled, auto_retry: settings.retry.enabled,
         model, thinking, scope, settings, budget, registry, cwd: cwd.clone(), system, skills, tools: enabled, templates, env: std.sys.Env.snapshot(), messages, summary,
         session, session_dir: .None, approval: .None, warnings, options: kept,
@@ -448,7 +452,7 @@ priv fn Conversation.run_round(
                     ask(c, if offer.section.is_empty() { c.system.clone() } else { "${c.system}\n${offer.section}\n" }, history, available, cancel, emit)
                 }
             },
-            { call => pi_blood.coding_agent.file_tools.order_of(call, c.cwd) },
+            { call => order_of(call, c.cwd, c.tools.view_of(), offer.tools.view_of()) },
             { call, emit => execute_in(env, call, c.cwd, c.tools.view_of(), cancel, c.settings.shell, c.image_rules(), emit) },
             { event =>
                 let ended = replied && event is .AssistantEnd(_)
@@ -471,6 +475,25 @@ priv fn Conversation.run_round(
     c.session = session
     if failure is .Some(e) { fail e }
     stop
+}
+
+/// What stands in the way of a call, or else what it has to wait for.
+priv fn order_of(call: pi_blood.ai.message.ToolCall, cwd: str, enabled: [pi_blood.ai.message.ToolSpec], offered: [pi_blood.ai.message.ToolSpec]) -> pi_blood.agent.Order needs { std.sys.Fs } {
+    if !has_tool(enabled, call.name) {
+        if !has_tool(offered, call.name) && !call.name.starts_with("mcp__") { return .Refused { reason: "Unknown tool: ${call.name}" } }
+        return pi_blood.coding_agent.file_tools.order_of(call, cwd)
+    }
+    try { pi_blood.coding_agent.file_tools.order_of(fitted(call, enabled)?, cwd) } catch {
+        pi_blood.coding_agent.tool_arguments.Misfit { reason } => .Refused { reason },
+    }
+}
+
+/// `call` with arguments of the types that its tool expects.
+priv fn fitted(call: pi_blood.ai.message.ToolCall, tools: [pi_blood.ai.message.ToolSpec]) -> pi_blood.ai.message.ToolCall fails { pi_blood.coding_agent.tool_arguments.Misfit } {
+    for tool in tools {
+        if tool.name == call.name { return pi_blood.ai.message.ToolCall { arguments: pi_blood.coding_agent.tool_arguments.fitted(tool, call.arguments)?, ..call.clone() } }
+    }
+    call.clone()
 }
 
 priv fn end_of_round() -> pi_blood.ai.message.Assistant {
@@ -763,22 +786,27 @@ priv fn execute(call: pi_blood.ai.message.ToolCall, cwd: str, enabled: [pi_blood
         pi_blood.coding_agent.images.fit_parts(mut result.content, images.resize)
         return .Some(result)
     }
+    let arguments = (fitted(call, enabled) ?? call.clone()).arguments
     let outcome = match call.name {
-        "bash" => return .Some(pi_blood.coding_agent.bash_tool.run(call, cwd, cancel, shell) { partial => emit(.ToolUpdate { call: call.clone(), partial: partial.clone() }) }),
-        "read" => match try pi_blood.coding_agent.file_tools.run_read_image(cwd, call.arguments, images) {
+        "bash" => return .Some(pi_blood.coding_agent.bash_tool.run(pi_blood.ai.message.ToolCall { arguments, ..call.clone() }, cwd, cancel, shell) { partial => emit(.ToolUpdate { call: call.clone(), partial: partial.clone() }) }),
+        "read" => match try pi_blood.coding_agent.file_tools.run_read_image(cwd, arguments, images) {
             .Ok(.Some(content)) => return .Some(pi_blood.ai.message.ToolResult { content, ..call.text_result("", false, now_ms()) }),
-            .Ok(.None) => try pi_blood.coding_agent.file_tools.run_read(cwd, call.arguments),
+            .Ok(.None) => try pi_blood.coding_agent.file_tools.run_read(cwd, arguments),
             .Err(e) => return .Some(call.text_result(e.message, true, now_ms())),
         },
-        "edit" => try pi_blood.coding_agent.file_tools.run_edit(cwd, call.arguments),
-        "write" => try pi_blood.coding_agent.file_tools.run_write(cwd, call.arguments),
-        "grep" => try pi_blood.coding_agent.grep_tool.run(cwd, call.arguments),
-        "find" => try pi_blood.coding_agent.find_tool.run(cwd, call.arguments),
-        "ls" => try pi_blood.coding_agent.ls_tool.run(cwd, call.arguments),
+        "edit" => try pi_blood.coding_agent.file_tools.run_edit(cwd, arguments),
+        "write" => try pi_blood.coding_agent.file_tools.run_write(cwd, arguments),
+        "grep" => try pi_blood.coding_agent.grep_tool.run(cwd, arguments),
+        "find" => try pi_blood.coding_agent.find_tool.run(cwd, arguments),
+        "ls" => try pi_blood.coding_agent.ls_tool.run(cwd, arguments),
         _ => return .None,
     }
     .Some(match outcome {
-        .Ok(done) => pi_blood.ai.message.ToolResult { details: done.details, ..call.text_result(done.text, false, now_ms()) },
+        .Ok(done) => pi_blood.ai.message.ToolResult {
+            details: done.details,
+            structured: if call.name == "read" { .Some(.Str(done.text.clone())) } else { .None },
+            ..call.text_result(done.text, false, now_ms())
+        },
         .Err(e) => call.text_result(e.message, true, now_ms()),
     })
 }
