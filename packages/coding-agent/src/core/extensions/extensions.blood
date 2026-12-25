@@ -1,0 +1,645 @@
+/// The running extensions of a session, and how events reach them.
+namespace pi_blood.coding_agent.extensions
+
+/// What an extension answers or is answered, or why not.
+pub enum Answer { Done { value: std.json.Value }, Refused { reason: str } }
+
+/// Something for the user: a `ui.` call, with `id` for the answer to a dialog.
+pub struct Wish { pub id: u64, pub path: str, pub method: str, pub params: std.json.Value }
+
+/// A call that waits for the conversation to be free.
+pub struct Action { pub path: str, pub method: str, pub params: std.json.Value }
+
+pub shareable service Extensions {
+    /// Those that run, in the order of loading.
+    fn cards() -> Vec<Card>;
+    /// The places of those that asked for `event`.
+    fn listeners(event: str) -> Vec<u64>;
+    /// Has the extension at `to` handle `event`. Meanwhile it can make calls. `serve` answers those about the
+    /// conversation; what it leaves open waits as an `Action` if it can. Without an answer in `event`'s sense it is `Null`.
+    fn send(to: u64, event: std.json.Value, cancel: std.tasks.CancelSource, serve: (str, std.json.Value) -> Option<Answer>) -> Answer;
+    /// Tells those that asked for `event`, some time soon.
+    fn post(event: std.json.Value);
+    fn facts() -> Facts;
+    /// Takes what the conversation knows, and leaves the rest of the facts alone.
+    fn learn(facts: Facts);
+    /// Takes what the view knows.
+    fn see(screen: Screen);
+    /// Says whether a run is going on.
+    fn set_busy(busy: bool);
+    /// Adds an entry that the session has got.
+    fn learn_entry(entry: std.json.Value);
+    /// What has been waiting for the conversation.
+    fn take_actions() -> Vec<Action>;
+    /// Whether `take_actions` or `take_errors` has something.
+    fn has_news() -> bool;
+    /// The next wish, waited for at most `wait_ms`. That a mode asks again means that the last one is on the screen.
+    fn next_wish(wait_ms: u64) -> Option<Wish>;
+    /// The user's answer to a dialog.
+    fn answer(id: u64, value: std.json.Value);
+    /// Nobody looks at wishes any more. Dialogs are answered as if they were closed.
+    fn shut_desk();
+    /// What went wrong since the last time, as `extension_error` has it.
+    fn take_errors() -> Vec<ExtensionError>;
+    /// Ends all extensions and starts those of `places`.
+    fn restart(places: Places) -> Vec<LoadError>;
+    fn stop();
+}
+
+@derive(Eq, Show)
+pub struct ExtensionError { pub path: str, pub event: str, pub message: str }
+
+pub fn ExtensionError.text(e: ExtensionError) -> str { "Extension \"${e.path}\" error: ${e.message}" }
+
+/// No extensions at all.
+pub layer Extensions.None: Extensions {
+    fn cards() -> Vec<Card> { [] }
+    fn listeners(event: str) -> Vec<u64> { [] }
+    fn send(to: u64, event: std.json.Value, cancel: std.tasks.CancelSource, serve: (str, std.json.Value) -> Option<Answer>) -> Answer { .Done(.Null) }
+    fn post(event: std.json.Value) {}
+    fn facts() -> Facts { Facts {} }
+    fn learn(facts: Facts) {}
+    fn see(screen: Screen) {}
+    fn set_busy(busy: bool) {}
+    fn learn_entry(entry: std.json.Value) {}
+    fn take_actions() -> Vec<Action> { [] }
+    fn has_news() -> bool { false }
+    fn next_wish(wait_ms: u64) -> Option<Wish> { .None }
+    fn answer(id: u64, value: std.json.Value) {}
+    fn shut_desk() {}
+    fn take_errors() -> Vec<ExtensionError> { [] }
+    fn restart(places: Places) -> Vec<LoadError> { [] }
+    fn stop() {}
+}
+
+/// `attend` has to run in a task meanwhile.
+pub layer Extensions.Running(hub: Hub): Extensions needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    fn cards() -> Vec<Card> { hub.cards() }
+    fn listeners(event: str) -> Vec<u64> { hub.listeners(event) }
+    fn send(to: u64, event: std.json.Value, cancel: std.tasks.CancelSource, serve: (str, std.json.Value) -> Option<Answer>) -> Answer {
+        hub.deliver(to, event, cancel, serve)
+    }
+    fn post(event: std.json.Value) { hub.post(event) }
+    fn facts() -> Facts { hub.facts.with_mutex { facts => facts.clone() } }
+    fn learn(facts: Facts) { hub.facts.with_mutex { mut known => known.learn(facts) } }
+    fn see(screen: Screen) { hub.facts.with_mutex { mut known => known.screen = screen.clone() } }
+    fn set_busy(busy: bool) { hub.facts.with_mutex { mut known => known.busy = busy } }
+    fn learn_entry(entry: std.json.Value) {
+        hub.facts.with_mutex { mut known =>
+            known.leaf = text_in(entry, "id")
+            known.entries.push(entry.clone())
+        }
+    }
+    fn take_actions() -> Vec<Action> { hub.actions.with_mutex { mut actions => std.mem.take(mut actions) } }
+    fn has_news() -> bool { !hub.actions.with_mutex({ actions => actions.is_empty() }) || !hub.errors.with_mutex({ errors => errors.is_empty() }) }
+    fn next_wish(wait_ms: u64) -> Option<Wish> { hub.next_wish(wait_ms) }
+    fn answer(id: u64, value: std.json.Value) { hub.answer(id, value) }
+    fn shut_desk() { hub.shut_desk() }
+    fn take_errors() -> Vec<ExtensionError> { hub.errors.with_mutex { mut errors => std.mem.take(mut errors) } }
+    fn restart(places: Places) -> Vec<LoadError> { hub.restart(places) }
+    fn stop() { hub.stop_all() }
+}
+
+/// The most extensions that can run.
+priv const MAX_EXTENSIONS: u64 = 64
+/// How often a wait looks whether the user has cancelled.
+priv const POLL_NS: u64 = 20_000_000
+/// How long an extension may go on with what the user has cancelled before it is ended.
+priv const CANCEL_GRACE_NS: u64 = 10_000_000_000
+/// How long a mode may take to show something before the extension goes on.
+priv const SHOW_LIMIT_NS: u64 = 500_000_000
+
+/// One extension. `process` is locked for as long as it handles an event. It has at most one element, as `card`.
+priv struct Slot {
+    process: Mutex<Vec<Process>>,
+    card: Mutex<Vec<Card>>,
+    /// Events for when it is free.
+    waiting: Mutex<Vec<std.json.Value>>,
+}
+
+/// Wishes and the answers to them.
+priv struct Desk {
+    wishes: Vec<Wish> = [],
+    answers: Vec<(u64, std.json.Value)> = [],
+    last: u64 = 0,
+    /// The last wish that a mode has taken, and the last that it is done with.
+    taken: u64 = 0,
+    /// Whether the mode has ended and nobody looks at wishes any more.
+    is_shut: bool = false,
+    shown: u64 = 0,
+}
+
+/// All extensions. Whoever opens one has to `close` it, or processes stay.
+pub struct Hub {
+    priv slots: Vec<Slot>,
+    priv facts: Shared<Mutex<Facts>>,
+    priv actions: Shared<Mutex<Vec<Action>>>,
+    priv errors: Shared<Mutex<Vec<ExtensionError>>>,
+    priv desk: Shared<Mutex<Desk>>,
+    priv place: Place,
+}
+
+/// What building and starting an extension takes. Tasks cannot read the environment themselves.
+priv struct Place { build_dir: str, env: std.sys.EnvMap, vars: Vec<(str, str)> }
+
+pub fn open_hub(facts: Facts) -> Hub needs { std.sys.Env } {
+    let slots = Vec.new_linear<Slot>()
+    for _ in 0..MAX_EXTENSIONS {
+        slots.push_linear(Slot { process: Mutex.new(Vec.new_linear<Process>()), card: Mutex.new([]), waiting: Mutex.new([]) })
+    }
+    Hub {
+        slots, facts: Shared.new_mutex(facts.clone()), actions: Shared.new_mutex([]), errors: Shared.new_mutex([]), desk: Shared.new_mutex(Desk {}),
+        place: Place { build_dir: build_dir(), env: std.sys.Env.snapshot(), vars: std.sys.Env.vars() },
+    }
+}
+
+pub fn close(move hub: Hub) needs { std.sys.Process } {
+    hub.stop_all()
+    let Hub { slots, facts, actions, errors, desk, .. } = move hub
+    Shared.release_mutex(move facts)
+    Shared.release_mutex(move actions)
+    Shared.release_mutex(move errors)
+    Shared.release_mutex(move desk)
+    slots.drain_with { move slot =>
+        let Slot { process, card, waiting } = move slot
+        let _ = Mutex.into_inner(move card)
+        let _ = Mutex.into_inner(move waiting)
+        end_processes(Mutex.into_inner(move process))
+    }
+}
+
+priv fn end_processes(move processes: Vec<Process>) needs { std.sys.Process } { processes.drain_with { move process => stop(move process) } }
+
+pub fn Hub.stop_all(hub: Hub) needs { std.sys.Process } { for at in 0..hub.slots.len() { hub.slots[at].end() } }
+
+priv fn Slot.end(slot: Slot) needs { std.sys.Process } {
+    slot.card.with { mut card => card = [] }
+    slot.waiting.with { mut waiting => waiting = [] }
+    // Its own command can ask for the end of all extensions. It ends once that command has.
+    if slot.process.is_held_by_current_task() { return }
+    slot.process.with { mut process => end_processes(std.mem.replace(mut process, Vec.new_linear<Process>())) }
+}
+
+/// Finds, builds and starts extensions, and lets each one register what it has.
+/// With `announce` the user reads on stderr what is being built.
+pub fn Hub.start(hub: Hub, places: Places, announce: bool) -> Vec<LoadError> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let Found { sources, errors } = find_extensions(places)
+    let at: u64 = 0
+    for source in sources {
+        if at == hub.slots.len() {
+            errors.push(LoadError { path: source.path.clone(), reason: "There are already ${hub.slots.len()} extensions" })
+            break
+        }
+        match try hub.start_one(at, source, announce) {
+            .Ok(_) => at += 1,
+            .Err(error) => errors.push(error),
+        }
+    }
+    errors
+}
+
+/// Why the command line makes no sense to the extensions.
+pub struct BadFlags { pub message: str }
+
+/// Gives extensions the flags of the command line, each as `name` or `name=value`.
+pub fn Hub.take_flags(hub: Hub, given: Vec<str>) fails { BadFlags } {
+    let flags: Vec<Flag> = []
+    for card in hub.cards() { flags.append_cloned(card.flags) }
+    let taken: Vec<(str, std.json.Value)> = []
+    let unknown: Vec<str> = []
+    for word in given {
+        let end = word.find("=") ?? word.len()
+        let name = word[..end].clone()
+        let .Some(at) = flags.find_index({ flag => flag.name == name }) else {
+            unknown.push("--$name")
+            continue
+        }
+        if flags[at].is_switch { taken.push((name, .Bool(true))) } else {
+            if end == word.len() { fail BadFlags { message: "Extension flag \"--$name\" requires a value" } }
+            taken.push((name, .Str(word[end + 1..].clone())))
+        }
+    }
+    if !unknown.is_empty() { fail BadFlags { message: "Unknown option${if unknown.len() == 1 { "" } else { "s" }}: ${std.text.join(unknown, ", ")}" } }
+    hub.facts.with_mutex { mut facts => facts.flags = taken }
+}
+
+priv fn Hub.restart(hub: Hub, places: Places) -> Vec<LoadError> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    hub.stop_all()
+    // What the old ones have put on the screen goes with them.
+    hub.desk.with_mutex { mut desk => desk.wishes.push(Wish { id: 0, path: "", method: "ui.reset", params: .Null }) }
+    hub.start(places, false)
+}
+
+priv fn Hub.start_one(hub: Hub, at: u64, source: Source, announce: bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { LoadError } {
+    let program = provide { std.sys.Env.Fixed(hub.place.env.clone()) } {
+        build_extension(source.path, hub.place.build_dir) { => if announce { std.sys.Stdio.eprintln("Building the extension ${source.path}") } }?
+    }
+    let facts = hub.facts.with_mutex { facts => facts.clone() }
+    let slot: view Slot = hub.slots[at]
+    slot.card.with { mut card => card = [Card { at, path: source.path.clone(), origin: source.origin.clone() }] }
+    let process = spawn(program, facts.cwd, hub.place.vars) catch {
+        std.sys.IoError { kind, path } => fail LoadError { path: source.path.clone(), reason: "$path: ${kind.message()}" },
+    }
+    slot.process.with { mut held => held.push_linear(move process) }
+    let hello = object([
+        ("type", .Str("start")), ("protocol", std.json.Value.from_u64(PROTOCOL)), ("path", .Str(source.path.clone())), ("cwd", .Str(facts.cwd.clone())),
+        ("mode", .Str(facts.mode.clone())), ("hasUI", .Bool(facts.has_ui())),
+    ])
+    let greeted = try { slot.process.with { mut held => write_message(mut held[0], hello)? } }
+    let outcome: Answer = match greeted {
+        .Err(Ended { reason }) => .Refused(reason),
+        .Ok(_) => {
+            let never = std.tasks.CancelSource.new()
+            defer never.close()
+            hub.deliver(at, event("setup"), never) { _, _ => .None }
+        },
+    }
+    if outcome is .Refused(reason) {
+        slot.end()
+        // It is reported as a failure to load.
+        hub.errors.with_mutex { mut errors => errors.retain { error => error.path != source.path } }
+        fail LoadError { path: source.path.clone(), reason }
+    }
+}
+
+/// What this side speaks. `packages/extension` has the other side, and the README.
+priv const PROTOCOL: u64 = 1
+
+pub fn Hub.cards(hub: Hub) -> Vec<Card> {
+    let cards: Vec<Card> = []
+    for at in 0..hub.slots.len() {
+        cards.append_move(hub.slots[at].card.with { card => card.clone() })
+    }
+    cards
+}
+
+pub fn Hub.listeners(hub: Hub, event: str) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for at in 0..hub.slots.len() {
+        if hub.slots[at].card.with({ card => !card.is_empty() && card[0].events.contains(event) }) { found.push(at) }
+    }
+    found
+}
+
+priv fn Hub.post(hub: Hub, event: std.json.Value) {
+    for at in hub.listeners(text_in(event, "type")) { hub.slots[at].waiting.with { mut waiting => waiting.push(event.clone()) } }
+}
+
+/// Events whose answer is worth nothing later on.
+priv fn is_question(event: str) -> bool {
+    event.starts_with("session_before_") || event.starts_with("before_") || event.starts_with("render_") || event.starts_with("context")
+        || event is "tool_call" | "tool_result" | "input" | "user_bash" | "project_trust" | "tool" | "complete" | "command" | "resources_discover"
+}
+
+pub fn Hub.deliver(hub: Hub, at: u64, event: std.json.Value, cancel: std.tasks.CancelSource, serve: (str, std.json.Value) -> Option<Answer>) -> Answer
+    needs { std.sys.Clock, std.sys.Process }
+{
+    let slot: view Slot = hub.slots[at]
+    // What an extension causes while it handles an event comes to it afterwards.
+    if slot.process.is_held_by_current_task() {
+        if !is_question(text_in(event, "type")) { slot.waiting.with { mut waiting => waiting.push(event.clone()) } }
+        return .Done(.Null)
+    }
+    loop {
+        let answer = slot.process.try_with { mut held =>
+            if held.is_empty() { Answer.Done(.Null) } else {
+                hub.flush(at, mut held, cancel, serve)
+                let answer = hub.handle(at, mut held, event, cancel, serve)
+                hub.flush(at, mut held, cancel, serve)
+                answer
+            }
+        }
+        if answer is .Some(given) { return given }
+        if cancel.is_cancelled() { return .Refused("Cancelled") }
+        std.time.sleep(std.time.millis(5))
+    }
+}
+
+/// Lets the extension handle what has been waiting for it.
+priv fn Hub.flush(hub: Hub, at: u64, mut held: Vec<Process>, cancel: std.tasks.CancelSource, serve: (str, std.json.Value) -> Option<Answer>)
+    needs { std.sys.Clock, std.sys.Process }
+{
+    for event in (hub.slots[at].waiting.with { mut waiting => std.mem.take(mut waiting) }) { let _ = hub.handle(at, mut held, event, cancel, serve) }
+}
+
+/// One event from its start to its result.
+priv fn Hub.handle(hub: Hub, at: u64, mut held: Vec<Process>, event: std.json.Value, cancel: std.tasks.CancelSource, serve: (str, std.json.Value) -> Option<Answer>) -> Answer
+    needs { std.sys.Clock, std.sys.Process }
+{
+    if held.is_empty() { return .Done(.Null) }
+    let outcome = try { hub.converse(at, mut held[0], event, cancel, serve)? }
+    let answer: Answer = match outcome {
+        .Ok(answer) => answer,
+        .Err(Ended { reason }) => {
+            end_processes(std.mem.replace(mut held, Vec.new_linear<Process>()))
+            .Refused(reason)
+        },
+    }
+    if answer is .Refused(message) { hub.report(at, text_in(event, "type"), message) }
+    if held.is_empty() { hub.slots[at].card.with { mut card => card = [] } }
+    answer
+}
+
+priv fn Hub.report(hub: Hub, at: u64, event: str, message: str) {
+    let path = hub.path_of(at)
+    // The model hears of a tool that fails, and the caller of a cancelled event knows.
+    if event is "tool" | "setup" { return }
+    hub.errors.with_mutex { mut errors => errors.push(ExtensionError { path, event: event.clone(), message: message.clone() }) }
+}
+
+priv fn Hub.path_of(hub: Hub, at: u64) -> str { hub.slots[at].card.with { card => if card.is_empty() { "" } else { card[0].path.clone() } } }
+
+priv fn Hub.converse(hub: Hub, at: u64, mut p: Process, event: std.json.Value, cancel: std.tasks.CancelSource, serve: (str, std.json.Value) -> Option<Answer>) -> Answer
+    needs { std.sys.Clock }
+    fails { Ended }
+{
+    p.last_event += 1
+    let id = p.last_event
+    write_message(mut p, object([("type", .Str("event")), ("id", std.json.Value.from_u64(id)), ("event", event.clone())]))?
+    let cancelled_at: Option<u64> = .None
+    loop {
+        if cancelled_at.is_none() && cancel.is_cancelled() {
+            cancelled_at = .Some(std.sys.Clock.now())
+            write_message(mut p, object([("type", .Str("cancel")), ("id", std.json.Value.from_u64(id))]))?
+        }
+        if cancelled_at is .Some(since) && std.sys.Clock.now() - since > CANCEL_GRACE_NS { fail Ended { reason: "The extension did not stop when the user cancelled" } }
+        let .Some(message) = read_message(mut p, POLL_NS)? else { continue }
+        match text_in(message, "type") {
+            "result" if count_in(message, "id") == id => {
+                let error = text_in(message, "error")
+                return if error.is_empty() { .Done(value_in(message, "value")) } else { .Refused(error) }
+            },
+            "call" => {
+                let answer = hub.take_call(at, text_in(message, "method"), value_in(message, "params"), cancel, serve)
+                reply_to(mut p, message, answer)?
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Answers a call if the extension waits for that.
+priv fn reply_to(mut p: Process, call: std.json.Value, answer: Answer) fails { Ended } {
+    if call.get_view("id").is_none() { return }
+    let result: (str, std.json.Value) = match answer { .Done(value) => ("value", value.clone()), .Refused(message) => ("error", .Str(message.clone())) }
+    write_message(mut p, object([("type", .Str("response")), ("id", value_in(call, "id")), result]))?
+}
+
+priv fn Hub.take_call(hub: Hub, at: u64, method: str, params: std.json.Value, cancel: std.tasks.CancelSource, serve: (str, std.json.Value) -> Option<Answer>) -> Answer
+    needs { std.sys.Clock }
+{
+    if method == "registerMcpServer" && hub.server_fault(at, params) is .Some(message) { return .Refused(message) }
+    let registered = hub.slots[at].card.with { mut card => !card.is_empty() && file_in(mut card[0], method, params) }
+    if registered {
+        // While extensions are loading there is no session.
+        if method is "registerMcpServer" | "unregisterMcpServer" && hub.facts.with_mutex({ facts => !facts.session_id.is_empty() }) {
+            hub.post(event("mcp_servers_change", [("servers", hub.servers_value())]))
+        }
+        return .Done(.Null)
+    }
+    if method.starts_with("ui.") { return hub.ask_user(at, method, params, cancel) }
+    if method == "abort" {
+        cancel.cancel()
+        return .Done(.Null)
+    }
+    if method == "events.emit" {
+        hub.post(event(text_in(params, "channel"), [("data", value_in(params, "data"))]))
+        return .Done(.Null)
+    }
+    if hub.look_up(at, method, params) is .Some(value) { return .Done(value) }
+    if serve(method, params) is .Some(answer) { return answer }
+    if !can_wait(method) { return .Refused("$method does not work here") }
+    hub.actions.with_mutex { mut actions => actions.push(Action { path: hub.path_of(at), method: method.clone(), params: params.clone() }) }
+    .Done(.Null)
+}
+
+/// Why the extension at `at` cannot register this MCP server.
+priv fn Hub.server_fault(hub: Hub, at: u64, params: std.json.Value) -> Option<str> {
+    let name = text_in(params, "name")
+    for card in hub.cards() {
+        if card.at != at && card.servers.any({ item => item.0 == name }) { return .Some("MCP server \"$name\" is already registered by ${card.path}") }
+    }
+    pi_blood.coding_agent.mcp.fault_of(name, value_in(params, "config"))
+}
+
+priv fn Hub.servers_value(hub: Hub) -> std.json.Value {
+    let servers: Vec<std.json.Value> = []
+    for card in hub.cards() {
+        for (name, config) in card.servers { servers.push(object([("name", .Str(name.clone())), ("config", config.clone()), ("extensionPath", .Str(card.path.clone()))])) }
+    }
+    list(servers)
+}
+
+/// Whether the conversation can do it later.
+priv fn can_wait(method: str) -> bool {
+    method is "sendMessage" | "sendUserMessage" | "appendEntry" | "appendUsage" | "setSessionName" | "setLabel" | "setActiveTools" | "setModel" | "setThinkingLevel"
+        | "compact" | "shutdown"
+}
+
+/// Answers what only asks about the session.
+priv fn Hub.look_up(hub: Hub, at: u64, method: str, params: std.json.Value) -> Option<std.json.Value> {
+    if method == "getFlag" { return .Some(hub.flag(at, text_in(params, "name"))) }
+    if method == "getMcpServers" { return .Some(hub.servers_value()) }
+    if method == "getAllTools" {
+        let tools = hub.facts.with_mutex { facts => facts.tools.clone() }
+        for card in hub.cards() { for tool in card.tools { tools.push(tool.info(card)) } }
+        return .Some(list(tools))
+    }
+    hub.facts.with_mutex { facts => facts.look_up(method, params) }
+}
+
+/// As Pi's `getAllTools` has it.
+pub fn Tool.info(tool: Tool, card: Card) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = []
+    for name in ["name", "description", "parameters", "promptGuidelines", "exposure", "namespace", "annotations"] {
+        if tool.definition.get_view(name).is_some() { fields.push((name.clone(), value_in(tool.definition, name))) }
+    }
+    fields.push(("sourceInfo", source_info(card)))
+    object(fields)
+}
+
+/// Where a tool or command of `card` comes from.
+pub fn source_info(card: Card) -> std.json.Value {
+    if !card.origin.package.is_empty() {
+        return object([
+            ("path", .Str(card.path.clone())), ("source", .Str(card.origin.package.clone())), ("scope", .Str(if card.origin.scope == .Project { "project" } else { "user" })),
+            ("origin", .Str("package")), ("baseDir", .Str(card.origin.base.clone())),
+        ])
+    }
+    let scope = match card.origin.scope { .Project => "project", .User => "user", .Path => "temporary" }
+    let source = if card.origin.usual { "auto" } else if card.origin.scope == .Path { "cli" } else { "local" }
+    object([("path", .Str(card.path.clone())), ("source", .Str(source)), ("scope", .Str(scope)), ("origin", .Str("top-level"))])
+}
+
+priv fn Hub.flag(hub: Hub, at: u64, name: str) -> std.json.Value {
+    let given = hub.facts.with_mutex { facts => facts.flags.clone() }
+    for (other, value) in given { if other == name { return value.clone() } }
+    for card in (hub.slots[at].card.with { card => card.clone() }) {
+        for flag in card.flags { if flag.name == name { return flag.default.clone() } }
+    }
+    .Null
+}
+
+priv fn Facts.look_up(facts: Facts, method: str, params: std.json.Value) -> Option<std.json.Value> {
+    .Some(match method {
+        "session.getEntries" => list(facts.entries),
+        "session.getBranch" => list(facts.branch()),
+        "session.getLeafId" => text_or_null(facts.leaf),
+        "session.getSessionId" => .Str(facts.session_id.clone()),
+        "session.getSessionFile" => text_or_null(facts.session_file),
+        "session.getLabel" => facts.label_of(text_in(params, "entryId")),
+        "getSessionName" => text_or_null(facts.session_name),
+        "getCommands" => list(facts.commands),
+        "getActiveTools" => texts(facts.active_tools),
+        "getModel" => facts.model.clone(),
+        "getAvailableModels" => list(facts.models),
+        "getThinkingLevel" => .Str(facts.thinking.clone()),
+        "getContextUsage" => facts.usage.clone(),
+        "getSystemPrompt" => .Str(facts.system_prompt.clone()),
+        "getSettings" => facts.settings.clone(),
+        "isProjectTrusted" => .Bool(facts.trusted),
+        "isIdle" => .Bool(!facts.busy),
+        "hasPendingMessages" => .Bool(facts.screen.pending),
+        _ => return .None,
+    })
+}
+
+priv fn text_or_null(text: str) -> std.json.Value { if text.is_empty() { .Null } else { .Str(text.clone()) } }
+
+/// The entries from the first to the current one.
+priv fn Facts.branch(facts: Facts) -> Vec<std.json.Value> {
+    let found: Vec<std.json.Value> = []
+    let wanted = facts.leaf.clone()
+    let at = facts.entries.len()
+    while at > 0 && !wanted.is_empty() {
+        at -= 1
+        if text_in(facts.entries[at], "id") == wanted {
+            found.push(facts.entries[at].clone())
+            wanted = text_in(facts.entries[at], "parentId")
+        }
+    }
+    found.reverse()
+    found
+}
+
+priv fn Facts.label_of(facts: Facts, id: str) -> std.json.Value {
+    let label: std.json.Value = .Null
+    for entry in facts.entries {
+        if text_in(entry, "type") == "label" && text_in(entry, "targetId") == id { label = value_in(entry, "label") }
+    }
+    label
+}
+
+/// Does what a `ui.` call asks for. A dialog waits for the user, and everything else until it is shown.
+priv fn Hub.ask_user(hub: Hub, at: u64, method: str, params: std.json.Value, cancel: std.tasks.CancelSource) -> Answer needs { std.sys.Clock } {
+    let facts = hub.facts.with_mutex { facts => facts.clone() }
+    let is_terminal = facts.mode == "tui"
+    match method {
+        "ui.getEditorText" => return .Done(.Str(facts.screen.editor_text)),
+        "ui.getToolsExpanded" => return .Done(.Bool(facts.screen.tools_expanded)),
+        "ui.getAllThemes" => return .Done(texts(facts.screen.themes)),
+        "ui.setTheme" if !is_terminal => return .Refused(if facts.mode == "rpc" { "Theme switching not supported in RPC mode" } else { "UI not available" }),
+        "ui.setTheme" if !facts.screen.themes.contains(text_in(params, "name")) => return .Refused("Theme not found: ${text_in(params, "name")}"),
+        "ui.custom" if !is_terminal => return .Done(.Null),
+        _ => {},
+    }
+    if !facts.has_ui() || hub.desk.with_mutex({ desk => desk.is_shut }) { return .Done(.Null) }
+    let id = hub.desk.with_mutex { mut desk =>
+        desk.last += 1
+        desk.wishes.push(Wish { id: desk.last, path: hub.path_of(at), method: method.clone(), params: params.clone() })
+        desk.last
+    }
+    let started = std.sys.Clock.now()
+    if !is_dialog(method) {
+        while hub.desk.with_mutex({ desk => desk.shown < id && !desk.is_shut }) && std.sys.Clock.now() - started < SHOW_LIMIT_NS { std.time.sleep(std.time.millis(1)) }
+        return .Done(.Null)
+    }
+    hub.post(event("ui_prompt_start", [("reason", .Str("ui_prompt")), ("kind", .Str(method[3..].clone())), ("title", value_in(params, "title"))]))
+    let limit = count_in(params, "timeout") * 1_000_000
+    let answer: std.json.Value = .Null
+    loop {
+        if hub.desk.with_mutex({ mut desk => desk.take_answer(id) }) is .Some(given) {
+            answer = given
+            break
+        }
+        let is_late = limit > 0 && std.sys.Clock.now() - started >= limit
+        if is_late || cancel.is_cancelled() || hub.desk.with_mutex({ desk => desk.is_shut }) {
+            // The mode takes the dialog off the screen.
+            hub.desk.with_mutex { mut desk => desk.wishes.push(Wish { id, path: "", method: "ui.close", params: .Null }) }
+            if method == "ui.custom" && is_late { answer = .Str("") }
+            break
+        }
+        std.time.sleep(std.time.millis(5))
+    }
+    hub.post(event("ui_prompt_end", [("reason", .Str("ui_prompt")), ("kind", .Str(method[3..].clone())), ("title", value_in(params, "title"))]))
+    .Done(answer)
+}
+
+pub fn is_dialog(method: str) -> bool { method is "ui.select" | "ui.confirm" | "ui.input" | "ui.editor" | "ui.custom" }
+
+/// From now on dialogs answer at once.
+pub fn Hub.shut_desk(hub: Hub) { hub.desk.with_mutex { mut desk => desk.is_shut = true } }
+
+pub fn Hub.answer(hub: Hub, id: u64, value: std.json.Value) { hub.desk.with_mutex { mut desk => desk.answers.push((id, value.clone())) } }
+
+priv fn Desk.take_answer(mut desk: Desk, id: u64) -> Option<std.json.Value> {
+    for at in 0..desk.answers.len() {
+        if desk.answers[at].0 == id {
+            let value = desk.answers[at].1.clone()
+            let _ = desk.answers.remove(at) ?? (0, .Null)
+            return .Some(value)
+        }
+    }
+    .None
+}
+
+pub fn Hub.next_wish(hub: Hub, wait_ms: u64) -> Option<Wish> needs { std.sys.Clock } {
+    let end = std.sys.Clock.now() + wait_ms * 1_000_000
+    loop {
+        let next = hub.desk.with_mutex { mut desk =>
+            if desk.taken > desk.shown { desk.shown = desk.taken }
+            if desk.wishes.is_empty() { Option<Wish>.None } else {
+                let wish = desk.wishes[0].clone()
+                let _ = desk.wishes.remove(0) ?? wish.clone()
+                if wish.id > desk.taken { desk.taken = wish.id }
+                Option<Wish>.Some(wish)
+            }
+        }
+        if next.is_some() || std.sys.Clock.now() >= end { return next }
+        std.time.sleep(std.time.millis(5))
+    }
+}
+
+/// Hears what extensions say between events, and hands on what `post` left, until the task that runs it is
+/// cancelled. Do that before `close`.
+pub fn Hub.attend(hub: Hub) needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let never = std.tasks.CancelSource.new()
+    defer never.close()
+    while !std.tasks.scope_cancelled() {
+        for at in 0..hub.slots.len() {
+            let _ = hub.slots[at].process.try_with { mut held =>
+                if !held.is_empty() {
+                    hub.flush(at, mut held, never) { _, _ => .None }
+                    hub.hear(at, mut held, never)
+                }
+            }
+        }
+        std.tasks.sleep(std.time.millis(20)) ?? return
+    }
+}
+
+/// Takes the calls that a timer of the extension has made.
+priv fn Hub.hear(hub: Hub, at: u64, mut held: Vec<Process>, cancel: std.tasks.CancelSource) needs { std.sys.Clock, std.sys.Process } {
+    let outcome = try {
+        while !held.is_empty() && read_message(mut held[0], 0)? is .Some(message) {
+            if text_in(message, "type") != "call" { continue }
+            let answer = hub.take_call(at, text_in(message, "method"), value_in(message, "params"), cancel) { _, _ => .None }
+            reply_to(mut held[0], message, answer)?
+        }
+    }
+    if outcome is .Err(Ended { reason }) {
+        hub.report(at, "timer", reason)
+        end_processes(std.mem.replace(mut held, Vec.new_linear<Process>()))
+        hub.slots[at].card.with { mut card => card = [] }
+    }
+}

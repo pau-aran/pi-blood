@@ -14,16 +14,23 @@ priv fn builtin_tools(session: pi_blood.coding_agent.session.Session, settings: 
         // The others were hidden from the model, so the branch does not name them.
         for name in settings.default_tools { if !defaults.contains(name) { defaults.push(name.clone()) } }
     }
-    let names = pi_blood.coding_agent.tool_selection.resolve(options.tools, builtin_tool_names(), defaults) catch {
-        pi_blood.coding_agent.tool_selection.BadSelection { message } => fail ConversationError { message },
-    }
+    let names = starting_tools(options, defaults)?
     for name in options.kept_tools { if !names.contains(name) { names.push(name.clone()) } }
-    select_tools(names)
+    select_tools(names, options.additions.tools)
 }
 
 /// The system prompt, with the servers that `offer` lists if that is known.
 fn Conversation.sections(c: Conversation, offer: Option<pi_blood.coding_agent.mcp.Offer>) -> Vec<pi_blood.coding_agent.context.Section> {
-    let sections = c.prompt.sections(c.tools, c.model, c.cwd)
+    // A tool of an extension is listed with a line of its own, or not at all.
+    let listed: Vec<pi_blood.ai.message.ToolSpec> = []
+    let parts = c.prompt.clone()
+    for spec in c.tools {
+        if owner_of(c.owned, spec.name) is .Some(owner) {
+            if !owner.tool.snippet.is_empty() { listed.push(pi_blood.ai.message.ToolSpec { description: owner.tool.snippet.clone(), ..spec.clone() }) }
+            for line in owner.tool.guidelines { if !parts.guidelines.contains(line) { parts.guidelines.push(line.clone()) } }
+        } else { listed.push(spec.clone()) }
+    }
+    let sections = parts.sections(listed, c.model, c.cwd)
     let .Some(known) = offer else { return sections }
     let scripts = c.scripts_section(known)
     if !scripts.is_empty() { sections.push(pi_blood.coding_agent.context.section(SCRIPTS_SECTION, scripts)) }
@@ -37,7 +44,7 @@ priv const SCRIPTS_SECTION: str = "codemode"
 /// Records what the model has not been told yet. Without an `offer` that leaves out the MCP servers,
 /// about which nothing is known then.
 fn Conversation.tell_system(mut c: Conversation, offer: Option<pi_blood.coding_agent.mcp.Offer>, report: Progress -> ())
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+    needs { pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Random }
     fails { ConversationError }
 {
     let told = c.session.told()
@@ -49,11 +56,31 @@ fn Conversation.tell_system(mut c: Conversation, offer: Option<pi_blood.coding_a
         for old in told.sections { if old.name is "mcp_servers" | "codemode" { sections.push(old.clone()) } }
         tools = c.offered_tools(pi_blood.coding_agent.mcp.Offer {})
         let own = builtin_tool_names()
+        for item in c.owned { own.push(item.tool.spec.name.clone()) }
         for tool in told.specs() { if !own.contains(tool.name) { tools.push(tool.clone()) } }
     }
     let .Some(message) = told.update(sections, tools, now_ms()) else { return }
     save(mut c.session, .RawMessage(message.clone()))?
+    c.share_last()
+    if hears_messages() {
+        let never = std.tasks.CancelSource.new()
+        defer never.close()
+        let _ = start_and_end(message, never)
+    }
     report(.System(message))
+}
+
+/// The system prompt as extensions see it: without the MCP servers.
+fn Conversation.own_prompt(c: Conversation) -> str { c.forced_system.clone() ?? pi_blood.coding_agent.context.prompt_text(c.sections(.None)) }
+
+/// What a `before_agent_start` handler has put in its place for this run, with what scripts reach and the servers after it.
+fn Conversation.forced_text(c: Conversation, offer: pi_blood.coding_agent.mcp.Offer) -> Option<str> {
+    let text = c.forced_system.clone()?
+    let parts: Vec<str> = [text]
+    for (name, body) in [(SCRIPTS_SECTION, c.scripts_section(offer)), (MCP_SECTION, offer.section.clone())] {
+        if !body.is_empty() { parts.push(pi_blood.coding_agent.context.section(name, body).text.clone()) }
+    }
+    .Some(std.text.join(parts, "\n\n"))
 }
 
 /// What the model is sent as its system prompt. A session that another program wrote may hold text

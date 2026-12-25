@@ -1,0 +1,203 @@
+/// Where a request goes. A virtual model sends each one to another model, which its extension picks
+/// (Pi's docs/virtual-models.md), and a provider with `stream` has its extension bring the reply.
+namespace pi_blood.coding_agent.conversation
+
+/// The type of the entries that keep what routers remember.
+const ROUTER_STATE: str = "pi.virtual-model-state"
+
+/// The model and level of one request.
+pub struct Target { pub model: pi_blood.ai.provider.Model, pub thinking: pi_blood.ai.message.ThinkingLevel }
+
+/// Under a virtual model, the model and level that last answered.
+pub fn Conversation.routed(c: Conversation) -> Option<Target> {
+    if !c.model.is_virtual() { return .None }
+    let i = c.messages.len()
+    while i > 0 {
+        i -= 1
+        if c.messages[i] is .Assistant(reply) && !(reply.stop is .Error | .Aborted) { return c.target_of(reply) }
+    }
+    .None
+}
+
+priv fn Conversation.target_of(c: Conversation, reply: pi_blood.ai.message.Assistant) -> Option<Target> {
+    if reply.api == pi_blood.coding_agent.registry.VIRTUAL_API { return .None }
+    let model = (try c.registry.model("${reply.provider}/${reply.model}")).ok()?
+    .Some(Target { model, thinking: reply.thinking ?? .Off })
+}
+
+/// The model whose limits count: under a virtual one, that which last answered.
+pub fn Conversation.real_model(c: Conversation) -> pi_blood.ai.provider.Model {
+    if c.routed() is .Some(target) { target.model.clone() } else { c.model.clone() }
+}
+
+/// What the router of a virtual model says about one request, and what it wants to remember.
+priv struct Route { target: Target, state: Option<std.json.Value> }
+
+/// Asks the extension of a virtual model. The error is for the user.
+priv fn Conversation.route(
+    c: Conversation, reason: str, messages: Vec<pi_blood.ai.message.Message>, failed: Option<pi_blood.ai.message.Assistant>, state: std.json.Value,
+    cancel: std.tasks.CancelSource,
+) -> Result<Route, str> needs { pi_blood.coding_agent.extensions.Extensions } {
+    let name = c.model.key()
+    let .Some(owner) = c.options.additions.virtual_models.find({ item => "${item.1.provider}/${item.1.id}" == name }) else {
+        return .Err("The virtual model $name is no longer registered")
+    }
+    let fields: Vec<(str, std.json.Value)> = [
+        ("model", pi_blood.coding_agent.message_json.model_value(c.model)), ("thinkingLevel", .Str(c.thinking.name())), ("reason", .Str(reason.clone())),
+        ("messages", pi_blood.coding_agent.extensions.list([pi_blood.coding_agent.message_json.to_value(message) for message in messages])),
+    ]
+    if c.routed() is .Some(last) { fields.push(("previous", target_value(last))) }
+    if failed is .Some(reply) && c.target_of(reply) is .Some(target) {
+        fields.push(("failed", pi_blood.coding_agent.extensions.with_field(target_value(target), "message", pi_blood.coding_agent.message_json.to_value(.Assistant(reply.clone())))))
+    }
+    if !state.is_null() { fields.push(("state", state.clone())) }
+    let said = pi_blood.coding_agent.extensions.Extensions.send(owner.0, pi_blood.coding_agent.extensions.event("route", fields), cancel) { _, _ => .None }
+    let answer = match said {
+        .Done(value) => value.clone(),
+        .Refused(message) => return .Err("The virtual model $name could not be routed: $message"),
+    }
+    let given = pi_blood.coding_agent.extensions.value_in(answer, "model")
+    let wanted = given.as_str() ?? "${pi_blood.coding_agent.extensions.text_in(given, "provider")}/${pi_blood.coding_agent.extensions.text_in(given, "id")}"
+    if wanted is "" | "/" { return .Err("The virtual model $name was not routed to a model") }
+    let model = c.registry.model(wanted) catch { pi_blood.ai.provider.SetupError { message } => return .Err("The virtual model $name was routed to $wanted: $message") }
+    if model.is_virtual() { return .Err("The virtual model $name was routed to $wanted, which is virtual too") }
+    if !c.registry.has_key(model.provider) { return .Err("The virtual model $name was routed to $wanted, and there is no key for ${model.provider}") }
+    let level = pi_blood.ai.message.thinking_level(pi_blood.coding_agent.extensions.text_in(answer, "thinkingLevel")) ?? .Medium
+    let thinking = level_of(model, level)
+    .Ok(Route { target: Target { model, thinking }, state: if answer.get_view("state") is .Some(value) { .Some(value.to_owned()) } else { .None } })
+}
+
+priv fn target_value(target: Target) -> std.json.Value {
+    pi_blood.coding_agent.extensions.object([("model", pi_blood.coding_agent.message_json.model_value(target.model)), ("thinkingLevel", .Str(target.thinking.name()))])
+}
+
+/// Where a request from outside of a run goes, such as one for a summary.
+fn Conversation.direct_target(c: Conversation, messages: Vec<pi_blood.ai.message.Message>, cancel: std.tasks.CancelSource) -> Result<Target, str>
+    needs { pi_blood.coding_agent.extensions.Extensions }
+{
+    if !c.model.is_virtual() { return .Ok(Target { model: c.model.clone(), thinking: c.thinking }) }
+    match c.route("direct", messages, .None, .Null, cancel) { .Ok(route) => .Ok(route.target.clone()), .Err(message) => .Err(message.clone()) }
+}
+
+/// Where the next request of a run goes. If that model has too little room, this compacts first.
+/// `reason` is `user`, `continuation` or `retry`, and `failed` is the reply that a retry replaces.
+fn Conversation.next_target(mut c: Conversation, reason: str, failed: Option<pi_blood.ai.message.Assistant>, cancel: std.tasks.CancelSource, report: Progress -> ()) -> Result<Target, str>
+    needs { http.Client, pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    fails { ConversationError }
+{
+    if !c.model.is_virtual() { return .Ok(Target { model: c.model.clone(), thinking: c.thinking }) }
+    let before = c.router_state()
+    let Route { target, state } = match c.route(reason, c.messages, failed, before, cancel) { .Ok(route) => route.clone(), .Err(message) => return .Err(message.clone()) }
+    if state is .Some(next) && next.encode() != before.encode() {
+        let data = pi_blood.coding_agent.extensions.object([("provider", .Str(c.model.provider.clone())), ("modelId", .Str(c.model.id.clone())), ("state", next.clone())])
+        save(mut c.session, .Own { kind: "custom", fields: [("customType", .Str(ROUTER_STATE)), ("data", data)] })?
+        c.share_last()
+        report(.EntryAppended(c.session.entries[c.session.entries.len() - 1].value.clone()))
+    }
+    let window = target.model.context_window
+    if c.auto_compact && window > 0 && pi_blood.coding_agent.compaction.should_compact(c.context_tokens()?, window, c.budget.reserve) {
+        let _ = c.auto_compact(.Threshold, false, cancel, report)
+    }
+    .Ok(target)
+}
+
+/// What the router of the current model last wanted to remember on this branch, or `Null`.
+priv fn Conversation.router_state(c: Conversation) -> std.json.Value {
+    let path = c.session.path()
+    path.reverse()
+    for entry in path {
+        if entry.kind != "custom" || pi_blood.coding_agent.extensions.text_in(entry.value, "customType") != ROUTER_STATE { continue }
+        let data = pi_blood.coding_agent.extensions.value_in(entry.value, "data")
+        if pi_blood.coding_agent.extensions.text_in(data, "provider") == c.model.provider && pi_blood.coding_agent.extensions.text_in(data, "modelId") == c.model.id {
+            return pi_blood.coding_agent.extensions.value_in(data, "state")
+        }
+    }
+    .Null
+}
+
+/// The place of the extension that brings the replies of `provider`, if one does.
+priv fn streamer_of(additions: Additions, provider: str) -> Option<u64> {
+    for (at, name) in additions.streamers { if name == provider { return .Some(at) } }
+    .None
+}
+
+/// A reply that the extension at `at` brings, piece by piece as `streamEvent` calls.
+priv fn stream_from(at: u64, question: pi_blood.ai.provider.Request, cancel: std.tasks.CancelSource, emit: pi_blood.ai.message.Event -> ()) -> pi_blood.ai.message.Assistant
+    needs { pi_blood.coding_agent.extensions.Extensions, std.sys.Clock }
+{
+    let started = std.sys.Clock.now()
+    let blank = pi_blood.ai.message.Assistant { stop: .Stop, error: .None, retryable: false, ..pi_blood.ai.provider.new_reply(question) }
+    let b = pi_blood.ai.reply_stream.builder(blank.clone())
+    let block: Option<u64> = .None
+    let opened = false
+    let answer = pi_blood.coding_agent.extensions.Extensions.send(at, question_event(question), cancel) { method, params =>
+        if method != "streamEvent" { return .None }
+        if !opened { emit(pi_blood.ai.reply_stream.open(blank)) }
+        opened = true
+        add_piece(mut b, mut block, params)
+        for event in b.take_events() { emit(event) }
+        .Some(.Done(.Null))
+    }
+    if block is .Some(open) { b.end(open) }
+    if opened { for event in b.take_events() { emit(event) } }
+    let reply = pi_blood.ai.reply_stream.Builder.finish(move b)
+    let calls = reply.content.any({ block => block is .Call(_) })
+    match answer {
+        .Done(value) => {
+            reply.usage = pi_blood.coding_agent.message_json.usage_from(pi_blood.coding_agent.extensions.value_in(value, "usage"))
+            reply.stop = match pi_blood.coding_agent.extensions.text_in(value, "stopReason") {
+                "length" => .Length,
+                "error" => .Error,
+                "aborted" => .Aborted,
+                _ => if calls { .ToolUse } else { .Stop },
+            }
+            let error = pi_blood.coding_agent.extensions.text_in(value, "errorMessage")
+            if !error.is_empty() { reply.error = .Some(error) } else if reply.stop is .Error { reply.error = .Some("The extension of ${question.model.provider} gave no reason") }
+        },
+        .Refused(message) => { reply.stop = .Error; reply.error = .Some(message.clone()) },
+    }
+    if cancel.is_cancelled() { reply.stop = .Aborted; reply.error = .Some("cancelled") }
+    pi_blood.ai.provider.settled(question, move reply, started)
+}
+
+priv fn question_event(q: pi_blood.ai.provider.Request) -> std.json.Value {
+    let tools = [pi_blood.coding_agent.extensions.object([
+        ("name", .Str(tool.name.clone())), ("description", .Str(tool.description.clone())), ("parameters", std.json.Value.parse(tool.parameters) ?? .Null),
+    ]) for tool in q.tools]
+    let level = if q.model.effort(q.thinking) is .Some(effort) { effort.level.name() } else { "off" }
+    pi_blood.coding_agent.extensions.event("stream", [
+        ("model", pi_blood.coding_agent.message_json.model_value(q.model)), ("thinkingLevel", .Str(level)), ("systemPrompt", .Str(q.system.clone())),
+        ("messages", pi_blood.coding_agent.extensions.list([pi_blood.coding_agent.message_json.to_value(message) for message in q.messages])),
+        ("tools", pi_blood.coding_agent.extensions.list(tools)), ("apiKey", .Str(q.api_key.clone())),
+        ("headers", pi_blood.coding_agent.extensions.object([(name.clone(), std.json.Value.Str(value.clone())) for (name, value) in q.model.headers])),
+        ("sessionId", .Str(q.session_id.clone())), ("cacheRetention", .Str(match q.cache { .No => "none", .Short => "short", .Long => "long" })),
+    ])
+}
+
+/// `text_delta` and `thinking_delta` go on with the block of their kind, or start one. `toolcall` is a whole call.
+priv fn add_piece(mut b: pi_blood.ai.reply_stream.Builder, mut open: Option<u64>, params: std.json.Value) {
+    let kind = pi_blood.coding_agent.extensions.text_in(params, "type")
+    let text = pi_blood.coding_agent.extensions.text_in(params, "delta")
+    let block: pi_blood.ai.message.Block = match kind {
+        "text_delta" => .Text { text: "" },
+        "thinking_delta" => .Thinking { text: "", signature: "", redacted: false },
+        "toolcall" => .Call(pi_blood.ai.message.ToolCall {
+            id: pi_blood.coding_agent.extensions.text_in(params, "id"), name: pi_blood.coding_agent.extensions.text_in(params, "name"), arguments: std.json.object().finish(),
+        }),
+        _ => return,
+    }
+    if open is .Some(at) && (kind == "toolcall" || b.reply.content[at].kind() != block.kind()) {
+        b.end(at)
+        open = .None
+    }
+    let at = open ?? b.start(block)
+    if kind == "toolcall" {
+        b.extend(at, pi_blood.coding_agent.extensions.value_in(params, "arguments").encode())
+        b.end(at)
+        return
+    }
+    open = .Some(at)
+    b.extend(at, text)
+    let signature = pi_blood.coding_agent.extensions.text_in(params, "signature")
+    if !signature.is_empty() { b.sign(at, signature) }
+}

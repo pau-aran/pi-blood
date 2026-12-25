@@ -8,7 +8,7 @@ This file says where things stand, how to compare against the real Pi, and what 
 - Everything is on `main` (and on `daisy/affectionate-babbage-5gj0ap`, the same commit). No pull
   request is open.
 - With Blood 0.0.22: `blood check` and `blood lint` pass, `blood test` passes 720 of 720.
-- Milestones 1 to 13 are implemented and tested offline. Milestone 14 is not started.
+- Milestones 1 to 14 are implemented and tested offline.
 - The interactive view was rebuilt against the real Pi 1.11.0, row by row, for one scripted turn.
   The colors are Blood's (`ui.tokens`), and the mark is Pi's, in three reds, on the owner's word.
   `AGENTS.md` still says not to paste Pi's artwork; the owner made this one exception.
@@ -63,8 +63,7 @@ Not yet compared with the real Pi, so assume differences:
   theme. `Took` is shown for `bash` only; check which other tools Pi shows it for. A successful
   `edit` or `write` has no diff. Our error texts are our own.
 - **Themes.** `system` mixes its panels and faint text with shares of our own.
-- **Header.** Pi lists `[Extensions]` and their issues too. Its line about explaining itself is
-  replaced by one about `/hotkeys`.
+- **Header.** Pi's line about explaining itself is replaced by one about `/hotkeys`.
 - **Keys.** Names are lowercase as in Pi, but `pi_blood.tui.key_label` still decides the words
   (`escape`, `ctrl+c`); check the rest against Pi's `keybindings.md`.
 - **Messages.** All wording is ours, as `AGENTS.md` requires. "Exactly like Pi" stops there
@@ -74,12 +73,9 @@ Not yet compared with the real Pi, so assume differences:
 
 From comparing `pi --help` and Pi's `slash-commands.md` with ours, and the lists in `PLAN.md`:
 
-- **Flags Pi has and we lack:** `--extension`, `--no-extensions`.
 - **Slash commands:** `/login`, `/logout`, `/share`, `/bug`, `/changelog`, `/llama`.
-- **Milestone 14:** loading extensions, which are Blood programs here (`packages/extension` has their
-  API), and with it the extensions of packages, MCP servers from extensions, virtual models, custom
-  providers, and the rest of the RPC extension-UI protocol. Packages, codemode with the image and
-  decision models, and the SDK page are done.
+- **Milestone 14:** done, with extensions written in Blood. What Pi's extensions can do and ours
+  cannot is in `packages/extension/README.md`: mostly components, overlays and editors of their own.
 - **Subscription sign-in** (OAuth) with `auth print-bearer-token`: also an open decision.
 - **Providers without a module:** Cloudflare, GitHub Copilot, OpenCode, Kimi, Meta, MiniMax, Qwen,
   Xiaomi, Moonshot China, Ant Ling, TypeSafe, llama.cpp router.

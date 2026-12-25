@@ -1,0 +1,375 @@
+/// What extensions show on the screen: dialogs, status, widgets, rows in place of the header or the footer.
+namespace pi_blood.coding_agent.interactive
+
+priv const MAX_WIDGET_ROWS: u64 = 10
+
+/// A key that an extension listens to.
+priv struct KeyCommand { priv at: u64, priv key: str, priv description: str, priv path: str }
+
+priv struct Widget { priv key: str, priv lines: std.json.Value, priv below: bool }
+
+/// What the user has answered to dialog `id`; `.None` closes it without an answer.
+priv struct Given { priv id: u64, priv text: Option<str>, priv is_confirm: bool }
+
+priv struct Added {
+    /// Whether there are extensions at all.
+    priv on: bool = false,
+    priv keys: Vec<KeyCommand> = [],
+    /// What words start with that extensions complete, and the places of those.
+    priv triggers: Vec<(u64, str)> = [],
+    priv statuses: Vec<(str, str)> = [],
+    priv widgets: Vec<Widget> = [],
+    /// Lists of lines, or `Null` for the usual ones.
+    priv header: std.json.Value = .Null,
+    priv footer: std.json.Value = .Null,
+    priv working: str = "",
+    priv hides_working: bool = false,
+    priv thinking_label: str = "",
+    priv title: str = "",
+    /// Dialogs that wait until another one is closed.
+    priv waiting: Vec<pi_blood.coding_agent.extensions.Wish> = [],
+    /// For `serve_added` to pass on.
+    priv given: Vec<Given> = [],
+    /// Keys pressed while the extension was busy with the last one.
+    priv typed: Vec<str> = [],
+    /// Whether extensions have sent something that the conversation has to see to.
+    priv has_news: bool = false,
+    /// Completions of an extension, and the command and the text that they are for.
+    priv offered: Vec<Offered> = [],
+    priv offered_for: Option<(str, str)> = .None,
+}
+
+/// Does what an extension asks of the screen.
+priv fn apply_wish(mut s: ViewState, wish: pi_blood.coding_agent.extensions.Wish) {
+    let p = wish.params
+    match wish.method {
+        "ui.notify" => {
+            let message = pi_blood.tui.plain_text(pi_blood.coding_agent.extensions.text_in(p, "message"))
+            match pi_blood.coding_agent.extensions.text_in(p, "notifyType") {
+                "error" => show_error(mut s, message),
+                "warning" => show_warning(mut s, message),
+                _ => say(mut s, message),
+            }
+        },
+        "ui.setStatus" => {
+            let key = pi_blood.coding_agent.extensions.text_in(p, "statusKey")
+            s.added.statuses.retain { status => status.0 != key }
+            let text = one_line(pi_blood.coding_agent.extensions.text_in(p, "statusText"))
+            if !text.is_empty() { s.added.statuses.push((key, text)) }
+            s.added.statuses.sort_by { a, b => a.0.cmp(b.0) }
+        },
+        "ui.setWidget" => set_widget(mut s, Widget {
+            key: pi_blood.coding_agent.extensions.text_in(p, "widgetKey"), lines: pi_blood.coding_agent.extensions.value_in(p, "widgetLines"),
+            below: pi_blood.coding_agent.extensions.text_in(p, "widgetPlacement") == "belowEditor",
+        }),
+        "ui.setHeader" => s.added.header = some_lines(p),
+        "ui.setFooter" => s.added.footer = some_lines(p),
+        "ui.setWorkingMessage" => s.added.working = one_line(pi_blood.coding_agent.extensions.text_in(p, "message")),
+        "ui.setWorkingVisible" => s.added.hides_working = !pi_blood.coding_agent.extensions.flag_in(p, "visible"),
+        "ui.setHiddenThinkingLabel" => {
+            s.added.thinking_label = one_line(pi_blood.coding_agent.extensions.text_in(p, "label"))
+            rewrap(mut s)
+        },
+        "ui.setTitle" => s.added.title = pi_blood.tui.printable(pi_blood.coding_agent.extensions.text_in(p, "title")),
+        "ui.setEditorText" => {
+            s.editor.clear()
+            let _ = s.editor.insert(terminal.sanitize(pi_blood.coding_agent.extensions.text_in(p, "text")))
+        },
+        "ui.pasteToEditor" => s.editor.paste(pi_blood.coding_agent.extensions.text_in(p, "text")),
+        "ui.setToolsExpanded" => {
+            s.full_output = pi_blood.coding_agent.extensions.flag_in(p, "expanded")
+            s.open_header = s.full_output
+            rewrap(mut s)
+        },
+        "ui.setTheme" => {
+            s.fixed_theme = pi_blood.coding_agent.extensions.text_in(p, "name")
+            s.themes.setting = s.fixed_theme.clone()
+            apply_theme(mut s)
+        },
+        "ui.reset" => forget_added(mut s),
+        "ui.close" => {
+            s.added.waiting.retain { other => other.id != wish.id }
+            if asked_wish(s) is .Some(open) && open.id == wish.id { s.dialog = .None }
+        },
+        "ui.closeCustom" => {
+            s.added.typed = []
+            if s.dialog is .Some(d) && d.kind == .Lines { s.dialog = .None }
+        },
+        _ => s.added.waiting.push(wish.clone()),
+    }
+}
+
+/// Everything that belongs to extensions which have ended.
+priv fn forget_added(mut s: ViewState) {
+    if asked_wish(s).is_some() { s.dialog = .None }
+    s.added = Added { on: s.added.on, keys: s.added.keys.clone(), triggers: s.added.triggers.clone(), given: s.added.given.clone(), has_news: s.added.has_news }
+    rewrap(mut s)
+}
+
+/// The dialog of an extension that is on the screen.
+priv fn asked_wish(s: ViewState) -> Option<pi_blood.coding_agent.extensions.Wish> {
+    let .Some(d) = s.dialog else { return .None }
+    d.wish.clone()
+}
+
+priv fn some_lines(params: std.json.Value) -> std.json.Value {
+    if pi_blood.coding_agent.extensions.items_in(params, "lines").is_empty() { .Null } else { pi_blood.coding_agent.extensions.value_in(params, "lines") }
+}
+
+priv fn set_widget(mut s: ViewState, widget: Widget) {
+    let at = s.added.widgets.find_index({ other => other.key == widget.key })
+    if at is .Some(i) {
+        if widget.lines.is_null() { let _ = s.added.widgets.remove(i) ?? widget.clone() } else { s.added.widgets[i] = widget.clone() }
+    } else if !widget.lines.is_null() { s.added.widgets.push(widget.clone()) }
+}
+
+/// Lines of an extension in the colors of the theme, wrapped.
+priv fn added_rows(lines: std.json.Value, theme: pi_blood.coding_agent.theme.Theme, width: u64) -> Vec<Vec<pi_blood.tui.StyledText>> {
+    let r = pi_blood.tui.new_rows(std.num.max(width, 1))
+    for line in pi_blood.coding_agent.extensions.list_items(lines) {
+        if line is .Str(text) {
+            pi_blood.tui.push_plain(mut r, pi_blood.tui.plain_text(text), tui.Style {})
+            continue
+        }
+        let parts: Vec<pi_blood.tui.StyledText> = []
+        for piece in pi_blood.coding_agent.extensions.list_items(line) {
+            let color = pi_blood.coding_agent.extensions.text_in(piece, "color")
+            let background = pi_blood.coding_agent.extensions.text_in(piece, "background")
+            let style = tui.Style { bold: pi_blood.coding_agent.extensions.flag_in(piece, "bold"), ..if color.is_empty() { tui.Style {} } else { theme.style(color) } }
+            if !background.is_empty() { style.background = theme.color(background) }
+            parts.push(part(pi_blood.tui.plain_text(pi_blood.coding_agent.extensions.text_in(piece, "text")).replace("\n", " "), style))
+        }
+        pi_blood.tui.push_spans(mut r, parts)
+    }
+    r.rows
+}
+
+/// The widgets above the editor, or those below it, each starting at the second column.
+priv fn widget_rows(s: ViewState, below: bool, width: u64) -> Vec<Vec<pi_blood.tui.StyledText>> {
+    let rows: Vec<Vec<pi_blood.tui.StyledText>> = []
+    for widget in s.added.widgets {
+        if widget.below != below { continue }
+        let own = added_rows(widget.lines, s.theme, width.saturating_sub(2))
+        for i in 0..std.num.min(own.len(), MAX_WIDGET_ROWS) { rows.push(set_in(own[i])) }
+        if own.len() > MAX_WIDGET_ROWS { rows.push([part(" ... (widget truncated)", s.theme.style("muted"))]) }
+    }
+    rows
+}
+
+priv fn set_in(row: Vec<pi_blood.tui.StyledText>) -> Vec<pi_blood.tui.StyledText> {
+    let moved: Vec<pi_blood.tui.StyledText> = [part(" ", tui.Style {})]
+    moved.append_cloned(row)
+    moved
+}
+
+/// The footer of an extension, or the usual one with what extensions say in a row of its own.
+priv fn whole_footer(s: ViewState, width: u64) -> Vec<Vec<pi_blood.tui.StyledText>> {
+    if !s.added.footer.is_null() { return added_rows(s.added.footer, s.theme, width) }
+    let rows = footer_rows(s, width)
+    if !s.added.statuses.is_empty() {
+        rows.push([part(cut_text(std.text.join([text.clone() for (_, text) in s.added.statuses], " "), width, "..."), s.theme.style("dim"))])
+    }
+    rows
+}
+
+/// Runs the command of a key that belongs to an extension.
+priv fn added_key(mut s: ViewState, event: terminal.Event) -> Option<Request> {
+    for command in s.added.keys {
+        let .Some(chord) = pi_blood.tui.parse_key(command.key) else { continue }
+        if !pi_blood.tui.matches_key(chord, event) { continue }
+        if s.running { return .Some(.Aside(.Press { at: command.at, key: command.key.clone() })) }
+        s.running = true
+        return .Some(.Submit("$PRESS${command.at} ${command.key}"))
+    }
+    .None
+}
+
+/// Actions whose keys no extension can have.
+priv const RESERVED_ACTIONS: [str; 17] = [
+    "app.interrupt", "app.clear", "app.exit", "app.suspend", "app.thinking.cycle", "app.model.cycleForward", "app.model.cycleBackward", "app.model.select", "app.tools.expand",
+    "app.thinking.toggle", "app.editor.external", "app.message.copy", "app.message.followUp", "tui.input.submit", "tui.select.confirm", "tui.select.cancel", "tui.editor.deleteToLineEnd",
+]
+
+priv fn is_reserved(keys: Keybindings, wanted: str) -> bool {
+    for action in RESERVED_ACTIONS {
+        for key in keys.names.get_cloned(action) ?? [] { if std.text.ascii_lower_str(key) == wanted { return true } }
+    }
+    false
+}
+
+/// Takes the keys that extensions ask for, apart from those that are not to be had.
+priv fn set_keys(mut s: ViewState, wanted: Vec<KeyCommand>) {
+    s.added.keys = []
+    for command in wanted {
+        let reserved = is_reserved(s.keys, std.text.ascii_lower_str(command.key))
+        let problem = if pi_blood.tui.parse_key(command.key).is_none() { "\"${command.key}\" is not a key" } else if reserved { "The shortcut ${command.key} is built in, so the extension does not get it" } else { "" }
+        if problem.is_empty() {
+            // The last extension to ask for a key has it.
+            s.added.keys.retain { other => other.key != command.key }
+            s.added.keys.push(command.clone())
+        } else {
+            s.resources.issues.push(pi_blood.coding_agent.resources.Issue { kind: .Extension, path: command.path.clone(), message: problem, text: "${command.path}: $problem" })
+        }
+    }
+}
+
+/// The keys of extensions, for `/hotkeys`.
+priv fn added_hotkeys(s: ViewState) -> str {
+    if s.added.keys.is_empty() { return "" }
+    let rows = ["| `${command.key}` | ${command.description.replace("\n", " ").replace("|", "\\|")} |" for command in s.added.keys]
+    "\n\n**Extensions**\n\n| Key | Action |\n|---|---|\n${std.text.join(rows, "\n")}"
+}
+
+/// Opens the next dialog of an extension if there is room for it.
+priv fn open_waiting(mut s: ViewState) {
+    if s.added.waiting.is_empty() { return }
+    if s.dialog is .Some(d) && !(d.kind == .Lines && s.added.waiting[0].method == "ui.custom") { return }
+    let wish = s.added.waiting[0].clone()
+    let _ = s.added.waiting.remove(0) ?? wish.clone()
+    let limit = pi_blood.coding_agent.extensions.count_in(wish.params, "timeout")
+    let until: Option<u64> = if limit > 0 { .Some(s.now_ns + limit * 1_000_000) } else { .None }
+    if wish.method == "ui.custom" && !s.added.typed.is_empty() {
+        let key = s.added.typed.remove(0) ?? ""
+        s.added.given.push(Given { id: wish.id, text: .Some(key), is_confirm: false })
+        s.dialog = .Some(Dialog { lines: pi_blood.coding_agent.extensions.value_in(wish.params, "lines"), ..new_dialog(.Lines, pi_blood.tui.new_picker("", []), []) })
+        return
+    }
+    s.dialog = .Some(Dialog { until, ..asked_dialog(wish) })
+}
+
+priv fn asked_dialog(wish: pi_blood.coding_agent.extensions.Wish) -> Dialog {
+    let title = pi_blood.tui.plain_text(pi_blood.coding_agent.extensions.text_in(wish.params, "title"))
+    let answers: Vec<(str, str)> = match wish.method {
+        "ui.select" => [(option.clone(), option.clone()) for option in pi_blood.coding_agent.extensions.texts_in(wish.params, "options")],
+        "ui.confirm" => [("Yes", "yes"), ("No", "no")],
+        "ui.custom" => return Dialog { wish: .Some(wish.clone()), lines: pi_blood.coding_agent.extensions.value_in(wish.params, "lines"), ..new_dialog(.Lines, pi_blood.tui.new_picker("", []), []) },
+        _ => [],
+    }
+    if wish.method == "ui.confirm" { title = "$title\n${pi_blood.tui.plain_text(pi_blood.coding_agent.extensions.text_in(wish.params, "message"))}" }
+    let d = Dialog { wish: .Some(wish.clone()), ..choice_dialog(.Asked, title, answers, .Quietly) }
+    if wish.method is "ui.input" | "ui.editor" {
+        let input = if wish.method == "ui.input" { tui.TextInputState.single_line() } else { tui.TextInputState.multiline() }
+        let _ = input.insert(terminal.sanitize(pi_blood.coding_agent.extensions.text_in(wish.params, "prefill")))
+        d.picker.question = .Some(pi_blood.tui.Question { label: title, input })
+    }
+    d
+}
+
+/// Closes a dialog of an extension with an answer, or without one.
+priv fn give_answer(mut s: ViewState, d: Dialog, text: Option<str>) -> DialogStep {
+    if d.wish is .Some(wish) { s.added.given.push(Given { id: wish.id, text: text.clone(), is_confirm: wish.method == "ui.confirm" }) }
+    .Close(.None)
+}
+
+/// A key while an extension shows lines in place of the editor.
+priv fn lines_key(mut s: ViewState, mut d: Dialog, event: terminal.Event, key: tui.KeyEvent) -> DialogStep {
+    if std.mem.take(mut d.wish) is .Some(wish) {
+        s.added.given.push(Given { id: wish.id, text: .Some(pi_blood.tui.key_name(key)), is_confirm: false })
+        return .Stay
+    }
+    // One that never asks again can be left.
+    if is_key(s.keys, "app.interrupt", event) && s.added.typed.contains(pi_blood.tui.key_name(key)) { return .Close(cancel_turn(mut s)) }
+    s.added.typed.push(pi_blood.tui.key_name(key))
+    .Stay
+}
+
+/// ` (5s)`, for a dialog that closes by itself.
+priv fn time_left(d: Dialog, now_ns: u64) -> str {
+    let .Some(end) = d.until else { return "" }
+    " (${(end.saturating_sub(now_ns) + 999_999_999) / 1_000_000_000}s)"
+}
+
+priv fn asked_panel(mut p: Page, d: Dialog) {
+    let left = time_left(d, p.now_ns)
+    if d.picker.question is .Some(q) {
+        if d.wish is .Some(wish) && wish.method == "ui.editor" { instructions_panel(mut p, q); return }
+        p.rule()
+        p.blank()
+        p.text("${q.label}$left", "accent", 1)
+        p.blank()
+        p.input(q.input)
+        p.blank()
+        let parts = p.key("tui.select.confirm", "submit")
+        parts.push(part("  ", tui.Style {}))
+        parts.append_cloned(p.key("tui.select.cancel", "cancel"))
+        p.wrapped(parts, 1)
+    } else {
+        p.rule()
+        p.blank()
+        p.title("${d.picker.title}$left", 1)
+        p.blank()
+        choice_rows(mut p, d.picker)
+        p.blank()
+        choice_keys(mut p)
+    }
+    p.blank()
+    p.rule()
+}
+
+priv fn lines_panel(mut p: Page, d: Dialog) {
+    for row in added_rows(d.lines, p.theme, p.width) { p.push(row) }
+}
+
+/// Tells extensions what the user has done since the last time, and how the screen looks.
+priv fn serve_added(mut s: ViewState) needs { pi_blood.coding_agent.extensions.Extensions } {
+    if !s.added.on { return }
+    open_waiting(mut s)
+    for given in std.mem.take(mut s.added.given) {
+        let answer: std.json.Value = if given.is_confirm { .Bool(given.text == .Some("yes")) } else if given.text is .Some(text) { .Str(text.clone()) } else { .Null }
+        pi_blood.coding_agent.extensions.Extensions.answer(given.id, answer)
+    }
+    pi_blood.coding_agent.extensions.Extensions.see(pi_blood.coding_agent.extensions.Screen {
+        pending: !s.queued.is_empty(), editor_text: prompt_text(s), tools_expanded: s.full_output, themes: [theme.name.clone() for theme in s.themes.all],
+    })
+}
+
+/// How an extension draws something: as lines, and as lines with tool output in full.
+priv struct Drawing { priv short: std.json.Value, priv full: std.json.Value }
+
+priv fn Drawing.lines(d: Drawing, display: Display) -> std.json.Value { if display.full_output { d.full.clone() } else { d.short.clone() } }
+
+/// What extensions contribute to the look of a session: the messages and entries of their own in order, `.None`
+/// for those that the user is not to see, and how they draw calls and results of tools.
+priv struct Extras { priv own: Vec<Option<Own>> = [], priv drawings: Vec<(str, bool, Drawing)> = [] }
+
+priv fn draw_extras(mut s: ViewState, extras: Extras) {
+    for (call_id, is_result, drawing) in extras.drawings { take_drawing(mut s, call_id, is_result, drawing) }
+}
+
+/// A message or an entry that an extension has added, with its drawing if it has one.
+priv struct Own { priv label: str, priv text: str, priv drawing: Option<Drawing> = .None }
+
+priv fn show_own(mut s: ViewState, own: Own) {
+    s.streaming = .None
+    s.transcript.push(Entry { kind: .Own, text: own.text.clone(), title: own.label.clone(), drawing: own.drawing.clone() })
+}
+
+priv fn push_own(mut r: pi_blood.tui.StyledRows, entry: Entry, width: u64, theme: pi_blood.coding_agent.theme.Theme, display: Display) {
+    if entry.drawing is .Some(drawing) {
+        r.rows.append_move(added_rows(drawing.lines(display), theme, width))
+        return
+    }
+    pi_blood.tui.push_plain(mut r, "[${entry.title}]", tui.Style { bold: true, ..theme.style("customMessageLabel") })
+    r.rows.push([])
+    pi_blood.tui.push_markdown(mut r, entry.text, theme.markdown(), .Styled(theme.style("customMessageText")))
+}
+
+/// A tool that its extension draws, as far as it does.
+priv fn push_drawn(mut r: pi_blood.tui.StyledRows, entry: Entry, name: str, width: u64, theme: pi_blood.coding_agent.theme.Theme, display: Display) {
+    if entry.drawn_call is .Some(drawing) { r.rows.append_move(added_rows(drawing.lines(display), theme, width)) } else {
+        pi_blood.tui.push_plain(mut r, pi_blood.tui.printable(name), tui.Style { bold: true, ..theme.style("toolTitle") })
+    }
+    if entry.drawing is .Some(drawing) { r.rows.append_move(added_rows(drawing.lines(display), theme, width)) } else if !entry.text.is_empty() {
+        pi_blood.tui.push_plain(mut r, shown_output(entry, display), theme.style("toolOutput"))
+    }
+}
+
+/// Keeps how the extension of a tool draws its call or its result.
+priv fn take_drawing(mut s: ViewState, call_id: str, is_result: bool, drawing: Drawing) {
+    for entry in mut s.transcript {
+        let is_it = if entry.call is .Some(call) { call.id == call_id } else { false }
+        if !is_it { continue }
+        if is_result { entry.drawing = .Some(drawing.clone()) } else { entry.drawn_call = .Some(drawing.clone()) }
+        entry.wrapped_at = 0
+    }
+}

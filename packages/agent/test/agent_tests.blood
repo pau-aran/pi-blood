@@ -438,3 +438,47 @@ test "results are kept when the task that runs the agent is cancelled" {
         }
     }
 }
+
+/// Runs the script with `prepare` in front of each call.
+priv fn play_prepared(move script: Vec<pi_blood.ai.message.Assistant>, prepare: pi_blood.ai.message.ToolCall -> Prepared) -> Vec<str> needs { std.sys.Clock, std.tasks.Tasks } {
+    let messages: Vec<pi_blood.ai.message.Message> = []
+    let cancel = std.tasks.CancelSource.new()
+    defer cancel.close()
+    script.reverse()
+    let stop = run_prepared(
+        mut messages,
+        cancel,
+        { _, _ => script.pop() ?? reply([], .Error) },
+        { call => if call.name == "nope" { .Refused("no ${call.name}") } else { .Parallel } },
+        prepare,
+        { call, emit =>
+            let .Some(result) = execute(call, cancel, emit) else { return .None }
+            .Some(pi_blood.ai.message.ToolResult { terminate: call.name == "fail", ..result })
+        },
+        { _ => () },
+    )
+    let told = messages.map { m => describe_message(m) }
+    told.push(if stop is .Stop { "stopped" } else { "other" })
+    told
+}
+
+test "a call can be changed or refused before it runs" {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let changed = pi_blood.ai.message.ToolCall { id: "c1", name: "echo", arguments: std.json.Value.parse(r#"{"n":2}"#)? }
+        let told = play_prepared([reply([call("c1", "echo", "{}")?, call("c2", "echo", "{}")?, call("c3", "nope", "{}")?], .ToolUse), reply([], .Stop)]) { call =>
+            match call.id { "c1" => Prepared { changed: .Some(changed.clone()) }, "c2" => Prepared { refusal: .Some("not that") }, _ => Prepared { refusal: .Some("never asked") } }
+        }
+        assert told == [
+            "reply of 3, tool use", r#"c1 echo ok: {"n":2}"#, "c2 echo error: not that", "c3 nope error: no nope", "reply of 0, stop", "stopped",
+        ]
+    }
+}
+
+test "a run ends when all results of a reply say so" {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let all = play_prepared([reply([call("c1", "fail", "{}")?], .ToolUse), reply([], .Error)]) { _ => Prepared {} }
+        assert all == ["reply of 1, tool use", "c1 fail error: no such file", "stopped"]
+        let some = play_prepared([reply([call("c1", "fail", "{}")?, call("c2", "echo", "{}")?], .ToolUse), reply([], .Stop)]) { _ => Prepared {} }
+        assert some.len() == 5
+    }
+}

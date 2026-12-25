@@ -51,10 +51,40 @@ pub struct Request { pub id: Option<std.json.Value>, pub name: str, pub command:
 /// A line that is no command this program serves. Write `record` as the answer.
 pub struct Rejected { pub record: str }
 
+/// What the client says to the model with `c`, and how it is queued during a run. Extensions see it first.
+pub fn Command.said(c: Command) -> Option<(pi_blood.coding_agent.conversation.Input, str)> {
+    match c {
+        .Prompt { input, behavior } => .Some((input.clone(), match behavior { .Some(.Steer) => "steer", .Some(.FollowUp) => "followUp", .None => "" })),
+        .Steer(input) => .Some((input.clone(), "steer")),
+        .FollowUp(input) => .Some((input.clone(), "followUp")),
+        _ => .None,
+    }
+}
+
+/// `r` with `input` in place of what the client said.
+pub fn Request.saying(r: Request, move input: pi_blood.coding_agent.conversation.Input) -> Request {
+    let command: Command = match r.command {
+        .Prompt { behavior, .. } => .Prompt { input, behavior },
+        .Steer(_) => .Steer { input },
+        .FollowUp(_) => .FollowUp { input },
+        other => other.clone(),
+    }
+    Request { command, ..r.clone() }
+}
+
+/// The answer to a message that an extension has taken.
+pub fn Request.handled(r: Request) -> str { r.ok(.Some(disposition("handled"))) }
+
 /// Whether what follows `c` is for another session.
 pub fn Command.changes_session(c: Command) -> bool {
     c is .NewSession { .. } | .SwitchSession { .. } | .Fork { .. } | .Clone
 }
+
+/// Whether the model is not to see the output of a `bash` command.
+pub fn Command.is_excluded(c: Command) -> bool { c is .Bash { exclude, .. } && exclude }
+
+/// Stands for no request at all.
+pub fn no_request() -> Request { Request { id: .None, name: "", command: .Abort } }
 
 /// Whether the entries of the session are all that it takes to answer `c`.
 pub fn Command.reads_session(c: Command) -> bool {
@@ -250,6 +280,8 @@ pub struct State {
     priv spent: pi_blood.ai.message.Usage,
     /// `messages` starts with a summary.
     priv gauge: pi_blood.coding_agent.conversation.Gauge,
+    /// How much fits into the context of the model that answers in place of a virtual one.
+    priv window: u64,
     /// What the system prompt and the tools take.
     priv system_tokens: u64,
     /// A prompt was accepted and `agent_settled` has not been written.
@@ -302,7 +334,7 @@ pub fn State.new(move model: pi_blood.ai.provider.Model, move session: SessionIn
         messages,
         others: [],
         spent: pi_blood.ai.message.Usage {},
-        gauge: pi_blood.coding_agent.conversation.Gauge {},
+        gauge: pi_blood.coding_agent.conversation.Gauge {}, window: 0,
         system_tokens: 0,
         running: false,
         compacting: "",
@@ -343,17 +375,21 @@ pub fn state_of(c: pi_blood.coding_agent.conversation.Conversation) -> State {
     state.available = c.available_models()
     state.scope = c.scoped_models()
     state.settings = .Some(c.settings.clone())
-    state.commands = commands_value(c)
+    state.commands = object([("commands", pi_blood.coding_agent.extensions.list(c.commands()))])
     state.tally = pi_blood.coding_agent.conversation.tally_of(history)
     state.others = history.other_messages() ?? []
     state.spent = history.usage()
     state.gauge = c.gauge()
+    state.window = c.real_model().context_window
     state.system_tokens = c.system_tokens()
     state.auto_compaction = c.auto_compact
     state.all_steering = c.settings.steering_mode == "all"
     state.all_follow_up = c.settings.follow_up_mode == "all"
     state
 }
+
+/// Whether the client has said something that is still to reach the model.
+pub fn State.has_queued(s: State) -> bool { pending_count(s) > 0 }
 
 /// Whether a run, a compaction, a `bash` command or `/mcp` has yet to end.
 pub fn State.is_busy(s: State) -> bool {
@@ -522,6 +558,69 @@ priv fn queue_update(s: State) -> str {
 /// `inputs` are the user messages for the next model request.
 pub struct Turn { pub records: Vec<str>, pub inputs: Vec<pi_blood.coding_agent.conversation.Input> }
 
+/// Starts a run for what extensions have sent.
+pub fn State.start_unasked(mut s: State) { s.running = true }
+
+/// Takes from `fresh` what extensions can have changed: all of the conversation if it has `moved`, and else what
+/// `progress` does not tell of.
+pub fn State.sync(mut s: State, move fresh: State, moved: bool) -> Vec<str> {
+    // What the client has changed meanwhile is still on its way to the conversation.
+    let is_settled = s.changes.is_empty()
+    let out: Vec<str> = []
+    if is_settled && s.thinking != fresh.thinking { out.push(record("thinking_level_changed", [("level", .Str(fresh.thinking.name()))])) }
+    if is_settled && !moved && s.session.name != fresh.session.name { out.push(record("session_info_changed", [("name", if fresh.session.name is .Some(name) { .Str(name.clone()) } else { .Null })])) }
+    s.system_tokens = fresh.system_tokens
+    if is_settled {
+        s.model = fresh.model.clone()
+        s.thinking = fresh.thinking
+    }
+    s.available = fresh.available.clone()
+    s.scope = fresh.scope.clone()
+    s.settings = fresh.settings.clone()
+    s.commands = fresh.commands.clone()
+    if moved {
+        s.messages = fresh.messages.clone()
+        s.others = fresh.others.clone()
+        s.spent = fresh.spent.clone()
+        s.gauge = fresh.gauge
+        s.tally = fresh.tally
+        s.window = fresh.window
+        s.run_messages = []
+    }
+    s.session = SessionInfo { id: fresh.session.id.clone(), file: fresh.session.file.clone(), name: if is_settled { fresh.session.name.clone() } else { s.session.name.clone() } }
+    out
+}
+
+/// The record that shows what an extension wants of the user, if the client can do that.
+pub fn ui_request(wish: pi_blood.coding_agent.extensions.Wish) -> Option<str> {
+    let method = match wish.method {
+        "ui.select" | "ui.confirm" | "ui.input" | "ui.editor" | "ui.notify" | "ui.setStatus" | "ui.setWidget" | "ui.setTitle" => wish.method[3..].clone(),
+        "ui.setEditorText" | "ui.pasteToEditor" => "set_editor_text",
+        _ => return .None,
+    }
+    let fields: Vec<(str, std.json.Value)> = [("id", .Str("ui-${wish.id}")), ("method", .Str(method.clone()))]
+    if wish.params is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let value = if keys[i] == "widgetLines" { pi_blood.coding_agent.extensions.plain_lines(values[i]) } else { values[i].clone() }
+            // As in Pi, what is absent clears a status or widget.
+            if !value.is_null() { fields.push((keys[i].clone(), value)) }
+        }
+    }
+    .Some(record("extension_ui_request", fields))
+}
+
+/// The dialog of an extension that `line` answers and what it says, if that is what `line` does. `Null` is a dialog that was closed.
+pub fn ui_response(line: [u8]) -> Option<(u64, std.json.Value)> {
+    let value: std.json.Value = (try std.json.Value.parse_bytes(line)).ok()?
+    if opt_str(value, "type") != .Some("extension_ui_response") { return .None }
+    let id = opt_str(value, "id") ?? ""
+    // Others are for commands of the program.
+    if !id.starts_with("ui-") { return .None }
+    let number: Option<u64> = try std.num.parse_u64(id[3..])
+    let given: std.json.Value = if opt_bool(value, "cancelled") { .Null } else if value.get_view("confirmed") is .Some(yes) { yes.to_owned() } else if value.get_view("value") is .Some(text) { text.to_owned() } else { .Null }
+    .Some((number ?? 0, given))
+}
+
 /// Starts a prompt without an RPC `response` record (for `--mode json`).
 pub fn State.start_prompt(mut s: State, input: pi_blood.coding_agent.conversation.Input) {
     s.running = true
@@ -562,7 +661,7 @@ pub fn State.progress(mut s: State, progress: pi_blood.coding_agent.conversation
             let out: Vec<str> = []
             if s.compacting.is_empty() { end_run(mut s, mut out) }
             s.compacting = ""
-            out.push(compaction_end(mut s, reason_name(reason), outcome, aborted))
+            out.push(compaction_end(mut s, reason.name(), outcome, aborted))
             out
         },
         .RetryWait(wait) => {
@@ -589,7 +688,15 @@ pub fn State.progress(mut s: State, progress: pi_blood.coding_agent.conversation
             .Start => record("summarization_retry_attempt_start", [("source", .Str("compaction")), ("reason", .Str(s.compacting.clone()))]),
             .Finished => record("summarization_retry_finished", []),
         }],
-        .Problem(_) => [],
+        .Custom(message) => custom(mut s, message),
+        .EntryAppended(entry) => [record("entry_appended", [("entry", entry.clone())])],
+        .ExtensionFailed(error) => [record("extension_error", [("extensionPath", .Str(error.path.clone())), ("event", .Str(error.event.clone())), ("error", .Str(error.message.clone()))])],
+        .GoesOn => {
+            let out: Vec<str> = []
+            end_run(mut s, mut out)
+            out
+        },
+        .Problem(_) | .Moved | .Taken(_) => [],
     }
 }
 
@@ -606,6 +713,16 @@ priv fn user(mut s: State, message: pi_blood.ai.message.Message) -> Vec<str> {
     let out: Vec<str> = []
     push_whole(mut s, mut out, message)
     out
+}
+
+/// A message of an extension, which `get_messages` shows as the extension made it.
+priv fn custom(mut s: State, message: std.json.Value) -> Vec<str> {
+    let read = pi_blood.coding_agent.message_json.from_value(message) ?? .None
+    s.others.push(pi_blood.coding_agent.session.OtherMessage { at: s.messages.len(), value: message.clone(), in_context: read.is_some() })
+    if read is .Some(known) { s.messages.push(known) }
+    // One that no run has asked for belongs to none.
+    if s.open || s.running { s.run_messages.push(message.clone()) }
+    [record("message_start", [("message", message.clone())]), record("message_end", [("message", message.clone())])]
 }
 
 priv fn system(mut s: State, message: std.json.Value) -> Vec<str> {
@@ -802,9 +919,6 @@ priv fn texts_of(inputs: Vec<pi_blood.coding_agent.conversation.Input>) -> std.j
     strings(texts.view_of())
 }
 
-/// Whether queued messages go on with the run once the model is done.
-pub fn State.has_queued(s: State) -> bool { pending_count(s) > 0 }
-
 /// Call when `Conversation.run` returns. Queued messages continue the run, or start a new one after
 /// a reply that failed. They stay where they are after an abort and when `leaving` the session.
 pub fn State.after_run(mut s: State, how: pi_blood.ai.message.StopReason, leaving: bool = false) -> Step {
@@ -867,16 +981,15 @@ pub fn State.session_changed(mut s: State, r: Request, move fresh: State, text: 
     r.ok(.Some(object(move fields)))
 }
 
-priv fn reason_name(reason: pi_blood.coding_agent.conversation.CompactionReason) -> str {
-    match reason { .Threshold => "threshold", .Overflow => "overflow" }
-}
+/// Answers a session command that an extension has called off.
+pub fn not_moved(r: Request) -> str { r.ok(.Some(object(if r.command is .Fork(_) { [("text", .Str("")), ("cancelled", .Bool(true))] } else { [("cancelled", .Bool(true))] }))) }
 
 priv fn auto_compaction_start(mut s: State, reason: pi_blood.coding_agent.conversation.CompactionReason) -> Vec<str> {
     let out: Vec<str> = []
-    s.compacting = reason_name(reason)
+    s.compacting = reason.name()
     // Between the rounds of a run it goes on.
     if reason is .Overflow || !s.messages.is_empty() && s.messages[s.messages.len() - 1] is .Assistant(_) { end_run(mut s, mut out) }
-    out.push(compaction_start(reason_name(reason)))
+    out.push(compaction_start(reason.name()))
     out
 }
 
@@ -1019,7 +1132,7 @@ priv fn mode_name(all: bool) -> str {
     if all { "all" } else { "one-at-a-time" }
 }
 
-/// The text of the newest reply that has any.
+/// `text` is that of the newest reply that has any.
 priv fn last_assistant_text(messages: [pi_blood.ai.message.Message]) -> std.json.Value {
     let at = messages.len()
     while at > 0 {
@@ -1060,13 +1173,15 @@ priv fn stats_data(s: State) -> std.json.Value {
     fields.push(("totalMessages", std.json.Value.from_u64(t.total)))
     fields.push(("tokens", tokens))
     fields.push(("cost", pi_blood.coding_agent.message_json.dollars_value(u.cost.total)))
-    if s.model.context_window > 0 { fields.push(("contextUsage", context_usage(s))) }
+    if window_of(s) > 0 { fields.push(("contextUsage", context_usage(s))) }
     object(move fields)
 }
 
+priv fn window_of(s: State) -> u64 { if s.model.is_virtual() { s.window } else { s.model.context_window } }
+
 /// Right after a compaction nobody knows how much context there is.
 priv fn context_usage(s: State) -> std.json.Value {
-    let window = std.json.Value.from_u64(s.model.context_window)
+    let window = std.json.Value.from_u64(window_of(s))
     if !s.gauge.known {
         return object([("tokens", .Null), ("contextWindow", window), ("percent", .Null)])
     }
@@ -1074,7 +1189,7 @@ priv fn context_usage(s: State) -> std.json.Value {
     object([
         ("tokens", std.json.Value.from_u64(tokens)),
         ("contextWindow", window),
-        ("percent", pi_blood.coding_agent.message_json.number(tokens.to_f64() * 100.0 / s.model.context_window.to_f64())),
+        ("percent", pi_blood.coding_agent.message_json.number(tokens.to_f64() * 100.0 / window_of(s).to_f64())),
     ])
 }
 

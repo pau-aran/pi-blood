@@ -51,8 +51,9 @@ priv fn activity_line(s: ViewState) -> Option<ActivityLine> {
     }
     let (sign_color, text, text_color) = match s.activity {
         .None | .Reloading => return .None,
-        .Working => (border, "Working", border),
-        .Compacting(.None) => (border, "Compacting context...$hint", border),
+        .Working if s.added.hides_working => return .None,
+        .Working => (border, if s.added.working.is_empty() { "Working" } else { s.added.working.clone() }, border),
+        .Compacting(.None | .Some(.Manual)) => (border, "Compacting context...$hint", border),
         .Compacting(.Some(.Threshold)) => (border, "Auto-compacting...$hint", border),
         .Compacting(.Some(.Overflow)) => (border, "The context is too long for the model, auto-compacting...$hint", border),
         .Summarizing => (s.theme.color("accent"), "Summarizing branch...$hint", muted),
@@ -62,7 +63,7 @@ priv fn activity_line(s: ViewState) -> Option<ActivityLine> {
 
 /// Whether something on screen changes with time alone.
 priv fn moves(s: ViewState) -> bool {
-    s.activity != .None || s.now_ns < s.scrolling.until_ns || has_note(s) || s.flash.is_new || s.now_ns < s.flash.until_ns || s.selection.pulls.is_some() || !s.aside.is_empty() || s.transcript.any({ entry => entry.kind is .ToolRunning | .Shell && entry.runs })
+    s.activity != .None || s.now_ns < s.scrolling.until_ns || has_note(s) || (if s.dialog is .Some(d) { d.until.is_some() } else { false }) || s.flash.is_new || s.now_ns < s.flash.until_ns || s.selection.pulls.is_some() || !s.aside.is_empty() || s.transcript.any({ entry => entry.kind is .ToolRunning | .Shell && entry.runs })
 }
 
 /// Runs `body` beside a task that asks for a new frame at each turn of the sign.
@@ -132,12 +133,12 @@ priv fn show_not_compacted(mut s: ViewState, reason: str) {
 }
 
 /// What the view shows of `progress` besides the model's own events.
-priv fn report_progress(progress: pi_blood.coding_agent.conversation.Progress, reporter: Reporter) needs { terminal.TermWakeSys } {
+priv fn report_progress(progress: pi_blood.coding_agent.conversation.Progress, reporter: Reporter) needs { pi_blood.coding_agent.extensions.Extensions, terminal.TermWakeSys } {
     match progress {
         .CompactionStart(why) => send_update(reporter, .Began(.Compacting(.Some(why)))),
         .CompactionEnd { outcome, .. } => {
             match outcome {
-                .Ok(done) => send_update(reporter, .Compacted(done.shown.clone())),
+                .Ok(done) => send_update(reporter, .Compacted { shown: done.shown.clone(), extras: extras_of(done.shown) }),
                 .Err(reason) => send_update(reporter, .NotCompacted(reason.clone())),
             }
             send_update(reporter, .Began(.Working))
@@ -150,7 +151,11 @@ priv fn report_progress(progress: pi_blood.coding_agent.conversation.Progress, r
             send_update(reporter, .RetryWait(wait.clone()))
         },
         .Problem(message) => send_update(reporter, .Warning(message.clone())),
+        .ExtensionFailed(error) => send_update(reporter, .TurnFailed(error.text())),
         .User(message) => if message is .User { content, .. } { send_update(reporter, .Prompt(written_part(content))) },
-        .Agent(_) | .System(_) | .Omitted(_) | .SummaryRetry(_) => (),
+        .Agent(_) | .System(_) | .Omitted(_) | .SummaryRetry(_) | .GoesOn | .Moved => (),
+        .Custom(message) => if own_message(message) is .Some(own) { send_update(reporter, .Own(own)) },
+        .EntryAppended(entry) => if own_entry(entry) is .Some(own) { send_update(reporter, .Own(own)) },
+        .Taken(text) => send_update(reporter, .Taken(text.clone())),
     }
 }

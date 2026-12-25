@@ -10,7 +10,7 @@ Move that pin deliberately; Pi changes daily.
 - Write our own prompts, themes, help text and artwork.
 - If a piece of Pi's source is ever copied, keep its MIT notice next to it.
 - Packages follow Pi's layout: `coding-agent` uses `agent`, which uses `ai`, never the reverse;
-  `tui` and `mcp` stand alone under `coding-agent`. Add a package only with the code that goes in it. Add each
+  `tui` and `mcp` stand alone under `coding-agent`, and `extension` stands alone for the programs of others. Add a package only with the code that goes in it. Add each
   dependency in the milestone that uses it.
 
 ## Scope
@@ -71,13 +71,13 @@ milestone is done when every documented item in its pages has a test or is liste
 - ChatGPT plans are asked over HTTP and not over a
   WebSocket, which Pi tries first. Requests with a sign-in say that pi_blood asks: Pi names GitHub's editor to Copilot and Anthropic's own
   program to Anthropic, and a provider may refuse a request that does not. OpenRouter's list of the models that a key may use is not fetched.
-- Models: `rank` and `label`, which only extensions set, and catalog updates from pi.dev (`pi update --models`): the
+- Models: `rank` and `label` of those that extensions register, and catalog updates from pi.dev (`pi update --models`): the
   list of built-in models is part of the program (`tools/catalog.py` writes it), and other ids of a provider work without being on it.
 - Environment: `PI_OFFLINE`, `PI_SKIP_VERSION_CHECK`, `PI_SELF_UPDATE_COMMAND`, `PI_PACKAGE_DIR` and `PI_RADIUS_GATEWAY` are
   about services and packages that are not here. Proxies that are reached by HTTPS or SOCKS are refused, as only
   tunnels through `http://` proxies are written (`http_proxy.blood`). The clipboard and `trash` programs do not get the markers.
 - The llama.cpp router with its `/llama` command, whose models `models.json` can name one by one.
-- Virtual models, `refreshModels` and custom streaming, which extensions register.
+- `refreshModels` and `oauth` of providers that extensions register.
 - Clouds: AWS profiles that sign in with `aws login` or need a code from a device, and Google's workload identity with a program
   or a certificate, for which Blood's HTTP client would need to present one. Pi's libraries would also ask EC2's metadata service
   when `AWS_PROFILE` names a profile that is not there.
@@ -123,9 +123,6 @@ milestone is done when every documented item in its pages has a test or is liste
 
 ### Left out of milestone 12
 
-- **Extension UI.** Of the records in Pi's `rpc-extension-ui.md`, `/mcp` sends `notify`, `select` and `input`. The others wait
-  for extensions, with the event `extension_error`, `cancelled: true` for a session command, and extension commands in
-  `get_commands`.
 - **Queries during a run.** `get_entries`, `get_tree` and `get_fork_messages` wait for the end of the run if the session is
   not saved. For a saved one a change of model, level or name is answered at once but shows there only with the next message.
 - **RPC without a key.** Without a key for any model pi_blood does not start; Pi starts with a model named `unknown`.
@@ -141,8 +138,7 @@ milestone is done when every documented item in its pages has a test or is liste
   names Pi; we have not published one, so we register instead.
 - **Problems of MCP servers in RPC mode.** The notice about them comes with the first prompt. Pi sends it once
   the servers have been tried after startup.
-- **Servers from extensions, tool annotations for permission extensions, and replacing the MCP support by an
-  extension.** They wait for extensions.
+- **Replacing the MCP support by an extension.** The one that is built in connects the servers of extensions too.
 - **Prompts, sampling and elicitation.** Pi's MCP page describes no use of server prompts, and Pi refuses the
   other two as well.
 - **`2026-07-28` extensions and servers started elsewhere (`PipeTransport`).** Pi's package has them for other
@@ -150,9 +146,13 @@ milestone is done when every documented item in its pages has a test or is liste
 
 ### Left out of milestone 14
 
+- **Extensions.** They are Blood programs that run as processes of their own, built by the `blood` toolchain when they are first
+  used, and speak lines of JSON. `packages/extension` is the API for them. It depends on no other package and none depends on it: a copy of
+  its source is part of `coding-agent` (`tools/extension_api.py` writes it), so that the program can build extensions by itself.
+  Its README lists what is not there: components, overlays and editors of an extension's own, Markdown transformers, pending
+  namespaces, and `prepareLoadout`.
 - **Packages.** npm sources and the npm dependencies of a git package: there is no JavaScript here, and Blood has no central
-  registry, so packages come from git and local paths. TypeScript extensions are listed as not loadable. Extensions in Blood
-  are listed too, and run once there is a loader. Git's own output is not passed on. Packages for one run with `-e git:…` are
+  registry, so packages come from git and local paths. TypeScript extensions are listed as not loadable. Git's own output is not passed on. Packages for one run with `-e git:…` are
   not fetched.
 - **Codemode.** Scripts are Blood, so those that Pi's documents show do not run. They start slower, as they are compiled, and
   none run without the `blood` toolchain. The functions have Blood's names, so a call to a model shows as

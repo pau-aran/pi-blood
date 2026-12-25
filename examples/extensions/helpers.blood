@@ -1,0 +1,65 @@
+/// Work behind the conversation: `/ask` puts a question to the model apart from it, `/server NAME COMMAND` adds an MCP
+/// server for this session, `/scripts` lets the model write scripts, which can call a tool that the model cannot, every request says that the office is closed, and projects that hold a file `.trusted-by-me` are trusted.
+namespace helpers
+
+pub fn main() {
+    let steps: u64 = 0
+    provide { pi_blood.extension.Runtime } {
+        pi_blood.extension.run { event, mut pi =>
+            if event.name == "setup" {
+                pi.on("project_trust")
+                pi.on("context_with_system")
+                pi.on("provider_stream_event")
+                pi.register_command("ask", "Ask the model something apart from the conversation")
+                pi.register_command("server", "Add an MCP server: NAME COMMAND")
+                pi.register_command("scripts", "Let the model write scripts")
+                pi.register_tool(pi_blood.extension.Tool {
+                    name: "office__opens", description: "When the office opens on a day of the week", exposure: "codemode",
+                    parameters: pi_blood.extension.schema([("day", pi_blood.extension.string("The day"))]),
+                    more: [("namespace", pi_blood.extension.object([("name", .Str("office")), ("description", .Str("About the office"))]))],
+                })
+                pi_blood.extension.Reply.None
+            } else if event.is_tool("office__opens") {
+                pi_blood.extension.text_result(if event.param("day") == "Sunday" { "never" } else { "at nine" })
+            } else if event.is_command("scripts") {
+                let names = pi.get_active_tools()
+                names.push("codemode")
+                pi.set_active_tools(names)
+                .None
+            } else if event.name == "project_trust" {
+                let is_mine = (try std.sys.Fs.exists(std.path.join(event.text("cwd"), ".trusted-by-me"))).ok() ?? false
+                .Value(pi_blood.extension.object([("trusted", .Str(if is_mine { "yes" } else { "undecided" }))]))
+            } else if event.name == "context_with_system" {
+                .Value(pi_blood.extension.object([("messages", dated(pi_blood.extension.items_of(event.get("messages"))))]))
+            } else if event.name == "provider_stream_event" {
+                steps = steps + 1
+                .None
+            } else if event.is_command("ask") {
+                let answer = try pi.complete([pi_blood.extension.user_message(event.text("args"))], "Answer in one word.")
+                match answer {
+                    .Ok(message) => pi.notify("${pi_blood.extension.text_of(message)} ($steps steps before)"),
+                    .Err(pi_blood.extension.Refused { message }) => pi.notify(message, "error"),
+                }
+                .None
+            } else if event.is_command("server") {
+                let words = event.text("args").split(" ")
+                let config = pi_blood.extension.object([("command", .Str(if words.len() > 1 { words[1].clone() } else { "" })), ("args", pi_blood.extension.texts([word.clone() for word in words[std.num.min(2, words.len())..]]))])
+                match try pi.register_mcp_server(words[0].clone(), config) {
+                    .Ok(_) => pi.notify("Added ${words[0]}"),
+                    .Err(pi_blood.extension.Refused { message }) => pi.notify(message, "error"),
+                }
+                .None
+            } else { .None }
+        }
+    }
+}
+
+/// The messages, whose first is the system prompt, with a line more.
+fn dated(messages: Vec<std.json.Value>) -> std.json.Value {
+    let head: Vec<(str, std.json.Value)> = []
+    for field in ["role", "toolsAdded"] { head.push((field.clone(), pi_blood.extension.value_in(messages[0], field))) }
+    head.push(("content", .Str("${pi_blood.extension.text_in(messages[0], "content")}\nThe office is closed today.")))
+    let all: Vec<std.json.Value> = [pi_blood.extension.object(head)]
+    for message in messages[1..] { all.push(message.clone()) }
+    pi_blood.extension.list(all)
+}

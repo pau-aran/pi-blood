@@ -71,6 +71,7 @@ A program decides what a conversation can reach, by the layers that it provides:
 |---|---|---|
 | `http.Client` | `http.Client.Reactor(…)`, with `http.DnsLookup` | `http.Client.Stub` answers in tests. Allow plain HTTP and private addresses in the configuration for a model on your own machine |
 | `pi_blood.coding_agent.mcp.Mcp` | `Mcp.None` | `Mcp.Connected(servers)` for the servers of `mcp.json`, or a layer that adds tools, as in `own_tools.blood` |
+| `pi_blood.coding_agent.extensions.Extensions` | `Extensions.None` | `Extensions.Running(hub)` for [extensions](../packages/extension/README.md) in programs of their own |
 | `std.sys.Fs`, `std.sys.Process`, `std.sys.Env`, … | `std.sys.Host` | `std.sys.MemFs`, `std.sys.Env.Fixed` |
 | `std.tasks.Tasks` | `std.tasks.PoolTasks` | |
 

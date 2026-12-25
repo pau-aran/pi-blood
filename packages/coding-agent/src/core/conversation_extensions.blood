@@ -1,0 +1,705 @@
+/// What extensions hear of a conversation, and what they do to it. Pi's docs/extensions.md has the events.
+namespace pi_blood.coding_agent.conversation
+
+/// What the running extensions add to a conversation.
+pub struct Additions {
+    pub tools: Vec<pi_blood.coding_agent.extensions.Owned> = [],
+    pub commands: Vec<NamedCommand> = [],
+    /// As `Registry.extend` takes them.
+    pub providers: Vec<(str, std.json.Value)> = [],
+    /// As `Registry.extend` takes them, each with the place of its extension.
+    pub virtual_models: Vec<(u64, pi_blood.ai.provider.Model)> = [],
+    /// The providers whose replies an extension brings, with its place.
+    pub streamers: Vec<(u64, str)> = [],
+    /// What words start with that extensions complete, and the places of those.
+    pub triggers: Vec<(u64, str)> = [],
+    pub shortcuts: Vec<NamedShortcut> = [],
+    /// Where each extension was loaded from.
+    pub loaded: Vec<(str, pi_blood.coding_agent.resources.Origin)> = [],
+}
+
+/// A shortcut of the extension at `at`, which was loaded from `path`.
+pub struct NamedShortcut { pub at: u64, pub path: str, pub shortcut: pi_blood.coding_agent.extensions.Shortcut }
+
+/// A command as the user types it, and the extension at `at` that runs it.
+pub struct NamedCommand { pub name: str, pub at: u64, pub command: pi_blood.coding_agent.extensions.Command, pub source_info: std.json.Value }
+
+/// The first extension to register a tool or a provider has it. Commands of the same name get `:1`, `:2` and so on.
+pub fn additions_of(cards: Vec<pi_blood.coding_agent.extensions.Card>) -> Additions {
+    let all = Additions {}
+    for card in cards {
+        for tool in card.tools {
+            if owner_of(all.tools, tool.spec.name).is_none() { all.tools.push(pi_blood.coding_agent.extensions.Owned { at: card.at, tool: tool.clone() }) }
+        }
+        all.providers.append_cloned(card.providers)
+        for (name, config) in card.providers { if pi_blood.coding_agent.extensions.flag_in(config, "stream") { all.streamers.push((card.at, name.clone())) } }
+        for model in card.virtual_models { all.virtual_models.push((card.at, pi_blood.coding_agent.registry.virtual_model(model))) }
+        all.loaded.push((card.path.clone(), card.origin.clone()))
+        for trigger in card.triggers { all.triggers.push((card.at, trigger.clone())) }
+        for shortcut in card.shortcuts { all.shortcuts.push(NamedShortcut { at: card.at, path: card.path.clone(), shortcut: shortcut.clone() }) }
+    }
+    for card in cards {
+        for command in card.commands {
+            let same: u64 = 0
+            let before: u64 = 0
+            for other in cards {
+                for twin in other.commands {
+                    if twin.name != command.name { continue }
+                    same += 1
+                    if other.at < card.at { before += 1 }
+                }
+            }
+            let name = if same > 1 { "${command.name}:${before + 1}" } else { command.name.clone() }
+            all.commands.push(NamedCommand { name, at: card.at, command: command.clone(), source_info: pi_blood.coding_agent.extensions.source_info(card) })
+        }
+    }
+    all
+}
+
+/// The names of the tools to start with. Those of extensions count as built in for `--tools` and `--exclude-tools`, but
+/// `--no-builtin-tools` leaves them.
+priv fn starting_tools(options: StartOptions, usual: Vec<str>) -> Vec<str> fails { ConversationError } {
+    let available = builtin_tool_names()
+    let defaults: Vec<str> = if options.tools.no_builtin_tools { [] } else { usual.clone() }
+    for owner in options.additions.tools {
+        if !available.contains(owner.tool.spec.name) { available.push(owner.tool.spec.name.clone()) }
+        if owner.tool.default_active && !defaults.contains(owner.tool.spec.name) { defaults.push(owner.tool.spec.name.clone()) }
+    }
+    let selection = options.tools.clone()
+    selection.no_builtin_tools = selection.no_builtin_tools && options.additions.tools.is_empty()
+    pi_blood.coding_agent.tool_selection.resolve(selection, available.view_of(), defaults.view_of()) catch {
+        pi_blood.coding_agent.tool_selection.BadSelection { message } => fail ConversationError { message },
+    }
+}
+
+/// A message on its way into the conversation: the user's, or one of an extension's own type.
+priv enum Draft { User { message: pi_blood.ai.message.Message }, Own { fields: std.json.Value } }
+
+/// What extensions have sent, until its time comes.
+priv struct Outbox {
+    /// For the next request.
+    steering: Vec<Sent> = [],
+    /// For when the model has finished.
+    follow_up: Vec<Sent> = [],
+    /// For the user's next prompt.
+    next_turn: Vec<Sent> = [],
+    /// Instructions of a compaction that is to follow the run.
+    compaction: Option<str> = .None,
+    leaves: bool = false,
+}
+
+/// `Message` has the fields of a custom message. `Prompt` stands for the user's words.
+priv enum Sent { Message { fields: std.json.Value }, Prompt { input: Input, expands: bool } }
+
+/// Tells extensions what there is to know. That is only worth its time if there are any.
+fn Conversation.share(c: Conversation) needs { pi_blood.coding_agent.extensions.Extensions } {
+    if c.has_extensions() { pi_blood.coding_agent.extensions.Extensions.learn(c.facts()) }
+}
+
+fn Conversation.has_extensions(c: Conversation) -> bool needs { pi_blood.coding_agent.extensions.Extensions } { !pi_blood.coding_agent.extensions.Extensions.cards().is_empty() }
+
+fn Conversation.facts(c: Conversation) -> pi_blood.coding_agent.extensions.Facts {
+    let gauge = c.gauge()
+    let window = c.real_model().context_window
+    let tools: Vec<std.json.Value> = []
+    for tool in all_tools() {
+        if owner_of(c.owned, tool.name).is_some() { continue }
+        tools.push(pi_blood.coding_agent.extensions.object([
+            ("name", .Str(tool.name.clone())), ("description", .Str(tool.description.clone())), ("parameters", std.json.Value.parse(tool.parameters) ?? .Null), ("exposure", .Str("direct")),
+            ("sourceInfo", pi_blood.coding_agent.extensions.object([("path", .Str("<builtin:${tool.name}>")), ("source", .Str("builtin")), ("scope", .Str("temporary")), ("origin", .Str("top-level"))])),
+        ]))
+    }
+    pi_blood.coding_agent.extensions.Facts {
+        cwd: c.cwd.clone(), trusted: c.settings.trusted, session_id: c.session.id.clone(), session_file: c.session.file() ?? "",
+        session_name: c.session.name() ?? "", leaf: c.session.leaf.clone() ?? "", entries: [entry.value.clone() for entry in c.session.entries],
+        model: pi_blood.coding_agent.message_json.model_value(c.model), models: [pi_blood.coding_agent.message_json.model_value(model) for model in c.registry.available()],
+        thinking: c.thinking.name(), active_tools: [tool.name.clone() for tool in c.tools], tools, commands: c.commands(), system_prompt: c.own_prompt(),
+        settings: c.settings.values.clone(),
+        usage: pi_blood.coding_agent.extensions.object([
+            ("tokens", if gauge.known { std.json.Value.from_u64(gauge.tokens) } else { .Null }), ("contextWindow", std.json.Value.from_u64(window)),
+            ("percent", if gauge.known && window > 0 { std.json.Value.from_f64(gauge.tokens.to_f64() * 100.0 / window.to_f64()) } else { .Null }),
+        ]),
+    }
+}
+
+/// Lets extensions have what the user has sent: a command of theirs runs, and `input` handlers may change or
+/// take the rest. Returns what is left for the model. `run_inputs` does this itself unless it was done before.
+pub fn Conversation.receive(mut c: Conversation, input: Input, cancel: std.tasks.CancelSource, report: Progress -> ()) -> Option<Input>
+    needs { http.Client, pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+{
+    if input.received { return .Some(input.clone()) }
+    if c.run_command(input.text, cancel, report) { return .None }
+    let left = offer_input(input, "", if c.running { "steer" } else { "" }, cancel)
+    c.perform_actions(report)
+    left
+}
+
+/// Has every `input` handler look at `input`. `source` is empty for the user, and `during` is how it is queued
+/// if there is a run. Returns what is left for the model.
+pub fn offer_input(input: Input, source: str, during: str, cancel: std.tasks.CancelSource) -> Option<Input> needs { pi_blood.coding_agent.extensions.Extensions } {
+    if pi_blood.coding_agent.extensions.Extensions.listeners("input").is_empty() { return .Some(Input { received: true, ..input.clone() }) }
+    let from = if !source.is_empty() { source.clone() } else if pi_blood.coding_agent.extensions.Extensions.facts().mode == "rpc" { "rpc" } else { "interactive" }
+    let fields: Vec<(str, std.json.Value)> = [("text", .Str(input.text.clone())), ("source", .Str(from))]
+    if !input.images.is_empty() { fields.push(("images", pi_blood.coding_agent.message_json.parts_value(input.images.view_of()))) }
+    if !during.is_empty() { fields.push(("streamingBehavior", .Str(during.clone()))) }
+    let handled = false
+    let event = pi_blood.coding_agent.extensions.consult(pi_blood.coding_agent.extensions.event("input", fields), cancel) { answer, mut event =>
+        let action = pi_blood.coding_agent.extensions.text_in(answer, "action")
+        if action == "transform" { pi_blood.coding_agent.extensions.take_fields(answer, ["text", "images"], mut event) }
+        handled = action == "handled"
+        !handled
+    }
+    if handled { return .None }
+    let images = (try pi_blood.coding_agent.message_json.parts_from(pi_blood.coding_agent.extensions.value_in(event, "images"))).ok() ?? input.images.clone()
+    .Some(Input { text: pi_blood.coding_agent.extensions.text_in(event, "text"), images, received: true })
+}
+
+/// Runs `text` if it is a command of an extension. Returns whether it was one.
+fn Conversation.run_command(mut c: Conversation, text: str, cancel: std.tasks.CancelSource, report: Progress -> ()) -> bool
+    needs { http.Client, pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+{
+    let .Some((command, args)) = command_in(c.options.additions, text) else { return false }
+    c.share()
+    let event = pi_blood.coding_agent.extensions.event("command", [("name", .Str(command.command.name.clone())), ("args", .Str(args))])
+    let _ = pi_blood.coding_agent.extensions.Extensions.send(command.at, event, cancel) { method, params => c.serve(method, params, cancel, report) }
+    c.perform_actions(report)
+    c.share()
+    true
+}
+
+/// The command that `text` calls, and what follows its name.
+pub fn command_in(additions: Additions, text: str) -> Option<(NamedCommand, str)> {
+    if !text.starts_with("/") { return .None }
+    let end = text.find(" ") ?? text.len()
+    for command in additions.commands {
+        if command.name == text[1..end] { return .Some((command.clone(), text[std.num.min(end + 1, text.len())..].clone())) }
+    }
+    .None
+}
+
+pub fn Conversation.additions(c: Conversation) -> view Additions from { c } { c.options.additions }
+
+/// Runs what the shortcut `key` of the extension at `at` does.
+pub fn Conversation.press(mut c: Conversation, at: u64, key: str, cancel: std.tasks.CancelSource, report: Progress -> ())
+    needs { http.Client, pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+{
+    c.share()
+    let _ = pi_blood.coding_agent.extensions.Extensions.send(at, pi_blood.coding_agent.extensions.event("shortcut", [("key", .Str(key.clone()))]), cancel) { method, params => c.serve(method, params, cancel, report) }
+    c.perform_actions(report)
+}
+
+/// The drafts for the next request: what the user has sent and what extensions have, with the
+/// `before_agent_start` handlers' own if this is the first of a run.
+fn Conversation.take_drafts(mut c: Conversation, given: Vec<Input>, is_first: bool, cancel: std.tasks.CancelSource, report: Progress -> ()) -> Vec<Draft>
+    needs { http.Client, pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    fails { ConversationError }
+{
+    let drafts: Vec<Draft> = []
+    for input in given {
+        if c.receive(input, cancel, report) is .Some(left) { drafts.push(.User(c.user_message(left, true)?)) } else { report(.Taken(input.text.clone())) }
+    }
+    let sent = std.mem.take(mut c.outbox.steering)
+    if is_first && !drafts.is_empty() { sent.append_move(std.mem.take(mut c.outbox.next_turn)) }
+    for item in sent {
+        match item {
+            .Message(fields) => drafts.push(.Own(fields.clone())),
+            .Prompt { input, expands } => if offer_input(input, "extension", if is_first { "" } else { "steer" }, cancel) is .Some(left) { drafts.push(.User(c.user_message(left, expands)?)) },
+        }
+    }
+    if is_first && !drafts.is_empty() { c.prepare_agent(mut drafts, cancel, report) }
+    drafts
+}
+
+fn Conversation.prepare_agent(mut c: Conversation, mut drafts: Vec<Draft>, cancel: std.tasks.CancelSource, report: Progress -> ())
+    needs { pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
+{
+    if pi_blood.coding_agent.extensions.Extensions.listeners("before_agent_start").is_empty() { return }
+    let .Some(fields) = first_fields(drafts[0]) else { return }
+    let before = c.own_prompt()
+    fields.push(("systemPrompt", .Str(before.clone())))
+    fields.push(("systemPromptOptions", c.prompt_options()))
+    let (added, wanted) = before_start(fields, cancel)
+    for draft in added { drafts.push(draft.clone()) }
+    c.perform_actions(report)
+    if wanted != before { c.forced_system = .Some(wanted) }
+}
+
+/// How `before_agent_start` shows what a run starts with.
+priv fn first_fields(draft: Draft) -> Option<Vec<(str, std.json.Value)>> needs { std.sys.Clock } {
+    match draft {
+        .User(.User { content, .. }) => {
+            let images = [part.clone() for part in content if !(part is .Text(_))]
+            let fields: Vec<(str, std.json.Value)> = [("messageType", .Str("user")), ("prompt", .Str(pi_blood.ai.message.text_of(content)))]
+            if !images.is_empty() { fields.push(("images", pi_blood.coding_agent.message_json.parts_value(images.view_of()))) }
+            .Some(fields)
+        },
+        .Own(message) => .Some([("messageType", .Str("custom")), ("message", own_message(message, now_ms()))]),
+        _ => .None,
+    }
+}
+
+/// The messages that `before_agent_start` handlers add, and the system prompt that they leave.
+priv fn before_start(fields: Vec<(str, std.json.Value)>, cancel: std.tasks.CancelSource) -> (Vec<Draft>, str) needs { pi_blood.coding_agent.extensions.Extensions } {
+    let added: Vec<Draft> = []
+    let event = pi_blood.coding_agent.extensions.consult(pi_blood.coding_agent.extensions.event("before_agent_start", fields), cancel) { answer, mut event =>
+        if answer.get_view("message") is .Some(message) { added.push(.Own(message.to_owned())) }
+        pi_blood.coding_agent.extensions.take_fields(answer, ["systemPrompt"], mut event)
+        true
+    }
+    (added, pi_blood.coding_agent.extensions.text_in(event, "systemPrompt"))
+}
+
+/// What the system prompt was built from, as Pi's `systemPromptOptions` has it.
+fn Conversation.prompt_options(c: Conversation) -> std.json.Value {
+    let snippets: Vec<(str, std.json.Value)> = [(tool.name.clone(), std.json.Value.Str(tool.description.clone())) for tool in c.tools]
+    let files = [pi_blood.coding_agent.extensions.object([("path", .Str(file.path.clone())), ("content", .Str(file.text.clone()))]) for file in c.prompt.files]
+    let skills = [pi_blood.coding_agent.extensions.object([("name", .Str(skill.name.clone())), ("description", .Str(skill.description.clone())), ("filePath", .Str(skill.path.clone()))]) for skill in c.prompt.skills]
+    let fields: Vec<(str, std.json.Value)> = [
+        ("selectedTools", pi_blood.coding_agent.extensions.texts([tool.name.clone() for tool in c.tools])), ("toolSnippets", pi_blood.coding_agent.extensions.object(snippets)),
+        ("cwd", .Str(c.cwd.clone())), ("model", pi_blood.coding_agent.extensions.object([("provider", .Str(c.model.provider.clone())), ("id", .Str(c.model.id.clone())), ("name", .Str(c.model.name.clone()))])), ("contextFiles", pi_blood.coding_agent.extensions.list(files)), ("skills", pi_blood.coding_agent.extensions.list(skills)),
+    ]
+    if c.prompt.custom is .Some(text) { fields.push(("customPrompt", .Str(text.clone()))) }
+    if c.prompt.append is .Some(text) { fields.push(("appendSystemPrompt", .Str(text.clone()))) }
+    pi_blood.coding_agent.extensions.object(fields)
+}
+
+/// Has the MCP servers that extensions want now.
+pub fn adopt_servers() needs { pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp } {
+    let all: Vec<pi_blood.coding_agent.mcp.Registered> = []
+    for card in pi_blood.coding_agent.extensions.Extensions.cards() {
+        for (name, config) in card.servers { all.push(pi_blood.coding_agent.mcp.Registered { name: name.clone(), config: config.clone(), path: card.path.clone() }) }
+    }
+    pi_blood.coding_agent.mcp.Mcp.adopt(all)
+}
+
+/// Whether extensions have sent something that keeps the run going once the model has finished.
+fn Conversation.has_drafts(mut c: Conversation, stop: pi_blood.ai.message.StopReason, cancel: std.tasks.CancelSource) -> bool {
+    if cancel.is_cancelled() || stop is .Error | .Aborted { return false }
+    if c.outbox.steering.is_empty() { c.outbox.steering = std.mem.take(mut c.outbox.follow_up) }
+    !c.outbox.steering.is_empty()
+}
+
+fn Conversation.begin_turn(c: Conversation, mut run: Run, cancel: std.tasks.CancelSource) needs { pi_blood.coding_agent.extensions.Extensions, std.sys.Clock } {
+    pi_blood.coding_agent.extensions.Extensions.set_busy(true)
+    if !run.open {
+        run = Run { open: true, from: c.messages.len() }
+        c.share()
+        pi_blood.coding_agent.extensions.tell(pi_blood.coding_agent.extensions.event("agent_start"), cancel)
+    }
+    pi_blood.coding_agent.extensions.tell(
+        pi_blood.coding_agent.extensions.event("turn_start", [("turnIndex", std.json.Value.from_u64(run.turn)), ("timestamp", std.json.Value.from_u64(now_ms()))]), cancel)
+}
+
+/// Puts `draft` in the conversation, as the `message_end` handlers leave it.
+fn Conversation.add_draft(mut c: Conversation, draft: Draft, cancel: std.tasks.CancelSource, report: Progress -> ())
+    needs { pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { ConversationError }
+{
+    match draft {
+        .User(given) => {
+            let message = finished(given, cancel) ?? given.clone()
+            save(mut c.session, .Message(message.clone()))?
+            c.messages.push(message.clone())
+            c.share_last()
+            report(.User(message))
+        },
+        .Own(fields) => {
+            let message = own_message(fields, now_ms())
+            start_and_end(message, cancel)
+            c.append_own(fields, message, report)?
+        },
+    }
+}
+
+/// Saves the custom message `fields`, which reads as `message`, and shows it to the model from now on.
+fn Conversation.append_own(mut c: Conversation, fields: std.json.Value, message: std.json.Value, report: Progress -> ())
+    needs { pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { ConversationError }
+{
+    let kept: Vec<(str, std.json.Value)> = []
+    for name in ["customType", "content", "display", "details"] { if fields.get_view(name).is_some() { kept.push((name.clone(), pi_blood.coding_agent.extensions.value_in(fields, name))) } }
+    let read = pi_blood.coding_agent.message_json.from_value(message) catch {
+        pi_blood.coding_agent.message_json.BadMessage { field } => fail ConversationError { message: "An extension sent a message with a bad $field" },
+    }
+    save(mut c.session, .Own { kind: "custom_message", fields: kept })?
+    if read is .Some(message) { c.messages.push(message.clone()) }
+    c.share_last()
+    report(.Custom(message.clone()))
+}
+
+fn Conversation.share_last(c: Conversation) needs { pi_blood.coding_agent.extensions.Extensions } {
+    let n = c.session.entries.len()
+    if n > 0 { pi_blood.coding_agent.extensions.Extensions.learn_entry(c.session.entries[n - 1].value) }
+}
+
+/// A custom message as Pi's message types have it.
+priv fn own_message(fields: std.json.Value, timestamp: u64) -> std.json.Value {
+    let all: Vec<(str, std.json.Value)> = [("role", .Str("custom"))]
+    for name in ["customType", "content", "display", "details"] { if fields.get_view(name).is_some() { all.push((name.clone(), pi_blood.coding_agent.extensions.value_in(fields, name))) } }
+    if fields.get_view("display").is_none() { all.push(("display", .Bool(true))) }
+    all.push(("timestamp", std.json.Value.from_u64(timestamp)))
+    pi_blood.coding_agent.extensions.object(all)
+}
+
+/// Tells of a message that starts and ends at once. Returns what the `message_end` handlers put in its place.
+priv fn start_and_end(message: std.json.Value, cancel: std.tasks.CancelSource) -> Option<std.json.Value> needs { pi_blood.coding_agent.extensions.Extensions } {
+    pi_blood.coding_agent.extensions.tell(pi_blood.coding_agent.extensions.event("message_start", [("message", message.clone())]), cancel)
+    end_message(message, cancel)
+}
+
+priv fn end_message(message: std.json.Value, cancel: std.tasks.CancelSource) -> Option<std.json.Value> needs { pi_blood.coding_agent.extensions.Extensions } {
+    let is_changed = false
+    let role = pi_blood.coding_agent.extensions.text_in(message, "role")
+    let event = pi_blood.coding_agent.extensions.consult(pi_blood.coding_agent.extensions.event("message_end", [("message", message.clone())]), cancel) { answer, mut event =>
+        // A message keeps its role.
+        if pi_blood.coding_agent.extensions.text_in(pi_blood.coding_agent.extensions.value_in(answer, "message"), "role") == role {
+            pi_blood.coding_agent.extensions.take_fields(answer, ["message"], mut event)
+            is_changed = true
+        }
+        true
+    }
+    if is_changed { .Some(pi_blood.coding_agent.extensions.value_in(event, "message")) } else { .None }
+}
+
+/// `message` as the handlers of `message_end` want it, if they want it changed.
+priv fn finished(message: pi_blood.ai.message.Message, cancel: std.tasks.CancelSource) -> Option<pi_blood.ai.message.Message> needs { pi_blood.coding_agent.extensions.Extensions } {
+    if !hears_messages() { return .None }
+    let changed = start_and_end(pi_blood.coding_agent.message_json.to_value(message), cancel)?
+    pi_blood.coding_agent.message_json.from_value(changed) ?? .None
+}
+
+priv fn hears_messages() -> bool needs { pi_blood.coding_agent.extensions.Extensions } {
+    !pi_blood.coding_agent.extensions.Extensions.listeners("message_start").is_empty() || !pi_blood.coding_agent.extensions.Extensions.listeners("message_end").is_empty()
+}
+
+/// `finished` for a tool result.
+priv fn finished_result(message: pi_blood.ai.message.Message, cancel: std.tasks.CancelSource) -> Option<pi_blood.ai.message.ToolResult> needs { pi_blood.coding_agent.extensions.Extensions } {
+    if !(message is .ToolResult(_)) { return .None }
+    let .ToolResult(changed) = finished(message, cancel)? else { return .None }
+    .Some(changed)
+}
+
+/// Tells of the steps of a tool, some time soon: nobody can change anything there.
+priv fn hint_of(event: pi_blood.ai.message.Event) needs { pi_blood.coding_agent.extensions.Extensions } {
+    let hint = match event {
+        .ToolStart(call) => pi_blood.coding_agent.extensions.event("tool_execution_start", call_fields(call)),
+        .ToolUpdate { call, partial } => {
+            let fields = call_fields(call)
+            fields.push(("partialResult", result_value(partial)))
+            pi_blood.coding_agent.extensions.event("tool_execution_update", fields)
+        },
+        .ToolEnd(result) => {
+            let fields: Vec<(str, std.json.Value)> = [
+                ("toolCallId", .Str(result.call_id.clone())), ("toolName", .Str(result.tool_name.clone())), ("result", result_value(result)), ("isError", .Bool(result.is_error)),
+            ]
+            if result.duration_ms is .Some(ms) { fields.push(("durationMs", std.json.Value.from_u64(ms))) }
+            pi_blood.coding_agent.extensions.event("tool_execution_end", fields)
+        },
+        _ => return,
+    }
+    pi_blood.coding_agent.extensions.Extensions.post(hint)
+}
+
+priv fn call_fields(call: pi_blood.ai.message.ToolCall) -> Vec<(str, std.json.Value)> {
+    [("toolCallId", .Str(call.id.clone())), ("toolName", .Str(call.name.clone())), ("args", call.arguments.clone())]
+}
+
+priv fn result_value(result: pi_blood.ai.message.ToolResult) -> std.json.Value {
+    let whole = pi_blood.coding_agent.message_json.to_value(.ToolResult(result.clone()))
+    let fields: Vec<(str, std.json.Value)> = [("content", pi_blood.coding_agent.extensions.value_in(whole, "content"))]
+    if whole.get_view("details").is_some() { fields.push(("details", pi_blood.coding_agent.extensions.value_in(whole, "details"))) }
+    if result.structured is .Some(structured) { fields.push(("structuredContent", structured.clone())) }
+    pi_blood.coding_agent.extensions.object(fields)
+}
+
+/// What the `context` and `context_with_system` handlers want the model to see, if there are any.
+fn Conversation.shown_messages(c: Conversation, cancel: std.tasks.CancelSource) -> Option<Vec<pi_blood.ai.message.Message>> needs { pi_blood.coding_agent.extensions.Extensions } {
+    if pi_blood.coding_agent.extensions.Extensions.listeners("context").is_empty() { return .None }
+    let values = [pi_blood.coding_agent.message_json.to_value(message) for message in c.messages]
+    for other in c.session.other_messages() ?? [] {
+        if other.in_context && other.at < values.len() { values[other.at] = other.value.clone() }
+    }
+    let before = pi_blood.coding_agent.extensions.list(values)
+    let event = pi_blood.coding_agent.extensions.consult(pi_blood.coding_agent.extensions.event("context", [("messages", before)]), cancel) { answer, mut event =>
+        pi_blood.coding_agent.extensions.take_fields(answer, ["messages"], mut event)
+        true
+    }
+    let shown: Vec<pi_blood.ai.message.Message> = []
+    for value in pi_blood.coding_agent.extensions.items_in(event, "messages") {
+        if (pi_blood.coding_agent.message_json.from_value(value) ?? .None) is .Some(message) { shown.push(message.clone()) }
+    }
+    .Some(shown)
+}
+
+/// `ask`, with everything that extensions hear of a reply.
+priv fn asked_openly(
+    c: Conversation, to: Result<Target, str>, system: str, messages: Vec<pi_blood.ai.message.Message>, tools: Vec<pi_blood.ai.message.ToolSpec>, session_id: str,
+    cache: pi_blood.ai.provider.CacheUse, cancel: std.tasks.CancelSource, emit: pi_blood.ai.message.Event -> (),
+) -> pi_blood.ai.message.Assistant needs { http.Client, pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    let (prompt, known, offered) = (system.clone(), messages.clone(), tools.clone())
+    if !pi_blood.coding_agent.extensions.Extensions.listeners("context_with_system").is_empty() {
+        let .Some(left) = whole_context(system, messages, tools, cancel) else { return unasked(c.model, "An extension took the system message out of the context") }
+        prompt = left.0.clone()
+        known = left.1.clone()
+        offered = left.2.clone()
+    }
+    let wants_steps = !pi_blood.coding_agent.extensions.Extensions.listeners("message_update").is_empty()
+    let started = false
+    let reply = ask(c, to, prompt, known, offered, session_id, cache, cancel) { event =>
+        if event is .Step { step, .. } {
+            if step is .Open(reply) {
+                started = true
+                pi_blood.coding_agent.extensions.tell(
+                    pi_blood.coding_agent.extensions.event("message_start", [("message", pi_blood.coding_agent.extensions.with_field(pi_blood.coding_agent.message_json.to_value(.Assistant(pi_blood.ai.message.Assistant { stop: .Stop, error: .None, ..reply.clone() })), "stopReason", .Str("pending")))]), cancel)
+            } else if wants_steps { pi_blood.coding_agent.extensions.Extensions.post(pi_blood.coding_agent.extensions.event("message_update", [("assistantMessageEvent", step_value(step))])) }
+        }
+        emit(event)
+    }
+    if !hears_messages() { return reply }
+    let whole = pi_blood.coding_agent.message_json.to_value(.Assistant(reply.clone()))
+    let changed = if started { end_message(whole, cancel) } else { start_and_end(whole, cancel) }
+    if changed is .Some(value) && (pi_blood.coding_agent.message_json.from_value(value) ?? .None) is .Some(.Assistant(other)) { return pi_blood.ai.message.Assistant { loose_tools: reply.loose_tools, ..other } }
+    reply
+}
+
+/// The system prompt, messages and tools that `context_with_system` handlers leave of a request; `.None` if they
+/// have dropped the system message, without which there is no request.
+priv fn whole_context(system: str, messages: Vec<pi_blood.ai.message.Message>, tools: Vec<pi_blood.ai.message.ToolSpec>, cancel: std.tasks.CancelSource)
+    -> Option<(str, Vec<pi_blood.ai.message.Message>, Vec<pi_blood.ai.message.ToolSpec>)>
+    needs { pi_blood.coding_agent.extensions.Extensions }
+{
+    let named = [pi_blood.coding_agent.extensions.object([("name", .Str(tool.name.clone())), ("description", .Str(tool.description.clone())), ("parameters", std.json.Value.parse(tool.parameters) ?? .Null)]) for tool in tools]
+    let all: Vec<std.json.Value> = [pi_blood.coding_agent.extensions.object([("role", .Str("system")), ("content", .Str(system.clone())), ("toolsAdded", pi_blood.coding_agent.extensions.list(named))])]
+    for message in messages { all.push(pi_blood.coding_agent.message_json.to_value(message)) }
+    let event = pi_blood.coding_agent.extensions.consult(pi_blood.coding_agent.extensions.event("context_with_system", [("messages", pi_blood.coding_agent.extensions.list(all))]), cancel) { answer, mut event =>
+        pi_blood.coding_agent.extensions.take_fields(answer, ["messages"], mut event)
+        true
+    }
+    let left = pi_blood.coding_agent.extensions.items_in(event, "messages")
+    if left.is_empty() || pi_blood.coding_agent.extensions.text_in(left[0], "role") != "system" { return .None }
+    let kept = [pi_blood.coding_agent.extensions.text_in(tool, "name") for tool in pi_blood.coding_agent.extensions.items_in(left[0], "toolsAdded")]
+    let rest: Vec<pi_blood.ai.message.Message> = []
+    for value in left[1..] { if (pi_blood.coding_agent.message_json.from_value(value) ?? .None) is .Some(message) { rest.push(message.clone()) } }
+    .Some((pi_blood.coding_agent.extensions.text_in(left[0], "content"), rest, [tool.clone() for tool in tools if kept.contains(tool.name)]))
+}
+
+/// A step of a reply as Pi's `assistantMessageEvent`.
+priv fn step_value(step: pi_blood.ai.message.Step) -> std.json.Value {
+    let (kind, stage, at) = match step {
+        .Open(_) => return .Null,
+        .Start { at, block } => (block.kind(), "start", at),
+        .Delta { at, kind, .. } => (kind, "delta", at),
+        .End { at, block } => (block.kind(), "end", at),
+    }
+    let name = match kind { .Text => "text", .Thinking => "thinking", .Call => "toolcall" }
+    let fields: Vec<(str, std.json.Value)> = [("type", .Str("${name}_$stage")), ("contentIndex", std.json.Value.from_u64(at))]
+    match step {
+        .Delta { text, .. } => fields.push(("delta", .Str(text.clone()))),
+        .End { block: .Text { text, .. }, .. } | .End { block: .Thinking { text, .. }, .. } => fields.push(("content", .Str(text.clone()))),
+        .End { block, .. } => fields.push(("toolCall", pi_blood.coding_agent.message_json.block_value(block))),
+        _ => {},
+    }
+    pi_blood.coding_agent.extensions.object(fields)
+}
+
+/// Tells of the end of a turn. Returns whether a handler wants the model to go on.
+fn Conversation.end_turn(mut c: Conversation, mut run: Run, stop: pi_blood.ai.message.StopReason, cancel: std.tasks.CancelSource, report: Progress -> ()) -> bool
+    needs { pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { ConversationError }
+{
+    c.perform_actions(report)
+    let index = run.turn
+    run.turn += 1
+    if pi_blood.coding_agent.extensions.Extensions.listeners("turn_end").is_empty() { return false }
+    c.share()
+    let at = c.messages.len()
+    while at > 0 && !(c.messages[at - 1] is .Assistant(_)) { at -= 1 }
+    if at == 0 { return false }
+    let ids = try c.session.context()
+    let id_of: Vec<str> = if ids is .Ok(items) { [item.entry_id.clone() for item in items] } else { [] }
+    let results = [pi_blood.coding_agent.message_json.to_value(message) for message in c.messages[at..]]
+    let outcome = match stop { .Error => "error", .Aborted => "aborted", _ => "completed" }
+    let fields: Vec<(str, std.json.Value)> = [
+        ("turnIndex", std.json.Value.from_u64(index)), ("message", pi_blood.coding_agent.message_json.to_value(c.messages[at - 1])),
+        ("toolResults", pi_blood.coding_agent.extensions.list(results)), ("messageEntryId", if at <= id_of.len() { .Str(id_of[at - 1].clone()) } else { .Null }),
+        ("toolResultEntryIds", pi_blood.coding_agent.extensions.texts(if at <= id_of.len() { id_of[at..].to_vec() } else { [] })), ("outcome", .Str(outcome)), ("context", c.boundary_context()),
+    ]
+    c.settle_boundary(pi_blood.coding_agent.extensions.event("turn_end", fields), cancel, report)?
+}
+
+/// The messages from the one numbered `from` on as the session has them, with the system messages between them.
+/// The messages of extensions come as those made them, or if `for_model` as the model sees them.
+priv fn Conversation.message_values(c: Conversation, from: u64, for_model: bool) -> Vec<std.json.Value> {
+    let others = c.session.other_messages() ?? []
+    let all: Vec<std.json.Value> = []
+    let next: u64 = 0
+    for at in from..c.messages.len() + 1 {
+        let own: Option<std.json.Value> = .None
+        while next < others.len() && others[next].at <= at {
+            let other = others[next].clone()
+            next += 1
+            if other.at < from { continue }
+            if other.in_context { own = .Some(other.value) } else if !for_model || pi_blood.coding_agent.extensions.text_in(other.value, "role") == "system" { all.push(other.value) }
+        }
+        if at < c.messages.len() { all.push(if own is .Some(value) && !for_model { value.clone() } else { pi_blood.coding_agent.message_json.to_value(c.messages[at]) }) }
+    }
+    all
+}
+
+/// What the next request would hold, for a handler that decides whether to make one.
+priv fn Conversation.boundary_context(c: Conversation) -> std.json.Value {
+    let n = c.messages.len()
+    pi_blood.coding_agent.extensions.object([
+        ("contextMessages", pi_blood.coding_agent.extensions.list(c.message_values(0, false))), ("llmMessages", pi_blood.coding_agent.extensions.list(c.message_values(0, true))),
+        ("canContinue", .Bool(n > 0 && !(c.messages[n - 1] is .Assistant(_)))),
+    ])
+}
+
+/// Sends `event`, whose handlers may add entries to the session and ask the model to go on. Returns whether they do.
+fn Conversation.settle_boundary(mut c: Conversation, move event: std.json.Value, cancel: std.tasks.CancelSource, report: Progress -> ()) -> bool
+    needs { pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { ConversationError }
+{
+    event = pi_blood.coding_agent.extensions.with_field(event, "entries", pi_blood.coding_agent.extensions.list([]))
+    event = pi_blood.coding_agent.extensions.with_field(event, "continue", .Bool(false))
+    let answered = pi_blood.coding_agent.extensions.consult(event, cancel) { answer, mut event =>
+        pi_blood.coding_agent.extensions.take_fields(answer, ["entries", "continue"], mut event)
+        true
+    }
+    let entries = pi_blood.coding_agent.extensions.items_in(answered, "entries")
+    for entry in entries {
+        if !(pi_blood.coding_agent.extensions.text_in(entry, "type") is "custom" | "custom_message" | "context_edit" | "compaction") {
+            fail ConversationError { message: "An extension proposed an entry of the type \"${pi_blood.coding_agent.extensions.text_in(entry, "type")}\"" }
+        }
+    }
+    let changes_context = false
+    for entry in entries {
+        let kind = pi_blood.coding_agent.extensions.text_in(entry, "type")
+        if kind == "custom_message" {
+            c.append_own(entry, own_message(entry, now_ms()), report)?
+            continue
+        }
+        let fields: Vec<(str, std.json.Value)> = []
+        if entry is .Object { keys, values } { for i in 0..keys.len() { if keys[i] != "type" { fields.push((keys[i].clone(), values[i].clone())) } } }
+        save(mut c.session, .Own { kind: kind.clone(), fields })?
+        c.share_last()
+        report(.EntryAppended(c.session.entries[c.session.entries.len() - 1].value.clone()))
+        changes_context = changes_context || kind != "custom"
+    }
+    if changes_context { c.load_messages()? }
+    c.perform_actions(report)
+    pi_blood.coding_agent.extensions.flag_in(answered, "continue") && !cancel.is_cancelled()
+}
+
+fn Conversation.end_agent(c: Conversation, mut run: Run, will_retry: bool, cancel: std.tasks.CancelSource) needs { pi_blood.coding_agent.extensions.Extensions } {
+    if !run.open { return }
+    run.open = false
+    if pi_blood.coding_agent.extensions.Extensions.listeners("agent_end").is_empty() { return }
+    let from = std.num.min(run.from, c.messages.len())
+    let messages = c.message_values(from, false)
+    // The handlers hear of a run that was cancelled as well.
+    pi_blood.coding_agent.extensions.announce(pi_blood.coding_agent.extensions.event("agent_end", [("messages", pi_blood.coding_agent.extensions.list(messages)), ("willRetry", .Bool(will_retry))]))
+}
+
+/// Call this when nothing more is to follow a run. Extensions may then add something and go on after all, or
+/// have sent something in the meantime; that runs here, with `incoming` as for `run_inputs`. Returns why the
+/// last run ended.
+pub fn Conversation.settle(mut c: Conversation, stop: pi_blood.ai.message.StopReason, cancel: std.tasks.CancelSource, incoming: () -> Vec<Input>, waiting: () -> bool, changes: () -> Vec<Change>, report: Progress -> ()) -> pi_blood.ai.message.StopReason
+    needs { http.Client, pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    fails { ConversationError }
+{
+    if !c.has_extensions() { return stop }
+    let last = stop
+    loop {
+        c.share()
+        let outcome = match last { .Error => "error", .Aborted => "aborted", _ => "completed" }
+        let context = if pi_blood.coding_agent.extensions.Extensions.listeners("agent_before_settle").is_empty() { std.json.Value.Null } else { c.boundary_context() }
+        let event = pi_blood.coding_agent.extensions.event("agent_before_settle", [("outcome", .Str(outcome)), ("context", context)])
+        let goes_on = c.settle_boundary(event, cancel, report)? && !(last is .Error | .Aborted)
+        if goes_on || c.has_drafts(last, cancel) {
+            report(.GoesOn)
+            last = c.run_inputs(cancel, incoming, waiting, changes, report)?
+            continue
+        }
+        pi_blood.coding_agent.extensions.announce(pi_blood.coding_agent.extensions.event("agent_settled", [("aborted", .Bool(last is .Aborted))]))
+        c.perform_actions(report)
+        c.compact_as_asked(cancel, report)
+        if !c.has_drafts(last, cancel) { return last }
+        report(.GoesOn)
+        last = c.run_inputs(cancel, incoming, waiting, changes, report)?
+    }
+}
+
+/// Does without a run what extensions have asked for since the last one. Returns whether they have also sent
+/// something that needs one: then call `run_inputs`, with nothing of the user's.
+pub fn Conversation.catch_up(mut c: Conversation, cancel: std.tasks.CancelSource, report: Progress -> ()) -> bool
+    needs { http.Client, pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+{
+    c.perform_actions(report)
+    c.compact_as_asked(cancel, report)
+    c.has_drafts(.Stop, cancel)
+}
+
+priv fn Conversation.compact_as_asked(mut c: Conversation, cancel: std.tasks.CancelSource, report: Progress -> ())
+    needs { http.Client, pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+{
+    if std.mem.take(mut c.outbox.compaction) is .Some(instructions) { let _ = c.auto_compact(.Manual, false, cancel, report, instructions) }
+}
+
+/// The model and the thinking level, for `tell_choice`.
+pub struct Chosen { model: pi_blood.ai.provider.Model, thinking: pi_blood.ai.message.ThinkingLevel }
+
+pub fn Conversation.chosen(c: Conversation) -> Chosen { Chosen { model: c.model.clone(), thinking: c.thinking } }
+
+/// Tells extensions what the user or an extension has changed since `before`. `source` is `set` or `cycle`.
+pub fn Conversation.tell_choice(c: Conversation, before: Chosen, source: str = "set") needs { pi_blood.coding_agent.extensions.Extensions } {
+    c.share()
+    if c.thinking != before.thinking {
+        pi_blood.coding_agent.extensions.announce(pi_blood.coding_agent.extensions.event("thinking_level_select", [("level", .Str(c.thinking.name())), ("previousLevel", .Str(before.thinking.name()))]))
+    }
+    if c.model.key() != before.model.key() {
+        pi_blood.coding_agent.extensions.announce(pi_blood.coding_agent.extensions.event("model_select", [
+            ("model", pi_blood.coding_agent.message_json.model_value(c.model)), ("previousModel", pi_blood.coding_agent.message_json.model_value(before.model)), ("source", .Str(source.clone())),
+        ]))
+    }
+}
+
+/// What extensions make of a command that the user runs. `result` is what one has had it do elsewhere.
+pub struct UserBash { pub command: str, pub result: Option<pi_blood.coding_agent.bash_tool.Outcome> = .None }
+
+/// Asks the `user_bash` handlers. As in Pi, the first that answers decides.
+pub fn offer_bash(command: str, excluded: bool, cwd: str, cancel: std.tasks.CancelSource) -> UserBash needs { pi_blood.coding_agent.extensions.Extensions } {
+    let decided = UserBash { command: command.clone() }
+    let fields: Vec<(str, std.json.Value)> = [("command", .Str(command.clone())), ("excludeFromContext", .Bool(excluded)), ("cwd", .Str(cwd.clone()))]
+    let _ = pi_blood.coding_agent.extensions.consult(pi_blood.coding_agent.extensions.event("user_bash", fields), cancel) { answer, _ =>
+        if answer.get_view("result") is .Some(result) {
+            let output = pi_blood.coding_agent.extensions.text_in(result, "output")
+            let path = pi_blood.coding_agent.extensions.text_in(result, "fullOutputPath")
+            let code: Option<u8> = if result.get_view("exitCode").is_some() { .Some(std.num.min(pi_blood.coding_agent.extensions.count_in(result, "exitCode"), 255).to_u8()) } else { .None }
+            decided.result = .Some(pi_blood.coding_agent.bash_tool.Outcome {
+                exit_code: code, cancelled: pi_blood.coding_agent.extensions.flag_in(result, "cancelled"), truncated: pi_blood.coding_agent.extensions.flag_in(result, "truncated"),
+                full_output_path: if path.is_empty() { .None } else { .Some(path) },
+                result: pi_blood.ai.message.ToolResult { call_id: "", tool_name: "bash", content: [.Text(output.clone())], is_error: (code ?? 0) != 0, timestamp: 0 },
+                output,
+            })
+            return false
+        }
+        if answer.get_view("command").is_none() { return true }
+        decided.command = pi_blood.coding_agent.extensions.text_in(answer, "command")
+        false
+    }
+    decided
+}
+
+/// Whether an extension has asked for the end of the program.
+pub fn Conversation.wants_exit(c: Conversation) -> bool { c.outbox.leaves }
+
+/// Does what extensions have asked for while there was no time for it, and reports what went wrong with them.
+pub fn Conversation.perform_actions(mut c: Conversation, report: Progress -> ()) needs { pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    for action in pi_blood.coding_agent.extensions.Extensions.take_actions() {
+        if c.act(action.method, action.params, report) is .Some(.Refused(message)) {
+            report(.ExtensionFailed(pi_blood.coding_agent.extensions.ExtensionError { path: action.path.clone(), event: action.method.clone(), message }))
+        }
+    }
+    for error in pi_blood.coding_agent.extensions.Extensions.take_errors() { report(.ExtensionFailed(error.clone())) }
+}

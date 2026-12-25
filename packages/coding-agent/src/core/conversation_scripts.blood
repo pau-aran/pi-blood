@@ -12,14 +12,39 @@ fn Conversation.has_scripts(c: Conversation, offer: pi_blood.coding_agent.mcp.Of
 fn Conversation.scripts(c: Conversation, offer: pi_blood.coding_agent.mcp.Offer) -> Scripts {
     let is_on = c.has_scripts(offer)
     let kept = if is_on { pi_blood.coding_agent.codemode.stored(c.session.custom_data(pi_blood.coding_agent.codemode.STORE_ENTRY)) } else { std.json.Value.Null }
-    Scripts { is_on, catalog: with_own_tools(c.tools.view_of(), offer.catalog), kept }
+    Scripts { is_on, catalog: with_own_tools(c.tools.view_of(), c.owned, offer.catalog), kept }
 }
 
-/// `catalog` with the built-in tools in front.
-priv fn with_own_tools(tools: [pi_blood.ai.message.ToolSpec], catalog: pi_blood.coding_agent.codemode.Catalog) -> pi_blood.coding_agent.codemode.Catalog {
-    let callable = [own_callable(tool) for tool in tools if tool.name != pi_blood.coding_agent.codemode.NAME]
+/// `catalog` with the built-in tools in front, then those of extensions.
+priv fn with_own_tools(tools: [pi_blood.ai.message.ToolSpec], owned: Vec<pi_blood.coding_agent.extensions.Owned>, catalog: pi_blood.coding_agent.codemode.Catalog) -> pi_blood.coding_agent.codemode.Catalog {
+    let callable = [own_callable(tool) for tool in tools if tool.name != pi_blood.coding_agent.codemode.NAME && owner_of(owned, tool.name).is_none()]
+    let spaces = catalog.spaces.clone()
+    for item in owned {
+        let definition = item.tool.definition
+        let exposure = pi_blood.coding_agent.extensions.text_in(definition, "exposure")
+        let is_active = has_tool(tools, item.tool.spec.name)
+        if exposure is "model-only" | "hidden" || !is_active && !item.tool.is_for_scripts() { continue }
+        let output = pi_blood.coding_agent.extensions.value_in(definition, "outputSchema")
+        let space = space_of(pi_blood.coding_agent.extensions.value_in(definition, "namespace"))
+        if space is .Some(new) && !spaces.any({ old => old.name == new.name }) { spaces.push(new.clone()) }
+        callable.push(pi_blood.coding_agent.codemode.Callable {
+            name: item.tool.spec.name.clone(), description: item.tool.spec.description.clone(), input: std.json.Value.parse(item.tool.spec.parameters) ?? .Null,
+            output: if output.is_null() { .None } else { .Some(output) }, space: if space is .Some(own) { .Some(own.name.clone()) } else { .None },
+            exposure: if is_active { .Direct } else if exposure == "deferred" { .Deferred } else { .Codemode },
+        })
+    }
     callable.append_cloned(catalog.tools)
-    pi_blood.coding_agent.codemode.Catalog { tools: callable, spaces: catalog.spaces.clone() }
+    pi_blood.coding_agent.codemode.Catalog { tools: callable, spaces }
+}
+
+priv fn space_of(namespace_value: std.json.Value) -> Option<pi_blood.coding_agent.codemode.Space> {
+    let name = pi_blood.coding_agent.extensions.text_in(namespace_value, "name")
+    if name.is_empty() { return .None }
+    let aliases = pi_blood.coding_agent.extensions.texts_in(namespace_value, "aliases")
+    .Some(pi_blood.coding_agent.codemode.Space {
+        name, description: pi_blood.coding_agent.extensions.text_in(namespace_value, "description"), instructions: pi_blood.coding_agent.extensions.text_in(namespace_value, "instructions"),
+        alias: if aliases.is_empty() { "" } else { aliases[0].clone() },
+    })
 }
 
 priv fn own_callable(tool: pi_blood.ai.message.ToolSpec) -> pi_blood.coding_agent.codemode.Callable {
@@ -34,7 +59,7 @@ priv fn own_callable(tool: pi_blood.ai.message.ToolSpec) -> pi_blood.coding_agen
 /// The names of the tools that the model is not offered, because the settings want it to call them in scripts only.
 fn Conversation.hidden_tools(c: Conversation, offer: pi_blood.coding_agent.mcp.Offer) -> Vec<str> {
     if !c.has_scripts(offer) || c.settings.codemode_mode() == .On { return [] }
-    [tool.name.clone() for tool in with_own_tools(c.tools.view_of(), offer.catalog).tools if tool.exposure == .Direct]
+    [tool.name.clone() for tool in with_own_tools(c.tools.view_of(), c.owned, offer.catalog).tools if tool.exposure == .Direct]
 }
 
 /// What the next request declares.
@@ -43,7 +68,7 @@ fn Conversation.offered_tools(c: Conversation, offer: pi_blood.coding_agent.mcp.
     tools.append_cloned(offer.tools)
     if !c.has_scripts(offer) { return tools }
     let hidden = c.hidden_tools(offer)
-    let catalog = with_own_tools(c.tools.view_of(), offer.catalog)
+    let catalog = with_own_tools(c.tools.view_of(), c.owned, offer.catalog)
     let out: Vec<pi_blood.ai.message.ToolSpec> = []
     for tool in tools {
         if hidden.contains(tool.name) { continue }
@@ -57,14 +82,13 @@ fn Conversation.offered_tools(c: Conversation, offer: pi_blood.coding_agent.mcp.
 /// The body of the `codemode` section, or "" without one.
 fn Conversation.scripts_section(c: Conversation, offer: pi_blood.coding_agent.mcp.Offer) -> str {
     if !c.has_scripts(offer) { return "" }
-    with_own_tools(c.tools.view_of(), offer.catalog).section(c.settings.codemode_budget(), c.hidden_tools(offer))
+    with_own_tools(c.tools.view_of(), c.owned, offer.catalog).section(c.settings.codemode_budget(), c.hidden_tools(offer))
 }
 
 /// Runs the script of `call` with the tools of this conversation.
 priv fn run_script(
     call: pi_blood.ai.message.ToolCall,
-    cwd: str,
-    enabled: [pi_blood.ai.message.ToolSpec],
+    tools: Toolbox,
     scripts: Scripts,
     registry: pi_blood.coding_agent.registry.Registry,
     cancel: std.tasks.CancelSource,
@@ -76,8 +100,8 @@ priv fn run_script(
     }
     pi_blood.coding_agent.codemode.run(
         call, setting, registry, cancel,
-        { names => with_own_tools(enabled, pi_blood.coding_agent.mcp.Mcp.catalog(names, cancel)) },
-        { nested => order_of(nested, cwd, enabled, []) },
+        { names => with_own_tools(tools.enabled.view_of(), tools.owned, pi_blood.coding_agent.mcp.Mcp.catalog(names, cancel)) },
+        { nested => order_of(nested, tools.cwd, for_tools(tools).enabled.view_of(), []) },
         execute, emit,
     )
 }
