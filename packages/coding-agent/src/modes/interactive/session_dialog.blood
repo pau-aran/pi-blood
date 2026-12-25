@@ -1,0 +1,320 @@
+/// The list of `/resume`: its switches, its rows, and the screen that asks for a name.
+namespace pi_blood.coding_agent.interactive
+
+@derive(Copy, Eq)
+priv enum SessionOrder { Threaded, Recent, Relevance }
+
+priv struct SavedSession {
+    priv path: str,
+    priv id: str = "",
+    priv cwd: str,
+    /// Whether it is one of the directory in use.
+    priv is_here: bool = true,
+    /// The file that it is a copy of.
+    priv parent: Option<str> = .None,
+    priv name: str = "",
+    priv first_message: str = "",
+    /// Everything said in it, in lower case and on one line.
+    priv text: str = "",
+    priv messages: u64 = 0,
+    /// When something was last said, in Unix milliseconds.
+    priv active: i64 = 0,
+}
+
+/// Said above the list for a while, in place of the keys.
+priv struct ListNote { priv text: str, priv is_error: bool, priv lasts_ns: u64, priv since: Option<u64> = .None }
+
+/// The sessions, newest first, and what is shown of them.
+priv struct SessionList {
+    priv all: Vec<SavedSession> = [],
+    /// The file of the session in use.
+    priv open: str = "",
+    priv home: str = "",
+    /// When the list was made, in Unix milliseconds.
+    priv now: i64 = 0,
+    /// Whether those of other directories are shown too.
+    priv is_all: bool = false,
+    priv order: SessionOrder = .Threaded,
+    priv only_named: bool = false,
+    priv with_paths: bool = false,
+    /// The file that Enter deletes.
+    priv deleting: Option<str> = .None,
+    /// Whether the user has chosen a row, which then stays selected.
+    priv is_touched: bool = false,
+    priv note: Option<ListNote> = .None,
+}
+
+priv const SESSION_ROWS: u64 = 10
+
+priv fn session_dialog(move sessions: SessionList) -> Dialog {
+    let picker = pi_blood.tui.new_picker("", [], SESSION_ROWS)
+    picker.stops = true
+    let d = Dialog { sessions, ..new_dialog(.Sessions, move picker, []) }
+    refresh_sessions(mut d, .None)
+    d
+}
+
+/// Applies the switches and the query. `selected` is the file to select if it is there; without one the
+/// selection stays at its place.
+priv fn refresh_sessions(mut d: Dialog, selected: Option<str>) {
+    let shown = sessions_shown(d.sessions, d.picker.query.text())
+    d.values = [saved.path.clone() for saved in d.sessions.all]
+    d.picker.items = [pi_blood.tui.PickerItem { text: saved.path.clone() } for saved in d.sessions.all]
+    for (i, lead) in shown { d.picker.items[i].lead = lead.clone() }
+    d.picker.show_only([i for (i, _) in shown])
+    if selected is .Some(path) && d.values.find_index({ value => value == path }) is .Some(i) { d.picker.select(i) }
+}
+
+/// Other sessions are there than before.
+priv fn change_sessions(mut d: Dialog) {
+    let selected = if d.sessions.is_touched { chosen_value(d) } else { Option<str>.None }
+    refresh_sessions(mut d, selected)
+    if !d.sessions.is_touched { d.picker.go_to_top() }
+}
+
+/// A key in the list. Those of a name are for `answer_key`.
+priv fn session_key(mut s: ViewState, mut d: Dialog, event: terminal.Event, key: tui.KeyEvent, mut request: Request) -> DialogStep {
+    let confirms = is_key(s.keys, "tui.select.confirm", event)
+    let cancels = is_key(s.keys, "tui.select.cancel", event)
+    if d.sessions.deleting.is_some() {
+        if confirms && std.mem.take(mut d.sessions.deleting) is .Some(path) { request = run_silently(mut s, "/resume $DELETE $path") }
+        if cancels { d.sessions.deleting = .None }
+        return .Stay
+    }
+    let has_query = !d.picker.query.is_empty()
+    if is_key(s.keys, "tui.input.tab", event) {
+        d.sessions.is_all = !d.sessions.is_all
+        change_sessions(mut d)
+        return .Stay
+    }
+    if is_key(s.keys, "app.session.toggleSort", event) {
+        d.sessions.order = match d.sessions.order { .Threaded => .Recent, .Recent => .Relevance, .Relevance => .Threaded }
+        refresh_sessions(mut d, .None)
+        return .Stay
+    }
+    if is_key(s.keys, "app.session.toggleNamedFilter", event) {
+        d.sessions.only_named = !d.sessions.only_named
+        refresh_sessions(mut d, .None)
+        return .Stay
+    }
+    if is_key(s.keys, "app.session.togglePath", event) {
+        d.sessions.with_paths = !d.sessions.with_paths
+        return .Stay
+    }
+    if is_key(s.keys, "app.session.delete", event) || (!has_query && is_key(s.keys, "app.session.deleteNoninvasive", event)) {
+        if chosen_value(d) is .Some(path) {
+            if path == d.sessions.open { note(mut d, "The session in use cannot be deleted", true) } else { d.sessions.deleting = .Some(path) }
+        }
+        return .Stay
+    }
+    // The list that the program starts with has no names to give.
+    if is_key(s.keys, "app.session.rename", event) {
+        if !s.exit_on_close && chosen_session(d) is .Some(saved) {
+            let input = tui.TextInputState.single_line()
+            let _ = input.insert(saved.name)
+            d.picker.question = .Some(pi_blood.tui.Question { label: saved.path.clone(), input })
+        }
+        return .Stay
+    }
+    d.sessions.is_touched = true
+    if cancels { return .Close(.None) }
+    if confirms { return if chosen_value(d) is .Some(path) { .Close(run_or_wait(mut s, "/resume $path")) } else { .Stay } }
+    if is_key(s.keys, "tui.select.up", event) { d.picker.step(false); return .Stay }
+    if is_key(s.keys, "tui.select.down", event) { d.picker.step(true); return .Stay }
+    if is_key(s.keys, "tui.select.pageUp", event) { d.picker.turn_page(false); return .Stay }
+    if is_key(s.keys, "tui.select.pageDown", event) { d.picker.turn_page(true); return .Stay }
+    type_into(mut d.picker.query, mut d.memory, s.keys, event, key)
+    search_sessions(mut d)
+    .Stay
+}
+
+/// A new query selects the best match.
+priv fn search_sessions(mut d: Dialog) {
+    if !d.picker.query_changed() { return }
+    refresh_sessions(mut d, .None)
+    if d.picker.query.text().trim().is_empty() { return }
+    d.picker.go_to_top()
+    d.sessions.is_touched = false
+}
+
+priv fn chosen_session(d: Dialog) -> Option<SavedSession> { .Some(d.sessions.all[d.picker.selected()?].clone()) }
+
+priv fn note(mut d: Dialog, text: str, is_error: bool) {
+    d.sessions.note = .Some(ListNote { text: text.clone(), is_error, lasts_ns: if is_error { 3_000_000_000 } else { 2_000_000_000 } })
+}
+
+/// Starts the time of a note when it is first shown, and takes it away when that is over.
+priv fn time_note(mut s: ViewState) {
+    let .Some(d) = std.mem.take(mut s.dialog) else { return }
+    if std.mem.take(mut d.sessions.note) is .Some(said) {
+        let since = said.since ?? s.now_ns
+        if s.now_ns - since < said.lasts_ns { d.sessions.note = .Some(ListNote { since: .Some(since), ..said }) }
+    }
+    s.dialog = .Some(d)
+}
+
+priv fn has_note(s: ViewState) -> bool { if s.dialog is .Some(d) { d.sessions.note.is_some() } else { false } }
+
+/// The worker names the file as well.
+priv fn rename_session(mut s: ViewState, mut d: Dialog, name: str, mut request: Request) {
+    let .Some(saved) = chosen_session(d) else { return }
+    for other in mut d.sessions.all { if other.path == saved.path { other.name = name.clone() } }
+    change_sessions(mut d)
+    request = run_silently(mut s, "/resume $RENAME ${saved.path}\n$name")
+}
+
+/// The worker has deleted the session in `path`, or `problem` says why not.
+priv fn show_deleted(mut s: ViewState, path: str, is_trashed: bool, problem: str) {
+    let .Some(d) = std.mem.take(mut s.dialog) else { return }
+    if problem.is_empty() {
+        d.sessions.all.retain { saved => saved.path != path }
+        change_sessions(mut d)
+        note(mut d, if is_trashed { "The session is in the trash" } else { "The session is deleted" }, false)
+    } else {
+        note(mut d, "Could not delete it: $problem", true)
+    }
+    s.dialog = .Some(d)
+}
+
+priv fn sessions_panel(mut p: Page, d: Dialog, can_rename: bool) {
+    p.blank()
+    p.rule("accent")
+    p.blank()
+    if d.picker.question is .Some(q) {
+        p.wrapped([part("Rename Session", tui.Style { bold: true })], 1)
+        p.blank()
+        p.input(q.input)
+        p.blank()
+        p.text("${key_hint(p.keys, "tui.input.submit")} to save · ${key_hint(p.keys, "tui.select.cancel")} to cancel", "muted", 1)
+    } else {
+        session_header(mut p, d.sessions)
+        session_hints(mut p, d.sessions, can_rename)
+        p.blank()
+        p.input(d.picker.query)
+        p.blank()
+        session_rows(mut p, d)
+    }
+    p.blank()
+    p.rule("accent")
+}
+
+priv fn session_header(mut p: Page, list: SessionList) {
+    let accent = p.theme.style("accent")
+    let muted = p.theme.style("muted")
+    let order = match list.order { .Threaded => "Threaded", .Recent => "Recent", .Relevance => "Fuzzy" }
+    let right: Vec<pi_blood.tui.StyledText> = if list.is_all {
+        [part("○ Current Folder | ", muted), part("◉ All", accent)]
+    } else {
+        [part("◉ Current Folder", accent), part(" | ○ All", muted)]
+    }
+    right.append_move([
+        part("  Name: ", muted), part(if list.only_named { "Named" } else { "All" }, accent),
+        part("  Sort: ", muted), part(order, accent),
+    ])
+    let used: u64 = 0
+    for piece in right { used += columns(piece.text) }
+    let left = pi_blood.tui.cut("Resume Session (${if list.is_all { "All" } else { "Current Folder" }})", p.width.saturating_sub(used + 1))
+    let row: Vec<pi_blood.tui.StyledText> = [part(left, tui.Style { bold: true }), part(" ".repeat(p.width.saturating_sub(columns(left) + used)), tui.Style {})]
+    row.append_move(right)
+    p.push(row)
+}
+
+/// Two rows: the keys, or what there is to say or to ask instead.
+priv fn session_hints(mut p: Page, list: SessionList, can_rename: bool) {
+    let muted = p.theme.style("muted")
+    if list.deleting.is_some() {
+        let red = p.theme.style("error")
+        let row: Vec<pi_blood.tui.StyledText> = [part("Delete this session? ", red)]
+        row.append_move(p.key("tui.select.confirm", "confirm"))
+        row.push(part(" · ", tui.Style {}))
+        row.append_move(p.key("tui.select.cancel", "cancel"))
+        p.push(row)
+        p.blank()
+        return
+    }
+    if list.note is .Some(said) {
+        p.push([part(clip(pi_blood.tui.one_line(said.text), p.width), p.theme.style(if said.is_error { "error" } else { "accent" }))])
+        p.blank()
+        return
+    }
+    let first = p.key("tui.input.tab", "scope")
+    first.push(part(" · re:<pattern> regex · \"phrase\" exact", muted))
+    p.push(clip_row(first, p.width))
+    let actions: Vec<(str, str)> = [
+        ("app.session.toggleSort", "sort"), ("app.session.toggleNamedFilter", "named"), ("app.session.delete", "delete"),
+        ("app.session.togglePath", if list.with_paths { "path (on)" } else { "path (off)" }),
+    ]
+    if can_rename { actions.push(("app.session.rename", "rename")) }
+    let second: Vec<pi_blood.tui.StyledText> = []
+    for (action, meaning) in actions {
+        if !second.is_empty() { second.push(part(" · ", muted)) }
+        second.append_move(p.key(action, meaning))
+    }
+    p.push(clip_row(second, p.width))
+}
+
+priv fn session_rows(mut p: Page, d: Dialog) {
+    let list = d.sessions.clone()
+    let shown = d.picker.matches()
+    if shown.is_empty() {
+        let text = if list.only_named {
+            let all = "${key_hint(p.keys, "app.session.toggleNamedFilter")} shows all"
+            if list.is_all { "No session with a name. $all" } else { "No session with a name in this directory. $all, and ${key_hint(p.keys, "tui.input.tab")} those of other directories" }
+        } else if list.is_all { "No sessions" } else { "No sessions in this directory. ${key_hint(p.keys, "tui.input.tab")} shows those of others" }
+        p.push([part(clip("  $text", p.width), p.theme.style("muted"))])
+    }
+    let (start, end) = d.picker.window()
+    for at in start..end {
+        let i = shown[at]
+        p.push(session_row(p, list, list.all[i], d.picker.items[i].lead, at == d.picker.position()))
+    }
+    p.count(d.picker)
+}
+
+/// The name or the first message, and at the right how much and how long ago. The selected row is tinted.
+priv fn session_row(p: Page, list: SessionList, x: SavedSession, lead: str, is_selected: bool) -> Vec<pi_blood.tui.StyledText> {
+    let is_deleting = list.deleting == .Some(x.path.clone())
+    let right = "${x.messages} ${short_age(list.now - x.active)}"
+    if list.is_all && !x.cwd.is_empty() { right = "${from_home(x.cwd, list.home)} $right" }
+    if list.with_paths { right = "${from_home(x.path, list.home)} $right" }
+    let title = if !x.name.is_empty() { x.name.clone() } else if x.first_message.is_empty() { "(no messages)" } else { x.first_message.clone() }
+    let role = if is_deleting { "error" } else if x.path == list.open { "accent" } else if !x.name.is_empty() { "warning" } else { "" }
+    let room = p.width.saturating_sub(columns(lead) + columns(right) + 4)
+    let text = clip(pi_blood.tui.one_line(title).trim(), std.num.max(room, 10))
+    let gap = p.width.saturating_sub(2 + columns(lead) + columns(text) + columns(right))
+    let ground = if is_selected { p.theme.color("selectedBg") } else { tui.Color {} }
+    let row: Vec<pi_blood.tui.StyledText> = [
+        part(if is_selected { "› " } else { "  " }, p.theme.style("accent")), part(lead, p.theme.style("dim")),
+        part(text, tui.Style { bold: is_selected, ..p.theme.style(role) }), part(" ".repeat(std.num.max(gap, 1)), tui.Style {}),
+        part(right, p.theme.style(if is_deleting { "error" } else { "dim" })),
+    ]
+    [part(piece.text, tui.Style { background: ground, ..piece.style }) for piece in clip_row(row, p.width, "...")]
+}
+
+/// As much of `text` as fits, with `mark` where it is cut.
+priv fn clip(text: str, width: u64, mark: str = "…") -> str {
+    if columns(text) <= width { text.clone() } else { "${pi_blood.tui.cut(text, width.saturating_sub(columns(mark)))}$mark" }
+}
+
+priv fn clip_row(row: Vec<pi_blood.tui.StyledText>, width: u64, mark: str = "…") -> Vec<pi_blood.tui.StyledText> {
+    let total: u64 = 0
+    for piece in row { total += columns(piece.text) }
+    if total <= width { return row.clone() }
+    let left = width.saturating_sub(columns(mark))
+    let cut: Vec<pi_blood.tui.StyledText> = []
+    for piece in row {
+        let text = pi_blood.tui.cut(piece.text, left)
+        left -= columns(text)
+        let is_whole = text == piece.text
+        cut.push(part(if is_whole { text } else { "$text$mark" }, piece.style))
+        if !is_whole { return cut }
+    }
+    cut
+}
+
+priv fn short_age(ms: i64) -> str {
+    let minutes = ms / 60_000
+    let days = minutes / 1440
+    if minutes < 1 { "now" } else if minutes < 60 { "${minutes}m" } else if days < 1 { "${minutes / 60}h" } else if days < 7 { "${days}d" }
+        else if days < 30 { "${days / 7}w" } else if days < 365 { "${days / 30}mo" } else { "${days / 365}y" }
+}

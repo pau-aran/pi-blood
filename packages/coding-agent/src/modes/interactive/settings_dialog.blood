@@ -1,0 +1,334 @@
+/// The list of `/settings`. Enter goes through the values of a setting in place, and some have a page of
+/// their own. `settings_commands` says what is on it and saves what is chosen.
+namespace pi_blood.coding_agent.interactive
+
+@derive(Copy, Eq)
+priv enum SettingsPage { Main, Models, Levels, Theme, Automatic, LightTheme, DarkTheme }
+
+priv struct SettingRow {
+    priv key: str,
+    priv label: str,
+    priv meaning: str,
+    /// What is shown of the value in use.
+    priv value: str,
+    /// What Enter goes through: what is shown, and what is saved.
+    priv choices: Vec<(str, str)> = [],
+    /// Where Enter goes instead.
+    priv page: SettingsPage = .Main,
+}
+
+/// A model whose thinking can be set. `own` is empty while it has the level of all others.
+priv struct ThinkingModel { priv name: str, priv label: str, priv levels: Vec<str>, priv own: str }
+
+priv struct SettingsView {
+    priv rows: Vec<SettingRow> = [],
+    priv page: SettingsPage = .Main,
+    /// The list of a page other than `Main`, and what its items stand for.
+    priv list: Option<pi_blood.tui.Picker> = .None,
+    priv values: Vec<str> = [],
+    /// The one in use comes first.
+    priv models: Vec<ThinkingModel> = [],
+    /// The level of the models without one of their own.
+    priv usual_level: str = "",
+    /// Which of `models` the page `Levels` is about.
+    priv model: u64 = 0,
+    priv themes: Vec<str> = [],
+    /// The theme setting before anything is tried out.
+    priv theme: str = "",
+    /// The themes of automatic mode.
+    priv light: str = "",
+    priv dark: str = "",
+}
+
+/// Stands for automatic mode in the list of themes, and for the level of all others in that of levels.
+priv const AUTOMATIC: str = "/"
+priv const NO_OVERRIDE: str = "-"
+priv const THINKING_KEY: str = "modelThinkingLevels"
+
+priv fn settings_dialog(move view: SettingsView) -> Dialog {
+    let items = [pi_blood.tui.PickerItem { text: row.label.clone(), search: row.label.clone() } for row in view.rows]
+    Dialog { settings: view, ..new_dialog(.Settings, pi_blood.tui.new_picker("", items), []) }
+}
+
+/// Leaves out what this terminal has no use for.
+priv fn without_images(d: Dialog) -> Dialog {
+    settings_dialog(SettingsView { rows: [row.clone() for row in d.settings.rows if !row.key.starts_with("terminal.showI") && !row.key.starts_with("terminal.image")], ..d.settings.clone() })
+}
+
+priv fn settings_key(mut s: ViewState, mut d: Dialog, event: terminal.Event, key: tui.KeyEvent, mut request: Request) -> DialogStep {
+    let confirms = is_key(s.keys, "tui.select.confirm", event)
+    let is_blank = is_text(key) && key.code == ' '
+    let page = d.settings.page
+    if is_key(s.keys, "tui.select.cancel", event) {
+        if page == .Main { return .Close(.None) }
+        leave_page(mut s, mut d)
+        return .Stay
+    }
+    if page == .Main {
+        if confirms || (is_blank && d.picker.query.is_empty()) {
+            if d.picker.selected() is .Some(at) { request = use_setting(mut s, mut d, at) }
+            return .Stay
+        }
+        move_in_dialog(mut d, s.keys, event, key)
+        return .Stay
+    }
+    let .Some(list) = std.mem.take(mut d.settings.list) else { return .Stay }
+    if confirms || (is_blank && page == .Automatic) {
+        let chosen: Option<str> = if list.selected() is .Some(at) { .Some(d.settings.values[at].clone()) } else { .None }
+        d.settings.list = .Some(list)
+        if chosen is .Some(value) { request = choose_on_page(mut s, mut d, value) }
+        return .Stay
+    }
+    let before = list.selected()
+    if is_key(s.keys, "tui.select.up", event) {
+        list.step(false)
+    } else if is_key(s.keys, "tui.select.down", event) {
+        list.step(true)
+    } else if is_key(s.keys, "tui.select.pageUp", event) {
+        list.turn_page(false)
+    } else if is_key(s.keys, "tui.select.pageDown", event) {
+        list.turn_page(true)
+    } else if page == .Models {
+        type_into(mut list.query, mut d.memory, s.keys, event, key)
+        search_anew(mut list)
+    }
+    if list.selected() != before && list.selected() is .Some(at) { try_theme(mut s, d.settings, d.settings.values[at]) }
+    d.settings.list = .Some(list)
+    .Stay
+}
+
+/// A changed query starts from the top again.
+priv fn search_anew(mut list: pi_blood.tui.Picker) {
+    let before = list.selected()
+    list.search()
+    if list.query.is_empty() && list.selected() != before { list.go_to_top() }
+}
+
+/// Saves the next value, or opens the page of the setting.
+priv fn use_setting(mut s: ViewState, mut d: Dialog, at: u64) -> Request {
+    let row = d.settings.rows[at].clone()
+    if row.page != .Main {
+        let is_automatic = row.page == .Theme && row.value.contains("/")
+        open_page(mut d, if is_automatic { .Automatic } else { row.page })
+        return .None
+    }
+    let now = row.choices.find_index({ choice => choice.0 == row.value })
+    let (shown, value) = row.choices[if now is .Some(i) { (i + 1) % row.choices.len() } else { 0 }].clone()
+    d.settings.rows[at].value = shown
+    save_setting(mut s, row.key, value)
+}
+
+/// An earlier change of the same setting that still waits gives way.
+priv fn save_setting(mut s: ViewState, key: str, value: str) -> Request { run_quietly(mut s, "/settings $key", value) }
+
+priv fn choose_on_page(mut s: ViewState, mut d: Dialog, value: str) -> Request {
+    match d.settings.page {
+        .Main => (),
+        .Models => {
+            d.settings.model = d.settings.models.find_index({ model => model.name == value }) ?? 0
+            open_page(mut d, .Levels)
+        },
+        .Levels => {
+            let at = d.settings.model
+            let own = if value == NO_OVERRIDE { "" } else { value.clone() }
+            d.settings.models[at].own = own.clone()
+            open_page(mut d, .Models)
+            return save_setting(mut s, "$THINKING_KEY ${d.settings.models[at].name}", own)
+        },
+        .Theme => {
+            if value != AUTOMATIC { return use_theme(mut s, mut d, value) }
+            show_theme(mut s, "${d.settings.light}/${d.settings.dark}")
+            open_page(mut d, .Automatic)
+        },
+        .Automatic => match value {
+            "light" => open_page(mut d, .LightTheme),
+            "dark" => open_page(mut d, .DarkTheme),
+            "apply" => return use_theme(mut s, mut d, "${d.settings.light}/${d.settings.dark}"),
+            _ => {
+                let name = if s.themes.light { d.settings.light.clone() } else { d.settings.dark.clone() }
+                show_theme(mut s, name)
+                set_theme_row(mut d, name)
+                open_page(mut d, .Theme)
+            },
+        },
+        .LightTheme => {
+            d.settings.light = value.clone()
+            leave_page(mut s, mut d)
+        },
+        .DarkTheme => {
+            d.settings.dark = value.clone()
+            leave_page(mut s, mut d)
+        },
+    }
+    .None
+}
+
+priv fn use_theme(mut s: ViewState, mut d: Dialog, theme: str) -> Request {
+    d.settings.theme = theme.clone()
+    set_theme_row(mut d, theme)
+    d.settings.page = .Main
+    show_theme(mut s, theme)
+    save_setting(mut s, "theme", theme)
+}
+
+priv fn set_theme_row(mut d: Dialog, theme: str) {
+    for row in mut d.settings.rows { if row.key == "theme" { row.value = theme.clone() } }
+}
+
+/// Shows the view in a theme, or in the one that the terminal's background asks for of `light/dark`.
+priv fn show_theme(mut s: ViewState, theme: str) {
+    if s.themes.setting == theme { return }
+    s.themes.setting = theme.clone()
+    apply_theme(mut s)
+}
+
+/// Shows what the selected item of a page of themes looks like.
+priv fn try_theme(mut s: ViewState, view: SettingsView, value: str) {
+    if !(view.page is .Theme | .LightTheme | .DarkTheme) { return }
+    show_theme(mut s, if value == AUTOMATIC { "${view.light}/${view.dark}" } else { value.clone() })
+}
+
+priv fn leave_page(mut s: ViewState, mut d: Dialog) {
+    match d.settings.page {
+        .Main | .Models => {
+            let n = [model.name.clone() for model in d.settings.models if !model.own.is_empty()].len()
+            for row in mut d.settings.rows { if row.key == THINKING_KEY { row.value = overrides_text(n) } }
+            d.settings.page = .Main
+        },
+        .Levels => open_page(mut d, .Models),
+        .Theme | .Automatic => {
+            set_theme_row(mut d, d.settings.theme.clone())
+            show_theme(mut s, d.settings.theme)
+            d.settings.page = .Main
+        },
+        .LightTheme | .DarkTheme => {
+            let at: u64 = if d.settings.page == .LightTheme { 0 } else { 1 }
+            show_theme(mut s, "${d.settings.light}/${d.settings.dark}")
+            open_page(mut d, .Automatic)
+            if std.mem.take(mut d.settings.list) is .Some(list) {
+                list.select(at)
+                d.settings.list = .Some(list)
+            }
+        },
+    }
+}
+
+priv fn overrides_text(n: u64) -> str { if n == 0 { "none" } else { "$n configured" } }
+
+priv fn open_page(mut d: Dialog, page: SettingsPage) {
+    let view = d.settings.clone()
+    // What is shown, said about it, stands for it, and whether it is in use.
+    let items: Vec<(str, str, str, bool)> = match page {
+        .Main => [],
+        .Models => [(model.label.clone(), model.own.clone(), model.name.clone(), false) for model in view.models],
+        .Levels => level_items(view),
+        .Theme => theme_items(view, view.rows[d.picker.selected() ?? 0].value, true),
+        .LightTheme => theme_items(view, view.light, false),
+        .DarkTheme => theme_items(view, view.dark, false),
+        .Automatic => [
+            ("Light theme", view.light.clone(), "light", false), ("Dark theme", view.dark.clone(), "dark", false),
+            ("Apply", "save and go back", "apply", false), ("Change mode", "one theme for both", "single", false),
+        ],
+    }
+    let list = pi_blood.tui.new_picker("", [pi_blood.tui.PickerItem { text: text.clone(), detail: detail.clone(), current } for (text, detail, _, current) in items])
+    d.settings.list = .Some(list)
+    d.settings.values = [value.clone() for (_, _, value, _) in items]
+    d.settings.page = page
+}
+
+priv fn level_items(view: SettingsView) -> Vec<(str, str, str, bool)> {
+    let model = view.models[view.model].clone()
+    let items: Vec<(str, str, str, bool)> = []
+    for level in model.levels {
+        let about = if pi_blood.ai.message.thinking_level(level) is .Some(known) { about_level(known) } else { "" }
+        items.push(("${check(level == model.own)}$level", about, level.clone(), level == model.own))
+    }
+    if !model.own.is_empty() { items.push(("  (clear override)", "Back to what all models have (${view.usual_level})", NO_OVERRIDE, false)) }
+    items
+}
+
+/// `system` comes first, then automatic mode where there is a choice of it.
+priv fn theme_items(view: SettingsView, now: str, with_automatic: bool) -> Vec<(str, str, str, bool)> {
+    let items: Vec<(str, str, str, bool)> = []
+    for theme in view.themes {
+        let about = if theme == "system" { "The colors of your terminal" } else { "" }
+        items.push(("${check(theme == now)}$theme", about, theme.clone(), theme == now))
+        if theme == "system" && with_automatic { items.push(("  automatic", "One theme for a light terminal and one for a dark one", AUTOMATIC, false)) }
+    }
+    items
+}
+
+priv fn check(is_on: bool) -> str { if is_on { "✓ " } else { "  " } }
+
+priv fn settings_panel(mut p: Page, d: Dialog) {
+    p.rule()
+    let view = d.settings.clone()
+    if view.page == .Main || view.list.is_none() {
+        p.input(d.picker.query)
+        p.blank()
+        value_rows(mut p, d.picker, [(row.label.clone(), row.value.clone(), row.meaning.clone()) for row in view.rows], "Type to search · ")
+    } else if view.list is .Some(list) {
+        page_panel(mut p, view, list)
+    }
+    p.rule()
+}
+
+priv fn page_panel(mut p: Page, view: SettingsView, list: pi_blood.tui.Picker) {
+    let (title, about) = match view.page {
+        .Models => ("Per-Model Thinking Level", "Step 1/2 · Choose the model"),
+        .Levels => ("Thinking Level for ${view.models[view.model].label}", "Step 2/2 · Choose how new sessions with this model think"),
+        .LightTheme => ("Light Theme", "Choose the theme for a terminal with a light background"),
+        .DarkTheme => ("Dark Theme", "Choose the theme for a terminal with a dark background"),
+        .Automatic => ("Automatic Theme", "Choose a theme for a light and one for a dark terminal.\nThe terminal has to say which it is."),
+        .Theme | .Main => ("Theme", "Choose a theme, or automatic to go by the terminal's background."),
+    }
+    p.title(title)
+    p.blank()
+    for line in about.split("\n") { p.text(line, "muted") }
+    p.blank()
+    if view.page == .Automatic {
+        let meanings: Vec<str> = [
+            "What automatic mode uses in a light terminal", "What automatic mode uses in a dark terminal",
+            "Save and go back", "Use the same theme in light and dark terminals",
+        ]
+        value_rows(mut p, list, [(list.items[i].text.clone(), list.items[i].detail.clone(), meanings[i].clone()) for i in 0..list.items.len()], "")
+        return
+    }
+    if view.page == .Models {
+        p.input(list.query)
+        p.blank()
+    }
+    p.list(list, 12, if view.page == .Models { 46 } else { 32 }, "Nothing matches")
+    p.blank()
+    let start = if view.page == .Models { "Type to filter · " } else { "" }
+    p.text("  $start${key_hint(p.keys, "tui.select.confirm")} to select · ${key_hint(p.keys, "tui.select.cancel")} to go back", "dim")
+}
+
+/// The labels of the settings that match and their values, then what the selected one means.
+priv fn value_rows(mut p: Page, picker: pi_blood.tui.Picker, rows: Vec<(str, str, str)>, start_of_hint: str) {
+    let widest: u64 = 0
+    for (label, _, _) in rows { widest = std.num.max(widest, columns(label)) }
+    widest = std.num.min(widest, 36)
+    let matches = picker.matches()
+    if matches.is_empty() { p.text("  No setting matches", "dim") }
+    let (start, end) = picker.window()
+    for at in start..end {
+        let (label, value, _) = rows[matches[at]].clone()
+        let is_selected = at == picker.position()
+        let accent = p.theme.style("accent")
+        let room = p.width.saturating_sub(widest + 6)
+        p.push([
+            part(if is_selected { "→ " } else { "  " }, accent),
+            part("$label${" ".repeat(widest.saturating_sub(columns(label)))}", if is_selected { accent } else { tui.Style {} }),
+            part("  ${pi_blood.tui.cut(pi_blood.tui.one_line(value), room)}", if is_selected { accent } else { p.theme.style("muted") }),
+        ])
+    }
+    if pi_blood.tui.count_row(picker, p.theme.style("dim")) is .Some(row) { p.push(row) }
+    if picker.selected() is .Some(at) {
+        p.blank()
+        p.text(rows[at].2, "dim", 2)
+    }
+    p.blank()
+    let hint = "  $start_of_hint${key_hint(p.keys, "tui.select.confirm")}/space to change · ${key_hint(p.keys, "tui.select.cancel")} to cancel"
+    p.push([part(pi_blood.tui.cut(hint, p.width), p.theme.style("dim"))])
+}

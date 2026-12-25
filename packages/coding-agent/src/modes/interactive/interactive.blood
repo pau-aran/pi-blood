@@ -46,6 +46,8 @@ priv enum Update {
     Settle,
     /// Text for the editor.
     Edit { text: str },
+    /// What has become of the file of a session.
+    Deleted { path: str, is_trashed: bool, problem: str },
     /// Something to choose from.
     Open { dialog: Dialog },
     /// The settings and files of the user have been read again.
@@ -174,6 +176,11 @@ priv struct ViewState {
     priv coming: Vec<(u64, u64)> = [],
     /// The first transcript row on screen, or none to follow the end.
     priv top: Option<u64> = .None,
+    /// Free columns on either side of the editor.
+    priv editor_padding: u64 = 0,
+    /// How far a step of the mouse wheel goes.
+    priv wheel_rows: u64 = WHEEL_ROWS,
+    priv progress: Progress = Progress {},
     /// Rows above the last full screen, and rows on one screen, as last drawn.
     priv last_top: u64 = 0,
     priv page: u64 = 0,
@@ -293,7 +300,8 @@ priv fn apply_update(mut s: ViewState, move update: Update) {
             let _ = s.editor.paste(text)
         },
         .Preferences(preferences) => apply_preferences(mut s, preferences),
-        .Open(dialog) => s.dialog = .Some(dialog),
+        .Open(dialog) => s.dialog = .Some(if dialog.kind == .Settings && s.pictures.settings.protocol.is_none() { without_images(dialog) } else { dialog }),
+        .Deleted { path, is_trashed, problem } => show_deleted(mut s, path, is_trashed, problem),
         .Delivered(text) => {
             remove_queued(mut s, text)
             expect_prompt(mut s, text)
@@ -455,8 +463,8 @@ priv fn handle_input(mut s: ViewState, event: terminal.Event, input: [u8]) -> Re
             apply_theme(mut s)
             .None
         },
-        .Mouse { kind, .. } if kind == terminal.MOUSE_SCROLL_UP => scroll_up(mut s, WHEEL_ROWS),
-        .Mouse { kind, .. } if kind == terminal.MOUSE_SCROLL_DOWN => scroll_down(mut s, WHEEL_ROWS),
+        .Mouse { kind, .. } if kind == terminal.MOUSE_SCROLL_UP => scroll_up(mut s, s.wheel_rows),
+        .Mouse { kind, .. } if kind == terminal.MOUSE_SCROLL_DOWN => scroll_down(mut s, s.wheel_rows),
         _ => .None,
     }
 }
@@ -551,7 +559,7 @@ priv fn start_prompt(mut s: ViewState, prompt: str) -> Request {
     s.running = true
     begin(mut s, .Working)
     s.top = .None
-    .Submit(prompt.clone())
+    .Submit(if read_builtin(prompt).is_some() { "$AS_PROMPT$prompt" } else { prompt.clone() })
 }
 
 priv fn cancel_turn(mut s: ViewState) -> Request {
@@ -606,6 +614,7 @@ priv fn scroll_to_prompt(mut s: ViewState, below: bool) {
 priv fn draw_view(mut s: ViewState, mut v: tui.View<Update>) {
     s.now_ns = v.now()
     if s.activity_since.is_none() { s.activity_since = .Some(s.now_ns) }
+    time_note(mut s)
     let theme = s.theme.widgets(v.color_depth())
     v.with_theme(theme) { mut v => draw_screen(mut s, mut v) }
 }
@@ -632,7 +641,7 @@ priv fn arrange(mut s: ViewState, cols: u64, height: u64) -> Lower {
         beside, aside_rows: 0, editor_rows: std.num.clamp(s.editor.line_count(), 1, MAX_EDITOR_ROWS), waiting: queue_rows(s, width),
         menu: if s.dialog.is_some() { [] } else { completion_rows(s, cols) }, panel: [], below: 0,
     }
-    if s.dialog is .Some(d) { l.panel = dialog_panel(d, Page { keys: s.keys.clone(), theme: s.theme.clone(), width: cols, height }) }
+    if s.dialog is .Some(d) { l.panel = dialog_panel(d, Page { keys: s.keys.clone(), theme: s.theme.clone(), width: cols, height }, !s.exit_on_close) }
     l.below = (if s.dialog.is_some() { l.panel.len() } else { l.editor_rows + 2 }) + 2 + l.waiting.len() + l.menu.len()
     // What runs beside the turn leaves the turn some rows.
     let room = height.saturating_sub(l.below)
@@ -657,7 +666,8 @@ priv fn draw_screen(mut s: ViewState, mut v: tui.View<Update>) {
         s.pictures.on_screen = []
     }
     s.page = height.saturating_sub(below)
-    s.editor.sync_scroll(v.width(), editor_rows.to_u16())
+    let padding = std.num.min(s.editor_padding, v.width().to_u64().saturating_sub(1) / 2)
+    s.editor.sync_scroll(v.width() - (2 * padding).to_u16(), editor_rows.to_u16())
     s.header = header_rows(s, width)
     let total = wrap_transcript(mut s, width)
     s.last_top = if s.regular { s.printed.len() } else { total.saturating_sub(s.page) }
@@ -674,7 +684,7 @@ priv fn draw_screen(mut s: ViewState, mut v: tui.View<Update>) {
             for row in panel { draw_header_row(row, mut v) }
         } else {
             draw_rule(s, activity_line(s), mut v)
-            tui.text_input_themed(mut v, "editor", mut s.editor, "", tui.TextInputOptions { height: .fixed(editor_rows.to_u16()) })
+            tui.text_input_themed(mut v, "editor", mut s.editor, "", tui.TextInputOptions { height: .fixed(editor_rows.to_u16()), padding: .x(padding.to_u8()) })
             draw_rule(s, .None, mut v)
         }
         for row in menu { draw_header_row(row, mut v) }
