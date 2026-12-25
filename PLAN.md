@@ -150,8 +150,7 @@ milestone is done when every documented item in its pages has a test or is liste
   Its README lists what is not there: components, overlays and editors of an extension's own, Markdown transformers, pending
   namespaces, and `prepareLoadout`.
 - **Packages.** npm sources and the npm dependencies of a git package: there is no JavaScript here, and Blood has no central
-  registry, so packages come from git and local paths. TypeScript extensions are listed as not loadable. Extensions in Blood
-  are listed too, and run once there is a loader. Git's own output is not passed on. Packages for one run with `-e git:…` are
+  registry, so packages come from git and local paths. TypeScript extensions are listed as not loadable. Git's own output is not passed on. Packages for one run with `-e git:…` are
   not fetched.
 - **Codemode.** Scripts are Blood, so those that Pi's documents show do not run. They start slower, as they are compiled, and
   none run without the `blood` toolchain. The functions have Blood's names, so a call to a model shows as
