@@ -13,6 +13,8 @@ priv linear struct Cancels {
     bash: std.tasks.CancelSource,
     queue: std.tasks.CancelSource,
     pending: u64,
+    /// Everything ends, so queued messages are not to start another run.
+    leaving: bool,
 }
 
 priv fn new_cancels() -> Cancels {
@@ -21,11 +23,12 @@ priv fn new_cancels() -> Cancels {
         bash: std.tasks.CancelSource.new(),
         queue: std.tasks.CancelSource.new(),
         pending: 0,
+        leaving: false,
     }
 }
 
 priv fn close_cancels(move c: Cancels) {
-    let Cancels { work, bash, queue, pending: _ } = move c
+    let Cancels { work, bash, queue, pending: _, leaving: _ } = move c
     work.close()
     bash.close()
     queue.close()
@@ -63,7 +66,7 @@ pub fn run(move conversation: pi_blood.coding_agent.conversation.Conversation)
     provide { pi_blood.coding_agent.print_mode.InterruptibleOutput(output) } {
         scope {
             let worker = fork {
-                while (try work_jobs.recv()).ok() is .Some(job) { do_work(state, shared, place, session_ready, move job) }
+                while (try work_jobs.recv()).ok() is .Some(job) { do_work(state, cancels, shared, place, session_ready, move job) }
                 running_tasks.count_down()
             }
             let shell = fork {
@@ -133,7 +136,8 @@ priv fn wait_until_idle(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>) 
 }
 
 priv fn stop(cancels: std.sync.Mutex<Cancels>) {
-    cancels.with { c =>
+    cancels.with { mut c =>
+        c.leaving = true
         c.work.cancel()
         c.bash.cancel()
         c.queue.cancel()
@@ -316,6 +320,7 @@ priv fn save_bash_execution(mut c: pi_blood.coding_agent.conversation.Conversati
 
 priv fn do_work(
     state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>,
+    cancels: std.sync.Mutex<Cancels>,
     conversation: std.sync.Mutex<pi_blood.coding_agent.conversation.Conversation>,
     place: std.sync.Mutex<Place>,
     session_ready: std.sync.Channel<()>,
@@ -340,12 +345,13 @@ priv fn do_work(
             .NewSession { .. } | .SwitchSession { .. } | .Fork { .. } | .Clone => {
                 change_session(state, mut c, job.request)
                 place.with { mut p => p = place_of(c) }
+                cancels.with { mut k => k.leaving = false }
             },
             .GetForkMessages | .GetEntries { .. } | .GetTree | .ExportHtml { .. } => {
                 let record = session_answer(c.history(), job.request, c.cwd())
                 state.with { _ => write([record.clone()]) }
             },
-            _ => while run_agent(state, mut c, job.cancel) {},
+            _ => run_until_idle(state, cancels, mut c, job.cancel),
         }
         flush_bash(state, mut c)
     }
@@ -354,8 +360,20 @@ priv fn do_work(
     close_job(move job)
 }
 
+/// Runs the prompt, and then what is queued. After an abort that needs a new way to cancel.
+priv fn run_until_idle(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, cancels: std.sync.Mutex<Cancels>, mut c: pi_blood.coding_agent.conversation.Conversation, first: std.tasks.CancelSource)
+    needs { http.Client, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+{
+    let goes_on = run_agent(state, cancels, mut c, first)
+    while goes_on {
+        let cancel = cancels.with { k => k.work.share() }
+        goes_on = run_agent(state, cancels, mut c, cancel)
+        cancel.close()
+    }
+}
+
 /// Returns whether queued messages ask for another run.
-priv fn run_agent(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, mut c: pi_blood.coding_agent.conversation.Conversation, cancel: std.tasks.CancelSource) -> bool
+priv fn run_agent(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, cancels: std.sync.Mutex<Cancels>, mut c: pi_blood.coding_agent.conversation.Conversation, cancel: std.tasks.CancelSource) -> bool
     needs { http.Client, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
 {
     let stop = try {
@@ -368,8 +386,13 @@ priv fn run_agent(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, mut c:
     }
     flush_bash(state, mut c)
     state.with { mut s =>
-        // An abort that came too late for the reply still keeps queued messages from starting a run.
-        let step = s.after_run(if cancel.is_cancelled() { .Aborted } else { stop })
+        let aborted = cancel.is_cancelled()
+        // While the state is held no abort is accepted, so none is lost with the old source.
+        let leaving = cancels.with { mut k =>
+            if !k.leaving && k.work.is_cancelled() { reset(mut k.work) }
+            k.leaving
+        }
+        let step = s.after_run(if aborted { .Aborted } else { stop }, leaving)
         write(step.records)
         step.execute
     }
