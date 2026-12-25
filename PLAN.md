@@ -149,12 +149,12 @@ milestone is done when every documented item in its pages has a test or is liste
 ### Left out of milestone 14
 
 - **Packages.** npm sources and the npm dependencies of a git package: there is no JavaScript here, and Blood has no central
-  registry, so packages come from git and local paths. TypeScript extensions are listed as not loadable. Git's own output is not passed on. Packages for one
-  run with `-e git:…` are not fetched.
+  registry, so packages come from git and local paths. TypeScript extensions are listed as not loadable. Extensions in Blood
+  are listed too, and run once there is a loader. Git's own output is not passed on. Packages for one run with `-e git:…` are
+  not fetched.
 - **Codemode.** Scripts are Blood, so those that Pi's documents show do not run. They start slower, as they are compiled, and
   none run without the `blood` toolchain. The functions have Blood's names, so a call to a model shows as
   `models.generate_images` where Pi has `models.generateImages`.
-
 - **SDK.** The public functions of the packages, in Blood ([docs/sdk.md](docs/sdk.md)). There is no JavaScript client.
 
 ## Verified on 2026-12-24 with Blood 0.0.22
