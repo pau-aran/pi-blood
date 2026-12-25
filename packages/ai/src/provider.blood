@@ -65,6 +65,7 @@ pub fn stream(
     let reply = match request.model.api {
         "anthropic-messages" => pi_blood.ai.anthropic.stream(request, on_event)?,
         "google-generative-ai" => pi_blood.ai.google.stream(request, on_event)?,
+        "mistral-conversations" => pi_blood.ai.mistral.stream(request, on_event)?,
         "openai-completions" => pi_blood.ai.openai_completions.stream(request, on_event)?,
         "openai-responses" => pi_blood.ai.openai.stream(request, on_event)?,
         other => pi_blood.ai.message.Assistant { error: .Some("no support for the API $other"), retryable: false, ..new_reply(request) },
@@ -87,7 +88,7 @@ pub fn new_reply(request: Request) -> pi_blood.ai.message.Assistant needs { std.
 pub struct Failure { pub stop: pi_blood.ai.message.StopReason, pub error: str, pub retryable: bool = false }
 
 /// The messages of `request` as its API accepts them back, whatever a resumed session holds: thinking
-/// only from the same provider and API, images only for a model that sees them, arguments that are
+/// only from the same provider and API and, but for Mistral, signed, images only for a model that sees them, arguments that are
 /// objects, no blank text, and every call followed at once by its result. A reply that failed or was
 /// aborted keeps only its text, and one that was asked again nothing. The same messages always give
 /// the same result, because prompt caches and thinking are only good for as long as what comes before
@@ -158,7 +159,7 @@ priv fn replay_blocks(reply: pi_blood.ai.message.Assistant, model: Model) -> Vec
     for block in reply.content {
         match block {
             .Text { text, .. } => if !text.trim().is_empty() { blocks.push(block.clone()) },
-            .Thinking { signature, .. } => if whole && same && !signature.is_empty() { blocks.push(block.clone()) },
+            .Thinking { signature, .. } => if whole && same && (!signature.is_empty() || model.api == "mistral-conversations") { blocks.push(block.clone()) },
             .Call(call) => if whole { blocks.push(.Call(replay_call(call))) },
         }
     }
@@ -279,7 +280,7 @@ priv fn read_error(name: str, status: u16, headers: http.ClientHeaders, mut hand
     }
     let passes = status is 408 | 409 | 429 || status >= 500
     let retryable = if headers.get("x-should-retry") is .Some(advice) { advice == "true" } else { passes && !is_spent(std.text.from_utf8_lossy(data)) }
-    let failure = reported_error(name, std.json.Cursor.new(data)) ?? Failure { stop: .Error, error: "$name returned HTTP $status" }
+    let failure = reported_error(name, std.json.Cursor.new(data)) ?? plain_error(name, status, std.json.Cursor.new(data)) ?? Failure { stop: .Error, error: "$name returned HTTP $status" }
     Failure { retryable, ..failure }
 }
 
@@ -298,6 +299,13 @@ pub fn reported_error(name: str, data: std.json.Cursor) -> Failure fails { std.j
     let error = data.field("error")?
     let kind = error.opt_str("status")? ?? error.opt_str("code")? ?? error.field("type")?.as_str()?
     Failure { stop: .Error, error: "$name error: ${error.field("message")?.as_str()?} ($kind)", retryable: is_passing(kind) }
+}
+
+/// Reads an error that is only a `message`, as Mistral and Amazon send them, or Mistral's `detail`.
+priv fn plain_error(name: str, status: u16, data: std.json.Cursor) -> Failure fails { std.json.Bad } {
+    let message = data.opt_str("message") ?? .None
+    let said = message ?? std.text.from_utf8_lossy(data.field("detail")?.raw()?)
+    Failure { stop: .Error, error: "$name error: $said (HTTP $status)" }
 }
 
 /// Whether `kind`, a provider's name for an error inside a reply, means that asking again can work.

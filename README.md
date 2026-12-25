@@ -28,6 +28,7 @@ Each provider has its own key. Models are named `<provider>/<id>`; the ids that 
 | `anthropic` | `ANTHROPIC_API_KEY` | `claude-*` |
 | `openai` | `OPENAI_API_KEY` | `gpt-*` |
 | `google` | `GEMINI_API_KEY` | `gemini-*` |
+| `mistral` | `MISTRAL_API_KEY` | `mistral-*` |
 
 Keys can also be in a file, and other models added: see [Models and keys](#models-and-keys).
 
@@ -46,12 +47,40 @@ In a terminal, `pi_blood` opens the interactive view and asks the prompt, if the
 | Escape | Cancel the turn and kill the running command |
 | Ctrl-C | Clear the editor, or cancel if it is empty; twice in a row exits |
 | Ctrl-D | Exit when the editor is empty |
+| Ctrl-X | Copy the last reply |
 | Page Up, Page Down, mouse wheel | Scroll; Ctrl-Home and Ctrl-End go to the ends, Ctrl-Up and Ctrl-Down to a prompt |
 
 The keys, their action names and `keybindings.json` in the agent directory follow
 [Pi's keybindings](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/keybindings.md),
 with the editor's word, delete, yank and undo keys. A value replaces the default, and an empty list turns
 the action off. Mistakes in the file are reported at startup.
+
+A line that starts with `/` is a command:
+
+| Command | Action |
+|---|---|
+| `/model <provider/model>` | Switch to a model |
+| `/new` | Start a new session, cancelling the turn |
+| `/name [name]` | Name the session, or show its name |
+| `/session` | Show the session's file, id, messages, tokens and cost |
+| `/clone` | Go on in a copy of the session |
+| `/compact [instructions]` | Replace older messages with a summary, cancelling the turn |
+| `/import <path>` | Copy a session file to where sessions are kept and continue it |
+| `/export [path]` | Write the session as HTML, or as JSONL when the path ends in `.jsonl` |
+| `/copy` | Copy the last reply |
+| `/trust` | Decide whether to trust the project from the next run on |
+| `/hotkeys` | Show the keyboard shortcuts |
+| `/quit` | Exit |
+| `/skill:name [text]`, `/template [text]` | Send the skill's or the prompt template's text |
+
+The other commands wait for a running turn to end. Copying uses `pbcopy`, `wl-copy`, `xclip` or `xsel`. Over SSH,
+with `PI_CLIPBOARD_OSC52=1` and where those are missing, it also asks the terminal, by OSC 52.
+
+The view uses the terminal's own colors. `--use-theme` or the `theme` setting picks `dark`, `light` or a
+theme of yours; `light/dark` follows the terminal's background. Themes are files in
+[Pi's format](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/themes.md), read
+from `themes/` in the agent directory, `.pi/themes/` in a trusted project and the `themes` setting. One
+that cannot be used is reported at startup.
 
 With `-p`, the reply streams to stdout; tool calls and errors go to stderr. Ctrl-C aborts the turn
 and kills the running command. In both modes SIGTERM, SIGHUP and closing the terminal do that too,
@@ -115,6 +144,7 @@ happens, print mode on stderr.
 | `-xt`, `--exclude-tools <list>` | Turn these tools off; `*` works here too |
 | `-nbt`, `--no-builtin-tools` | Start from no built-in tools; `--tools` can add some |
 | `-nt`, `--no-tools` | No tools, except those `--tools` names |
+| `--use-theme <name>` | Theme of the interactive view for this run, or `light/dark` with the names of two |
 | `--skill <path>` | Also load this skill file or directory. Repeatable |
 | `-ns`, `--no-skills` | Load only the skills of `--skill` |
 | `--prompt-template <path>` | Also load this template file or directory. Repeatable |
