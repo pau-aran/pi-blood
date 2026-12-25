@@ -141,6 +141,7 @@ priv fn Decoder.complete(mut d: Decoder, response: std.json.Cursor) fails { std.
     d.add_encrypted(response)?
     d.b.reply.identify(response.opt_str("id")?)
     if response.opt_field("usage")? is .Some(usage) { read_usage(mut d.b.reply.usage, usage)? }
+    d.note_changes(response)?
     if d.tiers { d.b.reply.usage.price_factor = price_factor(d.b.reply.model, response.opt_str("service_tier")? ?? "") }
     let status = response.str_or("status", "")?
     let why = ""
@@ -152,6 +153,16 @@ priv fn Decoder.complete(mut d: Decoder, response: std.json.Cursor) fails { std.
         "failed" | "cancelled" => d.stop(.Error, .Some("${d.provider} stopped the reply: $status")),
         _ => d.finish_calls(),
     }
+}
+
+/// Reasoning that the model did not get, such as what follows an edit. Older models never look at the turns before,
+/// which is not worth a word.
+priv fn Decoder.note_changes(mut d: Decoder, response: std.json.Cursor) fails { std.json.Bad } {
+    let .Some(list) = response.opt_field("input_transformations")? else { return }
+    let changes = pi_blood.ai.diagnostics.transformations(list, ["type", "id", "action", "reason"]) { change =>
+        string_at(change, "type") == "reasoning" && string_at(change, "action") == "removed" && string_at(change, "reason") != "turn_boundary"
+    }?
+    if changes is .Some(removed) { pi_blood.ai.diagnostics.note(mut d.b.reply, "openai_input_transformations", removed) }
 }
 
 /// A server that numbers its items wrong can leave a call open whose arguments are cut or mixed up.
@@ -240,7 +251,7 @@ pub fn stream(
         }?
     } catch {
         std.json.Bad { .. } => d.stop(.Error, .Some("a tool's parameters are not valid JSON")),
-        pi_blood.ai.provider.Failure { stop, error, retryable, refusal } => {
+        pi_blood.ai.provider.Failure { stop, error, retryable, refusal, .. } => {
             d.stop(stop, .Some(error.clone()), retryable)
             d.b.reply.refusal = refusal
         },

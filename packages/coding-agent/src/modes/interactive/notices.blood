@@ -1,16 +1,26 @@
-/// What the user can ask to be told of in the conversation: prompts that were billed again, and what
-/// summaries cost.
+/// What the user can ask to be told of in the conversation: prompts that were billed again, what
+/// summaries cost, and thinking that a provider left out.
 namespace pi_blood.coding_agent.interactive
 
 /// How long Anthropic keeps a prompt.
 priv const CACHE_LASTS_MS: u64 = 300_000
-/// Fewer tokens than this are the rest behind the last mark of the cache.
-priv const MISS_LEAST: u64 = 1024
+/// The setting `notices`, the last request, whose prompt the cache should have, and what the last reply says was
+/// dropped from its request.
+priv struct Notices {
+    priv cache_misses: bool = false,
+    priv cache_warming: bool = false,
+    priv compaction_costs: bool = false,
+    priv reasoning_drops: bool = false,
+    priv last: Option<pi_blood.coding_agent.session.LastRequest> = .None,
+    priv dropped: Option<pi_blood.ai.diagnostics.Dropped> = .None,
+}
 
-/// The setting `notices`, and the last request, whose prompt the cache should have.
-priv struct Notices { priv cache_misses: bool = false, priv compaction_costs: bool = false, priv last: Option<LastRequest> = .None }
-
-priv struct LastRequest { priv tokens: u64, priv model: str, priv at_ms: u64, priv cached: bool }
+priv fn notices_of(settings: pi_blood.coding_agent.settings.Settings) -> Notices {
+    Notices {
+        cache_misses: has_notice(settings, "cacheMisses"), cache_warming: has_notice(settings, "cacheWarming"),
+        compaction_costs: has_notice(settings, "compactionCosts"), reasoning_drops: has_notice(settings, "reasoningDrops"),
+    }
+}
 
 /// Pi's older setting for all of them counts where the newer one says nothing.
 priv fn has_notice(settings: pi_blood.coding_agent.settings.Settings, name: str) -> bool {
@@ -20,27 +30,23 @@ priv fn has_notice(settings: pi_blood.coding_agent.settings.Settings, name: str)
 
 /// Takes note of a request, and tells what of the prompt before was billed once more.
 priv fn note_request(mut s: ViewState, message: pi_blood.ai.message.Assistant) {
-    let usage = message.usage
-    let tokens = usage.input + usage.cache_read + usage.cache_write
-    if tokens == 0 { return }
-    let model = "${message.provider}/${message.response_model.clone() ?? message.model}"
-    let is_cached = usage.cache_read + usage.cache_write > 0
-    let before = std.mem.replace(mut s.notices.last, .Some(LastRequest { tokens, model: model.clone(), at_ms: message.timestamp, cached: is_cached }))
-    let .Some(last) = before else { return }
-    // Without any sign of a cache there is nothing to miss.
-    if !is_cached && !last.cached { return }
-    if s.notices.last is .Some(now) { s.notices.last = .Some(LastRequest { cached: true, ..now.clone() }) }
-    if !s.notices.cache_misses || message.stop is .Aborted | .Error { return }
-    let missed = std.num.min(last.tokens, tokens).saturating_sub(usage.cache_read)
-    if missed <= MISS_LEAST { return }
-    let paid = usage.input + usage.cache_write
-    let price = if paid > 0 { (usage.cost.input + usage.cost.cache_write) / paid.to_f64() } else { 0.0 }
-    let read_price = if usage.cache_read > 0 { usage.cost.cache_read / usage.cache_read.to_f64() } else if message.model == s.status.model { s.status.read_price / 1_000_000.0 } else { 0.0 }
-    let cost = missed.to_f64() * std.num.max(price - read_price, 0.0)
-    if missed < 20_000 && cost < 0.1 { return }
-    let idle = message.timestamp.saturating_sub(last.at_ms)
-    let why = if model != last.model { " after another model" } else if idle >= CACHE_LASTS_MS { " after ${(idle + 30_000) / 60_000} idle minutes" } else { "" }
-    s.transcript.push(Entry { kind: .Warning, text: "Not in the cache$why: ${short_count(missed)} tokens billed again${about(cost)}" })
+    s.notices.dropped = pi_blood.ai.diagnostics.dropped_thinking(message)
+    let read_price = if message.model == s.status.model { s.status.read_price / 1_000_000.0 } else { 0.0 }
+    let .Some(miss) = pi_blood.coding_agent.session.follow(mut s.notices.last, message, read_price) else { return }
+    if !s.notices.cache_misses || message.stop is .Aborted | .Error || miss.tokens < 20_000 && miss.cost < 0.1 { return }
+    let why = if miss.is_other_model { " after another model" } else if miss.idle_ms >= CACHE_LASTS_MS { " after ${(miss.idle_ms + 30_000) / 60_000} idle minutes" } else { "" }
+    s.transcript.push(Entry { kind: .Warning, text: "Not in the cache$why: ${short_count(miss.tokens)} tokens billed again${about(miss.cost)}" })
+}
+
+/// Tells of thinking that did not reach the model. A provider says so again with each request that has it, so only
+/// more than the reply before had is news.
+priv fn note_drops(mut s: ViewState, message: pi_blood.ai.message.Assistant) {
+    let .Some(now) = pi_blood.ai.diagnostics.dropped_thinking(message) else { return }
+    if !s.notices.reasoning_drops || message.stop is .Aborted | .Error { return }
+    if s.notices.dropped is .Some(before) && before.provider == now.provider && now.count <= before.count { return }
+    let what = if now.provider == "OpenAI" { "reasoning item" } else { "thinking block" }
+    let reasons = if now.reasons.is_empty() { "" } else { ": ${pi_blood.tui.printable(std.text.join(now.reasons, ", "))}" }
+    s.transcript.push(Entry { kind: .Warning, text: "${now.provider} left out ${now.count} $what${if now.count == 1 { "" } else { "s" }}$reasons (the session has the details)" })
 }
 
 /// What a summary took to write.

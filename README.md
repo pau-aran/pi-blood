@@ -139,7 +139,9 @@ Escape closes the search. The mouse selects text, also in the editor and below i
 copied. With `fullscreenCopyOnSelect` `false` Ctrl-X copies it instead. A click opens a link.
 
 With `"notices": {"cacheMisses": true}` the conversation says when much of a prompt that the cache should have is billed
-again, and with `"compactionCosts": true` what the summaries of compactions and branches cost.
+again, with `"cacheWarming": true` what it costs to keep prompts there, with `"compactionCosts": true` what the summaries
+of compactions and branches cost, and with `"reasoningDrops": true` when Anthropic or OpenAI leaves out thinking of earlier
+replies. `/session` adds up what was billed again.
 
 Below the editor are the directory, the git branch and the session's name, then the tokens sent (`↑`), received (`↓`),
 read from the cache (`R`) and written to it (`W`), the share of the last request that the cache had (`CH`), the cost, with `(sub)` if a subscription pays, and

@@ -32,7 +32,7 @@ test "a summary says what it cost when the user asks for that, and starts the ca
     let own: Vec<Option<Own>> = []
     show_items(mut screen.state, items, mut own)
     assert warnings_of(screen).is_empty()
-    screen.state.notices = Notices { compaction_costs: true, cache_misses: true, last: .Some(LastRequest { tokens: 50_000, model: "p/one", at_ms: 0, cached: true }) }
+    screen.state.notices = Notices { compaction_costs: true, cache_misses: true, last: .Some(pi_blood.coding_agent.session.LastRequest { tokens: 50_000, model: "p/one", at_ms: 0, cached: true }) }
     show_items(mut screen.state, items, mut own)
     receive(mut screen, billed(50_000, 0, "one", 1))
     assert warnings_of(screen) == ["Compaction: 4.5k tokens billed (~$$0.04)", "Branch summary: 10 tokens billed"]
@@ -51,4 +51,39 @@ test "the page of the notices turns them on and off" {
     assert screen.app.contains("→ Compaction costs  true")
     let _ = send_keys(mut screen, "\u{1b}[27u")
     assert screen.app.contains("→ Notices  configure")
+}
+
+test "requests that kept the cache are shown again in a session that goes on, and count as the last" {
+    let screen = open_screen(80, 24)
+    let last = pi_blood.coding_agent.session.LastRequest { tokens: 30_000, model: "p/one", at_ms: 60_000, cached: true }
+    let one = pi_blood.coding_agent.session.Warming { cost: 0.015, last: .Some(last) }
+    let items: Vec<pi_blood.coding_agent.session.Shown> = [.Warmed(one.clone()), .Warmed(one.clone()), .Warmed(pi_blood.coding_agent.session.Warming { note: "mine", ..one.clone() })]
+    let own: Vec<Option<Own>> = []
+    show_items(mut screen.state, items, mut own)
+    assert screen.state.transcript.is_empty()
+    screen.state.notices = Notices { cache_warming: true, cache_misses: true }
+    show_items(mut screen.state, items, mut own)
+    assert [entry.text.clone() for entry in screen.state.transcript] == ["Cache warmed: $$0.030", "Cache warmed: $$0.015 (mine)"]
+    receive(mut screen, billed(30_000, 0, "one", 2))
+    assert warnings_of(screen) == ["Not in the cache: 30k tokens billed again (~$$0.30)"]
+}
+
+priv fn dropping(count: u64) -> pi_blood.ai.message.Event fails { std.json.Bad } {
+    let reply = pi_blood.ai.provider.unfinished_reply("", "anthropic", "one", 0)
+    reply.stop = .Stop
+    reply.error = .None
+    let items = std.text.join([r#"{"type":"thinking_dropped","reason":"prefix"}"# for _ in 0..count], ",")
+    pi_blood.ai.diagnostics.note(mut reply, "anthropic_input_transformations", std.json.Value.parse("{\"transformations\":[$items]}")?)
+    .AssistantEnd(reply)
+}
+
+test "thinking that a provider left out is told of when the user asks for that, and only what is new" {
+    let screen = open_screen(80, 24)
+    receive(mut screen, dropping(1)?)
+    assert warnings_of(screen).is_empty()
+    screen.state.notices.reasoning_drops = true
+    for count in [1u64, 2, 2, 0, 1] { receive(mut screen, dropping(count)?) }
+    assert warnings_of(screen) == [
+        "Anthropic left out 2 thinking blocks: prefix (the session has the details)", "Anthropic left out 1 thinking block: prefix (the session has the details)",
+    ]
 }

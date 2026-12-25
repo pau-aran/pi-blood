@@ -1,0 +1,36 @@
+namespace pi_blood.coding_agent.session
+
+const AT: str = "\"timestamp\":\"2024-12-03T14:00:01.000Z\""
+
+priv fn reply(id: str, usage: str, minute: u64) -> str {
+    "{\"type\":\"message\",\"id\":\"$id\",\"parentId\":null,$AT,\"message\":{\"role\":\"assistant\",\"content\":[],\"api\":\"a\",\"provider\":\"p\",\"model\":\"m\",\"stopReason\":\"stop\",\"timestamp\":${minute * 60_000},\"usage\":$usage}}"
+}
+
+priv fn usage(input: u64, cache_read: u64) -> str {
+    "{\"input\":$input,\"output\":1,\"cacheRead\":$cache_read,\"cacheWrite\":0,\"totalTokens\":1,\"cost\":{\"input\":${input.to_f64() / 1000.0},\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0.5}}"
+}
+
+priv fn waste_of(entries: Vec<str>) -> Waste fails { std.sys.IoError, BadSession } {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/s.jsonl", "{\"type\":\"session\",\"version\":3,\"id\":\"a\",\"cwd\":\"/w\"}\n${std.text.join(entries, "\n")}")?
+        open("/s.jsonl")?.cache_waste { _, _ => 0.0005 }
+    }
+}
+
+test "what a session was billed for again is counted over all branches" {
+    let first = reply("01", usage(100, 9_000), 0)
+    let missed = reply("02", usage(9_500, 0), 1)
+    let w = waste_of([first.clone(), missed.clone(), reply("03", usage(9_000, 1_000), 2)])?
+    assert w.misses == 2 && w.tokens == 9_100 + 8_500
+    // The second reply tells what its cached tokens cost: nothing.
+    assert std.f64.abs(w.cost - (9.1 * 0.5 + 8.5)) < 0.0001
+
+    // Without a cache, after a summary and below a thousand tokens there is no miss.
+    assert waste_of([reply("01", usage(9_000, 0), 0), missed.clone()])?.misses == 0
+    let summary = "{\"type\":\"branch_summary\",\"id\":\"05\",\"parentId\":\"01\",$AT,\"fromId\":\"root\",\"summary\":\"S\"}"
+    assert waste_of([first.clone(), summary, missed.clone()])?.misses == 0
+    assert waste_of([first.clone(), reply("02", usage(1_024, 8_076), 1)])?.misses == 0
+    // Keeping the prompt warm is a request too.
+    let warmed = "{\"type\":\"usage\",\"id\":\"06\",\"parentId\":\"01\",$AT,\"kind\":\"cache_warm\",\"provider\":\"p\",\"model\":\"m\",\"usage\":${usage(1, 4_999)}}"
+    assert waste_of([reply("01", usage(9_000, 0), 0), warmed, missed])?.tokens == 5_000
+}

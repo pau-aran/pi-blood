@@ -64,12 +64,15 @@ pub fn stream(
         for known in steps.follow(event, blank) { on_event(priced(request.model, known))? }
     }?
     if pi_blood.ai.loose_tools.is_needed(request, reply) {
+        let refused = reply.error.clone() ?? ""
         reply = stream_api(Request { tools: pi_blood.ai.loose_tools.of(request.tools), ..request.clone() }) { event =>
             for known in steps.follow(event, blank) { on_event(priced(request.model, known))? }
         }?
         reply.loose_tools = true
+        pi_blood.ai.loose_tools.note(mut reply, refused)
     } else if pi_blood.ai.loose_tools.has_failed(request, reply) {
         reply.loose_tools = true
+        pi_blood.ai.loose_tools.note(mut reply, "")
     }
     for event in steps.finish(reply, blank) { on_event(event)? }
     settled(request, move reply, started)
@@ -80,6 +83,7 @@ pub fn settled(request: Request, move reply: pi_blood.ai.message.Assistant, star
     reply.retryable = reply.stop is .Error && (reply.retryable || pi_blood.ai.failure.may_pass(reply.error.clone() ?? ""))
     set_price(mut reply.usage, answering_model(request.model, reply))
     reply.thinking = .Some(if request.model.effort(request.thinking) is .Some(effort) { effort.level } else { .Off })
+    pi_blood.ai.diagnostics.stamp(mut reply, (std.sys.Clock.wall().ns / 1_000_000).to_u64())
     reply.duration_ms = .Some((std.sys.Clock.now() - started) / 1_000_000)
     reply
 }
@@ -134,7 +138,8 @@ pub fn new_reply(request: Request) -> pi_blood.ai.message.Assistant needs { std.
 }
 
 /// Why a request brought no complete reply. `retryable` is as in `Assistant`.
-pub struct Failure { pub stop: pi_blood.ai.message.StopReason, pub error: str, pub retryable: bool = false, pub refusal: Option<pi_blood.ai.message.Refusal> = .None }
+/// `details` is what else is to be saved about it.
+pub struct Failure { pub stop: pi_blood.ai.message.StopReason, pub error: str, pub retryable: bool = false, pub refusal: Option<pi_blood.ai.message.Refusal> = .None, pub details: std.json.Value = .Null }
 
 /// Whether OpenRouter serves the model, under whatever name or address.
 pub fn is_open_router(model: Model) -> bool { model.provider == "openrouter" || model.base_url.contains("openrouter.ai") }
@@ -319,7 +324,18 @@ priv fn read_error(request: Request, status: u16, headers: http.ClientHeaders, m
         _ => status is 408 | 409 | 429 || status >= 500,
     }
     let refusal: Option<pi_blood.ai.message.Refusal> = if passes { .Some(pi_blood.ai.message.Refusal { wait_ms: asked_wait(headers) }) } else { .None }
-    Failure { refusal, ..failure }
+    Failure { refusal, details: if request.model.api == "bedrock-converse-stream" { amazon_details(status, headers) } else { .Null }, ..failure }
+}
+
+/// What Amazon's support asks for.
+priv fn amazon_details(status: u16, headers: http.ClientHeaders) -> std.json.Value {
+    let o = std.json.object()
+    o.push("status", std.json.Value.from_u64(status.to_u64()))
+    let kind = (headers.get("x-amzn-errortype") ?? "").split(":")[0].trim().clone()
+    if kind.ends_with("Exception") && kind.len() <= 200 { o.push("errorCode", .Str(kind)) }
+    let id = (headers.get("x-amzn-requestid") ?? "").trim().clone()
+    if !id.is_empty() && id.len() <= 200 { o.push("requestId", .Str(id)) }
+    o.finish()
 }
 
 /// The start of a body that is not JSON, unless it is a page.
