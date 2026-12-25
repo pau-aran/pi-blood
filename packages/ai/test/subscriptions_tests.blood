@@ -1,0 +1,142 @@
+/// The APIs that take a sign-in, against a scripted server.
+namespace pi_blood.ai.provider
+
+/// A token for the ChatGPT account `acc-1`; the middle part is its JSON in base64.
+priv const CHAT_GPT_TOKEN: str = "h.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjLTEifX0.s"
+
+/// What came of one request: the reply, and what was sent.
+priv struct Exchange { reply: pi_blood.ai.message.Assistant, sent: http.ClientRequest, text: str }
+
+/// The answer to `request` from a server that says `body`.
+priv fn exchanged(request: Request, status: u16, body: str, headers: http.ClientHeaders = http.ClientHeaders.new()) -> Exchange {
+    let answer = http.StubReply.Ok { status, headers: headers.clone(), body: std.bytes.of_str(body) }
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig { default_reply: .Some(answer) }) } {
+        let text = ""
+        let reply = stream(request) { event => if event is .TextDelta(more) { text.push(more) } }
+        Exchange { reply, sent: http.ClientStubCtrl.requests()[0].clone(), text }
+    }
+}
+
+priv fn json_of(e: Exchange) -> std.json.Value fails { std.json.Bad } {
+    if e.sent.body is .Json(text) { std.json.Value.parse(text)? } else { .Null }
+}
+
+priv fn read_call(id: str, signature: str = "") -> pi_blood.ai.message.Block {
+    .Call(pi_blood.ai.message.ToolCall { id: id.clone(), name: "read", arguments: std.json.Value.parse("{\"path\":\"a\"}") ?? .Null, signature: signature.clone() })
+}
+
+/// A finished reply of `model`.
+priv fn earlier(model: Model, content: Vec<pi_blood.ai.message.Block>, effort: Option<str> = .None) -> pi_blood.ai.message.Message {
+    let reply = unfinished_reply(model.api, model.provider, model.id, 1)
+    .Assistant(pi_blood.ai.message.Assistant { content: content.clone(), stop: .Stop, error: .None, effort: effort.clone(), ..reply })
+}
+
+priv fn read_result(id: str, parts: Vec<pi_blood.ai.message.Part>, is_error: bool = false) -> pi_blood.ai.message.Message {
+    .ToolResult(pi_blood.ai.message.ToolResult { call_id: id.clone(), tool_name: "read", content: parts.clone(), is_error, timestamp: 2 })
+}
+
+priv fn tools() -> Vec<pi_blood.ai.message.ToolSpec> { [pi_blood.ai.message.ToolSpec { name: "read", description: "Read", parameters: "{\"type\":\"object\"}" }] }
+
+test "Copilot is told who asks and whether there are images, and not that an editor asks" {
+    let names: Vec<str> = ["authorization", "x-initiator", "openai-intent", "copilot-vision-request", "editor-version", "copilot-integration-id"]
+    let picture = pi_blood.ai.message.Part.Image { data: "AA==", mime_type: "image/png" }
+    for id in ["gpt-6.1-sol", "claude-sonnet-5.5", "gemini-helium"] {
+        let model = select_model("github-copilot/$id")?
+        model.headers.push(("authorization", "Bearer tid"))
+        let cases: Vec<(Vec<pi_blood.ai.message.Message>, str)> = [
+            ([user("Hi")], "Bearer tid user conversation-edits - - -"),
+            ([user("Hi"), earlier(model, [read_call("c1")]), read_result("c1", [picture.clone()])], "Bearer tid agent conversation-edits true - -"),
+        ]
+        for (messages, want) in cases {
+            let e = exchanged(Request { model: model.clone(), api_key: "", messages: messages.clone() }, 500, "")
+            assert std.text.join([e.sent.headers.get(name) ?? "-" for name in names], " ") == want
+            assert (e.sent.headers.get("user-agent") ?? "").starts_with("pi_blood/")
+        }
+    }
+}
+
+test "a ChatGPT plan is asked for the account of the token" {
+    let model = select_model("openai-codex/gpt-6.2-sol")?
+    let messages: Vec<pi_blood.ai.message.Message> = [
+        user("One"), earlier(model, [.Text { text: "1" }], .Some("low")), user("Two"), earlier(model, [.Text { text: "2" }], .Some("low")), user("Three"),
+        earlier(model, [.Text { text: "3" }], .Some("high")), user("Four"),
+    ]
+    let events = "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"m\"}}\n\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"Hello\"}\n\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"m\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello\"}]}}\n\ndata: {\"type\":\"response.done\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n\n"
+    let e = exchanged(Request { model: model.clone(), api_key: CHAT_GPT_TOKEN, system: "Be brief", messages, tools: tools(), thinking: .High, session_id: "s1" }, 200, events)
+    assert e.reply.stop == .Stop && e.text == "Hello" && e.reply.usage.input == 5 && e.reply.response_id == .Some("r1")
+    assert e.sent.url == "https://chatgpt.com/backend-api/codex/responses"
+    let names: Vec<str> = ["authorization", "chatgpt-account-id", "originator", "openai-beta", "session-id", "x-client-request-id"]
+    assert std.text.join([e.sent.headers.get(name) ?? "-" for name in names], " ") == "Bearer $CHAT_GPT_TOKEN acc-1 pi_blood responses=experimental s1 s1"
+    let body = json_of(e)?
+    let shown = std.json.object()
+    for key in ["model", "store", "stream", "text", "prompt_cache_key", "tool_choice", "parallel_tool_calls", "reasoning"] { shown.push(key, body.get(key)?) }
+    assert shown.finish().encode() == r#"{"model":"gpt-6.2-sol","store":false,"stream":true,"text":{"verbosity":"low"},"prompt_cache_key":"s1","tool_choice":"auto","parallel_tool_calls":true,"reasoning":{"effort":"low","summary":"auto"}}"#
+    let input = body.get("input")?.encode()
+    // The tools and the system prompt come first, and only the change of effort is told.
+    assert input.starts_with(r#"[{"type":"additional_tools","role":"developer","tools":[{"type":"function","name":"read","description":"Read","parameters":{"type":"object"},"strict":null}]},{"role":"developer","content":"Be brief"}"#)
+    assert input.split("configuration_update").len() == 2 && input.contains(r#"{"type":"configuration_update","reasoning":{"effort":"high"}},{"type":"message""#)
+    assert codex_url("https://x.test/codex")? == "https://x.test/codex/responses" && codex_url("https://x.test/codex/responses")? == "https://x.test/codex/responses"
+}
+
+priv fn codex_url(base_url: str) -> str fails { SetupError } {
+    exchanged(Request { model: Model { base_url: base_url.clone(), ..select_model("openai-codex/gpt-6.2-sol")? }, api_key: "k", messages: [user("Hi")] }, 500, "").sent.url
+}
+
+test "the limit of a ChatGPT plan is told, and not asked about again" {
+    let request = Request { model: select_model("openai-codex/gpt-6.2-sol")?, api_key: CHAT_GPT_TOKEN, messages: [user("Hi")] }
+    let e = exchanged(request, 429, r#"{"error":{"type":"usage_limit_reached","message":"no","plan_type":"PLUS"}}"#)
+    assert e.reply.error == .Some("You have reached the ChatGPT usage limit of the plus plan") && !pi_blood.ai.failure.may_pass(e.reply.error ?? "") && e.reply.refusal.is_none()
+    let other = exchanged(request, 400, r#"{"error":{"type":"invalid_request_error","message":"Bad input"}}"#)
+    assert (other.reply.error ?? "").contains("Bad input")
+}
+
+test "a conversation goes to the AI Ultra plan as steps, and the reply comes as steps" {
+    let model = select_model("google-ai-ultra/gemini-helium")?
+    let messages: Vec<pi_blood.ai.message.Message> = [
+        user("Look"),
+        earlier(model, [.Thinking { text: "Hm", signature: "c2ln", redacted: false }, .Text { text: "A" }, .Text { text: "B" }, read_call("c1")]),
+        read_result("c1", [.Text("x"), .Image { data: "AA==", mime_type: "image/png" }]),
+        earlier(select_model("gpt-6-luna")?, [read_call("c2")]), read_result("c2", [.Text("gone")], true),
+    ]
+    let events: Vec<str> = [
+        r#"{"event_type":"step.start","index":0,"step":{"type":"thought"}}"#, r#"{"event_type":"step.delta","index":0,"delta":{"type":"thought_summary","content":{"type":"text","text":"So"}}}"#,
+        r#"{"event_type":"step.delta","index":0,"delta":{"type":"thought_signature","signature":"YQ=="}}"#, r#"{"event_type":"step.stop","index":0}"#,
+        r#"{"event_type":"step.start","index":1,"step":{"type":"model_output"}}"#, r#"{"event_type":"step.delta","index":1,"delta":{"type":"text","text":"Hello"}}"#, r#"{"event_type":"step.stop","index":1}"#,
+        r#"{"event_type":"step.start","index":2,"step":{"type":"function_call","id":"f1","name":"read"}}"#, r#"{"event_type":"step.delta","index":2,"delta":{"type":"arguments_delta","arguments":"{\"path\":"}}"#,
+        r#"{"event_type":"step.delta","index":2,"delta":{"type":"arguments_delta","arguments":"\"b\"}"}}"#, r#"{"event_type":"step.stop","index":2}"#,
+        r#"{"event_type":"interaction.completed","interaction":{"id":"i1","status":"requires_action","usage":{"total_input_tokens":10,"total_cached_tokens":4,"total_output_tokens":3,"total_thought_tokens":2}}}"#, "[DONE]",
+    ]
+    let e = exchanged(Request { model, api_key: "tok", system: "Be brief", messages, tools: tools(), thinking: .Low }, 200, "data: ${std.text.join(events, "\n\ndata: ")}\n\n")
+    assert e.reply.stop == .ToolUse && e.text == "Hello" && e.reply.content.len() == 3 && e.reply.response_id == .Some("i1")
+    assert e.reply.content[0] is .Thinking { text: "So", signature: "YQ==", .. }
+    assert e.reply.content[2] is .Call(made) && made.id == "f1" && made.arguments.encode() == r#"{"path":"b"}"#
+    assert e.reply.usage.input == 6 && e.reply.usage.cache_read == 4 && e.reply.usage.output == 5 && e.reply.usage.reasoning == .Some(2)
+    assert e.sent.url == "https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota" && e.sent.headers.get("authorization") == .Some("Bearer tok")
+    assert json_of(e)?.encode() == std.text.join([
+        r#"{"model":"gemini-helium","store":false,"stream":true,"system_instruction":"Be brief","tools":[{"type":"function","name":"read","description":"Read","parameters":{"type":"object"}}],"#,
+        r#""generation_config":{"thinking_level":"low","thinking_summaries":"auto","max_output_tokens":65536},"input":[{"type":"user_input","content":[{"type":"text","text":"Look"}]},"#,
+        r#"{"type":"thought","signature":"c2ln","summary":[{"type":"text","text":"Hm"}]},{"type":"model_output","content":[{"type":"text","text":"A"},{"type":"text","text":"B"}]},"#,
+        r#"{"type":"function_call","id":"c1","name":"read","arguments":{"path":"a"}},{"type":"function_result","call_id":"c1","name":"read","result":[{"type":"text","text":"x"},{"type":"image","mime_type":"image/png","data":"AA=="}]},"#,
+        r#"{"type":"thought","signature":"skip_thought_signature_validator"},{"type":"function_call","id":"c2","name":"read","arguments":{"path":"a"}},{"type":"function_result","call_id":"c2","name":"read","result":"gone","is_error":true}]}"#,
+    ], "")
+}
+
+test "a refusal of the AI Ultra plan says what to do, and only a short limit is worth another attempt" {
+    let model = select_model("google-ai-ultra/gemini-helium")?
+    for (status, wait, body, want, passes) in [
+        (429u16, "", r#"{"error":{"message":"Slow down"}}"#, "Slow down (HTTP 429)", true),
+        (429, "367200", r#"{"error":{"message":"You've reached your monthly Google AI Ultra allowance."}}"#, "This is the limit of the plan. It is renewed in 4d 6h.", false),
+        (429, "", r#"{"error":{"message":"Quota","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"PerMonth","quotaValue":"9"}]}]}}"#, "allowance is used up. Until then a Gemini API key", false),
+        (429, "", r#"{"error":{"message":"Quota","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"PerMinute","quotaValue":"0"}]}]}}"#, "gemini-helium is not on the Google AI Ultra plan", false),
+        (401, "", r#"[{"error":{"message":"Expired"}}]"#, "Expired Sign in again with /login google-ai-ultra.", false),
+        (403, "", r#"{"error":{"message":"No"}}"#, "has no AI Ultra plan", false),
+        (503, "", "data: {\"error\":{\"message\":\"Busy\"}}", "Busy (HTTP 503)", true),
+    ] {
+        let headers = http.ClientHeaders.new()
+        if !wait.is_empty() { headers.set("retry-after", wait)? }
+        let e = exchanged(Request { model: model.clone(), api_key: "tok", messages: [user("Hi")] }, status, body, headers)
+        let error = e.reply.error ?? ""
+        assert error.contains(want)
+        assert (pi_blood.ai.failure.may_pass(error), e.reply.refusal.is_some()) == (passes, passes)
+    }
+}

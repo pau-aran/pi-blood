@@ -1,0 +1,107 @@
+/// GitHub Copilot: GitHub's token brings short-lived ones for Copilot, which also say where to send
+/// requests. We say who we are, and nothing about an editor, so GitHub may turn us away.
+namespace pi_blood.ai.oauth
+
+priv const COPILOT_URL: str = "https://api.individual.githubcopilot.com"
+priv const COPILOT_VERSION: str = "2026-06-01"
+
+/// The host in what the user typed or stored, or an empty text for github.com.
+priv fn enterprise_host(text: str) -> str fails { SignInError } {
+    let typed = text.trim()
+    if typed.is_empty() { return "" }
+    let url = std.url.parse(if typed.contains("://") { typed } else { "https://$typed" }) catch { std.Malformed { .. } => fail sign_in_error("$typed is not a domain of GitHub Enterprise") }
+    url.host.clone()
+}
+
+/// Where Copilot takes requests with `token`.
+pub fn copilot_url(token: str, host: str) -> str {
+    for part in token.split(";") {
+        if part.starts_with("proxy-ep=") {
+            let proxy = part["proxy-ep=".len()..].clone()
+            return "https://${if proxy.starts_with("proxy.") { "api.${proxy["proxy.".len()..]}" } else { proxy }}"
+        }
+    }
+    if host.is_empty() { COPILOT_URL.clone() } else { "https://copilot-api.$host" }
+}
+
+priv fn copilot_login(s: SignIn) -> std.json.Value
+    needs { http.Client, Dialog, std.sys.Clock, std.tasks.Tasks }
+    fails { SignInError }
+{
+    let host = enterprise_host(ask(.Ask { message: "GitHub Enterprise URL/domain (blank for github.com)", example: "company.ghe.com" })?)?
+    let domain = non_empty(host)
+    let github = text_field(device_token(s, start_device(s, domain)?, domain)?, "access_token")
+    let entry = copilot_token(github, host)?
+    let access = text_field(entry, "access")
+    let base = copilot_url(access, host)
+    let models = copilot_models(access, base)?
+    if !models.to_enable.is_empty() { Dialog.show(.Progress("Enabling models...")) }
+    for id in models.to_enable { if enable_model(access, base, id) && !models.chat.contains(id) { models.chat.push(id.clone()) } }
+    pi_blood.ai.provider.merged(entry, model_lists(models))
+}
+
+priv fn copilot_renewal(s: SignIn, github: str, enterprise: str) -> std.json.Value needs { http.Client } fails { SignInError } {
+    let host = enterprise_host(enterprise)?
+    let entry = copilot_token(github, host)?
+    let access = text_field(entry, "access")
+    pi_blood.ai.provider.merged(entry, model_lists(copilot_models(access, copilot_url(access, host))?))
+}
+
+/// Takes five minutes off the token's life, as Pi does.
+priv fn copilot_token(github: str, host: str) -> std.json.Value needs { http.Client } fails { SignInError } {
+    let url = "https://api.${non_empty(host) ?? "github.com"}/copilot_internal/v2/token"
+    let body = good_body(send(http.ClientRequest.get(url), [("Authorization", "Bearer $github")])?, "Getting a Copilot token from GitHub")?
+    let token = text_field(body, "token")
+    let expires = (number_field(body, "expires_at") * 1000.0).to_u64()
+    if token.is_empty() || expires == 0 { fail sign_in_error("GitHub sent no usable Copilot token") }
+    let entry = credential(token, github, expires.saturating_sub(RENEW_BEFORE_MS))
+    if host.is_empty() { entry } else { pi_blood.ai.provider.merged(entry, object([("enterpriseUrl", .Str(host.clone()))])) }
+}
+
+/// The models of an account: those to chat with, those that classify, and those that it may still turn on.
+priv struct AccountModels { chat: Vec<str>, classifiers: Vec<str>, to_enable: Vec<str> }
+
+priv fn model_lists(models: AccountModels) -> std.json.Value {
+    object([("availableModelIds", texts(models.chat)), ("availableClassifierModelIds", texts(models.classifiers))])
+}
+
+priv fn texts(items: Vec<str>) -> std.json.Value {
+    let all: Vec<std.json.Value> = [.Str(item.clone()) for item in items]
+    .List { items: all.items }
+}
+
+priv fn copilot_models(token: str, base: str) -> AccountModels needs { http.Client } fails { SignInError } {
+    let reply = send(http.ClientRequest.get("$base/models"), [("Authorization", "Bearer $token"), ("X-GitHub-Api-Version", COPILOT_VERSION.clone())])?
+    let data = good_body(reply, "Asking Copilot for its models")?.get("data") ?? .Null
+    let .List { items } = data else { fail sign_in_error("Copilot sent no list of models") }
+    let found = AccountModels { chat: [], classifiers: [], to_enable: [] }
+    // Accounts for one person may have nothing in the picker; then what they have turned on counts.
+    let turned_on: Vec<str> = []
+    let undecided: Vec<str> = []
+    for i in 0..items.len() {
+        let id = text_field(items[i], "id")
+        let abilities = items[i].get("capabilities") ?? .Null
+        let calls = (abilities.get("supports") ?? .Null).get("tool_calls") ?? .Null
+        if id.is_empty() || calls.as_bool() == .Some(false) { continue }
+        let state = text_field(items[i].get("policy") ?? .Null, "state")
+        if state == "disabled" { continue }
+        if text_field(abilities, "type") == "decisions" { found.classifiers.push(id.clone()) }
+        let in_picker = items[i].get("model_picker_enabled") ?? .Null
+        if in_picker.as_bool() == .Some(true) { found.chat.push(id.clone()) }
+        if state == "enabled" { turned_on.push(id.clone()) }
+        if state == "unconfigured" && pi_blood.ai.provider.provider_model("github-copilot", id).is_some() {
+            if in_picker.as_bool() == .Some(true) { found.to_enable.push(id) } else { undecided.push(id) }
+        }
+    }
+    if found.chat.is_empty() && base == COPILOT_URL {
+        found.chat = turned_on
+        found.to_enable = undecided
+    }
+    found
+}
+
+/// Accepts the terms of a model for the account, which GitHub otherwise asks for on its site.
+priv fn enable_model(token: str, base: str, id: str) -> bool needs { http.Client } {
+    let reply = try post_json("$base/models/$id/policy", object([("state", .Str("enabled"))]), [("Authorization", "Bearer $token"), ("openai-intent", "chat-policy")])
+    if reply is .Ok(answer) { answer.status >= 200 && answer.status < 300 } else { false }
+}

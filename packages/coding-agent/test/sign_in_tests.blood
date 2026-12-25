@@ -1,0 +1,106 @@
+namespace pi_blood.coding_agent.registry
+
+/// The clock in the credentials of these tests: far away, or long gone.
+priv const LATER: str = "9007199254740991"
+
+/// An authorization server at https://auth.test. A refresh token is good once: the n-th gives `t<n+1>`.
+priv layer Renewing: http.Client needs { http.Client, http.ClientStubCtrl } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let n = http.ClientStubCtrl.requests().len() + 1
+        let (status, body): (u16, str) = if req.body is .Text(form) && form.contains("refresh_token=gone") { (400, r#"{"error":"invalid_grant","error_description":"Token is revoked"}"#) } else {
+            (200, "{\"access_token\":\"t$n\",\"refresh_token\":\"r$n\",\"expires_in\":3600}")
+        }
+        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status, headers: http.ClientHeaders.new(), body: std.bytes.of_str(body) }))
+        http.Client.open(req)?
+    }
+    ..
+}
+
+/// A directory with the sign-in `entry` to xAI, and a client of our own to renew it with.
+priv fn with_sign_in(dir: str, entry: str, client: str = "ours") needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(std.path.join(dir, "auth.json"), "{\"xai\":$entry,\"openai\":{\"type\":\"api_key\",\"key\":\"k\"}}")?
+    std.sys.write_text(std.path.join(dir, "settings.json"), "{\"oauth\":{\"xai\":{\"clientId\":\"$client\",\"tokenUrl\":\"https://auth.test/token\"}}}")?
+}
+
+test "a sign-in that Pi saved is used, renewed when it expires and written back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), Renewing } {
+        let temp = std.r#test.TempDir.with_prefix("oauth")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        with_sign_in(dir, "{\"type\":\"oauth\",\"access\":\"good\",\"refresh\":\"r0\",\"expires\":$LATER,\"note\":7}")?
+        let r = load(dir, std.sys.EnvMap.from([("XAI_API_KEY", "not this")])?)
+        assert r.has_key("xai") && r.is_signed_in("xai") && r.key("xai")? == "good"
+        assert r.ready(r.model("xai/grok-4.7")?)?.api_key == "good" && http.ClientStubCtrl.requests().is_empty()
+
+        with_sign_in(dir, "{\"type\":\"oauth\",\"access\":\"old\",\"refresh\":\"r0\",\"expires\":1000,\"note\":7}")?
+        r = load(dir, std.sys.EnvMap.from([])?)
+        assert r.fresh_key("xai")? == "t1"
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1 && sent[0].url == "https://auth.test/token"
+        assert sent[0].body is .Text(form) && form == "grant_type=refresh_token&refresh_token=r0&client_id=ours"
+        let file = std.json.Value.parse(std.sys.Fs.read_text(std.path.join(dir, "auth.json"))?)?
+        let entry = file.get("xai")?
+        assert text_at(entry, "access") == .Some("t1") && text_at(entry, "refresh") == .Some("r1") && entry.get("note")?.encode() == "7"
+        assert !pi_blood.ai.oauth.is_due(entry, 40 * 60_000) && file.get("openai")?.encode() == r#"{"type":"api_key","key":"k"}"#
+        assert !std.sys.Fs.exists(std.path.join(dir, "auth.json.lock"))?
+
+        // The registry still knows the old token, but the file has the new one.
+        assert r.fresh_key("xai")? == "t1" && http.ClientStubCtrl.requests().len() == 1
+        assert r.fresh_key("xai", 50 * 60_000)? == "t1"
+    }
+}
+
+test "a renewal that fails says why, and what is not ours lasts until its end" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), Renewing } {
+        let temp = std.r#test.TempDir.with_prefix("oauth")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        with_sign_in(dir, "{\"type\":\"oauth\",\"access\":\"old\",\"refresh\":\"gone\",\"expires\":1000}")?
+        let why = load(dir, std.sys.EnvMap.from([])?).fresh_key("xai") catch { pi_blood.ai.provider.SetupError { message } => message, _ => ? }
+        assert why.starts_with("Renewing the sign-in to xai failed: ") && why.contains("Token is revoked")
+
+        // Without a client, a token is used as long as it lasts.
+        let soon = wall_ms() + 120_000
+        with_sign_in(dir, "{\"type\":\"oauth\",\"access\":\"last\",\"refresh\":\"r\",\"expires\":$soon}", "")?
+        assert load(dir, std.sys.EnvMap.from([])?).fresh_key("xai")? == "last"
+        with_sign_in(dir, "{\"type\":\"oauth\",\"access\":\"last\",\"refresh\":\"r\",\"expires\":1000}", "")?
+        let missing = load(dir, std.sys.EnvMap.from([])?).fresh_key("xai") catch { pi_blood.ai.provider.SetupError { message } => message, _ => ? }
+        assert missing.contains("oauth.xai.clientId") && missing.contains("PI_OAUTH_XAI_CLIENT_ID")
+        assert load(dir, std.sys.EnvMap.from([("PI_OAUTH_XAI_CLIENT_ID", "mine")])?).fresh_key("xai")? == "t2"
+    }
+}
+
+test "programs take turns with auth.json, and a lock that was left behind is taken away" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("oauth")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let lock = std.path.join(std.sys.Fs.resolve(dir)?, "auth.json.lock")
+        with_auth_lock(dir) { assert !make_lock(lock)? && std.sys.Fs.stat(std.path.join(dir, "auth.json"))?.mode & 0o777 == 0o600 }?
+        assert make_lock(lock)?
+        std.sys.Fs.set_times(lock, .Omit, .At(std.time.Timestamp { ns: 1_000_000_000 }))?
+        assert !make_lock(lock)? && make_lock(lock)?
+        std.sys.Fs.remove_tree(lock)?
+        let _ = save_credential(dir, "a", std.json.Value.parse(r#"{"type":"oauth","access":"x"}"#)?)?
+        let _ = save_credential(dir, "b", std.json.Value.parse(r#"{"type":"api_key","key":"y"}"#)?)?
+        assert stored_kinds(dir)? == [("a", "oauth"), ("b", "api_key")]
+        assert remove_credential(dir, "a")? == .Some("oauth") && remove_credential(dir, "a")? == .None
+    }
+}
+
+test "GitHub Copilot's token says where to go and which models there are" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let temp = std.r#test.TempDir.with_prefix("oauth")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let entry = "{\"type\":\"oauth\",\"access\":\"tid=1;proxy-ep=proxy.business.githubcopilot.com;x=y\",\"refresh\":\"gh\",\"expires\":$LATER,\"availableModelIds\":[\"gpt-6.1-sol\",\"claude-fable-5.2\"]}"
+        std.sys.write_text(temp.join("auth.json")?, "{\"github-copilot\":$entry}")?
+        let r = load(temp.path(), std.sys.EnvMap.from([])?)
+        assert [m.id.clone() for m in r.models if m.provider == "github-copilot"].len() == 2
+        let ready = r.ready(r.model("github-copilot/gpt-6.1-sol")?)?
+        assert ready.model.base_url == "https://api.business.githubcopilot.com" && ready.api_key.starts_with("tid=1")
+        let claude = r.ready(r.model("github-copilot/claude-fable-5.2")?)?
+        assert claude.api_key.is_empty() && claude.model.headers.any({ h => h.0 == "authorization" && h.1.starts_with("Bearer tid=1") })
+        assert pi_blood.ai.oauth.copilot_url("plain", "") == "https://api.individual.githubcopilot.com"
+        assert pi_blood.ai.oauth.copilot_url("plain", "corp.ghe.com") == "https://copilot-api.corp.ghe.com"
+    }
+}

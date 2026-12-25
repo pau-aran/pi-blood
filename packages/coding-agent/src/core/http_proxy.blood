@@ -73,12 +73,12 @@ priv fn host_name(host: str) -> str {
 
 pub fn Routes.is_empty(r: Routes) -> bool { r.plain.is_none() && r.secure.is_none() }
 
-/// The proxy for connections to `host`. The client does not say here whether it will use TLS, which matters
-/// only when just `HTTPS_PROXY` is set or the two differ; then port 80 and this machine are plain HTTP.
-fn Routes.proxy_for(r: Routes, host: str, port: u16) -> Option<Proxy> {
+/// The proxy for connections to `host`. If nobody said whether they use TLS, only port 80 and this machine
+/// are taken for plain HTTP.
+fn Routes.proxy_for(r: Routes, host: str, port: u16, said_plain: Option<bool> = .None) -> Option<Proxy> {
     let name = host_name(host)
     if r.exempt.any({ rule => rule.covers(name, port) }) { return .None }
-    let is_plain = port == 80 || name == "localhost" || name == "::1" || name.starts_with("127.")
+    let is_plain = said_plain ?? port == 80 || name == "localhost" || name == "::1" || name.starts_with("127.")
     if is_plain { r.plain.clone() } else { r.secure.clone() }
 }
 
@@ -88,9 +88,32 @@ priv fn Exempt.covers(e: Exempt, name: str, port: u16) -> bool {
 }
 
 /// The names behind the addresses that were made up.
-pub struct Names { priv found: Vec<str> }
+pub struct Names {
+    priv found: Vec<str>,
+    /// Whether the last request to `host:port` was plain HTTP, which the connection does not tell.
+    priv plain: Map<str, bool>,
+}
 
-pub fn no_names() -> Names { Names { found: [] } }
+pub fn no_names() -> Names { Names { found: [], plain: Map.new() } }
+
+priv fn note(mut names: Names, request: http.ClientRequest) {
+    let url = std.url.parse(request.url) ?? return
+    let is_plain = url.scheme == "http"
+    names.plain.insert("${host_name(url.host)}:${url.port ?? if is_plain { 80 } else { 443 }}", is_plain)
+}
+
+/// `http.Client`, with a note of which requests are plain HTTP for `Tunnels`.
+pub layer Noted(names: std.sync.Shared<std.sync.Mutex<Names>>): http.Client needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        std.sync.Shared.with_mutex(names) { known => note(mut known, req) }
+        http.Client.open(req)?
+    }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        std.sync.Shared.with_mutex(names) { known => for req in reqs { note(mut known, req) } }
+        http.Client.execute_all(reqs, max_in_flight)
+    }
+    ..
+}
 
 /// `11.0.0.0`: public, so that no check for private addresses gets in the way, and never connected to.
 priv const FIRST_ADDRESS: u32 = 0x0b00_0000
@@ -122,7 +145,8 @@ pub layer Tunnels(routes: Routes, names: std.sync.Shared<std.sync.Mutex<Names>>)
     fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
         if routes.is_empty() { return std.sys.Net.connect_start(addr)? }
         let .Some((host, port)) = std.sync.Shared.with_mutex(names) { known => name_at(known, addr) } else { return std.sys.Net.connect_start(addr)? }
-        let .Some(proxy) = routes.proxy_for(host, port) else { return std.sys.Net.connect_start(first_address(host, port)?)? }
+        let said_plain: Option<bool> = std.sync.Shared.with_mutex(names) { known => known.plain.lookup("${host_name(host)}:$port") }
+        let .Some(proxy) = routes.proxy_for(host, port, said_plain) else { return std.sys.Net.connect_start(first_address(host, port)?)? }
         std.os.TcpConnectStart.Connected { fd: tunnel(proxy, host, port)? }
     }
     ..

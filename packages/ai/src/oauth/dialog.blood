@@ -1,0 +1,169 @@
+/// Talking with the user during a sign-in, and with the provider.
+namespace pi_blood.ai.oauth
+
+/// Why there is no credential. `is_final` means that only a new sign-in helps.
+pub struct SignInError { pub message: str, pub is_final: bool = false, pub is_cancelled: bool = false }
+
+pub enum Event {
+    /// The page to open. `hint` can be empty.
+    Page { url: str, hint: str },
+    /// The page to open and the code to type in there.
+    Code { url: str, code: str },
+    Progress(str),
+    /// Something to know, and where to read more.
+    Info { message: str, name: str, url: str },
+    /// Answers to this are optional: the browser can come back by itself.
+    Paste { message: str, example: str },
+    Ask { message: str, example: str },
+    /// As `Ask`, for something that nobody else should read.
+    Secret(str),
+    /// The choices are an id and a text.
+    Choose { message: str, choices: Vec<(str, str)> },
+}
+
+/// Whoever shows a sign-in to the user.
+pub shareable service Dialog {
+    fn show(event: Event);
+    /// What the user has answered to the last question, once.
+    fn answer() -> Option<str>;
+}
+
+priv fn sign_in_error(message: str) -> SignInError { SignInError { message: message.clone() } }
+
+priv fn cancelled() -> SignInError { SignInError { message: "Login cancelled", is_cancelled: true } }
+
+/// Shows `question` and waits for the answer.
+pub fn ask(question: Event) -> str needs { Dialog, std.tasks.Tasks } fails { SignInError } {
+    Dialog.show(question)
+    loop {
+        if Dialog.answer() is .Some(text) { return text }
+        pause(50)?
+    }
+}
+
+priv fn pause(ms: u64) needs { std.tasks.Tasks } fails { SignInError } {
+    std.tasks.sleep(std.time.millis(ms.to_i64())) catch { std.tasks.Cancelled {} => fail cancelled() }
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+priv fn text_field(v: std.json.Value, name: str) -> str {
+    let field = v.get(name) ?? .Null
+    field.as_str() ?? ""
+}
+
+/// A positive number, or 0.
+priv fn number_field(v: std.json.Value, name: str) -> f64 {
+    let field = v.get(name) ?? .Null
+    let n = field.as_f64() ?? 0.0
+    if n > 0.0 { n } else { 0.0 }
+}
+
+priv fn object(fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o = std.json.object()
+    for (name, value) in fields { o.push(name, value) }
+    o.finish()
+}
+
+/// `name=value` pairs, as in the query of an address or a form.
+priv fn encode_query(fields: Vec<(str, str)>) -> str {
+    let all = ""
+    for (name, value) in fields {
+        if !all.is_empty() { all.push("&") }
+        std.url.push_query(mut all, name, value)
+    }
+    all
+}
+
+priv struct Reply { status: u16, body: std.json.Value, headers: http.ClientHeaders }
+
+priv const REPLY_LIMIT_MS: u64 = 30_000
+
+priv fn post_form(url: str, fields: Vec<(str, str)>, headers: Vec<(str, str)> = []) -> Reply needs { http.Client } fails { SignInError } {
+    let all = headers.clone()
+    all.push(("Content-Type", "application/x-www-form-urlencoded"))
+    send(http.ClientRequest.post(url).with_text_body(encode_query(fields)), all)?
+}
+
+priv fn post_json(url: str, body: std.json.Value, headers: Vec<(str, str)> = []) -> Reply needs { http.Client } fails { SignInError } {
+    send(http.ClientRequest.post(url).with_json_body(body.encode()), headers)?
+}
+
+/// Asks for JSON. Credentials go only to https and to this machine.
+priv fn send(move ask: http.ClientRequest, headers: Vec<(str, str)>) -> Reply needs { http.Client } fails { SignInError } {
+    let url = std.url.parse(ask.url) catch { std.Malformed { .. } => fail sign_in_error("${ask.url} is not a URL") }
+    if url.scheme != "https" && !(url.scheme == "http" && url.host is "localhost" | "127.0.0.1" | "[::1]") { fail sign_in_error("${ask.url} must use https") }
+    let place = "${url.origin()}${url.path}"
+    let request = ask.with_timeout(http.ClientTimeout { total_ms: REPLY_LIMIT_MS, ..http.ClientTimeout.default() })
+    let all = headers.clone()
+    all.push(("Accept", "application/json"))
+    all.push(("User-Agent", AGENT_NAME))
+    for (name, value) in all { request = request.with_header(name, value) catch { _ => fail sign_in_error("The $name header for $place has a character that a header cannot carry") } }
+    let reply = http.Client.execute(request) catch {
+        http.ClientError.Request { kind: .Cancelled, .. } => fail cancelled(),
+        e => fail sign_in_error("Cannot reach $place: ${http.ClientError.describe(e)}"),
+    }
+    Reply { status: reply.status, body: std.json.Value.parse_bytes(reply.body) ?? .Null, headers: reply.headers.clone() }
+}
+
+/// The body of a reply that has to be a success. `what` was asked for.
+priv fn good_body(reply: Reply, what: str) -> std.json.Value fails { SignInError } {
+    if reply.status < 200 || reply.status > 299 { fail refusal(reply, what) }
+    if !reply.body.is_object() { fail sign_in_error("$what: the answer is not a JSON object") }
+    reply.body.clone()
+}
+
+priv fn refusal(reply: Reply, what: str) -> SignInError {
+    let kind = error_code(reply.body)
+    SignInError { message: "$what failed (HTTP ${reply.status})${error_detail(reply.body)}", is_final: kind is "invalid_grant" | "unauthorized_client" }
+}
+
+priv fn error_code(body: std.json.Value) -> str {
+    let error = body.get("error") ?? .Null
+    if error.is_object() { text_field(error, "code") } else { error.as_str() ?? "" }
+}
+
+/// What a refusal says about itself, after a colon. It never has a token in it.
+priv fn error_detail(body: std.json.Value) -> str {
+    let error = body.get("error") ?? .Null
+    let parts: Vec<str> = []
+    for text in [error_code(body), text_field(error, "message"), text_field(body, "error_description"), text_field(body, "message"), text_field(body, "detail")] {
+        if !text.is_empty() { parts.push(text.clone()) }
+    }
+    if parts.is_empty() { "" } else { ": ${std.text.join(parts, ": ")}" }
+}
+
+/// The credential in the reply of a token endpoint. `old_refresh` stands in for a missing refresh token,
+/// unless it is empty too. The token counts as expired `margin_ms` early.
+priv fn credential_from(s: SignIn, reply: std.json.Value, old_refresh: str, margin_ms: u64) -> std.json.Value needs { std.sys.Clock } fails { SignInError } {
+    let access = text_field(reply, "access_token")
+    let refresh = non_empty(text_field(reply, "refresh_token")) ?? old_refresh.clone()
+    if access.is_empty() || refresh.is_empty() { fail sign_in_error("${s.name} sent no ${if access.is_empty() { "access" } else { "refresh" }} token") }
+    let seconds = number_field(reply, "expires_in")
+    if seconds == 0.0 { seconds = 3600.0 }
+    credential(access, refresh, now_ms() + (seconds * 1000.0).to_u64() - margin_ms)
+}
+
+priv fn credential(access: str, refresh: str, expires_ms: u64) -> std.json.Value {
+    object([("type", .Str("oauth")), ("access", .Str(access.clone())), ("refresh", .Str(refresh.clone())), ("expires", std.json.Value.from_u64(expires_ms))])
+}
+
+/// What the token endpoint of `s` answers to a refresh token.
+priv fn renewal(s: SignIn, refresh: str) -> std.json.Value needs { http.Client } fails { SignInError } {
+    let fields: Vec<(str, str)> = [("grant_type", "refresh_token"), ("refresh_token", refresh.clone()), ("client_id", s.client_id.clone())]
+    if !s.client_secret.is_empty() { fields.push(("client_secret", s.client_secret.clone())) }
+    good_body(post_form(s.token_url, fields)?, "Renewing the sign-in to ${s.name}")?
+}
+
+priv fn random_text(bytes: u64 = 32) -> str needs { std.sys.Random } fails { SignInError } {
+    let raw = std.sys.Random.bytes(bytes) catch { _ => fail sign_in_error("There is no source of random numbers") }
+    std.enc.base64_str(raw, .UrlNoPad)
+}
+
+/// The claims of a JSON Web Token, unchecked: it came straight from its issuer. `Null` if there are none.
+priv fn token_claims(token: str) -> std.json.Value {
+    let parts = token.split(".")
+    if parts.len() != 3 { return .Null }
+    let bytes = std.enc.base64_decode_vec(parts[1].replace("=", ""), .UrlNoPad) catch { std.Malformed { .. } => return .Null }
+    std.json.Value.parse_bytes(bytes) ?? .Null
+}

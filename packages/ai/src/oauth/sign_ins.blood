@@ -1,0 +1,207 @@
+/// Signing in to a provider with an account in place of a key: which providers have that, how each of
+/// them does it, and how to renew what it brings. A credential is an entry of `auth.json` as Pi
+/// writes it, so either program can use the other's.
+///
+/// An OAuth client belongs to who registered it, so there are none here. The user names their own in
+/// the settings or the environment. Only OpenAI's registration on the way and OpenRouter need none.
+namespace pi_blood.ai.oauth
+
+/// The name that we give ourselves.
+priv const AGENT_NAME: str = "pi_blood"
+
+/// Renewing counts as due this long before a token expires.
+pub const RENEW_BEFORE_MS: u64 = 300_000
+
+/// How the user gets from the terminal to the provider's page and back. `Browser` comes back to a port
+/// on this machine, `CopyCode` shows a code to paste, and `Device` shows one to type in on the page.
+@derive(Copy)
+pub enum Method { Browser, CopyCode, Device }
+
+/// One way to sign in, with everything about it that can be configured.
+pub struct SignIn {
+    pub provider: str,
+    /// For lists and headings.
+    pub name: str,
+    /// What the button for it says. Can be empty.
+    pub label: str = "",
+    /// What to say afterwards. Can be empty.
+    pub signed_in: str = "",
+    /// Whether a subscription pays, and not an account by use.
+    pub is_subscription: bool = true,
+    pub methods: Vec<(Method, str)>,
+    pub authorize_url: str = "",
+    pub token_url: str = "",
+    pub device_url: str = "",
+    /// Where the browser returns to. Port 0 stands for any free one.
+    pub redirect_uri: str = "",
+    pub scope: str = "",
+    pub client_id: str = "",
+    pub client_secret: str = "",
+    /// Whether signing in and renewing need a client of the user's own.
+    pub login_needs_client: bool = true,
+    pub renewal_needs_client: bool = true,
+}
+
+/// Every provider with a sign-in.
+pub fn sign_ins() -> Vec<SignIn> {
+    let device: (Method, str) = (.Device, "Device code")
+    [
+        SignIn {
+            provider: "anthropic", name: "Anthropic (Claude Pro/Max)",
+            methods: [(.Browser, "Browser login (default)"), (.CopyCode, "Copy code login (headless)")],
+            authorize_url: "https://claude.ai/oauth/authorize", token_url: "https://platform.claude.com/v1/oauth/token",
+            redirect_uri: "http://localhost:53692/callback", scope: "org:create_api_key user:profile user:inference",
+        },
+        SignIn {
+            provider: "openai", name: "OpenAI (ChatGPT subscription)", label: "Sign in with ChatGPT", methods: [(.Browser, "Browser")],
+            authorize_url: "https://auth.openai.com/api/accounts/authorize", token_url: "https://auth.openai.com/api/accounts/oauth/token",
+            redirect_uri: "http://127.0.0.1:1455/auth/callback",
+            scope: "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct",
+            login_needs_client: false, renewal_needs_client: false,
+        },
+        SignIn {
+            provider: "openai-codex", name: "OpenAI (ChatGPT Plus/Pro)",
+            methods: [(.Browser, "Browser login (default)"), (.Device, "Device code login (headless)")],
+            authorize_url: "https://auth.openai.com/oauth/authorize", token_url: "https://auth.openai.com/oauth/token",
+            device_url: "https://auth.openai.com/api/accounts/deviceauth", redirect_uri: "http://localhost:1455/auth/callback",
+            scope: "openid profile email offline_access",
+        },
+        // The domain of GitHub Enterprise takes the place of github.com.
+        SignIn {
+            provider: "github-copilot", name: "GitHub Copilot", methods: [device.clone()], device_url: "https://github.com/login/device/code",
+            token_url: "https://github.com/login/oauth/access_token", scope: "read:user", renewal_needs_client: false,
+        },
+        SignIn {
+            provider: "google-ai-ultra", name: "Google AI Ultra plan", label: "Sign in with Google (AI Ultra)",
+            signed_in: "Google AI Ultra plan connected", methods: [(.Browser, "Browser")],
+            authorize_url: "https://accounts.google.com/o/oauth2/v2/auth", token_url: "https://oauth2.googleapis.com/token",
+            redirect_uri: "http://127.0.0.1:0/oauth2callback",
+            scope: "openid email profile $QUOTA_SCOPE",
+        },
+        SignIn {
+            provider: "kimi-coding", name: "Kimi Code (subscription)", label: "Sign in with Kimi Code", methods: [device.clone()],
+            device_url: "https://auth.kimi.com/api/oauth/device_authorization", token_url: "https://auth.kimi.com/api/oauth/token",
+        },
+        SignIn {
+            provider: "meta", name: "Meta (Muse subscription)", label: "Sign in with Meta", methods: [device.clone()],
+            device_url: "https://auth.meta.com/oidc/device/authorization/", token_url: "https://auth.meta.com/oidc/device/token/",
+            renewal_needs_client: false,
+        },
+        SignIn {
+            provider: "openrouter", name: "OpenRouter OAuth", label: "Sign in with OpenRouter", is_subscription: false, methods: [(.Browser, "Browser")],
+            authorize_url: "https://openrouter.ai/auth", token_url: "https://openrouter.ai/api/v1/auth/keys", redirect_uri: "http://127.0.0.1:0/oauth/callback",
+            login_needs_client: false, renewal_needs_client: false,
+        },
+        SignIn {
+            provider: "xai", name: "xAI (Grok/X subscription)", label: "Sign in with SuperGrok or X Premium", methods: [device],
+            device_url: "https://auth.x.ai/oauth2/device/code", token_url: "https://auth.x.ai/oauth2/token",
+            scope: "openid profile email offline_access api:access",
+        },
+    ]
+}
+
+/// The sign-in of `provider`, without a client.
+pub fn sign_in_for(provider: str) -> Option<SignIn> {
+    for s in sign_ins() { if s.provider == provider { return .Some(s.clone()) } }
+    .None
+}
+
+/// The sign-in of `provider` with what the user has configured: `settings` is an object that has one for
+/// each provider, and the environment goes before it.
+pub fn sign_in_of(provider: str, settings: std.json.Value) -> Option<SignIn> needs { std.sys.Env } {
+    let s = sign_in_for(provider)?
+    let own = settings.get(provider) ?? .Null
+    s.client_id = chosen(own, provider, ("clientId", "CLIENT_ID"), "")
+    s.client_secret = chosen(own, provider, ("clientSecret", "CLIENT_SECRET"), "")
+    s.scope = chosen(own, provider, ("scope", "SCOPE"), s.scope)
+    s.authorize_url = chosen(own, provider, ("authorizeUrl", "AUTHORIZE_URL"), s.authorize_url)
+    s.token_url = chosen(own, provider, ("tokenUrl", "TOKEN_URL"), s.token_url)
+    s.device_url = chosen(own, provider, ("deviceUrl", "DEVICE_URL"), s.device_url)
+    s.redirect_uri = chosen(own, provider, ("redirectUri", "REDIRECT_URI"), s.redirect_uri)
+    let url = std.sys.Env.var_non_empty("KIMI_CODE_OAUTH_HOST") ?? std.sys.Env.var_non_empty("KIMI_OAUTH_HOST") ?? ""
+    if provider == "kimi-coding" && !url.is_empty() {
+        while url.ends_with("/") { url = url[..url.len() - 1].clone() }
+        s.device_url = "$url/api/oauth/device_authorization"
+        s.token_url = "$url/api/oauth/token"
+    }
+    .Some(s)
+}
+
+/// What `own`, the settings of `provider`, has under the first name, or the environment under the second.
+priv fn chosen(own: std.json.Value, provider: str, names: (str, str), usual: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("${variable_prefix(provider)}_${names.1}") ?? non_empty(text_field(own, names.0)) ?? usual.clone()
+}
+
+/// The start of the variables for `provider`, such as `PI_OAUTH_KIMI_CODING`.
+priv fn variable_prefix(provider: str) -> str { "PI_OAUTH_${std.text.ascii_upper_str(provider.replace("-", "_"))}" }
+
+priv fn non_empty(text: str) -> Option<str> { if text.is_empty() { .None } else { .Some(text.clone()) } }
+
+/// Why there is no signing in, or no renewing.
+priv fn check_client(s: SignIn) fails { SignInError } {
+    if s.client_id.is_empty() {
+        fail sign_in_error("${s.name} needs an OAuth client of your own: set oauth.${s.provider}.clientId in settings.json, or ${variable_prefix(s.provider)}_CLIENT_ID")
+    }
+}
+
+/// Signs in to `s` and returns the credential to save. `device_id` is a UUID for this installation, which
+/// OpenAI wants. Cancel the task scope to give up.
+pub fn login(s: SignIn, method: Method, device_id: str) -> std.json.Value
+    needs { http.Client, Dialog, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Random, std.tasks.Tasks }
+    fails { SignInError }
+{
+    if s.login_needs_client { check_client(s)? }
+    match (s.provider, method) {
+        ("anthropic", .Browser) => anthropic_browser(s)?,
+        ("anthropic", _) => anthropic_copy_code(s)?,
+        ("openai", _) => chatgpt_login(s, device_id)?,
+        ("openai-codex", .Device) => codex_device(s)?,
+        ("openai-codex", _) => codex_browser(s)?,
+        ("github-copilot", _) => copilot_login(s)?,
+        ("google-ai-ultra", _) => ultra_login(s)?,
+        ("meta", _) => meta_login(s)?,
+        ("openrouter", _) => open_router_login(s)?,
+        _ => {
+            let reply = device_token(s, start_device(s, .None)?)?
+            credential_from(s, reply, "", device_margin(s))?
+        },
+    }
+}
+
+priv fn device_margin(s: SignIn) -> u64 { if s.provider == "xai" { RENEW_BEFORE_MS } else { 0 } }
+
+/// A credential in place of `old`, one of `s`. What the provider does not repeat stays.
+pub fn renew(s: SignIn, old: std.json.Value) -> std.json.Value
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { SignInError }
+{
+    if s.renewal_needs_client { check_client(s)? }
+    let refresh = text_field(old, "refresh")
+    let new = match s.provider {
+        "openrouter" => return old.clone(),
+        "anthropic" => anthropic_renewal(s, refresh)?,
+        "openai" => chatgpt_renewal(s, old)?,
+        "openai-codex" => codex_credential(credential_from(s, renewal(s, refresh)?, "", 0)?)?,
+        "github-copilot" => copilot_renewal(s, refresh, text_field(old, "enterpriseUrl"))?,
+        "google-ai-ultra" => ultra_renewal(s, old)?,
+        "meta" => meta_key(refresh)?,
+        "kimi-coding" => credential_from(s, kimi_renewal(s, refresh)?, "", 0)?,
+        _ => credential_from(s, renewal(s, refresh)?, refresh, device_margin(s))?,
+    }
+    pi_blood.ai.provider.merged(old, new)
+}
+
+/// Whether `entry` of `auth.json` is what a sign-in left.
+pub fn is_sign_in(entry: std.json.Value) -> bool { text_field(entry, "type") == "oauth" && !text_field(entry, "access").is_empty() }
+
+/// When `entry` expires, in milliseconds since 1970.
+pub fn expiry_of(entry: std.json.Value) -> u64 {
+    let expires = entry.get("expires") ?? .Null
+    let ms = expires.as_f64() ?? 0.0
+    if ms > 0.0 { ms.to_u64() } else { 0 }
+}
+
+/// Whether less than `at_least_ms`, or than we want for a request, is left of `entry`.
+pub fn is_due(entry: std.json.Value, at_least_ms: u64 = 0) -> bool needs { std.sys.Clock } {
+    now_ms() + std.num.max(at_least_ms, RENEW_BEFORE_MS) >= expiry_of(entry)
+}
