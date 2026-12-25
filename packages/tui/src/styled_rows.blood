@@ -38,15 +38,55 @@ pub fn push_plain(mut r: StyledRows, text: str, style: tui.Style) {
     }
 }
 
-pub fn push_markdown(mut r: StyledRows, text: str) {
-    let style = tui.Style {}
-    for line in md.to_ansi(text.replace("\t", "    "), r.width).lines() {
+/// Colors for what Markdown marks. The default color leaves the terminal's own, dimmed where that
+/// tells the mark from the text around it.
+@derive(Copy)
+pub struct MarkdownColors {
+    pub text: tui.Color = tui.Color {},
+    pub heading: tui.Color = tui.Color {},
+    pub link: tui.Color = tui.Color {},
+    pub link_url: tui.Color = tui.Color {},
+    pub code: tui.Color = tui.Color {},
+    pub code_block: tui.Color = tui.Color {},
+    pub quote: tui.Color = tui.Color {},
+    pub quote_border: tui.Color = tui.Color {},
+    pub rule: tui.Color = tui.Color {},
+    pub list_bullet: tui.Color = tui.Color {},
+}
+
+pub fn push_markdown(mut r: StyledRows, text: str, colors: MarkdownColors = MarkdownColors {}) {
+    let ink = Ink {}
+    let rendered = md.to_ansi(text.replace("\t", "    "), r.width)
+    let at: u64 = 0
+    while at < rendered.len() {
+        let end = rendered.find_from("\n", at) ?? rendered.len()
+        if starts_heading(rendered, at) { ink.heading = true }
         start_row(mut r)
-        append_ansi(mut r, line, mut style)
+        ink.quoted = false
+        ink.at_start = true
+        append_ansi(mut r, rendered[at..end], mut ink, colors)
+        at = end + 1
     }
     // A closing code block leaves a last line that only resets the style.
     let last = r.rows.len().saturating_sub(1)
     if r.rows.len() > 0 && r.rows[last].is_empty() { r.rows.truncate(last) }
+}
+
+/// What `md` has switched on, and where in the line it did.
+@derive(Copy)
+priv struct Ink {
+    priv style: tui.Style = tui.Style {},
+    priv heading: bool = false,
+    priv quoted: bool = false,
+    priv block: bool = false,
+    priv at_start: bool = true,
+}
+
+/// `md` ends a bold span with a code that ends only bold, and a heading with one that ends everything.
+priv fn starts_heading(rendered: str, at: u64) -> bool {
+    if !rendered[at..].starts_with("\u{1b}[1m") { return false }
+    let whole = rendered.find_from("\u{1b}[0m", at) ?? return false
+    whole < (rendered.find_from("\u{1b}[22m", at) ?? rendered.len())
 }
 
 /// Adds `line` as one row, cut to the width.
@@ -58,19 +98,68 @@ pub fn push_cut(mut r: StyledRows, line: str, style: tui.Style) {
 /// `text` without escape sequences and tabs, which would upset the layout.
 pub fn printable(text: str) -> str { terminal.sanitize(text.replace("\t", "    ")).trim_end() }
 
-/// `md` styles its terminal output with single-code SGR sequences; `style` carries over lines.
-priv fn append_ansi(mut r: StyledRows, line: str, mut style: tui.Style) {
+/// `md` styles its terminal output with single-code SGR sequences; `ink` carries over lines.
+priv fn append_ansi(mut r: StyledRows, line: str, mut ink: Ink, colors: MarkdownColors) {
     let at: u64 = 0
     while at < line.len() {
         let escape = line.find_from("\u{1b}[", at) ?? line.len()
-        append_wrapped(mut r, line[at..escape], style)
+        if escape > at {
+            let part = line[at..escape].clone()
+            append_wrapped(mut r, part, colored(mut ink, part, colors))
+            if !part.trim().is_empty() && !is_mark(part) { ink.at_start = false }
+        }
         if escape == line.len() { return }
         let end = line.find_from("m", escape) ?? line.len() - 1
         let code = line[escape + 2..end]
-        open_sgr(mut style, code)
-        close_sgr(mut style, code)
+        if code == "2" { ink.block = ink.at_start }
+        if code == "0" { ink.heading = false }
+        open_sgr(mut ink.style, code)
+        close_sgr(mut ink.style, code)
         at = end + 1
     }
+}
+
+/// Whether `md` wrote `part` itself, in front of a quote or a list item.
+priv fn is_mark(part: str) -> bool {
+    let text = part.trim()
+    text.starts_with("│") || text == "•" || is_number(text)
+}
+
+/// Whether this is a list number such as `12.`.
+priv fn is_number(text: str) -> bool {
+    if text.len() < 2 || !text.ends_with(".") { return false }
+    let number: Option<u64> = try std.num.parse_u64(text[..text.len() - 1])
+    number.is_some()
+}
+
+priv fn colored(mut ink: Ink, part: str, colors: MarkdownColors) -> tui.Style {
+    let style = ink.style
+    let color = if style.dim {
+        if part.starts_with("│") {
+            ink.quoted = true
+            colors.quote_border
+        } else if part.starts_with("───") {
+            colors.rule
+        } else if is_mark(part) {
+            colors.list_bullet
+        } else if ink.block {
+            colors.code_block
+        } else {
+            colors.link_url
+        }
+    } else if !style.foreground.is_default() {
+        colors.code
+    } else if ink.heading {
+        colors.heading
+    } else if style.underline {
+        colors.link
+    } else if ink.quoted {
+        colors.quote
+    } else {
+        colors.text
+    }
+    if color.is_default() { return style }
+    tui.Style { foreground: color, dim: false, ..style }
 }
 
 priv fn open_sgr(mut style: tui.Style, code: str) {

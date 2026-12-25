@@ -63,11 +63,16 @@ milestone is done when every documented item in its pages has a test or is liste
 
 ### Left out of milestone 11
 
-- `/share`, `/bug`: they upload to Pi's own services or a GitHub account.
-- `/login`, `/logout`: subscription sign-in is an open decision; API keys come from the environment.
-- `/changelog`, `/llama`: Pi's release notes, and a provider that is out of scope.
-- `/reload`: settings, skills and context files are read when a session starts.
-- `/debug`: writes the terminal's contents and the messages to a file for Pi's developers.
+- **Commands.** `/share` and `/bug` upload to Pi's own services or a GitHub account. `/login` and `/logout`:
+  subscription sign-in is an open decision. `/changelog` and `/llama`: Pi's release notes, and a provider that is
+  out of scope. `/reload`: settings, skills and context files are read when a session starts. `/debug` writes a
+  file for Pi's developers.
+- **Keys.** The Windows and WSL defaults: Windows is out of scope, and WSL is not told apart. The actions
+  `tui.input.copy` and `tui.altScreen.search*`: the view has no selection or search of its own.
+- **Themes.** `system` uses the terminal's 16 colors by their numbers, as Pi does for a terminal that
+  answers no queries, instead of building colors from the palette. A changed theme file is not noticed while
+  running. `mdCodeBlockBorder`, `syntax*`, `toolDiff*`, `scrollbar*`, `searchMatch*` and `export.*` are checked
+  but have nothing to color yet: code is not highlighted, and exported pages keep their own style.
 
 ## Verified on 2026-12-24 with Blood 0.0.22
 

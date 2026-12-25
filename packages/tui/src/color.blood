@@ -1,0 +1,153 @@
+/// Reads colors as themes write them.
+namespace pi_blood.tui
+
+/// Reads `#rgb`, `#rrggbb`, `oklch(62% 0.1 200)` and `okhsl(250 60% 55%)`. What a screen cannot show
+/// in `oklch` keeps its lightness and hue and loses chroma.
+pub fn parse_color(text: str) -> Option<tui.Color> {
+    if text.starts_with("#") { return hex_color(text) }
+    let name = if text.starts_with("oklch(") { "oklch(" } else { "okhsl(" }
+    if !text.starts_with(name) || !text.ends_with(")") { return .None }
+    let inside = text[name.len()..text.len() - 1].clone()
+    let parts = [part.clone() for part in inside.split(" ") if !part.is_empty()]
+    if parts.len() != 3 { return .None }
+    if name == "oklch(" {
+        let lightness = unit_number(parts[0])?
+        let chroma = number_of(parts[1])?
+        let hue = hue_of(parts[2])?
+        if chroma < 0.0 { return .None }
+        return .Some(to_color(lightness, std.f64.min(chroma, chroma_limit(lightness, hue)), hue))
+    }
+    let hue = hue_of(parts[0])?
+    let saturation = unit_number(parts[1])?
+    let lightness = unit_number(parts[2])?
+    .Some(from_okhsl(hue, saturation, lightness))
+}
+
+priv fn hex_color(text: str) -> Option<tui.Color> {
+    let value: u32 = 0
+    for at in 1..text.len() {
+        let c = text.byte(at)
+        let digit: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
+        if at > 6 { return .None }
+        value = value * 16 + digit.to_u32()
+    }
+    if text.len() == 7 { return .Some(tui.Color.hex(value)) }
+    if text.len() != 4 { return .None }
+    .Some(tui.Color.hex((value >> 8) * 0x11_0000 + (value >> 4 & 15) * 0x1100 + (value & 15) * 0x11))
+}
+
+priv fn number_of(text: str) -> Option<f64> { (try std.num.parse_f64(text)).ok() }
+
+/// A percentage, or a number from 0 to 1.
+priv fn unit_number(text: str) -> Option<f64> {
+    let value = if text.ends_with("%") { number_of(text[..text.len() - 1])? / 100.0 } else { number_of(text)? }
+    if value >= 0.0 && value <= 1.0 { .Some(value) } else { .None }
+}
+
+/// Degrees to radians.
+priv fn hue_of(text: str) -> Option<f64> {
+    let degrees = number_of(if text.ends_with("deg") { text[..text.len() - 3] } else { text[..] })?
+    if !degrees.is_finite() { return .None }
+    .Some(degrees * PI / 180.0)
+}
+
+priv const PI: f64 = 3.141592653589793
+
+@derive(Copy)
+priv struct Linear { red: f64, green: f64, blue: f64 }
+
+/// Linear sRGB of a color in Oklab's cylinder: https://bottosson.github.io/posts/oklab/
+priv fn to_linear(lightness: f64, chroma: f64, hue: f64) -> Linear {
+    let a = chroma * std.f64.cos(hue)
+    let b = chroma * std.f64.sin(hue)
+    let l = lightness + 0.3963377774 * a + 0.2158037573 * b
+    let m = lightness - 0.1055613458 * a - 0.0638541728 * b
+    let s = lightness - 0.0894841775 * a - 1.2914855480 * b
+    l = l * l * l
+    m = m * m * m
+    s = s * s * s
+    Linear {
+        red: 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+        green: -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+        blue: -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s,
+    }
+}
+
+/// The margin is less than a step of 8 bits. Near a corner of sRGB, rounding would otherwise cost a lot of chroma.
+priv fn is_shown(c: Linear) -> bool {
+    let low = -0.0001
+    let high = 1.0001
+    c.red >= low && c.red <= high && c.green >= low && c.green <= high && c.blue >= low && c.blue <= high
+}
+
+/// The most chroma that sRGB has at this lightness and hue.
+priv fn chroma_limit(lightness: f64, hue: f64) -> f64 {
+    let low = 0.0
+    let high = 0.5
+    for _ in 0..24 {
+        let middle = (low + high) / 2.0
+        if is_shown(to_linear(lightness, middle, hue)) { low = middle } else { high = middle }
+    }
+    low
+}
+
+priv fn to_color(lightness: f64, chroma: f64, hue: f64) -> tui.Color {
+    let c = to_linear(lightness, chroma, hue)
+    tui.Color.rgb(encoded(c.red), encoded(c.green), encoded(c.blue))
+}
+
+priv fn encoded(linear: f64) -> u8 {
+    let x = std.f64.clamp(linear, 0.0, 1.0)
+    let curved = if x <= 0.0031308 { x * 12.92 } else { 1.055 * std.f64.pow(x, 1.0 / 2.4) - 0.055 }
+    (curved * 255.0 + 0.5).to_u8()
+}
+
+/// Okhsl as its author defines it: https://bottosson.github.io/posts/colorpicker/
+priv fn from_okhsl(hue: f64, saturation: f64, shown_lightness: f64) -> tui.Color {
+    if shown_lightness >= 1.0 { return tui.Color.rgb(255, 255, 255) }
+    if shown_lightness <= 0.0 { return tui.Color.rgb(0, 0, 0) }
+    let k3 = 1.206 / 1.03
+    let lightness = (shown_lightness * shown_lightness + 0.206 * shown_lightness) / (k3 * (shown_lightness + 0.03))
+    let limit = chroma_limit(lightness, hue)
+    let (peak_lightness, peak_chroma) = peak(hue)
+    let scale = limit / std.f64.min(lightness * peak_chroma / peak_lightness, (1.0 - lightness) * peak_chroma / (1.0 - peak_lightness))
+    let (middle_s, middle_t) = middle_slopes(std.f64.cos(hue), std.f64.sin(hue))
+    let dark = lightness * middle_s
+    let light = (1.0 - lightness) * middle_t
+    let middle = 0.9 * scale * std.f64.sqrt(std.f64.sqrt(1.0 / (1.0 / (dark * dark * dark * dark) + 1.0 / (light * light * light * light))))
+    dark = lightness * 0.4
+    light = (1.0 - lightness) * 0.8
+    let start = std.f64.sqrt(1.0 / (1.0 / (dark * dark) + 1.0 / (light * light)))
+    let chroma = if saturation < 0.8 {
+        let t = saturation * 1.25
+        let slope = 0.8 * start
+        t * slope / (1.0 - (1.0 - slope / middle) * t)
+    } else {
+        let t = (saturation - 0.8) * 5.0
+        let slope = 0.2 * middle * middle * 1.5625 / start
+        middle + t * slope / (1.0 - (1.0 - slope / (limit - middle)) * t)
+    }
+    to_color(lightness, chroma, hue)
+}
+
+/// The lightness at which this hue has the most chroma, and that chroma.
+priv fn peak(hue: f64) -> (f64, f64) {
+    let low = 0.0
+    let high = 1.0
+    for _ in 0..40 {
+        let left = low + (high - low) / 3.0
+        let right = high - (high - low) / 3.0
+        if chroma_limit(left, hue) < chroma_limit(right, hue) { low = left } else { high = right }
+    }
+    let lightness = (low + high) / 2.0
+    (lightness, chroma_limit(lightness, hue))
+}
+
+/// The author's polynomial fit of a smooth stand-in for the peak.
+priv fn middle_slopes(a: f64, b: f64) -> (f64, f64) {
+    let s = 0.11516993 + 1.0 / (7.44778970 + 4.15901240 * b
+        + a * (-2.19557347 + 1.75198401 * b + a * (-2.13704948 - 10.02301043 * b + a * (-4.24894561 + 5.38770819 * b + 4.69891013 * a))))
+    let t = 0.11239642 + 1.0 / (1.61320320 - 0.68124379 * b
+        + a * (0.40370612 + 0.90148123 * b + a * (-0.27087943 + 0.61223990 * b + a * (0.00299215 - 0.45399568 * b - 0.14661872 * a))))
+    (s, t)
+}

@@ -84,6 +84,12 @@ A line that starts with `/` is a command:
 The other commands wait for a running turn to end. Copying uses `pbcopy`, `wl-copy`, `xclip` or `xsel`. Over SSH,
 with `PI_CLIPBOARD_OSC52=1` and where those are missing, it also asks the terminal, by OSC 52.
 
+The view uses the terminal's own colors. `--use-theme` or the `theme` setting picks `dark`, `light` or a
+theme of yours; `light/dark` follows the terminal's background. Themes are files in
+[Pi's format](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/themes.md), read
+from `themes/` in the agent directory, `.pi/themes/` in a trusted project and the `themes` setting. One
+that cannot be used is reported at startup.
+
 With `-p`, the reply streams to stdout; tool calls and errors go to stderr. Ctrl-C aborts the turn
 and kills the running command. In both modes SIGTERM, SIGHUP and closing the terminal do that too,
 and `pi_blood` then exits with status 1. The exit status is 0 only when the reply is complete. Piped stdin
@@ -146,6 +152,7 @@ happens, print mode on stderr.
 | `-xt`, `--exclude-tools <list>` | Turn these tools off; `*` works here too |
 | `-nbt`, `--no-builtin-tools` | Start from no built-in tools; `--tools` can add some |
 | `-nt`, `--no-tools` | No tools, except those `--tools` names |
+| `--use-theme <name>` | Theme of the interactive view for this run, or `light/dark` with the names of two |
 | `--skill <path>` | Also load this skill file or directory. Repeatable |
 | `-ns`, `--no-skills` | Load only the skills of `--skill` |
 | `--prompt-template <path>` | Also load this template file or directory. Repeatable |
