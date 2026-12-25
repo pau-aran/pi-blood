@@ -55,7 +55,11 @@ test "a prompt with a tool call runs to the end" {
                 ("agent_settled", r#"{"id":"2","type":"get_last_assistant_text"}"#),
             ])?
             assert answer(records, "2").contains(r#""data":{"text":"Done"}"#)
-            assert pi_blood.coding_agent.rpc.shape(records) == "response agent_start turn_start message_start:user message_end:user message_start:assistant message_update:toolcall_start message_update:toolcall_delta message_update:toolcall_end message_end:assistant tool_execution_start tool_execution_end message_start:toolResult message_end:toolResult turn_end turn_start message_start:assistant message_update:text_start message_update:text_delta message_update:text_end message_end:assistant turn_end agent_end agent_settled response"
+            assert records.contains("{\"type\":\"tool_execution_update\",\"toolCallId\":\"c1\",\"toolName\":\"bash\",\"args\":{\"command\":\"echo hi\"},\"partialResult\":{\"content\":[{\"type\":\"text\",\"text\":\"hi\\n\"}],\"details\":{}}}\n")
+            for record in records {
+                if record.contains("\"tool_execution_end\"") { assert record.contains("\"isError\":false,\"durationMs\":") }
+            }
+            assert pi_blood.coding_agent.rpc.shape(records) == "response agent_start turn_start message_start:user message_end:user message_start:assistant message_update:toolcall_start message_update:toolcall_delta message_update:toolcall_end message_end:assistant tool_execution_start tool_execution_update tool_execution_end message_start:toolResult message_end:toolResult turn_end turn_start message_start:assistant message_update:text_start message_update:text_delta message_update:text_end message_end:assistant turn_end agent_end agent_settled response"
         }
     }
 }
@@ -196,15 +200,15 @@ priv layer LateAbort(cancel: std.tasks.CancelSource): std.sys.Stdio needs { std.
     ..
 }
 
-priv fn run_and_abort_late(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, mut c: pi_blood.coding_agent.conversation.Conversation) -> bool
+priv fn run_and_abort_late(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, cancels: std.sync.Mutex<Cancels>, mut c: pi_blood.coding_agent.conversation.Conversation) -> bool
     needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
 {
-    let cancel = std.tasks.CancelSource.new()
+    let cancel = cancels.with { k => k.work.share() }
     defer cancel.close()
-    provide { pi_blood.coding_agent.mcp.Mcp.None, LateAbort(cancel) } { run_agent(state, mut c, cancel) }
+    provide { pi_blood.coding_agent.mcp.Mcp.None, LateAbort(cancel) } { run_agent(state, cancels, mut c, cancel) }
 }
 
-test "an abort that comes after the last reply leaves the queue alone" {
+test "an abort that comes after the last reply lets the queue go on under a new way to cancel" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         provide { std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig { default_reply: .Some(pi_blood.coding_agent.conversation.says("Hello")) }) } {
             let conversation = pi_blood.coding_agent.conversation.start_test("/")?
@@ -213,10 +217,13 @@ test "an abort that comes after the last reply leaves the queue alone" {
                 let _ = state.handle(pi_blood.coding_agent.rpc.decode(line)?)
             }
             let shared = std.sync.Mutex.new(move state)
-            let goes_on = run_and_abort_late(shared, mut conversation)
+            let cancels = std.sync.Mutex.new(new_cancels())
+            let goes_on = run_and_abort_late(shared, cancels, mut conversation)
+            let usable_again = cancels.with { k => !k.work.is_cancelled() }
             let left = std.sync.Mutex.into_inner(move shared)
-            assert !goes_on
-            assert left.handle(pi_blood.coding_agent.rpc.decode(r#"{"type":"get_state"}"#)?).records[0].contains(r#""pendingMessageCount":1"#)
+            close_cancels(std.sync.Mutex.into_inner(move cancels))
+            assert goes_on && usable_again
+            assert left.begin_turn(1).texts == ["later"]
         }
     }
 }
@@ -231,7 +238,9 @@ test "an abort before the first model request still emits turn_end" {
             let cancel = std.tasks.CancelSource.new()
             defer cancel.close()
             cancel.cancel()
-            let goes_on = provide { pi_blood.coding_agent.mcp.Mcp.None } { run_agent(shared, mut conversation, cancel) }
+            let cancels = std.sync.Mutex.new(new_cancels())
+            let goes_on = provide { pi_blood.coding_agent.mcp.Mcp.None } { run_agent(shared, cancels, mut conversation, cancel) }
+            close_cancels(std.sync.Mutex.into_inner(move cancels))
             let left = std.sync.Mutex.into_inner(move shared)
             assert !goes_on
             assert http.ClientStubCtrl.request_count() == 0
@@ -445,6 +454,23 @@ test "set_auto_retry turns retries on, and abort_retry ends the wait for one" {
             assert records.contains("{\"type\":\"auto_retry_end\",\"success\":false,\"attempt\":1,\"finalError\":\"anthropic returned HTTP 503\"}\n")
             assert records.contains("{\"type\":\"agent_settled\",\"aborted\":false}\n")
             assert answer(records, "g").contains(r#""autoCompactionEnabled":false"#)
+        }
+    }
+}
+
+test "a message queued before an abort is answered after it, and one before the end of stdin is not" {
+    for (last, requests) in [(r#"{"id":"x","type":"abort"}"#, 2u64), ("", 1)] {
+        provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+            provide { std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
+                let records = serve("/", .Unsaved, [pi_blood.coding_agent.conversation.calls("bash", r#"{"command":"sleep 300"}"#), pi_blood.coding_agent.conversation.says("Later")], [
+                    ("", r#"{"type":"prompt","message":"go"}"#),
+                    ("tool_execution_start", r#"{"id":"s","type":"steer","message":"queued"}"#),
+                    (r#""id":"s""#, last.clone()),
+                    (r#""id":"x""#, ""),
+                ])?
+                assert http.ClientStubCtrl.request_count() == requests
+                assert records.contains("{\"type\":\"agent_settled\",\"aborted\":${requests == 1}}\n")
+            }
         }
     }
 }

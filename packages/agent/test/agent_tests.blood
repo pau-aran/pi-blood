@@ -21,9 +21,13 @@ priv fn stream(move scripted: pi_blood.ai.message.Assistant, cancel: std.tasks.C
     scripted
 }
 
-priv fn execute(call: pi_blood.ai.message.ToolCall, cancel: std.tasks.CancelSource) -> Option<pi_blood.ai.message.ToolResult> {
+priv fn execute(call: pi_blood.ai.message.ToolCall, cancel: std.tasks.CancelSource, emit: pi_blood.ai.message.Event -> ()) -> Option<pi_blood.ai.message.ToolResult> {
     match call.name {
         "echo" => .Some(call.text_result(call.arguments.encode(), false, 0)),
+        "slow" => {
+            emit(.ToolUpdate { call: call.clone(), partial: call.text_result("half", false, 0) })
+            .Some(call.text_result("whole", false, 0))
+        }
         "fail" => .Some(call.text_result("no such file", true, 0)),
         "interrupted" => {
             cancel.cancel()
@@ -55,6 +59,7 @@ priv fn describe_event(event: pi_blood.ai.message.Event) -> str {
         .ThinkingDelta(text) => "thinking $text",
         .AssistantEnd(message) => describe_reply(message),
         .ToolStart(call) => "start ${call.id}",
+        .ToolUpdate { partial, .. } => "update ${describe_result(partial)}",
         .ToolEnd(result) => describe_result(result),
     }
 }
@@ -87,7 +92,7 @@ priv fn play(move script: Vec<pi_blood.ai.message.Assistant>) -> Played {
                 let scripted = script.pop() ?? reply([.Text { text: "script ran out" }], .Error)
                 stream(move scripted, cancel, emit)
             },
-            { call => execute(call, cancel) },
+            { call, emit => execute(call, cancel, emit) },
             { event =>
                 events.push(describe_event(event))
                 if event is .AssistantEnd(_) | .ToolEnd(_) { persisted.push(describe_event(event)) }
@@ -130,6 +135,30 @@ test "several tool calls run in order and their results reach the model" {
         "reply of 1, stop",
     ]
     assert played.persisted == played.messages
+}
+
+test "a running tool reports what it has so far" {
+    let played = play([reply([call("c1", "slow", "{}")?], .ToolUse), reply([.Text { text: "done" }], .Stop)])
+    assert played.events == ["reply of 1, tool use", "start c1", "update c1 slow ok: half", "c1 slow ok: whole", "text done", "reply of 1, stop"]
+    assert played.messages == ["user hi", "reply of 1, tool use", "c1 slow ok: whole", "reply of 1, stop"]
+}
+
+test "only a tool that ran has a duration" {
+    provide { std.sys.Clock.Fixed } {
+        let durations: Vec<Option<u64>> = []
+        let messages: Vec<pi_blood.ai.message.Message> = []
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let script: Vec<pi_blood.ai.message.Assistant> = [reply([.Text { text: "done" }], .Stop), reply([call("c1", "echo", "{}")?, call("c2", "nope", "{}")?], .ToolUse)]
+        let _ = run(
+            mut messages,
+            cancel,
+            { _, _ => script.pop() ?? reply([], .Error) },
+            { call, emit => execute(call, cancel, emit) },
+            { event => if event is .ToolEnd(result) { durations.push(result.duration_ms) } },
+        )
+        assert durations == [.Some(0), .None]
+    }
 }
 
 test "calls that cannot succeed go back to the model as errors" {
@@ -189,7 +218,7 @@ test "a cancel the model missed still answers its calls without running them" {
                 cancel.cancel()
                 requested.clone()
             },
-            { call => execute(call, cancel) },
+            { call, emit => execute(call, cancel, emit) },
             { _ => () },
         )
         assert stop == .Aborted

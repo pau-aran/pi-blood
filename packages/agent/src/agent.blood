@@ -5,7 +5,7 @@ namespace pi_blood.agent
 ///
 /// Every message appended to `messages` is reported whole by `AssistantEnd` or `ToolEnd`: persist it there.
 /// `model` sends its deltas to the callback it is given, and reports failure through the reply's `stop`.
-/// `execute` answers `.None` for a tool it does not have.
+/// `execute` answers `.None` for a tool it does not have. It may send `ToolUpdate`s to its callback.
 /// Both must watch `cancel` themselves to return early.
 ///
 /// Calls in an `Error` or `Aborted` reply are dropped, since they may be cut short. So every call
@@ -15,7 +15,7 @@ pub fn run(
     mut messages: Vec<pi_blood.ai.message.Message>,
     cancel: std.tasks.CancelSource,
     model: (Vec<pi_blood.ai.message.Message>, pi_blood.ai.message.Event -> ()) -> pi_blood.ai.message.Assistant,
-    execute: pi_blood.ai.message.ToolCall -> Option<pi_blood.ai.message.ToolResult>,
+    execute: (pi_blood.ai.message.ToolCall, pi_blood.ai.message.Event -> ()) -> Option<pi_blood.ai.message.ToolResult>,
     emit: pi_blood.ai.message.Event -> (),
 ) -> pi_blood.ai.message.StopReason needs { std.sys.Clock } {
     while !cancel.is_cancelled() {
@@ -37,13 +37,24 @@ pub fn run(
             } else if !call.arguments.is_object() {
                 refusal(call, "Tool arguments must be a JSON object")
             } else {
-                execute(call) ?? refusal(call, "Unknown tool: ${call.name}")
+                timed(call, execute, emit)
             }
             messages.push(.ToolResult(result.clone()))
             emit(.ToolEnd(move result))
         }
     }
     .Aborted
+}
+
+priv fn timed(
+    call: pi_blood.ai.message.ToolCall,
+    execute: (pi_blood.ai.message.ToolCall, pi_blood.ai.message.Event -> ()) -> Option<pi_blood.ai.message.ToolResult>,
+    emit: pi_blood.ai.message.Event -> (),
+) -> pi_blood.ai.message.ToolResult needs { std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let .Some(result) = execute(call, emit) else { return refusal(call, "Unknown tool: ${call.name}") }
+    result.duration_ms = .Some((std.sys.Clock.now() - started) / 1_000_000)
+    result
 }
 
 priv fn tool_calls(reply: pi_blood.ai.message.Assistant) -> Vec<pi_blood.ai.message.ToolCall> {

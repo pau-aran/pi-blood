@@ -23,6 +23,8 @@ test "every supported command decodes" {
         r#"{"type":"abort"}"#,
         r#"{"type":"new_session"}"#,
         r#"{"type":"clear_queue"}"#,
+        r#"{"type":"set_steering_mode","mode":"all"}"#,
+        r#"{"type":"set_follow_up_mode","mode":"one-at-a-time"}"#,
         r#"{"type":"set_auto_compaction","enabled":false}"#,
         r#"{"type":"set_auto_retry","enabled":true}"#,
         r#"{"type":"abort_retry"}"#,
@@ -71,6 +73,7 @@ test "bad arguments are refused under the command's name" {
     assert refusal(r#"{"type":"steer","message":" \n"}"#).contains("The message is empty")
     assert refusal(r#"{"type":"prompt","message":"m","streamingBehavior":"later"}"#).contains("Invalid streamingBehavior")
     assert refusal(r#"{"type":"steer","message":"m","images":[{"type":"image"}]}"#).contains("Images are not supported")
+    assert refusal(r#"{"type":"set_steering_mode","mode":"some"}"#).contains("Invalid mode: some")
     assert refusal(r#"{"type":"set_auto_retry","enabled":"yes"}"#).contains("Missing field: enabled")
     assert refusal(r#"{"type":"set_thinking_level","level":"huge"}"#).contains("Invalid thinking level: huge")
     assert refusal(r#"{"type":"set_model","provider":"p"}"#).contains("Missing field: modelId")
@@ -208,7 +211,7 @@ test "steering goes one per turn and a follow-up waits for the agent to stop" {
     assert shape(s.after_run(.Stop).records) == "agent_end agent_settled"
 }
 
-test "an abort leaves the queue for the next prompt, and is answered once nothing runs" {
+test "queued messages go on after an abort, which is answered once nothing runs" {
     let s = idle()
     let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
     let _ = start_turn(mut s, 1)
@@ -217,11 +220,42 @@ test "an abort leaves the queue for the next prompt, and is answered once nothin
     assert aborting.execute && aborting.records.is_empty()
     let _ = event(mut s, reply([], .Aborted))
     let step = s.after_run(.Aborted)
-    assert !step.execute && shape(step.records) == "agent_end agent_settled response"
-    assert step.records[1].contains("\"aborted\":true")
-    assert step.records[2] == "{\"id\":\"a\",\"type\":\"response\",\"command\":\"abort\",\"success\":true}\n"
-    let _ = send(mut s, r#"{"type":"prompt","message":"again"}"#)
-    assert start_turn(mut s, 3)[6].contains("later")
+    assert step.execute && shape(step.records) == "agent_end"
+    assert start_turn(mut s, 3)[3].contains("later")
+    let _ = event(mut s, reply([], .Stop))
+    let last = s.after_run(.Stop)
+    assert !last.execute && shape(last.records) == "agent_end agent_settled response"
+    assert last.records[1].contains("\"aborted\":false")
+    assert last.records[2] == "{\"id\":\"a\",\"type\":\"response\",\"command\":\"abort\",\"success\":true}\n"
+}
+
+test "an abort with an empty queue settles, and so does leaving the session with a full one" {
+    let s = idle()
+    let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
+    let _ = start_turn(mut s, 1)
+    let _ = send(mut s, r#"{"id":"a","type":"abort"}"#)
+    let step = s.after_run(.Aborted)
+    assert shape(step.records).ends_with("agent_end agent_settled response") && step.records[4].contains("\"aborted\":true")
+    let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
+    let _ = start_turn(mut s, 1)
+    let _ = send(mut s, r#"{"type":"steer","message":"later"}"#)
+    assert !s.after_run(.Aborted, true).execute
+}
+
+test "the queue modes choose between one message and all of them" {
+    let s = idle()
+    let _ = send(mut s, r#"{"type":"set_steering_mode","mode":"all"}"#)
+    assert shape(send(mut s, r#"{"type":"set_follow_up_mode","mode":"all"}"#).records) == "response"
+    assert send(mut s, r#"{"type":"get_state"}"#).records[0].contains(r#""steeringMode":"all","followUpMode":"all""#)
+    let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
+    for text in ["one", "two"] {
+        let _ = send(mut s, "{\"type\":\"steer\",\"message\":\"$text\"}")
+        let _ = send(mut s, "{\"type\":\"follow_up\",\"message\":\"$text later\"}")
+    }
+    assert s.begin_turn(1).texts == ["go", "one", "two"]
+    let _ = event(mut s, reply([], .Stop))
+    assert s.after_run(.Stop).execute
+    assert s.begin_turn(2).texts == ["one later", "two later"]
 }
 
 test "an abort before any reply still ends the open turn" {
@@ -289,8 +323,13 @@ priv fn bash_records(mut s: State, command: str, cancelled: bool) -> Vec<str> ne
     defer std.tasks.CancelSource.close(move cancel)
     if cancelled { cancel.cancel() }
     let _ = s.handle(request)
-    let outcome = pi_blood.coding_agent.bash_tool.run_outcome(pi_blood.ai.message.ToolCall { id: "c", name: "bash", arguments: arguments.finish() }, "/", cancel)
-    s.bash_ended(request, outcome)
+    let call = pi_blood.ai.message.ToolCall { id: "c", name: "bash", arguments: arguments.finish() }
+    let records: Vec<str> = []
+    let outcome = pi_blood.coding_agent.bash_tool.run_outcome(call, "/", cancel, pi_blood.coding_agent.settings.Shell {}) { chunk =>
+        records.push(bash_update(request, chunk))
+    }
+    records.append_move(s.bash_ended(request, outcome))
+    records
 }
 
 test "a bash result is streamed, answered and added to the context" {
@@ -312,7 +351,8 @@ test "a bash response reports the exit code, cancellation and truncation" {
         assert killed[0].contains(r#""delta":"out\n""#) && killed[1].contains(r#""success":false,"error":"out\n\nCommand killed by signal 9""#)
         let silent = bash_records(mut s, "true", false)
         assert silent.len() == 1 && silent[0].contains(r#""output":"","exitCode":0"#)
-        let long = bash_records(mut s, "seq 3000; exit 1", false)[1]
+        let records = bash_records(mut s, "seq 3000; exit 1", false)
+        let long = records[records.len() - 1].clone()
         assert long.contains(r#""exitCode":1,"cancelled":false,"truncated":true,"fullOutputPath":""#)
         assert !long.contains("Command exited") && !long.contains("[Truncated")
         let path = text_of(std.json.Value.parse(long)?, ["data", "fullOutputPath"])

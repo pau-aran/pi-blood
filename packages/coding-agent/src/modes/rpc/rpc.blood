@@ -4,7 +4,7 @@
 /// Read stdin with a reader that splits on LF only, such as `std.io.StdinLineReader`.
 namespace pi_blood.coding_agent.rpc
 
-@derive(Copy)
+@derive(Copy, Eq)
 pub enum Behavior { Steer, FollowUp }
 
 pub enum Command {
@@ -26,6 +26,8 @@ pub enum Command {
     SetThinkingLevel { level: pi_blood.ai.message.ThinkingLevel },
     CycleThinkingLevel,
     GetAvailableThinkingLevels,
+    /// Whether all messages of a queue go out together, or one at a time.
+    SetQueueMode { queue: Behavior, all: bool },
     SetAutoCompaction { enabled: bool },
     SetAutoRetry { enabled: bool },
     AbortRetry,
@@ -115,6 +117,8 @@ priv fn command_from(name: str, v: std.json.Value) -> Command fails { BadCommand
             let level = required(v, "level")?
             .SetThinkingLevel { level: pi_blood.ai.message.thinking_level(level) ?? fail BadCommand { error: "Invalid thinking level: $level" } }
         },
+        "set_steering_mode" => .SetQueueMode { queue: .Steer, all: mode_of(v)? },
+        "set_follow_up_mode" => .SetQueueMode { queue: .FollowUp, all: mode_of(v)? },
         "set_auto_compaction" => .SetAutoCompaction { enabled: required_bool(v, "enabled")? },
         "set_auto_retry" => .SetAutoRetry { enabled: required_bool(v, "enabled")? },
         "compact" => .Compact { instructions: opt_str(v, "customInstructions") },
@@ -171,6 +175,14 @@ priv fn behavior_of(v: std.json.Value) -> Option<Behavior> fails { BadCommand } 
     }
 }
 
+priv fn mode_of(v: std.json.Value) -> bool fails { BadCommand } {
+    match required(v, "mode")? {
+        "all" => true,
+        "one-at-a-time" => false,
+        other => fail BadCommand { error: "Invalid mode: $other" },
+    }
+}
+
 priv fn required(v: std.json.Value, name: str) -> str fails { BadCommand } {
     let .Some(text) = opt_str(v, name) else { fail BadCommand { error: "Missing field: $name" } }
     text
@@ -223,9 +235,14 @@ pub struct State {
     priv turn_open: bool,
     /// What the open run has added.
     priv run_messages: Vec<pi_blood.ai.message.Message>,
-    priv prompt: Option<str>,
+    /// What the next turn starts with.
+    priv prompts: Vec<str>,
     priv steering: Vec<str>,
     priv follow_up: Vec<str>,
+    priv all_steering: bool,
+    priv all_follow_up: bool,
+    /// `prompts` came out of a queue, which the client has not been told.
+    priv took_queued: bool,
     /// Responses to `abort`, which wait until nothing runs.
     priv aborts: Vec<str>,
     priv streaming: Option<Streaming>,
@@ -253,9 +270,12 @@ pub fn State.new(move model: pi_blood.ai.provider.Model, move session: SessionIn
         open: false,
         turn_open: false,
         run_messages: [],
-        prompt: .None,
+        prompts: [],
         steering: [],
         follow_up: [],
+        all_steering: false,
+        all_follow_up: false,
+        took_queued: false,
         aborts: [],
         streaming: .None,
         pending_bash: [],
@@ -271,6 +291,8 @@ pub fn state_of(c: pi_blood.coding_agent.conversation.Conversation) -> State {
     state.thinking = c.thinking()
     state.available = c.available_models()
     state.auto_compaction = c.auto_compact
+    state.all_steering = c.settings.steering_mode == "all"
+    state.all_follow_up = c.settings.follow_up_mode == "all"
     state
 }
 
@@ -301,6 +323,10 @@ pub fn State.handle(mut s: State, r: Request) -> Step {
         .FollowUp { message } => queue(mut s, r, message, .FollowUp),
         .Abort => abort(mut s, r),
         .ClearQueue => clear_queue(mut s, r),
+        .SetQueueMode { queue, all } => {
+            if queue == .Steer { s.all_steering = all } else { s.all_follow_up = all }
+            answered(r.ok(.None))
+        },
         .AbortRetry => {
             if !s.retry_waits { return answered(r.ok(.None)) }
             s.retry_aborted = true
@@ -377,7 +403,7 @@ priv fn prompt(mut s: State, r: Request, message: str, behavior: Option<Behavior
     if !s.running {
         if s.is_compacting() { return answered(r.failed("Cannot prompt: a compaction is running")) }
         s.running = true
-        s.prompt = .Some(message.clone())
+        s.prompts = [message.clone()]
         return execute([r.ok(.Some(disposition("started")))])
     }
     let .Some(queued_as) = behavior else {
@@ -409,27 +435,27 @@ pub struct Turn { pub records: Vec<str>, pub texts: Vec<str> }
 /// Starts a prompt without an RPC `response` record (for `--mode json`).
 pub fn State.start_prompt(mut s: State, message: str) {
     s.running = true
-    s.prompt = .Some(message.clone())
+    s.prompts = [message.clone()]
 }
 
-/// For the `incoming` of `Conversation.run`. Delivers the prompt, then at most one steering
-/// message. `now` is Unix milliseconds.
+/// For the `incoming` of `Conversation.run`. Delivers the prompt, then what is to steer.
+/// `now` is Unix milliseconds.
 pub fn State.begin_turn(mut s: State, now: u64) -> Turn {
     s.now = now
     s.retry_waits = false
     let records: Vec<str> = []
-    let texts: Vec<str> = []
+    let texts = std.mem.take(mut s.prompts)
     if !s.open {
         s.open = true
         records.push(record("agent_start", []))
     }
     s.turn_open = true
     records.push(record("turn_start", []))
-    if std.mem.replace(mut s.prompt, .None) is .Some(text) { texts.push(text.clone()) }
     if !s.steering.is_empty() {
-        texts.push(s.steering.remove(0) ?? "")
-        records.push(queue_update(s))
+        texts.append_move(take_some(mut s.steering, s.all_steering))
+        s.took_queued = true
     }
+    if std.mem.replace(mut s.took_queued, false) { records.push(queue_update(s)) }
     Turn { records, texts }
 }
 
@@ -509,6 +535,12 @@ priv fn event(mut s: State, event: pi_blood.ai.message.Event) -> Vec<str> {
             ("toolCallId", .Str(call.id.clone())),
             ("toolName", .Str(call.name.clone())),
             ("args", call.arguments.clone()),
+        ])),
+        .ToolUpdate { call, partial } => out.push(record("tool_execution_update", [
+            ("toolCallId", .Str(call.id.clone())),
+            ("toolName", .Str(call.name.clone())),
+            ("args", call.arguments.clone()),
+            ("partialResult", result_value(partial)),
         ])),
         .ToolEnd { result } => tool_end(mut s, mut out, result),
     }
@@ -604,16 +636,22 @@ priv fn tool_call_count(message: pi_blood.ai.message.Assistant) -> u64 {
     calls
 }
 
+priv fn result_value(result: pi_blood.ai.message.ToolResult) -> std.json.Value {
+    let value = pi_blood.coding_agent.message_json.to_value(.ToolResult { result: result.clone() })
+    let content = value.get_view("content").map({ move found => found.to_owned() }) ?? .Null
+    object([("content", content), ("details", result.details.clone() ?? object([]))])
+}
+
 priv fn tool_end(mut s: State, mut out: Vec<str>, result: pi_blood.ai.message.ToolResult) {
     let message: pi_blood.ai.message.Message = .ToolResult { result: result.clone() }
-    let value = pi_blood.coding_agent.message_json.to_value(message)
-    let content = value.get_view("content").map({ move found => found.to_owned() }) ?? .Null
-    out.push(record("tool_execution_end", [
+    let fields: Vec<(str, std.json.Value)> = [
         ("toolCallId", .Str(result.call_id.clone())),
         ("toolName", .Str(result.tool_name.clone())),
-        ("result", object([("content", content), ("details", result.details.clone() ?? object([]))])),
+        ("result", result_value(result)),
         ("isError", .Bool(result.is_error)),
-    ]))
+    ]
+    if result.duration_ms is .Some(ms) { fields.push(("durationMs", std.json.Value.from_u64(ms))) }
+    out.push(record("tool_execution_end", move fields))
     push_whole(mut s, mut out, message)
     let at = turn_reply(s)
     if s.messages[at] is .Assistant { message: reply } && s.messages.len() - at - 1 == tool_call_count(reply) {
@@ -653,9 +691,15 @@ priv fn finish_synthetic(mut s: State, mut out: Vec<str>, reply: pi_blood.ai.mes
     out.push(turn_end_record(move value, []))
 }
 
+/// Takes the first of `texts`, or all of them.
+priv fn take_some(mut texts: Vec<str>, all: bool) -> Vec<str> {
+    if all || texts.is_empty() { return std.mem.take(mut texts) }
+    [texts.remove(0) ?? ""]
+}
+
 /// Call when `Conversation.run` returns. Queued messages continue the run, or start a new one after
-/// a failed reply. After an abort they wait for the next prompt, as in Pi.
-pub fn State.after_run(mut s: State, how: pi_blood.ai.message.StopReason) -> Step {
+/// a reply that failed or was aborted. When `leaving` the session they stay where they are.
+pub fn State.after_run(mut s: State, how: pi_blood.ai.message.StopReason, leaving: bool = false) -> Step {
     // Ending the wait for a retry leaves the failure as it is.
     let stop = if std.mem.replace(mut s.retry_aborted, false) { pi_blood.ai.message.StopReason.Error } else { how }
     let out: Vec<str> = []
@@ -664,10 +708,13 @@ pub fn State.after_run(mut s: State, how: pi_blood.ai.message.StopReason) -> Ste
         finish_synthetic(mut s, mut out, reply)
     }
     s.streaming = .None
-    let goes_on = !(stop is .Aborted) && pending_count(s) > 0
-    if !goes_on || stop is .Error { end_run(mut s, mut out) }
+    let goes_on = !leaving && pending_count(s) > 0
+    if !goes_on || stop is .Error | .Aborted { end_run(mut s, mut out) }
     if goes_on {
-        if s.steering.is_empty() { s.steering.push(s.follow_up.remove(0) ?? "") }
+        if s.steering.is_empty() {
+            s.prompts = take_some(mut s.follow_up, s.all_follow_up)
+            s.took_queued = true
+        }
         return execute(out)
     }
     s.running = false
@@ -703,6 +750,8 @@ priv fn pending_count(s: State) -> u64 {
 /// Answers a command that has moved the conversation to another session, whose state is `fresh`.
 /// `text` is the message that a fork took back. Nothing may be running.
 pub fn State.session_changed(mut s: State, r: Request, move fresh: State, text: Option<str>) -> str {
+    fresh.all_steering = s.all_steering
+    fresh.all_follow_up = s.all_follow_up
     s = fresh
     let fields: Vec<(str, std.json.Value)> = []
     if text is .Some(taken) { fields.push(("text", .Str(taken.clone()))) }
@@ -802,18 +851,19 @@ pub fn bash_execution(r: Request, outcome: pi_blood.coding_agent.bash_tool.Outco
     .Some(outcome.execution(command, exclude))
 }
 
+/// The next piece of output of the running `bash` command `r`.
+pub fn bash_update(r: Request, delta: str) -> str {
+    let fields: Vec<(str, std.json.Value)> = []
+    if r.id is .Some(id) { fields.push(("id", id.clone())) }
+    fields.push(("delta", .Str(delta.clone())))
+    record("bash_execution_update", move fields)
+}
+
 /// Answers `bash` with what `bash_tool.run_outcome` returned. Unless `saved` is true, keeps the
-/// execution until the conversation is free to save it. The output is streamed as one update.
+/// execution until the conversation is free to save it.
 pub fn State.bash_ended(mut s: State, r: Request, outcome: pi_blood.coding_agent.bash_tool.Outcome, saved: bool = false) -> Vec<str> {
     s.bash_count -= 1
-    let output = outcome.output.clone()
     let out: Vec<str> = []
-    if !output.is_empty() {
-        let fields: Vec<(str, std.json.Value)> = []
-        if r.id is .Some(id) { fields.push(("id", id.clone())) }
-        fields.push(("delta", .Str(output.clone())))
-        out.push(record("bash_execution_update", move fields))
-    }
     // Only the text for the model says why a command did not start or what killed it.
     let unexplained = outcome.exit_code.is_none() && !outcome.cancelled
     out.push(if unexplained { r.failed(pi_blood.ai.message.text_of(outcome.result.content)) } else { r.ok(.Some(bash_data(outcome))) })
@@ -837,6 +887,7 @@ priv fn bash_data(outcome: pi_blood.coding_agent.bash_tool.Outcome) -> std.json.
     fields.push(("cancelled", .Bool(outcome.cancelled)))
     fields.push(("truncated", .Bool(outcome.truncated)))
     if outcome.full_output_path is .Some(path) { fields.push(("fullOutputPath", .Str(path.clone()))) }
+    if outcome.full_output_error is .Some(reason) { fields.push(("fullOutputError", .Str(reason.clone()))) }
     object(move fields)
 }
 
@@ -846,8 +897,8 @@ priv fn state_data(s: State) -> std.json.Value {
         ("thinkingLevel", .Str(s.thinking.name())),
         ("isStreaming", .Bool(s.running)),
         ("isCompacting", .Bool(s.is_compacting())),
-        ("steeringMode", .Str("one-at-a-time")),
-        ("followUpMode", .Str("one-at-a-time")),
+        ("steeringMode", .Str(mode_name(s.all_steering))),
+        ("followUpMode", .Str(mode_name(s.all_follow_up))),
     ]
     if s.session.file is .Some(path) { fields.push(("sessionFile", .Str(path.clone()))) }
     fields.push(("sessionId", .Str(s.session.id.clone())))
@@ -856,6 +907,10 @@ priv fn state_data(s: State) -> std.json.Value {
     fields.push(("messageCount", std.json.Value.from_u64(all_messages(s).len())))
     fields.push(("pendingMessageCount", std.json.Value.from_u64(pending_count(s))))
     object(move fields)
+}
+
+priv fn mode_name(all: bool) -> str {
+    if all { "all" } else { "one-at-a-time" }
 }
 
 priv fn model_value(m: pi_blood.ai.provider.Model) -> std.json.Value {
