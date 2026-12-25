@@ -52,11 +52,135 @@ pub struct MarkdownColors {
     pub quote_border: tui.Color = tui.Color {},
     pub rule: tui.Color = tui.Color {},
     pub list_bullet: tui.Color = tui.Color {},
+    pub fence: tui.Color = tui.Color {},
+    pub keyword: tui.Color = tui.Color {},
+    pub string: tui.Color = tui.Color {},
+    pub number: tui.Color = tui.Color {},
+    pub comment: tui.Color = tui.Color {},
+    pub function: tui.Color = tui.Color {},
 }
 
+/// Markdown as rows. A fenced block keeps its fences and, when it names a language, is colored.
 pub fn push_markdown(mut r: StyledRows, text: str, colors: MarkdownColors = MarkdownColors {}) {
+    let lines = text.replace("\t", "    ").lines()
+    let prose: Vec<str> = []
+    let at: u64 = 0
+    while at < lines.len() {
+        if !lines[at].trim_start().starts_with("```") {
+            prose.push(lines[at].clone())
+            at += 1
+            continue
+        }
+        push_prose(mut r, std.text.join(std.mem.take(mut prose), "\n"), colors)
+        if !r.rows.is_empty() && !r.rows[r.rows.len() - 1].is_empty() { r.rows.push([]) }
+        at = push_code(mut r, lines, at, colors)
+        if at < lines.len() { r.rows.push([]) }
+    }
+    push_prose(mut r, std.text.join(prose, "\n"), colors)
+}
+
+/// The fenced block that starts at line `at`; returns the line after it.
+priv fn push_code(mut r: StyledRows, lines: Vec<str>, at: u64, colors: MarkdownColors) -> u64 {
+    let language = lines[at].trim()[3..].trim().clone()
+    let border = tui.Style { foreground: colors.fence, dim: colors.fence.is_default() }
+    let block = tui.Style { foreground: colors.code_block, dim: colors.code_block.is_default() }
+    start_row(mut r)
+    append_wrapped(mut r, "```$language", border)
+    let i = at + 1
+    while i < lines.len() && !lines[i].trim_start().starts_with("```") {
+        start_row(mut r)
+        let line = printable(lines[i])
+        if !line.is_empty() { append_wrapped(mut r, "  ", block) }
+        if language.is_empty() {
+            append_wrapped(mut r, line, block)
+        } else {
+            for (piece, kind) in code_parts(line, language) {
+                let color = match kind {
+                    .Keyword => colors.keyword,
+                    .Text => colors.string,
+                    .Number => colors.number,
+                    .Comment => colors.comment,
+                    .Name => colors.function,
+                    .Plain => colors.code_block,
+                }
+                append_wrapped(mut r, piece, if color.is_default() { block } else { tui.Style { foreground: color } })
+            }
+        }
+        i += 1
+    }
+    if i == lines.len() { return i }
+    start_row(mut r)
+    append_wrapped(mut r, "```", border)
+    i + 1
+}
+
+@derive(Copy, Eq)
+priv enum CodeKind { Plain, Keyword, Text, Number, Comment, Name }
+
+priv const KEYWORDS: [str; 62] = [
+    "def", "fn", "func", "function", "class", "struct", "enum", "trait", "impl", "interface", "type", "namespace", "module", "package",
+    "import", "from", "use", "export", "return", "if", "else", "elif", "for", "while", "loop", "match", "switch", "case", "break", "continue",
+    "let", "const", "var", "mut", "pub", "priv", "static", "async", "await", "try", "catch", "except", "finally", "raise", "throw", "new",
+    "in", "is", "not", "and", "or", "as", "with", "yield", "lambda", "pass", "do", "then", "end", "true", "false", "null",
+]
+priv const DEFINERS: [str; 8] = ["def", "fn", "func", "function", "class", "struct", "enum", "trait"]
+priv const HASH_COMMENTS: [str; 14] = ["python", "py", "sh", "bash", "shell", "zsh", "ruby", "rb", "yaml", "yml", "toml", "perl", "make", "dockerfile"]
+
+priv fn is_word(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+
+priv fn is_among(word: str, words: Vec<str>) -> bool {
+    for known in words { if known == word { return true } }
+    false
+}
+
+/// `line` cut into keywords, strings, numbers, a comment and the name after a keyword that defines one.
+priv fn code_parts(line: str, language: str) -> Vec<(str, CodeKind)> {
+    let hash = is_among(std.text.ascii_lower_str(language), HASH_COMMENTS.to_vec())
+    let bytes = std.bytes.of_str(line)
+    let parts: Vec<(str, CodeKind)> = []
+    let at: u64 = 0
+    let plain_from: u64 = 0
+    let defines = false
+    while at < line.len() {
+        let c = bytes[at]
+        let end = at
+        let kind = CodeKind.Plain
+        let next: u8 = if at + 1 < line.len() { bytes[at + 1] } else { ' ' }
+        if (hash && c == '#') || (!hash && c == '/' && next == '/') {
+            end = line.len()
+            kind = .Comment
+        } else if c == '"' || c == '\'' {
+            end = at + 1
+            while end < line.len() && bytes[end] != c { end += if bytes[end] == '\\' { 2 } else { 1 } }
+            end = std.num.min(end + 1, line.len())
+            kind = .Text
+        } else if c >= '0' && c <= '9' && (at == 0 || !is_word(bytes[at - 1])) {
+            while end < line.len() && (is_word(bytes[end]) || bytes[end] == '.') { end += 1 }
+            kind = .Number
+        } else if is_word(c) {
+            while end < line.len() && is_word(bytes[end]) { end += 1 }
+            let word = line[at..end].clone()
+            kind = if is_among(word, KEYWORDS.to_vec()) { .Keyword } else if defines { .Name } else { .Plain }
+            defines = is_among(word, DEFINERS.to_vec())
+        } else {
+            at += 1
+            continue
+        }
+        if kind != .Plain {
+            if at > plain_from { parts.push((line[plain_from..at].clone(), .Plain)) }
+            parts.push((line[at..end].clone(), kind))
+            plain_from = end
+        }
+        at = end
+    }
+    if plain_from < line.len() { parts.push((line[plain_from..].clone(), .Plain)) }
+    parts
+}
+
+priv fn push_prose(mut r: StyledRows, text: str, colors: MarkdownColors) {
+    if text.trim().is_empty() { return }
     let ink = Ink {}
-    let rendered = md.to_ansi(text.replace("\t", "    "), r.width)
+    let rendered = md.to_ansi(text, r.width)
     let at: u64 = 0
     while at < rendered.len() {
         let end = rendered.find_from("\n", at) ?? rendered.len()
@@ -67,7 +191,6 @@ pub fn push_markdown(mut r: StyledRows, text: str, colors: MarkdownColors = Mark
         append_ansi(mut r, rendered[at..end], mut ink, colors)
         at = end + 1
     }
-    // A closing code block leaves a last line that only resets the style.
     let last = r.rows.len().saturating_sub(1)
     if r.rows.len() > 0 && r.rows[last].is_empty() { r.rows.truncate(last) }
 }
@@ -106,7 +229,9 @@ priv fn append_ansi(mut r: StyledRows, line: str, mut ink: Ink, colors: Markdown
         if escape > at {
             let part = line[at..escape].clone()
             // A list item starts with a hyphen, as it does in the text.
-            let shown = if part.trim() == "•" { part.replace("•", "-") } else { part.clone() }
+            // The address of a link follows its name in brackets.
+            let is_address = ink.style.dim && !ink.block && part.contains("://")
+            let shown = if part.trim() == "•" { part.replace("•", "-") } else if is_address { part.replace(part.trim(), "(${part.trim()})") } else { part.clone() }
             append_wrapped(mut r, shown, colored(mut ink, part, colors))
             if !part.trim().is_empty() && !is_mark(part) { ink.at_start = false }
         }

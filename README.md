@@ -146,12 +146,12 @@ The other commands wait for a running turn to end. A line that starts with `!` i
 model gets to see; with `!!` it does not. Copying uses `pbcopy`, `wl-copy`, `xclip` or `xsel`. Over SSH,
 with `PI_CLIPBOARD_OSC52=1` and where those are missing, it also asks the terminal, by OSC 52.
 
-The view is laid out as Pi's is. A header stays above the conversation: a red mark of the letter pi, the
+The view is laid out as Pi's is. A header stays above the conversation: Pi's mark in three reds, the
 version and the first keys, then the context files, skills, prompt templates and themes that were loaded.
 The key for full tool output also lists every key there. `quietStartup` set to `true` hides the header,
 and `"header"` keeps it without the lists. Prompts and tool results sit on tinted panels. A command is
 shown as `$ command` with how long it took; a file that was read shows only its path until full output is
-on. The editor is between two rules in the color of the thinking level, and the upper one says when a
+on. A fenced code block keeps its fences and is colored when it names a language. The editor is between two rules in the color of the thinking level, and the upper one says when a
 turn runs. Below, one row shows the directory and the next the tokens sent (`↑`), received (`↓`), read
 from the cache (`R`) and written to it (`W`), the cost, and how full the context is, with the model and
 its thinking level on the right.
