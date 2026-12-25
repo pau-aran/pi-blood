@@ -1,0 +1,49 @@
+/// Running programs.
+namespace pi_blood.extension
+
+pub struct ExecResult {
+    pub stdout: str,
+    pub stderr: str,
+    /// 128 and the signal's number for a program that a signal ended.
+    pub code: u64,
+    /// Whether it was ended because the user cancelled or `timeout_ms` had passed.
+    pub killed: bool,
+}
+
+/// How long a wait for the program lasts before the user's wish to cancel is looked at.
+priv const EXEC_POLL_NS: u64 = 20_000_000
+
+/// Runs `program` without a shell and waits for it, in `pi.cwd` unless `cwd` is another directory.
+pub fn Pi.exec(mut pi: Pi, program: str, args: Vec<str>, timeout_ms: u64 = 0, cwd: str = "") -> ExecResult needs { std.sys.Clock, std.sys.Process } {
+    let command = std.sys.command(program)
+    for arg in args { std.sys.arg(mut command, arg) }
+    std.sys.in_dir(mut command, if cwd.is_empty() { pi.cwd.clone() } else { cwd.clone() })
+    let options = std.sys.SpawnOptions { own_group: true, detached: true, reset_sigpipe: true, stdin: .Null, stdout: .Capture, stderr: .Capture }
+    let child = std.sys.spawn_io(command, options) catch {
+        std.sys.IoError { kind, path } => return ExecResult { stdout: "", stderr: "$path: ${kind.message()}", code: 127, killed: false },
+    }
+    let started = std.sys.Clock.now()
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let killed = false
+    loop {
+        while (child.read_stderr_within(mut err, 0) ?? 0) > 0 {}
+        let count = try child.read_stdout_within(mut out, EXEC_POLL_NS)
+        if (count is .Ok(0)) || (child.try_wait() ?? .None).is_some() { break }
+        let late = timeout_ms > 0 && std.sys.Clock.now() - started >= timeout_ms * 1_000_000
+        if late || pi.is_cancelled() {
+            killed = true
+            break
+        }
+    }
+    if killed {
+        std.sys.IoChild.abort(move child)
+        return ExecResult { stdout: std.text.from_utf8_lossy(out), stderr: std.text.from_utf8_lossy(err), code: 143, killed }
+    }
+    while (child.read_stdout_within(mut out, 0) ?? 0) > 0 {}
+    let exit = std.sys.IoChild.wait_within(mut child, 2_000_000_000) ?? .None
+    while (child.read_stderr_within(mut err, 0) ?? 0) > 0 {}
+    std.sys.IoChild.abort(move child)
+    let code: u64 = match exit { .Some(.Code(code)) => code.to_u64(), .Some(.Signal(number)) => 128 + number.to_u64(), _ => 1 }
+    ExecResult { stdout: std.text.from_utf8_lossy(out), stderr: std.text.from_utf8_lossy(err), code, killed }
+}

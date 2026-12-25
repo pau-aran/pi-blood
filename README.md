@@ -142,13 +142,13 @@ A line that starts with `/` is a command:
 
 | Command | Action |
 |---|---|
-| `/model [provider/model]` | Switch to a model, or choose from those that have a key |
+| `/model [provider/model]` | Switch to a model, or choose from those that have a key. Tab goes between all of them and the scoped ones |
 | `/thinking [level]` | Set how much the model thinks, or choose from the levels it has |
 | `/new` | Start a new session, cancelling the turn |
 | `/resume [id]` | Continue another session, or choose from the saved ones |
 | `/tree` | Go back to an earlier point of the session, on any of its branches |
 | `/fork` | Start a new session from an earlier prompt |
-| `/scoped-models` | Choose and order the models that Ctrl-P goes through; Ctrl-S saves them as `enabledModels` |
+| `/scoped-models` | Choose and order the models that Ctrl-P goes through, at once for this session; Ctrl-S saves them as `enabledModels` |
 | `/settings [key] [value]` | Change common settings, such as the theme, in the settings file of the agent directory |
 | `/name [name]` | Name the session, or show its name |
 | `/session` | Show the session's file, id, messages, tokens and cost |
@@ -183,8 +183,9 @@ below with the reason. `quietStartup` set to `true` hides all but those, and `"h
 keys without the lists. A settings or key file that cannot be read, a theme that does not exist and a project
 that is not trusted are told of in the conversation. Prompts and tool results sit on tinted panels. A command is
 shown as `$ command` with how long it took; a file that was read shows only its path until full output is
-on. A fenced code block keeps its fences and is colored when it names a language. The editor is between two rules in the color of the thinking level, and the upper one says when a
-turn runs. Below, one row shows the directory and the next the tokens sent (`↑`), received (`↓`), read
+on, and an edit shows its diff. A fenced code block keeps its fences and is colored when it names a language. The editor is
+between two rules in the color of the thinking level. While the model works, waits to retry or compacts, a sign
+turns on the upper one beside what goes on. Below, one row shows the directory and the next the tokens sent (`↑`), received (`↓`), read
 from the cache (`R`) and written to it (`W`), the cost, and how full the context is, with the model and
 its thinking level on the right.
 
@@ -313,6 +314,7 @@ model provider instead.
 | `--fork <path or id>` | Copy a session into a new one in the current directory; `--session-id` can choose its id |
 | `--session-dir <dir>` | Keep and look for sessions here. Overrides `PI_CODING_AGENT_SESSION_DIR`, then `sessionDir`; relative paths start in the working directory |
 | `-n`, `--name <name>` | Name the session |
+| `--agent-dir <dir>` | Keep settings, keys and resources here instead of in `~/.pi/agent`, also for `auth` and `mcp`. Overrides `PI_CODING_AGENT_DIR` |
 | `--no-session` | Do not save the session |
 | `--export <file> [output]` | Write a session file as one HTML page and exit; the default is `pi-session-<file>.html` |
 | `-t`, `--tools <list>` | Only these tools, separated by commas; `*` matches any characters. `+name` and `-name` change the default set instead |
@@ -321,6 +323,9 @@ model provider instead.
 | `-nt`, `--no-tools` | No tools, except those `--tools` names |
 | `--thinking <level>` | Think at `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`, or the closest the model has; `--model name:high` does it too |
 | `--use-theme <name>` | Theme of the interactive view for this run, or `light/dark` with the names of two |
+| `--theme <path>` | Also load this theme file or directory. Repeatable |
+| `--no-themes` | Load only the built-in themes and those of `--theme` |
+| `--verbose` | Start with the header open, whatever `quietStartup` says |
 | `--skill <path>` | Also load this skill file or directory. Repeatable |
 | `-ns`, `--no-skills` | Load only the skills of `--skill` |
 | `--prompt-template <path>` | Also load this template file or directory. Repeatable |
@@ -330,7 +335,11 @@ model provider instead.
 | `--append-system-prompt <text or file>` | Add to the system prompt. Repeatable |
 | `--no-mcp` | Do not connect to MCP servers |
 | `-a`, `--approve` | Trust the settings, skills, prompts and MCP servers of the project for this run |
-| `--no-approve` | Skip them for this run |
+| `-na`, `--no-approve` | Skip them for this run. The last of the two counts |
+| `--offline` | Set `PI_OFFLINE=1` for the programs that pi_blood starts. pi_blood itself never looks for updates |
+| `-h`, `--help` and `-v`, `--version` | Show the help or the version and exit |
+
+A command line that makes no sense ends with status 1. An unknown `--thinking` level only brings a warning.
 
 Sessions are saved in Pi's own format and place, `~/.pi/agent/sessions/`, so Pi can continue them
 and the reverse. `PI_CODING_AGENT_DIR` replaces `~/.pi/agent`. Files in Pi's older formats, versions 1
