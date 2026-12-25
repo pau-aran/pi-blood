@@ -1,0 +1,291 @@
+/// The router of llama.cpp: a server that loads, unloads and downloads models when it is asked to
+/// (Pi's docs/llama-cpp.md).
+namespace pi_blood.coding_agent.llama
+
+/// The provider that its models belong to.
+pub const PROVIDER: str = "llama.cpp"
+/// Where a server is if nobody says otherwise.
+pub const USUAL_URL: str = "http://127.0.0.1:9931"
+
+/// Whether `text` is the command `/llama`, which only the interactive mode can do.
+pub fn is_command(text: str) -> bool { text.trim() == "/llama" || text.trim().starts_with("/llama ") }
+
+pub const ONLY_INTERACTIVE: str = "/llama works in the interactive mode only"
+
+const REPLY_LIMIT_MS: u64 = 15_000
+priv const LOAD_POLL_MS: i64 = 250
+priv const DOWNLOAD_POLL_MS: i64 = 500
+priv const UNLOAD_POLL_MS: i64 = 100
+
+pub struct ServerError { pub message: str }
+
+/// The key can be empty.
+pub struct Server { pub url: str, pub key: str = "" }
+
+/// A model as the router lists it. Numbers that it does not give are 0.
+pub struct Listed {
+    pub id: str,
+    pub source: str = "",
+    pub status: str,
+    pub has_failed: bool = false,
+    pub exit_code: Option<i64> = .None,
+    /// What the router starts its server with.
+    pub args: Vec<str> = [],
+    pub inputs: Vec<str> = [],
+    pub outputs: Vec<str> = [],
+    pub context: u64 = 0,
+    pub trained_context: u64 = 0,
+    /// The files of a download, with what is there and the size of each.
+    pub files: std.json.Value = .Null,
+}
+
+/// What a model says of itself while it runs, or the router itself.
+pub struct Props { pub loads_by_itself: bool = false, pub template: str = "", pub efforts: Vec<str> = [] }
+
+/// How far a load or a download is. What the server's events say of its end is in `event`.
+@derive(Eq)
+pub struct Progress { pub message: str, pub ratio: Option<f64> = .None, pub detail: str = "", pub event: str = "", pub problem: str = "" }
+
+/// The address without what clients often put behind it: a version, a query or slashes.
+pub fn server_url(written: str) -> str fails { ServerError } {
+    let text = written.trim()
+    let url = std.url.parse(text) catch { std.Malformed { .. } => fail ServerError { message: "\"$text\" is not a URL" } }
+    if !(url.scheme is "http" | "https") { fail ServerError { message: "The address of the server must begin with http:// or https://" } }
+    let path = url.path.clone()
+    while path.ends_with("/") { path = path[..path.len() - 1].clone() }
+    if path.ends_with("/v1") { path = path[..path.len() - 3].clone() }
+    while path.ends_with("/") { path = path[..path.len() - 1].clone() }
+    "${url.origin()}$path"
+}
+
+pub fn Listed.is_loaded(m: Listed) -> bool { m.status is "loaded" | "sleeping" }
+
+/// The models of the router. `anew` lets it look for new files first.
+pub fn Server.list(s: Server, anew: bool = false) -> Vec<Listed> needs { http.Client } fails { ServerError } {
+    let answer = s.call(if anew { "/models?reload=1" } else { "/models" })?
+    let .List { items } = member(answer, "data") else { fail ServerError { message: "The server at ${s.url} has no list of models" } }
+    let models: Vec<Listed> = []
+    for i in 0..items.len() {
+        let .Some(model) = listed_from(items[i]) else { fail ServerError { message: "The server at ${s.url} does not run as a router; start llama-server without a model" } }
+        models.push(model)
+    }
+    models
+}
+
+priv fn listed_from(v: std.json.Value) -> Option<Listed> {
+    let status = member(v, "status")
+    let meta = member(v, "meta")
+    let shape = member(v, "architecture")
+    let trained = count(meta, "n_ctx_train")
+    .Some(Listed {
+        id: member(v, "id").as_str()?, source: member(v, "source").as_str() ?? "", status: member(status, "value").as_str()?,
+        has_failed: member(status, "failed").as_bool() ?? false,
+        exit_code: if member(status, "exit_code").as_f64() is .Some(code) { .Some(code.to_i64()) } else { .None },
+        args: texts(member(status, "args")), inputs: texts(member(shape, "input_modalities")), outputs: texts(member(shape, "output_modalities")),
+        context: count(meta, "n_ctx"), trained_context: if trained > 0 { trained } else { count(v, "context_length") }, files: member(status, "progress"),
+    })
+}
+
+/// Of the model `id`, which this does not load, or of the router if that is empty.
+pub fn Server.props(s: Server, id: str = "") -> Props needs { http.Client } fails { ServerError } {
+    let answer = s.call(if id.is_empty() { "/props" } else { "/props?model=${component(id)}&autoload=false" })?
+    Props {
+        loads_by_itself: member(answer, "models_autoload").as_bool() == .Some(true),
+        template: member(answer, "chat_template").as_str() ?? "",
+        efforts: texts(member(member(answer, "chat_template_caps"), "reasoning_effort_levels")),
+    }
+}
+
+/// Asks for something to be done with the model `id`. The answer comes before it is done.
+priv fn Server.order(s: Server, path: str, id: str) needs { http.Client } fails { ServerError } {
+    let body = std.json.object()
+    body.push("model", .Str(id.clone()))
+    let _ = s.call(path, .Some(body.finish().encode()))?
+}
+
+/// Also ends a load or a download of the model.
+pub fn Server.unload(s: Server, id: str) needs { http.Client } fails { ServerError } { s.order("/models/unload", id)? }
+
+pub fn Server.unload_and_wait(s: Server, id: str) needs { http.Client, std.tasks.Tasks } fails { ServerError } {
+    s.unload(id)?
+    while found(s.list()?, id) is .Some(model) && model.status != "unloaded" { wait(UNLOAD_POLL_MS)? }
+}
+
+/// Loads the model and waits until it can be used. `progress` is kept up to date.
+pub fn Server.load_and_wait(s: Server, id: str, progress: std.sync.Mutex<Progress>) needs { http.Client, std.tasks.Tasks } fails { ServerError } {
+    scope {
+        let watcher = fork { s.watch(id, progress) }
+        defer std.tasks.Task.cancel(move watcher)
+        s.order("/models/load", id)?
+        progress.with { mut p => if p.ratio.is_none() { p.message = "Loading model" } }
+        loop {
+            let model = found(s.list()?, id)
+            let event = progress.with({ p => p.event.clone() })
+            if model is .Some(m) {
+                if m.status == "loaded" { return }
+                if m.has_failed && m.exit_code is .Some(code) { fail ServerError { message: "Model exited with code $code" } }
+                if m.has_failed || event == "unloaded" { fail ServerError { message: "$id did not load" } }
+            } else if event == "loaded" { return } else if event == "unloaded" { fail ServerError { message: "$id did not load" } }
+            wait(LOAD_POLL_MS)?
+        }
+    }
+}
+
+/// Lets the router fetch a model from Hugging Face, and waits until it is there.
+pub fn Server.download_and_wait(s: Server, id: str, progress: std.sync.Mutex<Progress>) needs { http.Client, std.tasks.Tasks } fails { ServerError } {
+    scope {
+        let watcher = fork { s.watch(id, progress) }
+        defer std.tasks.Task.cancel(move watcher)
+        s.order("/models", id)?
+        progress.with { mut p => if p.ratio.is_none() { p.message = "Downloading model" } }
+        let has_begun = false
+        // A model that was there already never shows as a download.
+        let is_first = true
+        loop {
+            let model = found(s.list()?, id)
+            let now = progress.with({ p => p.clone() })
+            if !now.problem.is_empty() { fail ServerError { message: now.problem } }
+            if now.ratio.is_some() { has_begun = true }
+            if model is .Some(m) && m.status == "downloading" {
+                has_begun = true
+                progress.with { mut p => note_files(mut p, m.files) }
+            } else if now.event == "finished" || model.is_some() && (has_begun || !is_first) {
+                let _ = s.list(true)?
+                return
+            }
+            is_first = false
+            wait(DOWNLOAD_POLL_MS)?
+        }
+    }
+}
+
+/// Follows the server's events about `id`. The list of models counts as well, so that it does no harm if they break off.
+priv fn Server.watch(s: Server, id: str, progress: std.sync.Mutex<Progress>) needs { http.Client } {
+    let ask = s.prepared(http.ClientRequest.get("${s.url}/models/sse"), http.ClientTimeout.streaming()) ?? return
+    let opened = http.Client.open(ask) ?? return
+    let (status, _, handle) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move handle)
+    if status != 200 { return }
+    let sse = http.SseParser.new()
+    loop {
+        let chunk = http.Client.read_body(mut handle, 16_384) ?? return
+        let at: u64 = 0
+        while (sse.step(chunk.data, mut at) ?? return) is .Some(event) {
+            let said = std.json.Value.parse(event.data) ?? .Null
+            if member(said, "model").as_str() == .Some(id.clone()) { progress.with { mut p => note_event(mut p, member(said, "event").as_str() ?? "", member(said, "data")) } }
+        }
+        if chunk.done { return }
+    }
+}
+
+priv fn note_event(mut p: Progress, event: str, data: std.json.Value) {
+    match event {
+        "model_status" | "status_change" => {
+            let status = member(data, "status").as_str() ?? ""
+            if status is "loaded" | "unloaded" { p.event = status }
+            note_stage(mut p, member(data, "progress"))
+        },
+        "download_progress" => note_files(mut p, if member(data, "progress").is_object() { member(data, "progress") } else { data }),
+        "download_finished" => p.event = "finished",
+        "download_failed" => p.problem = problem_in(data) ?? "The download failed",
+        _ => (),
+    }
+}
+
+/// A load goes through `stages`, each of them from 0 to 1.
+priv fn note_stage(mut p: Progress, said: std.json.Value) {
+    if !said.is_object() { return }
+    let stage = member(said, "current").as_str() ?? member(said, "stage").as_str() ?? ""
+    let part: Option<f64> = if member(said, "value").as_f64() is .Some(value) { .Some(std.num.clamp(value, 0.0, 1.0)) } else { .None }
+    let stages = texts(member(said, "stages"))
+    p.message = if stage.is_empty() { "Loading model" } else { "Loading ${stage.replace("_", " ")}" }
+    p.ratio = if stages.find_index({ name => name == stage }) is .Some(at) { .Some((at.to_f64() + (part ?? 0.0)) / stages.len().to_f64()) } else { part }
+}
+
+priv fn note_files(mut p: Progress, files: std.json.Value) {
+    let .Object { values, .. } = files else { return }
+    let done: f64 = 0.0
+    let total: f64 = 0.0
+    for i in 0..values.len() {
+        let (.Some(there), .Some(whole)) = (member(values[i], "done").as_f64(), member(values[i], "total").as_f64()) else { continue }
+        done += there
+        total += whole
+    }
+    if total <= 0.0 { return }
+    p.message = "Downloading model"
+    p.ratio = .Some(done / total)
+    p.detail = "${size_text(done.to_u64())} / ${size_text(total.to_u64())}"
+}
+
+/// `3.25 GiB`, or `12.5 GiB` from ten on.
+pub fn size_text(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    let unit: u64 = 1024
+    let name = "KiB"
+    for next in ["MiB", "GiB", "TiB"] {
+        if bytes / 1024 < unit { break }
+        unit *= 1024
+        name = next.clone()
+    }
+    let places: u64 = if bytes >= 10 * unit { 1 } else { 2 }
+    "${rounded(bytes.to_f64() / unit.to_f64(), places)} $name"
+}
+
+/// A number that is not negative, with one or two decimals or none.
+pub fn rounded(value: f64, places: u64) -> str {
+    let scale: u64 = match places { 0 => 1, 1 => 10, _ => 100 }
+    let units = (value * scale.to_f64() + 0.5).to_u64()
+    if places == 0 { return "$units" }
+    let rest = "${scale + units % scale}"
+    "${units / scale}.${rest[1..]}"
+}
+
+pub fn found(models: Vec<Listed>, id: str) -> Option<Listed> {
+    for model in models { if model.id == id { return .Some(model.clone()) } }
+    .None
+}
+
+/// Fails when the task is cancelled.
+pub fn wait(ms: i64) needs { std.tasks.Tasks } fails { ServerError } { std.tasks.sleep(std.time.millis(ms)) catch { std.tasks.Cancelled {} => fail ServerError { message: "It was stopped" } } }
+
+/// Sends `body`, or gets what is at `path` if there is none.
+priv fn Server.call(s: Server, path: str, body: Option<str> = .None) -> std.json.Value needs { http.Client } fails { ServerError } {
+    let url = "${s.url}$path"
+    let limits = http.ClientTimeout { total_ms: REPLY_LIMIT_MS, connect_ms: REPLY_LIMIT_MS, ..http.ClientTimeout.default() }
+    let ask = s.prepared(if body is .Some(text) { http.ClientRequest.post(url).with_json_body(text) } else { http.ClientRequest.get(url) }, limits)?
+    let reply = http.Client.execute(ask) catch { e => fail ServerError { message: "Could not reach the llama.cpp server at ${s.url}: ${http.ClientError.describe(e)}" } }
+    let answer = std.json.Value.parse(std.text.from_utf8_lossy(reply.body)) ?? .Null
+    if reply.status < 200 || reply.status > 299 { fail ServerError { message: problem_in(answer) ?? "llama.cpp returned HTTP ${reply.status}" } }
+    answer
+}
+
+priv fn Server.prepared(s: Server, move ask: http.ClientRequest, limits: http.ClientTimeout) -> http.ClientRequest fails { ServerError } {
+    let ready = ask.with_timeout(limits)
+    if s.key.is_empty() { return ready }
+    ready.with_header("authorization", "Bearer ${s.key}") catch { _ => fail ServerError { message: "The key for llama.cpp has a character that a header cannot carry" } }
+}
+
+priv fn problem_in(answer: std.json.Value) -> Option<str> {
+    let error = member(answer, "error")
+    let text = member(error, "message").as_str() ?? error.as_str() ?? ""
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+/// `text` as a part of an address.
+fn component(text: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, text)
+    out
+}
+
+fn member(v: std.json.Value, key: str) -> std.json.Value { if v.get_view(key) is .Some(found) { found.to_owned() } else { .Null } }
+
+priv fn count(v: std.json.Value, key: str) -> u64 {
+    let n = member(v, key).as_f64() ?? 0.0
+    if n < 1.0 || n > 9007199254740991.0 { 0 } else { n.to_u64() }
+}
+
+fn texts(v: std.json.Value) -> Vec<str> {
+    let .List { items } = v else { return [] }
+    [text for i in 0..items.len() if items[i].as_str() is .Some(text)]
+}

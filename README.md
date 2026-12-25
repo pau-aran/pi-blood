@@ -196,6 +196,7 @@ A line that starts with `/` is a command:
 | `/export [path]` | Write the session as HTML, or as JSONL when the path ends in `.jsonl` |
 | `/copy` | Copy the last reply |
 | `/reload` | Read settings, `keybindings.json`, `models.json`, themes, skills, prompt templates, context files and MCP servers again |
+| `/llama` | Load, unload and download the models of a [llama.cpp router](#llamacpp) |
 | `/mcp [server]` | Show the MCP servers and change how they are used |
 | `/trust` | Show what is decided about the project, and trust it, the folder above or neither from the next run on |
 | `/hotkeys` | Show the keyboard shortcuts |
@@ -228,7 +229,8 @@ with framed tables, and a code block keeps its fences and is colored by the rule
 without rules has one color. A code block in the language `mermaid` is drawn as a diagram if it is a flowchart, a
 sequence, state, class or entity diagram, a pie, a mindmap, a timeline or a Git graph and fits the width; else its
 source stays, with the reason below. `markdown.mermaid` is `"streaming"` (the default), `"final"` for drawing it only once the
-reply is complete, or `"off"`. The editor is
+reply is complete, or `"off"`. Formulas in LaTeX between `$`, `$$`, `\(` and `\)` or `\[` and `\]` are shown as Unicode text, on
+lines of their own also with stacked fractions and limits; one that is not known or too wide stays as written. The editor is
 between two rules in the color of the thinking level. It breaks long lines between words and takes up to three tenths
 of the screen; the rules then say how many rows are above and below. A click puts the cursor in the text. A backslash
 before Enter also makes a new line, for terminals that do not tell Shift-Enter from Enter. `editorPaddingX` (0 to 3)
@@ -286,7 +288,7 @@ and answers any other with an error:
 - `get_state`, `get_messages`, `get_last_assistant_text`, `get_session_stats`
 - `new_session`, `switch_session`, `fork`, `clone`, `set_session_name`
 - `get_fork_messages`, `get_entries`, `get_tree`, `export_html`
-- `get_commands`, for `/mcp`, the prompt templates and the skills
+- `get_commands`, for `/llama` and `/mcp`, the prompt templates and the skills
 - `extension_ui_response`, for what `/mcp` asks
 - `bash`, `abort_bash`
 
@@ -422,7 +424,8 @@ cp examples/extensions/hello.blood ~/.pi/agent/extensions/
 
 The first start builds it, which needs the [`blood` toolchain](https://github.com/anomalyco/blood) on `PATH`; without extensions the toolchain
 is not needed. An extension runs with your rights and can do what you can, so read one before you use it.
-`/reload` builds and starts extensions again, and `--no-extensions` leaves them out. They work in interactive, print, JSON and RPC mode.
+`/reload` builds and starts extensions again, and `--no-extensions` leaves them out, with the parts of pi_blood that `pi_blood config` lists beside
+them: MCP, `codemode`, `tool_search` and llama.cpp. They work in interactive, print, JSON and RPC mode.
 
 [packages/extension/README.md](packages/extension/README.md) describes the API, where extensions are looked for, the protocol, and what is
 different from Pi. [examples/extensions](examples/extensions) has a tool, commands, hooks, a provider, a virtual model, widgets, dialogs and drawings.
@@ -564,6 +567,22 @@ That model is `ollama/qwen2.5-coder:7b`. The fields are those of
 that [scripts](docs/codemode.md#models) call;
 [PLAN.md](PLAN.md) lists what is left out. As in Pi, one wrong value makes the whole file unused, and a provider with a model that
 cannot work, such as one without an `api`, is left out; a warning says why. Keys and headers are written as in `auth.json`, but their commands run for every request.
+
+### llama.cpp
+
+A `llama-server` that is started without a model is a router: it loads models when they are asked for. `/login llama.cpp` asks for
+its address, `http://127.0.0.1:9931` if you type none, and for a key if it wants one. `LLAMA_BASE_URL` and `LLAMA_API_KEY` do as well.
+
+Its models are then `llama.cpp/<id>` in `/model`, with where they are from: a preset, the models directory or the cache of Hugging Face.
+Those that are loaded or asleep are listed, and the others too if the router loads models by itself. The list is asked for when an interactive or
+RPC session starts, with `/model` and by `/llama`, and kept for the other modes and for `PI_OFFLINE`. Scripts can use the models for
+[decisions](docs/codemode.md#models).
+
+`/llama` lists all models of the router. Enter loads the selected one, in place of those that are loaded or beside them, or unloads it. Escape
+stops a load. The last row searches Hugging Face for a model, by name or as `owner/repository:quant`, and has the router download it. The search
+uses your token in `HF_TOKEN` or where Hugging Face's own tools keep it; the router needs one of its own for models that ask for access.
+
+`"extensions": ["-builtin:llama.cpp"]` in the settings turns all of it off, as `--no-extensions` does.
 
 Programs that `pi_blood` starts see `AI_AGENT=pi` and `PI_CODING_AGENT=true`. Commands of the model's `bash` tool also see
 `PI_SESSION_ID`, `PI_SESSION_FILE` if the session is saved, `PI_PROVIDER`, `PI_MODEL` and `PI_REASONING_LEVEL`.

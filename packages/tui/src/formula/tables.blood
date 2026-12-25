@@ -1,0 +1,146 @@
+/// What stands between `\begin` and `\end`: aligned rows, cases and matrices.
+namespace pi_blood.tui.formula
+
+/// Reads the rest of an environment.
+fn Reader.environment(mut r: Reader, mut out: Vec<Part>) -> Option<()> {
+    r.skip_blank()
+    if r.next() != '{' { return .None }
+    let close = index_of(r.source, "}", r.at)?
+    let name = r.source[r.at + 1..close].clone()
+    let mark = "\\end{$name}"
+    let end = index_of(r.source, mark, close + 1)?
+    let body = r.source[close + 1..end].clone()
+    r.at = end + mark.len()
+    match name {
+        "equation" | "equation*" | "displaymath" => out.append_move(read_all(body, r.is_display)?),
+        "aligned" | "align" | "align*" | "gather" | "gathered" | "multline" | "multline*" | "split" => out.append_move(aligned(body, 0, r.is_display)?),
+        "alignedat" | "alignat" | "alignat*" => out.append_move(aligned(without_option(body), 2, r.is_display)?),
+        "cases" | "cases*" => out.append_move(cases(body)?),
+        "array" => out.append_move(matrix(without_option(body), "")?),
+        "matrix" | "smallmatrix" => out.append_move(matrix(body, "")?),
+        "pmatrix" => out.append_move(matrix(body, "⎛⎞⎜⎟⎝⎠")?),
+        "bmatrix" => out.append_move(matrix(body, "⎡⎤⎢⎥⎣⎦")?),
+        "Bmatrix" => out.append_move(matrix(body, "⎧⎫⎨⎬⎩⎭")?),
+        "vmatrix" => out.append_move(matrix(body, "││││││")?),
+        "Vmatrix" => out.append_move(matrix(body, "║║║║║║")?),
+        _ => return .None,
+    }
+    .Some(())
+}
+
+priv fn index_of(text: str, part: str, from: u64) -> Option<u64> { (try text.find_from(part, from)).ok() }
+
+/// `body` without the columns in braces that it starts with.
+priv fn without_option(body: str) -> str {
+    let text = body.trim_start()
+    if !text.starts_with("{") { return body.clone() }
+    let .Some(end) = index_of(text, "}", 0) else { return body.clone() }
+    text[end + 1..].clone()
+}
+
+/// The rows of `body`. `\\` ends one, with the space to the next in brackets.
+priv fn source_rows(body: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let is_first = true
+    for part in body.split("\\\\") {
+        let row = part.clone()
+        if !is_first && row.starts_with("[") && index_of(row, "]", 0) is .Some(end) && !row[..end].contains("\n") { row = row[end + 1..].clone() }
+        out.push(move row)
+        is_first = false
+    }
+    out
+}
+
+/// Rows below each other. The signs that align them count for nothing, but after `group` columns comes a space.
+priv fn aligned(body: str, group: u64, is_display: bool) -> Option<Vec<Part>> {
+    let out: Vec<Part> = []
+    for row in source_rows(body) {
+        let source = ""
+        let i: u64 = 0
+        for cell in row.split("&") {
+            if group > 0 && i > 0 && i % group == 0 { source.push(" ") }
+            source.push(cell)
+            i += 1
+        }
+        let parts = read_all(source, is_display)?
+        if parts.is_empty() { continue }
+        if !out.is_empty() { out.push(.Break) }
+        out.append_move(parts)
+    }
+    .Some(out)
+}
+
+/// The cells of a table, each in one row, without rows that have none.
+priv fn cells_of(body: str) -> Option<Vec<Vec<str>>> {
+    let out: Vec<Vec<str>> = []
+    for row in source_rows(body) {
+        let cells: Vec<str> = []
+        for cell in row.split("&") { cells.push(flat(read_all(cell, false)?)) }
+        if cells.any({ cell => !cell.is_empty() }) { out.push(move cells) }
+    }
+    .Some(out)
+}
+
+/// Stands for a space that fills a column, and unlike others is not dropped at the end of a row.
+priv const HELD: str = "\u{f0002}"
+
+priv fn padded(text: str, width: u64, fill: str = " ") -> str { "$text${fill.repeat(width.saturating_sub(columns(text)))}" }
+
+/// Values with their conditions behind a brace, whose middle has a row of its own if the number of cases is even.
+priv fn cases(body: str) -> Option<Vec<Part>> {
+    let cells = cells_of(body)?
+    let width: u64 = 0
+    for row in mut cells {
+        if row[0].ends_with(",") { row[0] = row[0][..row[0].len() - 1].clone() }
+        width = std.num.max(width, columns(row[0]))
+    }
+    let rows: Vec<str> = []
+    for row in cells {
+        if row.len() < 2 || row[1].is_empty() { rows.push(row[0].clone()); continue }
+        rows.push("${padded(row[0], width, HELD)}${if says_when(row[1]) { "" } else { " if" }} ${row[1]}")
+    }
+    if rows.is_empty() { return .Some([]) }
+    if rows.len() == 1 { return .Some(parts_of("⎧ ${rows[0]}")) }
+    let middle = rows.len() / 2
+    if rows.len() % 2 == 0 { rows.insert(middle, "") ?? () }
+    let last = rows.len() - 1
+    for i in 0..=last {
+        let brace = if i == 0 { "⎧" } else if i == last { "⎩" } else { "⎨" }
+        rows[i] = if rows[i].is_empty() { brace } else { "$brace ${rows[i]}" }
+    }
+    .Some([.Table { rows, base: middle }])
+}
+
+/// Whether a condition says itself what it is.
+priv fn says_when(text: str) -> bool {
+    let end: u64 = 0
+    while end < text.len() && (std.text.is_ascii_alnum(text.byte(end)) || text.byte(end) == '_') { end += 1 }
+    std.text.ascii_lower_str(text[..end].clone()) is "if" | "when" | "for" | "otherwise"
+}
+
+/// Cells in columns. `edges` are what stands left and right of the first row, of those between and of the last.
+priv fn matrix(body: str, edges: str) -> Option<Vec<Part>> {
+    let cells = cells_of(body)?
+    let widths: Vec<u64> = []
+    for row in cells {
+        for i in 0..row.len() {
+            if i == widths.len() { widths.push(0) }
+            widths[i] = std.num.max(widths[i], columns(row[i]))
+        }
+    }
+    let marks = [std.text.from_scalar(c) for c in edges.chars()]
+    let rows: Vec<str> = []
+    for y in 0..cells.len() {
+        let columns_here: Vec<str> = []
+        for i in 0..widths.len() { columns_here.push(padded(if i < cells[y].len() { cells[y][i].clone() } else { "" }, widths[i], HELD)) }
+        let row = std.text.join(columns_here, " │ ")
+        if !marks.is_empty() {
+            let at: u64 = if y == 0 { 0 } else if y + 1 == cells.len() { 4 } else { 2 }
+            row = "${marks[at]} $row ${marks[at + 1]}"
+        }
+        rows.push(move row)
+    }
+    if rows.is_empty() { return .Some([]) }
+    if rows.len() == 1 { return .Some(parts_of(rows[0])) }
+    .Some([.Table { rows, base: 0 }])
+}

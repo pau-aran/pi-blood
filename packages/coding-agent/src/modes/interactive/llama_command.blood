@@ -1,0 +1,360 @@
+/// `/llama` on the worker's side: it opens a page, waits for the answer, and has the router do what was chosen.
+namespace pi_blood.coding_agent.interactive
+
+/// The longest that the pages stay open.
+priv const LLAMA_LIMIT_MS: u64 = 86_400_000
+priv const SEARCH_WAIT_MS: u64 = 500
+
+priv fn run_llama_command(
+    conversation: std.sync.Mutex<pi_blood.coding_agent.conversation.Conversation>,
+    queue: std.sync.Mutex<Queue>,
+    cancel: std.tasks.CancelSource,
+    reporter: Reporter,
+)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks, terminal.TermWakeSys }
+{
+    let registry = conversation.with { mut c =>
+        c.registry.reload(c.store().agent_dir)
+        c.registry.clone()
+    }
+    if !registry.has_llama { send_update(reporter, .Warning("llama.cpp is turned off, by the settings or --no-extensions")); return }
+    let .Some(server) = registry.router() else { send_update(reporter, .Warning("Set up the llama.cpp server with /login llama.cpp")); return }
+    // What it fails with here is only that the program ends.
+    let _ = pi_blood.coding_agent.mcp.within(LLAMA_LIMIT_MS, cancel) { try llama_menu(conversation, server, queue, reporter) }
+    send_update(reporter, .CloseMenu)
+    conversation.with { c => show_status(c, reporter) }
+}
+
+priv fn llama_menu(conversation: std.sync.Mutex<pi_blood.coding_agent.conversation.Conversation>, server: pi_blood.coding_agent.llama.Server, queue: std.sync.Mutex<Queue>, reporter: Reporter)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks, terminal.TermWakeSys }
+    fails { pi_blood.coding_agent.llama.ServerError }
+{
+    let number: u64 = 0
+    show_page(mut number, LLAMA_TITLE, .Wait { note: "Loading…" }, [], queue, reporter)
+    loop {
+        let .Some(models) = models_or_retry(conversation, server, mut number, queue, reporter)? else { return }
+        number += 1
+        queue.with { mut q => q.replies.clear() }
+        send_update(reporter, .Open(llama_models_dialog(number, server.url, models)))
+        let chosen = answer_to(number, queue)?
+        if chosen.is_empty() { return }
+        try {
+            if chosen == DOWNLOAD { download_model(conversation, server, mut number, queue, reporter)? } else if pi_blood.coding_agent.llama.found(models, chosen) is .Some(model) {
+                if model.is_loaded() { unload_model(conversation, server, model.id, mut number, queue, reporter)? } else if model.status == "unloaded" { load_model(conversation, server, model.id, models, mut number, queue, reporter)? } else {
+                    send_update(reporter, .Warning("${model.id} is ${model.status}"))
+                }
+            }
+        } catch { pi_blood.coding_agent.llama.ServerError { message } => send_update(reporter, .TurnFailed(message)) }
+    }
+}
+
+/// The router's models, which the program takes up as well. The user can try again if it does not answer.
+priv fn models_or_retry(conversation: std.sync.Mutex<pi_blood.coding_agent.conversation.Conversation>, server: pi_blood.coding_agent.llama.Server, mut number: u64, queue: std.sync.Mutex<Queue>, reporter: Reporter) -> Option<Vec<pi_blood.coding_agent.llama.Listed>>
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks, terminal.TermWakeSys }
+    fails { pi_blood.coding_agent.llama.ServerError }
+{
+    loop {
+        match try take_models(conversation, server) {
+            .Ok(models) => return .Some(models.clone()),
+            .Err(problem) => {
+                let title = "llama.cpp unavailable\n${server.url}\n\n${problem.message}"
+                if choose_page(title, ["Retry", "Close"], mut number, queue, reporter)? != "Retry" { return .None }
+            },
+        }
+    }
+}
+
+priv fn take_models(conversation: std.sync.Mutex<pi_blood.coding_agent.conversation.Conversation>, server: pi_blood.coding_agent.llama.Server) -> Vec<pi_blood.coding_agent.llama.Listed>
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process }
+    fails { pi_blood.coding_agent.llama.ServerError }
+{
+    let models = server.list()?
+    let registry = conversation.with { c => c.registry.clone() }
+    let _ = registry.refresh_router() catch {
+        std.sys.IoError { kind, path } => fail pi_blood.coding_agent.llama.ServerError { message: "$path: ${kind.message()}" },
+        _ => ?,
+    }
+    conversation.with { mut c => c.registry.reload(c.store().agent_dir) }
+    models
+}
+
+priv fn show_page(mut number: u64, title: str, page: LlamaPage, items: Vec<(str, str, str)>, queue: std.sync.Mutex<Queue>, reporter: Reporter) needs { terminal.TermWakeSys } {
+    number += 1
+    queue.with { mut q => q.replies.clear() }
+    send_update(reporter, .Open(llama_dialog(number, title, page, items)))
+}
+
+/// What the user has answered on the page `number`, if anything. An empty answer leaves it.
+priv fn next_answer(number: u64, queue: std.sync.Mutex<Queue>) -> Option<str> {
+    let start = "$number "
+    let replies = queue.with { mut q => std.mem.take(mut q.replies) }
+    let own = [reply[start.len()..].clone() for reply in replies if reply.starts_with(start)]
+    if own.is_empty() { .None } else {
+        // Typing goes on while the answers are read; a choice ends the page.
+        for answer in own { if !answer.starts_with("?") { return .Some(answer.clone()) } }
+        .Some(own[own.len() - 1].clone())
+    }
+}
+
+priv fn answer_to(number: u64, queue: std.sync.Mutex<Queue>) -> str needs { std.tasks.Tasks } fails { pi_blood.coding_agent.llama.ServerError } {
+    loop {
+        if next_answer(number, queue) is .Some(answer) { return answer }
+        pi_blood.coding_agent.llama.wait(20)?
+    }
+}
+
+/// Lets the user choose; an empty text if they do not.
+priv fn choose_page(title: str, options: Vec<str>, mut number: u64, queue: std.sync.Mutex<Queue>, reporter: Reporter) -> str
+    needs { std.tasks.Tasks, terminal.TermWakeSys }
+    fails { pi_blood.coding_agent.llama.ServerError }
+{
+    show_page(mut number, title, .Choice, [(option.clone(), "", option.clone()) for option in options], queue, reporter)
+    answer_to(number, queue)?
+}
+
+priv fn unload_model(conversation: std.sync.Mutex<pi_blood.coding_agent.conversation.Conversation>, server: pi_blood.coding_agent.llama.Server, id: str, mut number: u64, queue: std.sync.Mutex<Queue>, reporter: Reporter)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks, terminal.TermWakeSys }
+    fails { pi_blood.coding_agent.llama.ServerError }
+{
+    if choose_page("Unload model?\n$id", ["Yes", "No"], mut number, queue, reporter)? != "Yes" { return }
+    server.unload_and_wait(id)?
+    let _ = take_models(conversation, server)?
+    send_update(reporter, .Answer("Unloaded $id"))
+}
+
+priv fn load_model(conversation: std.sync.Mutex<pi_blood.coding_agent.conversation.Conversation>, server: pi_blood.coding_agent.llama.Server, id: str, models: Vec<pi_blood.coding_agent.llama.Listed>, mut number: u64, queue: std.sync.Mutex<Queue>, reporter: Reporter)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks, terminal.TermWakeSys }
+    fails { pi_blood.coding_agent.llama.ServerError }
+{
+    let others = [model.id.clone() for model in models if model.is_loaded() && model.id != id]
+    let gone: Vec<str> = []
+    if !others.is_empty() {
+        let way = choose_page("${others.len()} model${if others.len() == 1 { " is" } else { "s are" }} loaded", ["Unload all and load", "Keep loaded and load", "Cancel"], mut number, queue, reporter)?
+        if way.is_empty() || way == "Cancel" { return }
+        if way.starts_with("Unload") { gone = others }
+    }
+    for other in gone { server.unload_and_wait(other)? }
+    match try follow_work(server, .Load, id, mut number, queue, reporter) {
+        .Ok(true) => {
+            let now = pi_blood.coding_agent.llama.found(take_models(conversation, server)?, id)
+            send_update(reporter, .Answer(if now is .Some(model) && model.status == "loaded" { "Loaded $id" } else { "Load started for $id" }))
+        },
+        .Ok(false) => load_again(server, gone, reporter)?,
+        .Err(problem) => {
+            // Why the load failed is what counts.
+            let _ = try load_again(server, gone, reporter)
+            fail problem.clone()
+        },
+    }
+}
+
+/// Puts back the models that had to make room.
+priv fn load_again(server: pi_blood.coding_agent.llama.Server, ids: Vec<str>, reporter: Reporter)
+    needs { http.Client, std.tasks.Tasks, terminal.TermWakeSys }
+    fails { pi_blood.coding_agent.llama.ServerError }
+{
+    if ids.is_empty() { return }
+    send_update(reporter, .Answer("Loading the earlier models again"))
+    let unseen = std.sync.Mutex.new(pi_blood.coding_agent.llama.Progress { message: "" })
+    defer { let _ = std.sync.Mutex.into_inner(move unseen) }
+    for id in ids { server.load_and_wait(id, unseen)? }
+}
+
+@derive(Copy, Eq)
+priv enum Work { Load, Download }
+
+/// Shows how far the work on `id` is until it has ended. Returns false if the user has stopped it.
+priv fn follow_work(server: pi_blood.coding_agent.llama.Server, work: Work, id: str, mut number: u64, queue: std.sync.Mutex<Queue>, reporter: Reporter) -> bool
+    needs { http.Client, std.tasks.Tasks, terminal.TermWakeSys }
+    fails { pi_blood.coding_agent.llama.ServerError }
+{
+    let title = if work == .Load { "Loading model" } else { "Downloading model" }
+    let progress = std.sync.Mutex.new(pi_blood.coding_agent.llama.Progress { message: "Starting…" })
+    defer { let _ = std.sync.Mutex.into_inner(move progress) }
+    let outcome: std.sync.Mutex<Option<Result<(), pi_blood.coding_agent.llama.ServerError>>> = std.sync.Mutex.new(.None)
+    defer { let _ = std.sync.Mutex.into_inner(move outcome) }
+    scope {
+        let doer = fork { do_work(server, work, id, progress, outcome) }
+        defer std.tasks.Task.cancel(move doer)
+        loop {
+            let shown = progress.with { p => p.clone() }
+            show_page(mut number, title, .Progress { name: id.clone(), now: shown.clone() }, [], queue, reporter)
+            loop {
+                if outcome.with({ o => o.clone() }) is .Some(result) { result.clone()?; return true }
+                if next_answer(number, queue).is_some() {
+                    let question = if work == .Load { "Stop loading?" } else { "Stop download?" }
+                    let is_sure = choose_page("$question\n$id", ["Yes", "No"], mut number, queue, reporter)? == "Yes"
+                    // It can have ended meanwhile.
+                    if is_sure && outcome.with({ o => o.is_none() }) {
+                        server.unload(id)?
+                        return false
+                    }
+                    break
+                }
+                let now = progress.with { p => p.clone() }
+                if now != shown {
+                    shown = now
+                    send_update(reporter, .Open(llama_dialog(number, title, .Progress { name: id.clone(), now: shown.clone() }, [])))
+                }
+                pi_blood.coding_agent.llama.wait(50)?
+            }
+        }
+    }
+}
+
+priv fn do_work(server: pi_blood.coding_agent.llama.Server, work: Work, id: str, progress: std.sync.Mutex<pi_blood.coding_agent.llama.Progress>, outcome: std.sync.Mutex<Option<Result<(), pi_blood.coding_agent.llama.ServerError>>>)
+    needs { http.Client, std.tasks.Tasks }
+{
+    let result = if work == .Load { try server.load_and_wait(id, progress) } else { try server.download_and_wait(id, progress) }
+    outcome.with { mut o => o = .Some(result.clone()) }
+}
+
+/// Finds a model at Hugging Face with the user, and has the router fetch it.
+priv fn download_model(conversation: std.sync.Mutex<pi_blood.coding_agent.conversation.Conversation>, server: pi_blood.coding_agent.llama.Server, mut number: u64, queue: std.sync.Mutex<Queue>, reporter: Reporter)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks, terminal.TermWakeSys }
+    fails { pi_blood.coding_agent.llama.ServerError }
+{
+    let token = pi_blood.coding_agent.llama.hub_token(conversation.with { c => c.env.clone() })
+    let name = search_page(token, mut number, queue, reporter)?
+    if name.is_empty() { return }
+    let colon = name.find(":") ?? name.len()
+    let id = name[..colon].clone()
+    show_page(mut number, "Loading model details", .Wait { note: id.clone() }, [], queue, reporter)
+    let repository = pi_blood.coding_agent.llama.look_up(token, id)?
+    if !repository.gate.is_empty() {
+        let how = if repository.gate == "manual" { "Its owner has to approve you, at:" } else { "Accept its terms at:" }
+        let title = "Hugging Face access required\n${repository.id}\n\n$how\nhttps://huggingface.co/${repository.id}\n\nThe llama.cpp server needs an HF_TOKEN that has access."
+        if choose_page(title, ["Continue", "Back"], mut number, queue, reporter)? != "Continue" { return }
+    }
+    let quantization = if colon < name.len() { name[colon + 1..].clone() } else { "" }
+    if quantization.is_empty() && !repository.quantizations.is_empty() {
+        let options: Vec<(str, str, str)> = []
+        for q in repository.quantizations {
+            let text = q.name.clone()
+            if q.bytes > 0 { text.push(" · ${pi_blood.coding_agent.llama.size_text(q.bytes)}") }
+            if q.name == pi_blood.coding_agent.llama.USUAL_QUANTIZATION { text.push(" · recommended") }
+            options.push((text, "", q.name.clone()))
+        }
+        show_page(mut number, "Select quantization\n${repository.id}", .Choice, options, queue, reporter)
+        quantization = answer_to(number, queue)?
+        if quantization.is_empty() { return }
+    }
+    let model = if quantization.is_empty() { repository.id.clone() } else { "${repository.id}:$quantization" }
+    if !follow_work(server, .Download, model, mut number, queue, reporter)? { return }
+    let _ = take_models(conversation, server)?
+    send_update(reporter, .Answer("Downloaded $model"))
+}
+
+/// What to search for, and what was found that the view does not know yet.
+priv struct SearchDesk {
+    /// Counts what was typed.
+    priv turn: u64 = 0,
+    priv query: str = "",
+    priv news: Option<(str, Result<Vec<pi_blood.coding_agent.llama.Hit>, pi_blood.coding_agent.llama.ServerError>)> = .None,
+}
+
+/// The name of the repository that the user picks or types, or nothing.
+priv fn search_page(token: str, mut number: u64, queue: std.sync.Mutex<Queue>, reporter: Reporter) -> str
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks, terminal.TermWakeSys }
+    fails { pi_blood.coding_agent.llama.ServerError }
+{
+    show_page(mut number, "Download model", .Search { hits: [], status: SHORT_QUERY, has_moved: false }, [], queue, reporter)
+    let desk = std.sync.Mutex.new(SearchDesk {})
+    defer { let _ = std.sync.Mutex.into_inner(move desk) }
+    scope {
+        let seeker = fork { keep_searching(token, desk) }
+        defer std.tasks.Task.cancel(move seeker)
+        loop {
+            if next_answer(number, queue) is .Some(answer) {
+                if !answer.starts_with("?") { return answer }
+                desk.with { mut d =>
+                    d.turn += 1
+                    d.query = answer[1..].clone()
+                }
+            }
+            if desk.with({ mut d => std.mem.take(mut d.news) }) is .Some((query, result)) {
+                match result {
+                    .Ok(found) => send_update(reporter, .Hits { page: number, query: query.clone(), found: found.clone(), problem: "" }),
+                    .Err(problem) => send_update(reporter, .Hits { page: number, query: query.clone(), found: [], problem: problem.message.clone() }),
+                }
+            }
+            pi_blood.coding_agent.llama.wait(20)?
+        }
+    }
+}
+
+/// Searches once the user has paused. Each text is asked for once.
+priv fn keep_searching(token: str, desk: std.sync.Mutex<SearchDesk>) needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    let known: Map<str, Vec<pi_blood.coding_agent.llama.Hit>> = Map.new()
+    let seen: u64 = 0
+    let done: u64 = 0
+    let since: u64 = 0
+    while (try std.tasks.sleep(std.time.millis(20))).is_ok() {
+        let (turn, query) = desk.with { d => (d.turn, d.query.clone()) }
+        if turn == done || is_short(query) { continue }
+        let key = std.text.lower(query)
+        let result: Result<Vec<pi_blood.coding_agent.llama.Hit>, pi_blood.coding_agent.llama.ServerError> = .Ok([])
+        if known.lookup(key) is .Some(hits) { result = .Ok(hits.clone()) } else {
+            if turn != seen {
+                seen = turn
+                since = std.sys.Clock.now()
+            }
+            if std.sys.Clock.now() < since + SEARCH_WAIT_MS * 1_000_000 { continue }
+            result = search_while_wanted(token, query, turn, desk)
+            if result is .Ok(hits) { known.insert(key, hits.clone()) }
+        }
+        desk.with { mut d => if d.turn == turn { d.news = .Some((query.clone(), result.clone())) } }
+        done = turn
+    }
+}
+
+priv fn is_wanted(desk: std.sync.Mutex<SearchDesk>, turn: u64) -> bool { desk.with({ d => d.turn == turn }) }
+
+/// Gives up as soon as something else is typed.
+priv fn search_while_wanted(token: str, query: str, turn: u64, desk: std.sync.Mutex<SearchDesk>) -> Result<Vec<pi_blood.coding_agent.llama.Hit>, pi_blood.coding_agent.llama.ServerError> needs { http.Client, std.tasks.Tasks } {
+    scope {
+        let work = std.tasks.scope_token()
+        scope {
+            let watcher = fork {
+                while is_wanted(desk, turn) && (try std.tasks.sleep(std.time.millis(30))).is_ok() {}
+                work.cancel()
+            }
+            defer std.tasks.Task.cancel(move watcher)
+            try pi_blood.coding_agent.llama.search_hub(token, query)
+        }
+    }
+}
+
+/// The questions of `/login` for llama.cpp. The server has to answer, so that a wrong address is not saved.
+priv fn llama_login(env: std.sys.EnvMap) -> std.json.Value
+    needs { http.Client, pi_blood.ai.oauth.Dialog, std.tasks.Tasks }
+    fails { pi_blood.ai.oauth.SignInError }
+{
+    let usual = (env.get("LLAMA_BASE_URL") ?? "").trim()
+    if usual.is_empty() { usual = pi_blood.coding_agent.llama.USUAL_URL }
+    let typed = pi_blood.ai.oauth.ask(.Ask { message: "llama.cpp server URL", example: usual.clone() })?.trim()
+    let key = ""
+    try {
+        let url = pi_blood.coding_agent.llama.server_url(if typed.is_empty() { usual } else { typed })?
+        key = pi_blood.ai.oauth.ask(.Secret("API key (optional)"))?.trim()
+        let _ = pi_blood.coding_agent.llama.Server { url: url.clone(), key: key.clone() }.list()?
+        let fields: Vec<(str, std.json.Value)> = [("type", .Str("api_key"))]
+        if !key.is_empty() { fields.push(("key", .Str(key.clone()))) }
+        fields.push(("env", pi_blood.coding_agent.extensions.object([("LLAMA_BASE_URL", .Str(url))])))
+        pi_blood.coding_agent.extensions.object(fields)
+    } catch {
+        pi_blood.coding_agent.llama.ServerError { message } => fail pi_blood.ai.oauth.SignInError { message },
+        _ => ?,
+    }
+}
+
+/// Takes up the models of a server that was set up just now. Returns what to do next, behind a space.
+priv fn llama_offer(mut c: pi_blood.coding_agent.conversation.Conversation) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let agent_dir = c.store().agent_dir
+    c.registry.reload(agent_dir)
+    // The server has just answered, so that a failure now is for `/llama` to show.
+    if c.registry.refresh_router() ?? false { c.registry.reload(agent_dir) }
+    let n: u64 = 0
+    for model in c.available_models() { if model.provider == pi_blood.coding_agent.llama.PROVIDER { n += 1 } }
+    if n == 0 { " It has no model that is ready. Use /llama to download or load one, then /model to choose it." } else { " Use /model to choose one of its $n model${if n == 1 { "" } else { "s" }}." }
+}

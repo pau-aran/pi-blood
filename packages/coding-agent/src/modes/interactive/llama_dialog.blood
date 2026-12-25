@@ -1,0 +1,204 @@
+/// The pages of `/llama`, in the arrangement of Pi's. What is chosen goes to the worker, which opens the next page.
+namespace pi_blood.coding_agent.interactive
+
+priv enum LlamaPage {
+    /// Something takes a moment.
+    Wait { note: str },
+    /// The models of the router at `url`.
+    Models { url: str },
+    Choice,
+    /// `status` is why nothing is found, and `has_moved` whether the selection is not where the search has put it.
+    Search { hits: Vec<pi_blood.coding_agent.llama.Hit>, status: str, has_moved: bool },
+    Progress { name: str, now: pi_blood.coding_agent.llama.Progress },
+}
+
+priv struct LlamaView {
+    /// Which page this is, so that an answer to an earlier one is not taken for one to this.
+    priv number: u64 = 0,
+    priv page: LlamaPage = .Wait { note: "" },
+}
+
+priv const LLAMA_TITLE: str = "llama.cpp models"
+priv const LLAMA_ROWS: u64 = 12
+priv const HIT_ROWS: u64 = 10
+priv const SHORT_QUERY: str = "Type at least 2 characters"
+priv const SEARCHING: str = "Searching Hugging Face…"
+/// What the last row of the models stands for. No id has a space.
+priv const DOWNLOAD: str = "download a model"
+
+/// An item is its text, what is behind it, and the answer that it gives.
+priv fn llama_dialog(number: u64, title: str, page: LlamaPage, items: Vec<(str, str, str)>) -> Dialog {
+    let rows = if page is .Search { .. } { HIT_ROWS } else { std.num.clamp(items.len(), 1, LLAMA_ROWS) }
+    let picker = pi_blood.tui.new_picker(title, [pi_blood.tui.PickerItem { text: text.clone(), detail: detail.clone() } for (text, detail, _) in items], rows)
+    picker.select(0)
+    Dialog { llama: LlamaView { number, page: page.clone() }, ..new_dialog(.Llama, move picker, [value.clone() for (_, _, value) in items]) }
+}
+
+priv fn llama_models_dialog(number: u64, url: str, models: Vec<pi_blood.coding_agent.llama.Listed>) -> Dialog {
+    let items: Vec<(str, str, str)> = []
+    for place in pi_blood.coding_agent.llama.placed(models) {
+        let model = place.model.clone()
+        let about: Vec<str> = if place.label.is_empty() { [] } else { [place.label.clone()] }
+        if model.is_loaded() {
+            about.push("loaded")
+            let context = model.context_text()
+            if !context.is_empty() { about.push("$context context") }
+        } else if model.status != "unloaded" { about.push(model.status.clone()) }
+        items.push((model.id.clone(), std.text.join(about, " · "), model.id.clone()))
+    }
+    items.push(("Download model…", "Hugging Face owner/repository[:quant]", DOWNLOAD))
+    llama_dialog(number, LLAMA_TITLE, .Models { url: url.clone() }, items)
+}
+
+/// What the worker has found for `query`, unless the user has typed on.
+priv fn show_hits(mut s: ViewState, number: u64, query: str, found: Vec<pi_blood.coding_agent.llama.Hit>, problem: str) {
+    let .Some(d) = std.mem.take(mut s.dialog) else { return }
+    if d.kind == .Llama && d.llama.number == number && d.llama.page is .Search { has_moved, .. } && d.picker.query.text().trim() == query {
+        // Someone who has moved to a model goes on from there.
+        let before: Option<str> = if has_moved { chosen_value(d) } else { .None }
+        let status = if !problem.is_empty() { problem.clone() } else if found.is_empty() { "No GGUF models found" } else { "" }
+        d.llama.page = .Search { hits: found.clone(), status, has_moved }
+        fill_hits(mut d, 0, before)
+    }
+    s.dialog = .Some(d)
+}
+
+/// Lists the hits that match what is typed, in the order of the search. `chosen` is selected if it is there, or
+/// else the one at `place`.
+priv fn fill_hits(mut d: Dialog, place: u64, chosen: Option<str> = .None) {
+    let .Search { hits, .. } = d.llama.page.clone() else { return }
+    d.values = [hit.id.clone() for hit in hits]
+    d.picker.items = [pi_blood.tui.PickerItem { text: hit.id.clone() } for hit in hits]
+    let matches = pi_blood.tui.rank(d.picker.query.text().trim(), d.values)
+    matches.sort()
+    d.picker.show_only(matches)
+    if matches.is_empty() { return }
+    let at = matches.find_index({ i => chosen == .Some(d.values[i].clone()) }) ?? std.num.min(place, matches.len() - 1)
+    d.picker.select(matches[at])
+}
+
+/// After typing in the search: the answer is the new text behind a question mark.
+priv fn llama_typed(mut d: Dialog, before: str) -> Request {
+    let .Search { hits, .. } = d.llama.page.clone() else { return .None }
+    let query = d.picker.query.text().trim()
+    if query == before { return .None }
+    d.llama.page = .Search { hits, status: if is_short(query) { SHORT_QUERY } else { SEARCHING }, has_moved: false }
+    fill_hits(mut d, d.picker.position())
+    .Reply("${d.llama.number} ?$query")
+}
+
+/// Whether `query` has less than two letters.
+priv fn is_short(query: str) -> bool {
+    let n: u64 = 0
+    for _ in query.chars() { n += 1 }
+    n < 2
+}
+
+/// Whether `text` names a repository, with a quantization behind a colon or without.
+priv fn is_repository(text: str) -> bool {
+    let end = text.find(":") ?? text.len()
+    let name = text[..end].clone()
+    let parts = name.split("/")
+    parts.len() >= 2 && parts.all({ part => !part.is_empty() }) && !text.contains(" ") && end + 1 != text.len() && !text[std.num.min(end + 1, text.len())..].contains(":")
+}
+
+priv fn llama_key(mut s: ViewState, mut d: Dialog, event: terminal.Event, key: tui.KeyEvent, mut request: Request) -> DialogStep {
+    if is_key(s.keys, "tui.select.cancel", event) {
+        if !(d.llama.page is .Wait { .. }) { request = .Reply("${d.llama.number} ") }
+        return .Stay
+    }
+    if d.llama.page is .Wait { .. } | .Progress { .. } { return .Stay }
+    if is_key(s.keys, "tui.select.confirm", event) {
+        let query = d.picker.query.text().trim()
+        let answer: Option<str> = if d.llama.page is .Search { has_moved, .. } && !has_moved && is_repository(query) { .Some(query) } else { chosen_value(d) }
+        if answer is .Some(value) { request = .Reply("${d.llama.number} $value") }
+        return .Stay
+    }
+    let at = d.picker.position()
+    if is_key(s.keys, "tui.select.up", event) { d.picker.step(false) } else if is_key(s.keys, "tui.select.down", event) { d.picker.step(true) } else if is_key(s.keys, "tui.select.pageUp", event) { d.picker.turn_page(false) } else if is_key(s.keys, "tui.select.pageDown", event) {
+        d.picker.turn_page(true)
+    } else if d.llama.page is .Search { .. } {
+        let before = d.picker.query.text().trim()
+        type_into(mut d.picker.query, mut d.memory, s.keys, event, key)
+        request = llama_typed(mut d, before)
+        return .Stay
+    }
+    if d.picker.position() != at && d.llama.page is .Search { hits, status, .. } { d.llama.page = .Search { hits: hits.clone(), status: status.clone(), has_moved: true } }
+    .Stay
+}
+
+priv fn llama_panel(mut p: Page, d: Dialog) {
+    p.rule("accent")
+    p.title(d.picker.title, 1)
+    let keys: Vec<(str, str)> = []
+    match d.llama.page {
+        .Wait { note } => {
+            p.blank()
+            p.text(note, "muted", 1)
+        },
+        .Models { url } => {
+            p.text(url, "dim", 1)
+            p.blank()
+            p.list(d.picker, 36, 56, "")
+            keys = [("tui.select.confirm", "load/unload/download"), ("tui.select.cancel", "close")]
+        },
+        .Choice => {
+            p.blank()
+            p.list(d.picker, 32, 32, "")
+            keys = [("tui.select.confirm", "select"), ("tui.select.cancel", "cancel")]
+        },
+        .Search { hits, status, .. } => {
+            p.blank()
+            p.text("Model name or owner/repository[:quant]", "dim", 1)
+            p.input(d.picker.query)
+            p.blank()
+            hit_rows(mut p, d, hits, status)
+            keys = [("tui.select.confirm", "select"), ("tui.select.cancel", "back")]
+        },
+        .Progress { name, now } => {
+            p.text(name, "text", 1)
+            p.blank()
+            p.text(now.message, "muted", 1)
+            if now.ratio is .Some(ratio) { p.text(bar(ratio), "accent", 1) }
+            if !now.detail.is_empty() { p.text(now.detail, "dim", 1) }
+            keys = [("tui.select.cancel", "stop")]
+        },
+    }
+    if !keys.is_empty() {
+        p.blank()
+        let foot: Vec<pi_blood.tui.StyledText> = []
+        for (action, meaning) in keys {
+            if !foot.is_empty() { foot.push(part(" • ", tui.Style {})) }
+            foot.append_move(p.key(action, meaning))
+        }
+        p.wrapped(foot, 1)
+    }
+    p.rule("accent")
+}
+
+priv fn bar(ratio: f64) -> str {
+    let part = std.num.clamp(ratio, 0.0, 1.0)
+    let filled = (part * 40.0 + 0.5).to_u64()
+    "${"█".repeat(filled)}${"─".repeat(40 - filled)} ${(part * 100.0 + 0.5).to_u64()}%"
+}
+
+priv fn hit_rows(mut p: Page, d: Dialog, hits: Vec<pi_blood.coding_agent.llama.Hit>, status: str) {
+    let matches = d.picker.matches()
+    let (start, end) = d.picker.window()
+    for at in start..end {
+        let hit = hits[matches[at]].clone()
+        let is_selected = at == d.picker.position()
+        let style = if is_selected { p.theme.style("accent") } else { tui.Style {} }
+        p.wrapped([part("${if is_selected { "→ " } else { "  " }}${pi_blood.tui.one_line(hit.id)}", style), part("  ${downloads_text(hit.downloads)} downloads", if is_selected { style } else { p.theme.style("muted") })])
+    }
+    if start > 0 || end < matches.len() { p.text("  (${d.picker.position() + 1}/${matches.len()})", "dim") }
+    if matches.is_empty() || status == SEARCHING { p.text("  $status", "dim") }
+}
+
+/// `950`, `1.2k`, `120k` or `3.4M`.
+priv fn downloads_text(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let (unit, name): (u64, str) = if n < 1_000_000 { (1000, "k") } else { (1_000_000, "M") }
+    let is_long = n >= if unit == 1000 { 100_000 } else { 10_000_000 }
+    "${pi_blood.coding_agent.llama.rounded(n.to_f64() / unit.to_f64(), if is_long { 0 } else { 1 })}$name"
+}

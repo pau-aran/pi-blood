@@ -81,7 +81,9 @@ milestone is done when every documented item in its pages has a test or is liste
 - Environment: `PI_OFFLINE`, `PI_SKIP_VERSION_CHECK`, `PI_SELF_UPDATE_COMMAND`, `PI_PACKAGE_DIR` and `PI_RADIUS_GATEWAY` are
   about services and packages that are not here. Proxies that are reached by HTTPS or SOCKS are refused, as only
   tunnels through `http://` proxies are written (`http_proxy.blood`). The clipboard and `trash` programs do not get the markers.
-- The llama.cpp router with its `/llama` command, whose models `models.json` can name one by one.
+- llama.cpp: its models are kept in `models-store-blood.json` too. `/llama` stays among the commands of the interactive mode when
+  `extensions` turns `builtin:llama.cpp` off, and then says so; Pi takes the text for a prompt.
+  The model in use keeps its context window until it is chosen again, and a search on Hugging Face is not remembered for the next.
 - `refreshModels` and `oauth` of providers that extensions register.
 - Clouds: AWS profiles that sign in with `aws login` or need a code from a device, and Google's workload identity with a program
   or a certificate, for which Blood's HTTP client would need to present one. Pi's libraries would also ask EC2's metadata service
@@ -111,15 +113,13 @@ milestone is done when every documented item in its pages has a test or is liste
 
 ### Left out of milestone 11
 
-- **Commands.** `/share` and `/bug` upload to Pi's own services or a GitHub account. `/changelog` and `/llama`: Pi's release notes, and a provider that is
-  out of scope. `/debug` writes a file for Pi's developers.
+- **Commands.** `/share` and `/bug` upload to Pi's own services or a GitHub account. `/changelog`: Pi's release notes. `/debug` writes a file for Pi's developers.
 - **Keys.** The Windows and WSL defaults: Windows is out of scope, and WSL is not told apart. Words of Chinese and
   Japanese are not told apart by a dictionary: the keys for words take a run of such characters as one. On macOS Ctrl-V
   asks `osascript` for files and images, which was not tried on a Mac. Of the formats that models do not take, only bitmaps are converted.
 - **Themes.** `system` takes the terminal's 16 colors by their numbers, and mixes panels, borders and faint text from
   the colors that the terminal tells; the shares are our own, not Pi's. A page exported
   under `system`, or by `--export`, has the page's own colors. Tools of extensions look like any other tool there.
-- **Markdown.** Formulas stay as they were written.
   Languages without rules of their own have the one color of a code block.
 - **Settings.** `/settings` has only settings that something here reads. Missing are
   `transport`, `sessionShareDestination`, `collapseChangelog` and `warnings`.

@@ -1,0 +1,340 @@
+/// Reads the LaTeX of a formula. What it does not know, or is not whole, gives nothing.
+namespace pi_blood.tui.formula
+
+struct Reader {
+    source: str,
+    at: u64 = 0,
+    /// Whether fractions, limits and scripts may take rows of their own.
+    is_display: bool,
+    /// Whether that holds for fractions here.
+    stacks: bool = true,
+    /// In how many scripts the reader is.
+    depth: u64 = 0,
+    /// In how many groups and arguments.
+    nesting: u64 = 0,
+}
+
+/// More groups inside each other than any formula has.
+priv const MOST_NESTING: u64 = 100
+
+priv fn read_all(source: str, is_display: bool) -> Option<Vec<Part>> {
+    let r = Reader { source: source.clone(), is_display }
+    let parts = r.read_until(false)?
+    .Some(tidy(parts))
+}
+
+fn Reader.next(r: Reader) -> u8 { if r.at < r.source.len() { r.source.byte(r.at) } else { 0 } }
+
+priv fn is_white(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+fn Reader.skip_white(mut r: Reader) { while is_white(r.next()) { r.at += 1 } }
+
+/// Skips space, but no line break.
+fn Reader.skip_blank(mut r: Reader) { while r.next() == ' ' || r.next() == '\t' { r.at += 1 } }
+
+/// The character here, which it passes.
+fn Reader.take(mut r: Reader) -> str {
+    let end = r.at + std.text.scalar_len(r.source.byte(r.at))
+    let c = r.source[r.at..end].clone()
+    r.at = end
+    c
+}
+
+/// Reads to the end, or to the `}` of a group.
+fn Reader.read_until(mut r: Reader, in_group: bool) -> Option<Vec<Part>> {
+    let out: Vec<Part> = []
+    r.nesting += 1
+    if r.nesting > MOST_NESTING { return .None }
+    while r.at < r.source.len() {
+        let c = r.source.byte(r.at)
+        if is_white(c) {
+            r.skip_white()
+            out.push(.Space)
+            continue
+        }
+        if c == '.' && out.len() > 0 {
+            let last = out.len() - 1
+            // The point after a table belongs to its last row.
+            if out[last] is .Table { rows, base } {
+                let all = rows.clone()
+                let bottom = all.len() - 1
+                all[bottom] = "${all[bottom]}."
+                out[last] = .Table { rows: all, base }
+                r.at += 1
+                continue
+            }
+        }
+        match c {
+            '}' => {
+                if !in_group { return .None }
+                r.at += 1
+                r.nesting -= 1
+                return .Some(out)
+            },
+            '{' => {
+                r.at += 1
+                out.append_move(r.read_until(true)?)
+            },
+            '\\' => r.command(mut out)?,
+            '^' | '_' => {
+                r.at += 1
+                trim_end(mut out)
+                r.scripts(mut out, c == '_')?
+            },
+            '=' | '<' | '>' => {
+                r.at += 1
+                trim_end(mut out)
+                push_str(mut out, " ${std.text.from_scalar(c.to_u32())} ")
+            },
+            '&' => r.at += 1,
+            '~' => {
+                r.at += 1
+                out.push(.Space)
+            },
+            _ => push_str(mut out, r.take()),
+        }
+    }
+    if in_group { .None } else { .Some(out) }
+}
+
+/// What a command applies to: a group, another command or one character.
+fn Reader.argument(mut r: Reader, stacks: bool = true) -> Option<Vec<Part>> {
+    let was = r.stacks
+    r.stacks = was && stacks
+    r.skip_white()
+    r.nesting += 1
+    if r.at >= r.source.len() || r.nesting > MOST_NESTING { return .None }
+    let out: Vec<Part> = []
+    match r.next() {
+        '{' => {
+            r.at += 1
+            out = r.read_until(true)?
+        },
+        '\\' => r.command(mut out)?,
+        _ => push_str(mut out, r.take()),
+    }
+    r.stacks = was
+    r.nesting -= 1
+    .Some(out)
+}
+
+fn Reader.script_argument(mut r: Reader) -> Option<Vec<Part>> {
+    r.depth += 1
+    let value = r.argument(false)
+    r.depth -= 1
+    value
+}
+
+/// Reads the script after `_` or `^`, and one of the other kind behind it.
+fn Reader.scripts(mut r: Reader, mut out: Vec<Part>, is_low: bool) -> Option<()> {
+    let first = r.script_argument()?
+    let second: Option<Vec<Part>> = .None
+    let after = r.at
+    r.skip_white()
+    if r.next() == (if is_low { '^' } else { '_' }) {
+        r.at += 1
+        second = .Some(r.script_argument()?)
+    } else { r.at = after }
+    let written: Vec<Part> = []
+    let may_rise = rises(first) && (second is .None || second is .Some(value) && rises(value))
+    let is_needed = r.depth > 0 || small(first, is_low).is_none() || (second is .Some(value) && small(value, !is_low).is_none())
+    if r.is_display && may_rise && is_needed {
+        let one: Option<Vec<Part>> = .Some(tidy(first))
+        let other: Option<Vec<Part>> = second.map({ move value => tidy(value) })
+        written.push(if is_low { .Scripts { low: one, high: other } } else { .Scripts { low: other, high: one } })
+    } else {
+        written = script(first, is_low)
+        if second is .Some(value) { written.append_move(script(value, !is_low)) }
+    }
+    let n = out.len()
+    if n > 0 && out[n - 1] is .Name { parts, is_tight } && !is_tight {
+        let whole = parts.clone()
+        whole.append_move(written)
+        out[n - 1] = .Name { parts: whole, is_tight }
+    } else { out.append_move(written) }
+    .Some(())
+}
+
+/// Whether a script may take a row of its own: a single sign, or one with a capital, a star or something that has rows itself.
+priv fn rises(parts: Vec<Part>) -> bool {
+    let text = flat(parts.filter({ p => !has_box(p) }))
+    if text.contains("/") { return false }
+    if parts.any({ p => has_box(p) }) { return true }
+    let has_name = parts.any({ p => p is .Name { .. } })
+    if parts.len() <= 1 && !has_name { return true }
+    for c in text.chars() { if (c >= 65 && c <= 90) || c == 42 || c == 0x2217 { return true } }
+    false
+}
+
+/// Reads a command, which starts with a backslash, and adds what it shows.
+fn Reader.command(mut r: Reader, mut out: Vec<Part>) -> Option<()> {
+    r.at += 1
+    if r.at >= r.source.len() { return .None }
+    let from = r.at
+    while std.text.is_ascii_alpha(r.next()) { r.at += 1 }
+    let name = r.source[from..r.at].clone()
+    if name.is_empty() {
+        name = r.take()
+        if name == "\\" { out.push(.Break); return .Some(()) }
+        if name == "\r" && r.next() == '\n' { r.at += 1 }
+        if name == " " || name == "\n" || name == "\r" { out.push(.Space); return .Some(()) }
+    }
+    if has_word(BLANKS, name) { out.push(.Space); return .Some(()) }
+    if has_word(TIGHTENERS, name) {
+        trim_end(mut out)
+        let n = out.len()
+        if n > 0 && out[n - 1] is .Name { parts } { out[n - 1] = .Name { parts: parts.clone(), is_tight: true } }
+        return .Some(())
+    }
+    if has_word(FONTS, name) { r.skip_white(); return .Some(()) }
+    if has_word(SILENT, name) { return .Some(()) }
+    if word_after(PLAIN, name) is .Some(sign) { push_str(mut out, sign); return .Some(()) }
+    if word_after(SPACED, name) is .Some(sign) { push_str(mut out, " $sign "); return .Some(()) }
+    if word_after(LARGE, name) is .Some(sign) { return r.operator(mut out, sign, false, true) }
+    if has_word(LIMIT_NAMES, name) { return r.operator(mut out, name, true, true) }
+    if has_word(NAMES, name) { out.push(.Name { parts: parts_of(name), is_tight: false }); return .Some(()) }
+    if word_after(ACCENTS, name) is .Some(accent) {
+        let value = r.argument()?
+        if value.len() == 1 && value[0] is .Char(_) | .Space {
+            out.append_move(value)
+            push_str(mut out, accent)
+        } else {
+            push_str(mut out, name)
+            out.append_move(in_parens(value))
+        }
+        return .Some(())
+    }
+    if has_word(WRAPPERS, name) {
+        let value = r.argument()?
+        out.append_move(if name.starts_with("text") || name == "mbox" { value } else { trimmed(value) })
+        return .Some(())
+    }
+    match name {
+        "left" | "middle" | "right" => if r.next() == '.' { r.at += 1 },
+        "frac" | "dfrac" | "tfrac" => {
+            let is_stacked = r.is_display && r.stacks && name != "tfrac"
+            let over = r.argument(!is_stacked)?
+            let under = r.argument(!is_stacked)?
+            if is_stacked { out.push(.Fraction { over: tidy(over), under: tidy(under) }) } else { out.append_move(fraction(over, under)) }
+        },
+        "sqrt" => {
+            let degree = r.option()?
+            let value = r.argument()?
+            match flat(degree) {
+                "" | "2" => out.append_move(root(value, "√")),
+                "3" => out.append_move(root(value, "∛")),
+                "4" => out.append_move(root(value, "∜")),
+                _ => {
+                    out.append_move(script(degree, false))
+                    out.append_move(root(value, "√"))
+                },
+            }
+        },
+        "boxed" | "fbox" => {
+            out.push(.Char(91))
+            out.append_move(trimmed(r.argument()?))
+            out.push(.Char(93))
+        },
+        "binom" | "dbinom" | "tbinom" => {
+            let all = r.argument()?
+            push_str(mut all, " choose ")
+            all.append_move(r.argument()?)
+            out.append_move(in_parens(all))
+        },
+        "mathbb" => {
+            for part in r.argument()? {
+                if part is .Char(c) && word_after(DOUBLE, std.text.from_scalar(c)) is .Some(double) { push_str(mut out, double) } else { out.push(part.clone()) }
+            }
+        },
+        "not" => {
+            let value = trimmed(r.argument()?)
+            if value.is_empty() { return .None }
+            out.push(.Space)
+            if word_after(OPPOSITES, flat(value)) is .Some(sign) { push_str(mut out, sign) } else {
+                out.push(value[0].clone())
+                out.push(.Char(0x338))
+                for i in 1..value.len() { out.push(value[i].clone()) }
+            }
+            out.push(.Space)
+        },
+        "operatorname" => {
+            let has_limits = r.next() == '*'
+            if has_limits { r.at += 1 }
+            let sign = flat(tidy(r.argument()?))
+            r.operator(mut out, sign, true, has_limits)?
+        },
+        "mod" | "bmod" => push_str(mut out, " mod "),
+        "pmod" | "pod" => {
+            push_str(mut out, if name == "pmod" { " (mod " } else { " (" })
+            out.append_move(trimmed(r.argument()?))
+            out.push(.Char(41))
+        },
+        "overset" | "stackrel" | "underset" => {
+            let mark = r.argument()?
+            out.append_move(trimmed(r.argument()?))
+            out.append_move(script(mark, name == "underset"))
+        },
+        "begin" => r.environment(mut out)?,
+        _ => return .None,
+    }
+    .Some(())
+}
+
+/// The part in brackets that a command may have, or nothing in it.
+fn Reader.option(mut r: Reader) -> Option<Vec<Part>> {
+    r.skip_blank()
+    if r.next() != '[' { return .Some([]) }
+    let end = index_of(r.source, "]", r.at + 1)?
+    let inner = r.source[r.at + 1..end].clone()
+    r.at = end + 1
+    read_all(inner, r.is_display)
+}
+
+/// Adds a sign or a name with its limits: above and below it if the formula has rows for them, else behind it.
+fn Reader.operator(mut r: Reader, mut out: Vec<Part>, sign: str, is_name: bool, has_limits: bool) -> Option<()> {
+    let from = r.at
+    r.skip_blank()
+    let stacks = has_limits
+    if r.passes("\\limits") { stacks = true } else if r.passes("\\nolimits") { stacks = false } else { r.at = from }
+    let low: Option<Vec<Part>> = .None
+    let high: Option<Vec<Part>> = .None
+    while true {
+        let after = r.at
+        r.skip_blank()
+        let mark = r.next()
+        if mark != '_' && mark != '^' { r.at = after; break }
+        r.at += 1
+        let value = tidy(r.argument(false)?).filter({ p => !(p is .Space) })
+        if mark == '_' {
+            if low.is_some() { return .None }
+            low = .Some(value)
+        } else {
+            if high.is_some() { return .None }
+            high = .Some(value)
+        }
+    }
+    if r.is_display && stacks && (low.is_some() || high.is_some()) {
+        out.push(.Limits { sign: sign.clone(), low: low.map({ move value => flat(value) }), high: high.map({ move value => flat(value) }) })
+        return .Some(())
+    }
+    if is_name { out.push(.Space) }
+    push_str(mut out, sign)
+    if low is .Some(value) {
+        if is_name {
+            out.push(.Char(91))
+            out.append_cloned(value)
+            out.push(.Char(93))
+        } else { out.append_move(script(value, true)) }
+    }
+    if high is .Some(value) { out.append_move(script(value, false)) }
+    if is_name { out.push(.Space) }
+    .Some(())
+}
+
+/// Passes `word` if it is here, as a whole.
+fn Reader.passes(mut r: Reader, word: str) -> bool {
+    let end = r.at + word.len()
+    if end > r.source.len() || !std.text.matches_at(r.source, r.at, word) || (end < r.source.len() && std.text.is_ascii_alpha(r.source.byte(end))) { return false }
+    r.at = end
+    true
+}

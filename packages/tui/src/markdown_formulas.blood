@@ -1,0 +1,95 @@
+/// Formulas in Markdown: `$x$`, `\\(x\\)`, `$$x$$` and `\\[x\\]`, in a paragraph or as blocks of their own.
+namespace pi_blood.tui
+
+/// The next `mark` at or after `from` without a backslash before it.
+priv fn formula_end(text: str, mark: str, from: u64) -> Option<u64> {
+    let at = from
+    while (try text.find_from(mark, at)).ok() is .Some(found) {
+        let slashes: u64 = 0
+        while slashes < found && text.byte(found - 1 - slashes) == '\\' { slashes += 1 }
+        if slashes % 2 == 0 { return .Some(found) }
+        at = found + mark.len()
+    }
+    .None
+}
+
+/// Whether text after a dollar sign can be a formula that is still being written, and not a price.
+priv fn looks_like_math(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) == '\\' && std.text.is_ascii_alpha(byte_at(text, i + 1)) { return true } }
+    for c in text.chars() { if "_^=+*/<>()[]|±≤≥≠≈∈→⇒∞∫∑√-".contains(std.text.from_scalar(c)) { return true } }
+    false
+}
+
+/// What shows the formula that starts at `at` in a paragraph, and where it ends. One without an end stays as it is.
+priv fn read_formula(text: str, at: u64) -> Option<(str, u64)> {
+    let mark = if has_at(text, at, "$$$$") { "$$$$" } else if has_at(text, at, "\\(") || has_at(text, at, "\\[") { text[at..at + 2].clone() } else { "$$" }
+    if !has_at(text, at, mark) { return .None }
+    let from = at + mark.len()
+    let is_single = mark == "$$"
+    if is_single && kind_of(char_after(text, from)) == .Space && from < text.len() { return .None }
+    let .Some(close) = formula_end(text, if mark == "\\(" { "\\)" } else if mark == "\\[" { "\\]" } else { mark }, from) else {
+        let rest = text[from..].clone()
+        let is_open = mark.starts_with("\\") || !(std.text.is_ascii_digit(byte_at(rest, 0)) || rest.contains("\n")) && looks_like_math(rest)
+        return if is_open { .Some((text[at..].clone(), text.len())) } else { .None }
+    }
+    let source = text[from..close].clone()
+    if source.is_empty() || source.contains("\n") { return .None }
+    let end = close + mark.len()
+    if is_single {
+        let next = byte_at(text, end)
+        if kind_of(char_before(text, close)) == .Space || std.text.is_ascii_digit(next) || source.contains("`") { return .None }
+        if (std.text.is_ascii_alpha(next) || next == '_') && is_variable(source) { return .None }
+    }
+    .Some((pi_blood.tui.formula.render(source) ?? text[at..end].clone(), end))
+}
+
+/// Whether `text` is a name in capitals such as `HOME`, maybe with a sign behind it, as in `$HOME/$USER`.
+priv fn is_variable(text: str) -> bool {
+    let n: u64 = 0
+    while n < text.len() && ((text.byte(n) >= 'A' && text.byte(n) <= 'Z') || text.byte(n) == '_' || (n > 0 && std.text.is_ascii_digit(text.byte(n)))) { n += 1 }
+    if n == 0 { return false }
+    let rest = text[n..].clone()
+    rest.is_empty() || std.text.char_count(rest) == 1 && kind_of(char_after(rest, 0)) != .Space && !std.text.is_ascii_alnum(rest.byte(0)) && rest != "_"
+}
+
+/// Whether a table starts in `text`, which no formula goes across.
+priv fn holds_table(text: str) -> bool {
+    let lines = text.split("\n")
+    for i in 1..lines.len() { if (lines[i].contains("|") || lines[i - 1].contains("|")) && table_columns(lines[i]) > 0 { return true } }
+    false
+}
+
+/// The formula that starts line `at` and takes whole lines, and the line after it. One without an end goes on to the
+/// end of the text.
+priv fn formula_block(lines: Vec<str>, at: u64) -> Option<(Block, u64)> {
+    let indent = run_of(lines[at], 0, ' ')
+    let is_dollar = has_at(lines[at], indent, "$$$$")
+    if indent > 3 || !(is_dollar || has_at(lines[at], indent, "\\[")) { return .None }
+    let text = joined(lines, at, lines.len())
+    let from = indent + 2
+    while is_blank(byte_at(text, from)) { from += 1 }
+    if byte_at(text, from) == '\n' { from += 1 }
+    let mark = if is_dollar { "$$$$" } else { "\\]" }
+    let close = (try text.find_from(mark, from)).ok()
+    while close is .Some(found) {
+        let end = found + 2
+        while is_blank(byte_at(text, end)) { end += 1 }
+        if end < text.len() && text.byte(end) != '\n' { close = (try text.find_from(mark, found + 1)).ok(); continue }
+        if found == from || holds_table(text[from..found].clone()) { break }
+        let block = Block { kind: .Formula, text: text[..end].trim(), lines: [text[from..found].trim()] }
+        return .Some((block, at + line_count(text[..end].clone())))
+    }
+    let rest = if from < text.len() { text[from..].clone() } else { "" }
+    if rest.is_empty() || (is_dollar && !looks_like_math(rest)) || holds_table(rest) { return .None }
+    .Some((Block { kind: .Formula, text: text.trim() }, lines.len()))
+}
+
+priv fn line_count(text: str) -> u64 { text.split("\n").len() }
+
+/// The rows of a formula, or its source if it is not whole, cannot be shown or is too wide.
+priv fn formula_text(block: Block, width: u64) -> str {
+    if block.lines.is_empty() { return block.text.clone() }
+    let .Some(shown) = pi_blood.tui.formula.render(block.lines[0], true) else { return block.text.clone() }
+    for row in shown.split("\n") { if columns_of(row) > width { return block.text.clone() } }
+    shown
+}

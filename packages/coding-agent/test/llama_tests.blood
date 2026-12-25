@@ -1,0 +1,146 @@
+namespace pi_blood.coding_agent.llama
+
+/// A router at http://router with the models of `CATALOG`. A model is loaded once something has asked for that.
+/// `turn` lets requests in one by one, as they share the stub's reply.
+pub layer Router(move turn: std.sync.Mutex<u64>): http.Client needs { http.Client, http.ClientStubCtrl } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let asked = http.ClientStubCtrl.requests()
+        let path = req.url.replace("http://router", "")
+        let state = ""
+        for earlier in asked {
+            if earlier.body is .Json(body) && body.contains("org/Other:Q8_0") {
+                if earlier.url.ends_with("/models/load") { state = "loaded" } else if earlier.url.ends_with("/models/unload") { state = "unloaded" } else if earlier.url.ends_with("/models") { state = "fetched" }
+            }
+        }
+        let (status, body): (u16, str) = match path {
+            "/models" | "/models?reload=1" => {
+                let list = CATALOG.clone()
+                if state == "loaded" { list = list.replace(r#""status":{"value":"unloaded","args":["-c","16384"]}"#, r#""status":{"value":"loaded"},"meta":{"n_ctx":16384}"#) }
+                (200, list)
+            },
+            "/props" => (200, r#"{"models_autoload":true}"#),
+            "/props?model=chat&autoload=false" => (200, r#"{"chat_template_caps":{"reasoning_effort_levels":["none","low","high"]}}"#),
+            "/props?model=dozing&autoload=false" => (200, r#"{"chat_template":"{{ enable_thinking }}"}"#),
+            "/models/load" => if req.body is .Json(text) && text.contains("broken") { (400, r#"{"error":{"message":"no such file"}}"#) } else { (200, "{}") },
+            "/models/unload" => (200, "{}"),
+            "/models/sse" => (200, "data: {\"model\":\"org/Other:Q8_0\",\"event\":\"model_status\",\"data\":{\"status\":\"loading\",\"progress\":{\"stages\":[\"load_model\",\"warm_up\"],\"current\":\"warm_up\",\"value\":0.5}}}\n\n"),
+            other => if other.starts_with("/props?") { (200, "{}") } else { (404, "") },
+        }
+        turn.with { mut n =>
+            n += 1
+            http.ClientStubCtrl.set_default_reply(.Some(.Ok { status, headers: http.ClientHeaders.new(), body: std.bytes.of_str(body) }))
+            http.Client.open(req)?
+        }
+    }
+    ..
+}
+
+pub const CATALOG: str = r#"{"data":[
+    {"id":"org/Draft:Q8_0","source":"cache","status":{"value":"unloaded"}},
+    {"id":"org/Other:Q8_0","source":"cache","status":{"value":"unloaded","args":["-c","16384"]}},
+    {"id":"Org/Main:Q4_K_M","source":"cache","status":{"value":"unloaded"},"context_length":40960},
+    {"id":"broken","source":"models_dir","status":{"value":"unloaded","failed":true,"exit_code":1}},
+    {"id":"dozing","source":"models_dir","status":{"value":"sleeping"},"meta":{"n_ctx":0,"n_ctx_train":8192}},
+    {"id":"chat","source":"preset","status":{"value":"loaded","args":["--hf-repo","org/main","--hf-repo-draft","org/draft:q8_0"]},"architecture":{"input_modalities":["text","image"],"output_modalities":["text"]},"meta":{"n_ctx":32768}},
+    {"id":"judge","source":"other","status":{"value":"loaded"},"architecture":{"input_modalities":["image"],"output_modalities":["decisions"]}}
+]}"#
+
+test "the address of a server does without what clients add to it" {
+    for (written, url) in [("http://127.0.0.1:9931/v1/", "http://127.0.0.1:9931"), (" https://llama.test/sub/?a=b#c ", "https://llama.test/sub"), ("http://h", "http://h")] { assert server_url(written)? == url }
+    assert (try server_url("ftp://h")).is_err() && (try server_url("nothing")).is_err()
+}
+
+test "the models that can answer are offered, in the order of Pi" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Router(std.sync.Mutex.new(0)) } {
+        let server = Server { url: "http://router", key: "secret" }
+        let entries = server.entries([])?
+        assert [member(entry, "id").as_str() ?? "" for entry in entries if member(entry, "type").is_null()] == ["chat", "dozing", "org/Other:Q8_0", "Org/Main:Q4_K_M", "org/Draft:Q8_0"]
+        assert [member(entry, "label").as_str() ?? "" for entry in entries[..5]] == ["preset", "models-dir", "hf cache", "hf cache · same repo as chat", "hf cache · draft for chat"]
+        assert http.ClientStubCtrl.requests().all({ req => req.headers.get("authorization") == .Some("Bearer secret") })
+        // Nothing asks about a model that would have to be loaded for that.
+        assert http.ClientStubCtrl.requests().len() == 4
+
+        let chat = entries[0].clone()
+        assert member(chat, "input").len() == 2 && member(chat, "contextWindow").as_f64() == .Some(32768.0) && member(chat, "maxTokens").as_f64() == .Some(32768.0)
+        assert member(chat, "baseUrl").as_str() == .Some("http://router/v1")
+        assert member(chat, "thinkingLevelMap").encode() == r#"{"off":"none","minimal":null,"low":"low","medium":null,"high":"high","xhigh":null,"max":null}"#
+        assert member(member(chat, "compat"), "chatTemplateKwargs").encode().contains(r#""reasoning_effort":{"$var":"thinking.effort"}"#)
+        assert member(member(entries[1], "compat"), "thinkingFormat").as_str() == .Some("qwen-chat-template") && member(entries[1], "contextWindow").as_f64() == .Some(8192.0)
+        assert member(entries[2], "contextWindow").as_f64() == .Some(16384.0) && member(entries[2], "reasoning").as_bool() == .Some(false)
+        assert member(entries[4], "contextWindow").as_f64() == .Some(128000.0)
+
+        let judges = entries[5..]
+        assert judges.len() == 6 && member(judges[0], "baseUrl").as_str() == .Some("http://router") && member(judges[0], "api").as_str() == .Some("llama-cpp-classify")
+        let made = judges[2].clone()
+        assert member(made, "id").as_str() == .Some("judge") && member(made, "api").as_str() == .Some("typesafe-system-one") && member(member(made, "compat"), "imageInput").as_str() == .Some("images")
+
+        // What a model said while it ran is remembered.
+        let before = std.json.Value.parse(r#"{"id":"org/Draft:Q8_0","contextWindow":5000,"reasoning":true,"thinkingLevelMap":{"high":"high"},"compat":{"thinkingFormat":"x"}}"#)?
+        let again = server.entries([before])?
+        assert member(again[4], "contextWindow").as_f64() == .Some(5000.0) && member(again[4], "compat").encode().contains(r#""thinkingFormat":"x""#)
+    }
+}
+
+test "loading ends when the list says so, and tells how far it is" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), Router(std.sync.Mutex.new(0)) } {
+        let server = Server { url: "http://router" }
+        let progress = std.sync.Mutex.new(Progress { message: "" })
+        defer { let _ = std.sync.Mutex.into_inner(move progress) }
+        server.load_and_wait("org/Other:Q8_0", progress)?
+        assert (try server.load_and_wait("broken", progress)) is .Err(ServerError { message }) && message == "no such file"
+        let p = Progress { message: "" }
+        note_event(mut p, "model_status", std.json.Value.parse(r#"{"status":"loading","progress":{"stages":["load_model","warm_up"],"current":"warm_up","value":0.5}}"#)?)
+        assert p.message == "Loading warm up" && p.ratio == .Some(0.75)
+        note_event(mut p, "download_progress", std.json.Value.parse(r#"{"a":{"done":1073741824,"total":2147483648},"b":{"done":0,"total":10737418240}}"#)?)
+        assert p.detail == "1.00 GiB / 12.0 GiB"
+        note_event(mut p, "download_failed", std.json.Value.parse(r#"{"error":{"message":"gone"}}"#)?)
+        assert p.problem == "gone"
+        assert size_text(1000) == "1000 B" && size_text(1536) == "1.50 KiB" && size_text(20 * 1024 * 1024) == "20.0 MiB"
+    }
+}
+
+test "a server that is no router, or not there, is said to be so" {
+    let single = http.ClientStubConfig { default_reply: .Some(.Ok { status: 200, body: std.bytes.of_str(r#"{"data":[{"id":"x"}]}"#) }) }
+    provide { http.Client.Stub(single) } {
+        assert (try Server { url: "http://router" }.list()) is .Err(ServerError { message }) && message.contains("does not run as a router")
+    }
+    let refusing = http.ClientStubConfig { default_reply: .Some(.Ok { status: 401, body: std.bytes.of_str(r#"{"error":{"message":"Invalid API Key"}}"#) }) }
+    provide { http.Client.Stub(refusing) } {
+        assert (try Server { url: "http://router" }.list()) is .Err(ServerError { message }) && message == "Invalid API Key"
+    }
+}
+
+test "Hugging Face's answers are read as Pi reads them" {
+    let files = r#"[{"rfilename":"README.md","size":5},{"rfilename":"m-Q8_0.gguf","size":900},{"rfilename":"sub/m-UD-Q2_K_XL-00001-of-00002.gguf","size":100},{"rfilename":"sub/m-UD-Q2_K_XL-00002-of-00002.gguf","size":200},{"rfilename":"m.q4_k_m.gguf","size":500},{"rfilename":"mmproj-F16.gguf","size":1},{"rfilename":"m-BF16.gguf"},{"rfilename":"m-notes.gguf","size":1}]"#
+    let config = http.ClientStubConfig { routes: [
+        http.StubRoute.any(.Url { url: "https://huggingface.co/api/models/org/a%20b?blobs=true" }, .Ok { status: 200, body: std.bytes.of_str("{\"id\":\"org/a b\",\"gated\":\"manual\",\"siblings\":$files}") }),
+        http.StubRoute.any(.Url { url: "https://huggingface.co/api/models?search=qwen%203&filter=gguf&sort=downloads&direction=-1&limit=20" }, .Ok { status: 200, body: std.bytes.of_str(r#"[{"id":"a/b","downloads":12},{"no":1},{"id":"c/d"}]"#) }),
+        http.StubRoute.any(.Any, limited()),
+    ] }
+    provide { http.Client.Stub(config) } {
+        let repository = look_up("hf_x", "org/a b")?
+        assert repository.gate == "manual" && repository.quantizations == [Quantization { name: "Q4_K_M", bytes: 500 }, Quantization { name: "UD-Q2_K_XL", bytes: 300 }, Quantization { name: "Q8_0", bytes: 900 }, Quantization { name: "BF16", bytes: 0 }]
+        assert search_hub("", "qwen 3")? == [Hit { id: "a/b", downloads: 12 }, Hit { id: "c/d", downloads: 0 }]
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].headers.get("authorization") == .Some("Bearer hf_x") && sent[1].headers.get("authorization").is_none()
+        assert (try search_hub("", "other")) is .Err(ServerError { message }) && message.contains("try again in 55s")
+    }
+}
+
+priv fn limited() -> http.StubReply {
+    let headers = http.ClientHeaders.new()
+    headers.set("ratelimit", "\"api\";r=0;t=55") ?? ()
+    .Ok { status: 429, headers }
+}
+
+test "the token for Hugging Face is where its own tools keep it" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/.cache/huggingface")?
+        std.sys.Fs.make_dir_all("/hf")?
+        std.sys.write_text("/home/.cache/huggingface/token", "one\n")?
+        std.sys.write_text("/hf/token", "two")?
+        assert hub_token(std.sys.EnvMap.from([("HOME", "/home")])?) == "one"
+        assert hub_token(std.sys.EnvMap.from([("HOME", "/home"), ("HF_HOME", "/hf")])?) == "two"
+        assert hub_token(std.sys.EnvMap.from([("HF_TOKEN", " three "), ("HF_HOME", "/hf")])?) == "three"
+    }
+}

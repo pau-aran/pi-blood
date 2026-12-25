@@ -1,0 +1,137 @@
+namespace pi_blood.coding_agent.interactive
+
+/// Runs `/llama`. Whenever the texts of the next of `steps`, with a `&` in between, are on screen, its keys are
+/// typed. Returns what was on screen each time.
+priv fn manage(mut screen: Screen, conversation: std.sync.Mutex<pi_blood.coding_agent.conversation.Conversation>, steps: Vec<(str, str)>) -> Vec<str>
+    needs { http.Client, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks, terminal.TermWakeCtlSys, terminal.TermWakeSys }
+{
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let waker = wake.waker()
+    let updates = std.sync.Channel.new<Update>(16)
+    defer std.sync.Channel.release(move updates)
+    let queue = std.sync.Mutex.new(Queue {})
+    defer { let _ = std.sync.Mutex.into_inner(move queue) }
+    let cancel = std.tasks.CancelSource.new()
+    defer cancel.close()
+    let seen: Vec<str> = []
+    screen.state.running = true
+    scope {
+        let worker = fork {
+            let reporter = Reporter { updates: updates.sink(), waker }
+            defer close_reporter(move reporter)
+            run_llama_command(conversation, queue, cancel, reporter)
+            send_update(reporter, .TurnDone)
+        }
+        while screen.state.running && (try updates.recv()).ok() is .Some(update) {
+            apply_update(mut screen.state, move update)
+            redraw(mut screen)
+            while seen.len() < steps.len() && shows(screen, steps[seen.len()].0) {
+                let keys = steps[seen.len()].1.clone()
+                seen.push(screen.app.text())
+                for request in send_keys(mut screen, keys) { if request is .Reply(text) { queue.with { mut q => q.replies.push(text.clone()) } } }
+                redraw(mut screen)
+            }
+        }
+        std.tasks.Task.join_ok(move worker)
+    }
+    seen
+}
+
+priv fn shows(screen: Screen, texts: str) -> bool {
+    for text in texts.split("&") { if !screen.app.contains(text) { return false } }
+    true
+}
+
+priv fn start_with_router(dir: str, url: str) -> pi_blood.coding_agent.conversation.Conversation
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { std.sys.IoError, std.Malformed, pi_blood.ai.provider.SetupError, pi_blood.coding_agent.conversation.ConversationError }
+{
+    if !url.is_empty() { std.sys.write_text(std.path.join(dir, "auth.json"), "{\"llama.cpp\":{\"type\":\"api_key\",\"env\":{\"LLAMA_BASE_URL\":\"$url\"}}}")? }
+    start_keyless(dir)?
+}
+
+test "/llama loads a model in place of others, and unloads one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys, http.Client.Stub(http.ClientStubConfig.empty()), pi_blood.coding_agent.llama.Router(std.sync.Mutex.new(0)) } {
+        let temp = std.r#test.TempDir.with_prefix("llama")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let conversation = std.sync.Mutex.new(start_with_router(temp.path(), "http://router")?)
+        defer { let _ = std.sync.Mutex.into_inner(move conversation) }
+        let screen = open_screen(110, 34)
+        let down = "\u{1b}[B"
+        let pages = manage(mut screen, conversation, [
+            ("load/unload/download", "$down$down$down$down\r"), ("3 models are loaded", "$down\r"), ("Loaded org/Other:Q8_0&hf cache · loaded · 16k context", "$down$down$down\r"), ("Unload model?", "\r"), ("Unloaded org/Other:Q8_0&load/unload", "\u{3}"),
+        ])
+        assert pages.len() == 5
+        assert pages[0].contains("http://router") && pages[0].contains("→ chat") && pages[0].contains("preset · loaded · 33k context") && pages[0].contains("hf cache · draft for chat") && pages[0].contains("Download model…")
+        assert pages[1].contains("→ Unload all and load") && pages[1].contains("Keep loaded and load")
+        assert pages[3].contains("→ Yes")
+        assert screen.state.dialog.is_none()
+        // The models are there for `/model` now, with where they are from.
+        assert conversation.with({ c => c.available_models().any({ model => model.key() == "llama.cpp/org/Other:Q8_0" }) })
+        let picked = conversation.with { c => model_dialog(c, "") }
+        apply_update(mut screen.state, .Open(picked))
+        redraw(mut screen)
+        assert screen.app.contains("chat · preset [llama.cpp]")
+    }
+}
+
+test "/llama needs a server, and asks again when it does not answer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys, http.Client.Stub(http.ClientStubConfig { default_reply: .Some(.Ok { status: 503 }) }) } {
+        let temp = std.r#test.TempDir.with_prefix("llama")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let bare = std.sync.Mutex.new(start_with_router(temp.path(), "")?)
+        defer { let _ = std.sync.Mutex.into_inner(move bare) }
+        let screen = open_screen(90, 34)
+        assert manage(mut screen, bare, []).is_empty() && screen.app.contains("/login llama.cpp")
+        let conversation = std.sync.Mutex.new(start_with_router(temp.path(), "http://router")?)
+        defer { let _ = std.sync.Mutex.into_inner(move conversation) }
+        let pages = manage(mut screen, conversation, [("llama.cpp returned HTTP 503", "\u{3}")])
+        assert pages.len() == 1 && pages[0].contains("llama.cpp unavailable") && pages[0].contains("→ Retry")
+    }
+}
+
+test "the search for models follows what is typed, and a typed repository counts as it is" {
+    let screen = open_screen(90, 34)
+    screen.state.running = true
+    let hits: Vec<pi_blood.coding_agent.llama.Hit> = [pi_blood.coding_agent.llama.Hit { id: "org/Qwen-GGUF", downloads: 1250 }, pi_blood.coding_agent.llama.Hit { id: "org/other", downloads: 3_400_000 }, pi_blood.coding_agent.llama.Hit { id: "you/qwen", downloads: 12 }]
+    apply_update(mut screen.state, .Open(llama_dialog(4, "Download model", .Search { hits: [], status: SHORT_QUERY, has_moved: false }, [])))
+    redraw(mut screen)
+    assert screen.app.contains(SHORT_QUERY)
+    assert send_keys(mut screen, "qw") == [Request.Reply("4 ?q"), Request.Reply("4 ?qw")]
+    assert screen.app.contains(SEARCHING)
+    // What was found for an earlier text is not shown.
+    apply_update(mut screen.state, .Hits { page: 4, query: "q", found: hits.clone(), problem: "" })
+    redraw(mut screen)
+    assert !screen.app.contains("downloads")
+    apply_update(mut screen.state, .Hits { page: 4, query: "qw", found: hits.clone(), problem: "" })
+    redraw(mut screen)
+    assert screen.app.contains("→ org/Qwen-GGUF  1.3k downloads") && screen.app.contains("  you/qwen  12 downloads") && !screen.app.contains("org/other")
+    assert send_keys(mut screen, "\u{1b}[B\r") == [Request.Reply("4 you/qwen")]
+    assert send_keys(mut screen, "\u{15}\u{1b}[200~me/mine:Q8_0\u{1b}[201~\r") == [Request.Reply("4 ?"), Request.Reply("4 ?me/mine:Q8_0"), Request.Reply("4 me/mine:Q8_0")]
+    apply_update(mut screen.state, .Hits { page: 4, query: "me/mine:Q8_0", found: [], problem: "It is gone" })
+    redraw(mut screen)
+    assert screen.app.contains("It is gone")
+    assert send_keys(mut screen, "\u{3}") == [Request.Reply("4 ")]
+    for (n, text) in [(950u64, "950"), (120_400, "120k"), (3_400_000, "3.4M")] { assert downloads_text(n) == text }
+
+    let now = pi_blood.coding_agent.llama.Progress { message: "Downloading model", ratio: .Some(0.25), detail: "1.00 GiB / 4.00 GiB" }
+    apply_update(mut screen.state, .Open(llama_dialog(5, "Downloading model", .Progress { name: "me/mine", now }, [])))
+    redraw(mut screen)
+    assert screen.app.contains("${"█".repeat(10)}${"─".repeat(30)} 25%") && screen.app.contains("1.00 GiB / 4.00 GiB")
+}
+
+test "/login llama.cpp saves the address once the server has answered" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys, http.Client.Stub(http.ClientStubConfig.empty()), pi_blood.coding_agent.llama.Router(std.sync.Mutex.new(0)) } {
+        let temp = std.r#test.TempDir.with_prefix("llama")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let conversation = std.sync.Mutex.new(start_keyless(temp.path())?)
+        defer { let _ = std.sync.Mutex.into_inner(move conversation) }
+        let screen = open_screen(200, 34)
+        let _ = log_in(mut screen, conversation, "llama.cpp", [("llama.cpp server URL", "http://router/v1/\r"), ("API key (optional)", "\r")])
+        assert screen.app.contains("Saved API key for llama.cpp. Use /model to choose one of its 5 models.")
+        assert std.sys.Fs.read_text(temp.join("auth.json")?)?.contains("\"LLAMA_BASE_URL\": \"http://router\"")
+        let _ = log_in(mut screen, conversation, "llama.cpp", [("llama.cpp server URL", "router\r")])
+        assert screen.app.contains("Failed to save API key for llama.cpp")
+    }
+}
