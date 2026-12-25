@@ -164,8 +164,8 @@ and answers any other with an error:
 - `get_fork_messages`, `get_entries`, `get_tree`, `export_html`
 - `bash`, `abort_bash`
 
-An `abort` lets queued messages go on; send `clear_queue` first to keep them back. A prompt with images is
-refused. During a run, a new model, thinking level or session name and the two `set_auto` commands take effect
+An `abort` lets queued messages go on; send `clear_queue` first to keep them back. Messages can have
+`images`. During a run, a new model, thinking level or session name and the two `set_auto` commands take effect
 when it ends, and so do queries for entries when the session is not saved. Closing stdin, or SIGTERM, cancels
 what is running, kills its processes and exits. A second signal exits at once.
 

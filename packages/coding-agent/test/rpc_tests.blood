@@ -72,7 +72,8 @@ test "bad arguments are refused under the command's name" {
     assert refusal(r#"{"type":"prompt","message":""}"#).contains("The message is empty")
     assert refusal(r#"{"type":"steer","message":" \n"}"#).contains("The message is empty")
     assert refusal(r#"{"type":"prompt","message":"m","streamingBehavior":"later"}"#).contains("Invalid streamingBehavior")
-    assert refusal(r#"{"type":"steer","message":"m","images":[{"type":"image"}]}"#).contains("Images are not supported")
+    assert refusal(r#"{"type":"steer","message":"m","images":[{"type":"image"}]}"#).contains("Invalid image 1: Missing field: data")
+    assert refusal(r#"{"type":"steer","message":"m","images":[{"type":"image","data":"AAAA","mimeType":"text/plain"}]}"#).contains("text/plain is not an image type")
     assert refusal(r#"{"type":"set_steering_mode","mode":"some"}"#).contains("Invalid mode: some")
     assert refusal(r#"{"type":"set_auto_retry","enabled":"yes"}"#).contains("Missing field: enabled")
     assert refusal(r#"{"type":"set_thinking_level","level":"huge"}"#).contains("Invalid thinking level: huge")
@@ -82,9 +83,9 @@ test "bad arguments are refused under the command's name" {
 
 test "Unicode line separators stay inside one record" {
     let request = decoded("{\"type\":\"steer\",\"message\":\"a\u{2028}b\u{2029}c\\nd\"}")?
-    let .Steer { message } = request.command else { fail Rejected { record: "not a steer" } }
-    assert message == "a\u{2028}b\u{2029}c\nd"
-    let record = request.failed(message)
+    let .Steer { input } = request.command else { fail Rejected { record: "not a steer" } }
+    assert input.text == "a\u{2028}b\u{2029}c\nd"
+    let record = request.failed(input.text)
     assert record.lines().len() == 1
 }
 
@@ -98,9 +99,9 @@ priv fn test_model(id: str) -> pi_blood.ai.provider.Model {
 
 /// Starts a turn and reports its messages back, as `Conversation.run` does.
 priv fn start_turn(mut s: State, now: u64) -> Vec<str> {
-    let Turn { records, texts } = s.begin_turn(now)
-    for text in texts {
-        for line in s.progress(.User(pi_blood.ai.message.user_message(text, now)), false) { records.push(line.clone()) }
+    let Turn { records, inputs } = s.begin_turn(now)
+    for input in inputs {
+        for line in s.progress(.User(pi_blood.ai.message.user_message(input.text, now)), false) { records.push(line.clone()) }
     }
     records
 }
@@ -252,10 +253,10 @@ test "the queue modes choose between one message and all of them" {
         let _ = send(mut s, "{\"type\":\"steer\",\"message\":\"$text\"}")
         let _ = send(mut s, "{\"type\":\"follow_up\",\"message\":\"$text later\"}")
     }
-    assert s.begin_turn(1).texts == ["go", "one", "two"]
+    assert said(s.begin_turn(1)) == ["go", "one", "two"]
     let _ = event(mut s, reply([], .Stop))
     assert s.after_run(.Stop).execute
-    assert s.begin_turn(2).texts == ["one later", "two later"]
+    assert said(s.begin_turn(2)) == ["one later", "two later"]
 }
 
 test "an abort before any reply still ends the open turn" {
@@ -456,7 +457,7 @@ test "bash output during a run waits to be saved after it, without records of it
     bash_ended(mut s, "early")
     assert !shape(event(mut s, result_event())).contains("turn_end")
     assert shape(event(mut s, result_event())).ends_with("turn_end")
-    assert s.begin_turn(2).texts.is_empty()
+    assert s.begin_turn(2).inputs.is_empty()
     let _ = event(mut s, reply([], .Stop))
     assert !s.after_run(.Stop).records[0].contains("early")
     assert s.messages.len() == 5
@@ -599,3 +600,5 @@ test "retries of a summary name what it is for" {
     assert s.progress(.SummaryRetry(.Start), false) == ["{\"type\":\"summarization_retry_attempt_start\",\"source\":\"compaction\",\"reason\":\"manual\"}\n"]
     assert s.progress(.SummaryRetry(.Finished), false) == ["{\"type\":\"summarization_retry_finished\"}\n"]
 }
+
+fn said(turn: Turn) -> Vec<str> { [input.text.clone() for input in turn.inputs] }
