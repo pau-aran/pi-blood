@@ -1,0 +1,62 @@
+/// Opening a request again when the provider turns it down for now, as the `retry.provider` settings say.
+/// The conversation has its own retries, which begin where these end.
+namespace pi_blood.ai.provider_retry
+
+/// How often to open a request again. `max_delay_ms` is the longest wait that a provider may ask for,
+/// and 0 is any.
+@derive(Copy)
+pub struct Policy { pub retries: u64 = 0, pub max_delay_ms: u64 = 60_000 }
+
+/// Why a request was not accepted. `advised_ms` is how long the provider asks to wait.
+pub struct Refusal { pub failure: pi_blood.ai.provider.Failure, pub again: bool = false, pub advised_ms: Option<u64> = .None }
+
+/// Whether a request that got `status` is worth opening again. The provider has the last word.
+pub fn is_worth_another(status: u16, headers: http.ClientHeaders) -> bool {
+    match headers.get("x-should-retry") {
+        .Some("true") => true,
+        .Some("false") => false,
+        _ => status is 408 | 409 | 429 || status >= 500,
+    }
+}
+
+/// The wait that `headers` ask for: milliseconds, seconds, or until a time.
+/// https://www.rfc-editor.org/rfc/rfc9110#field.retry-after
+pub fn advised_ms(headers: http.ClientHeaders) -> Option<u64> needs { std.sys.Clock } {
+    if headers.get("retry-after-ms") is .Some(text) && milliseconds(text, 1.0) is .Some(ms) { return .Some(ms) }
+    let after = headers.get("retry-after")?
+    if milliseconds(after, 1000.0) is .Some(ms) { return .Some(ms) }
+    let until = http.parse_date(after)?
+    let left = (until.ns - std.sys.Clock.wall().ns) / 1_000_000
+    .Some(if left < 0 { 0 } else { left.to_u64() })
+}
+
+priv fn milliseconds(text: str, unit: f64) -> Option<u64> {
+    let amount = (try std.num.parse_f64(text.trim())).ok()? * unit
+    if amount >= 0.0 && amount < 1.0e15 { .Some(amount.to_u64()) } else { .None }
+}
+
+/// Waits before retry number `retry`, which counts from 0, and fails with the refusal if there is not
+/// to be one. Cancelling the task scope ends the wait.
+pub fn wait_to_reopen(policy: Policy, provider: str, retry: u64, refusal: Refusal) needs { std.sys.Clock } fails { pi_blood.ai.provider.Failure } {
+    let Refusal { failure, again, advised_ms } = refusal
+    if !again || retry >= policy.retries { fail failure.clone() }
+    let left = advised_ms ?? backoff_ms(retry)
+    if advised_ms.is_some() && policy.max_delay_ms > 0 && left > policy.max_delay_ms {
+        let error = "$provider asks for a retry delay of ${(left + 999) / 1000} s, and the limit is ${(policy.max_delay_ms + 999) / 1000} s: ${failure.error}"
+        fail pi_blood.ai.provider.Failure { error, retryable: !pi_blood.ai.passing.is_spent(failure.error), ..failure.clone() }
+    }
+    while left > 0 && !std.tasks.scope_cancelled() {
+        let step = std.num.min(left, 50)
+        std.sys.Clock.sleep(std.time.millis(step.to_i64()))
+        left -= step
+    }
+    if std.tasks.scope_cancelled() { fail pi_blood.ai.provider.Failure { stop: .Aborted, error: "cancelled" } }
+}
+
+/// Half a second, doubled each time up to eight, less up to a quarter so that clients do not come back
+/// all at once.
+priv fn backoff_ms(retry: u64) -> u64 needs { std.sys.Clock } {
+    let full: u64 = 500
+    for _ in 0..std.num.min(retry, 4) { full *= 2 }
+    full - full / 4 * (std.sys.Clock.now() / 1000 % 1000) / 1000
+}

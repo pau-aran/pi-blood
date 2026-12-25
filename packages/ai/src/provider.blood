@@ -8,7 +8,7 @@ pub struct Budgets { pub minimal: u64 = 1024, pub low: u64 = 2048, pub medium: u
 /// `thinking` is brought to a level the model has. `long_cache` keeps the prompt cached for longer
 /// where the provider has a choice, at a higher price. `session_id`, the same for a whole
 /// conversation, helps some providers find the cache. `timeout_ms` is how long the provider may stay
-/// silent, and 0 is forever.
+/// silent, and 0 is forever. `reopen` is for a provider that turns the request down for now.
 pub struct Request {
     pub model: Model,
     pub api_key: str,
@@ -20,6 +20,7 @@ pub struct Request {
     pub long_cache: bool = false,
     pub session_id: str = "",
     pub timeout_ms: u64 = 300_000,
+    pub reopen: pi_blood.ai.provider_retry.Policy = pi_blood.ai.provider_retry.Policy {},
 }
 
 /// The tokens to think with. The reply comes out of the same limit, so some are kept for it.
@@ -165,7 +166,7 @@ pub fn exchange(
     headers: Vec<(str, str)>,
     body: str,
     on_sse: http.SseEvent -> bool fails E,
-) needs { http.Client } fails { Failure, E } {
+) needs { http.Client, std.sys.Clock } fails { Failure, E } {
     exchange_from(request, path, headers, body) { arrival =>
         match arrival { .Open => false, .Event(event) => on_sse(event)? }
     }?
@@ -181,7 +182,7 @@ pub fn exchange_from(
     headers: Vec<(str, str)>,
     body: str,
     on_arrival: Arrival -> bool fails E,
-) needs { http.Client } fails { Failure, E } {
+) needs { http.Client, std.sys.Clock } fails { Failure, E } {
     let sse = http.SseParser.new()
     let opened = false
     exchange_opened(request, path, headers, body) { chunk =>
@@ -199,7 +200,7 @@ pub fn exchange_bytes(
     headers: Vec<(str, str)>,
     body: str,
     on_chunk: [u8] -> bool fails E,
-) needs { http.Client } fails { Failure, E } {
+) needs { http.Client, std.sys.Clock } fails { Failure, E } {
     exchange_opened(request, path, headers, body) { chunk => !chunk.is_empty() && on_chunk(chunk)? }?
 }
 
@@ -210,20 +211,40 @@ priv fn exchange_opened(
     headers: Vec<(str, str)>,
     body: str,
     on_chunk: [u8] -> bool fails E,
-) needs { http.Client } fails { Failure, E } {
-    let name = request.model.provider.clone()
+) needs { http.Client, std.sys.Clock } fails { Failure, E } {
     let query = if request.model.query.is_empty() { "" } else { "?${request.model.query}" }
+    let url = "${request.model.base_url}$path$query"
     let all = headers.clone()
     for header in request.model.headers { all.push(header.clone()) }
-    let post = prepared(request, http.ClientRequest.post("${request.model.base_url}$path$query").with_json_body(body), all)?
-    let opened = http.Client.open(post) catch { e => fail client_failure(e) }
-    let (status, reply_headers, handle) = http.OpenedResponse.into_parts(move opened)
+    let retry: u64 = 0
+    let handle = loop {
+        let post = prepared(request, http.ClientRequest.post(url).with_json_body(body), all)?
+        let refusal = try { break open(request.model.provider, move post)? } catch { r => r }
+        pi_blood.ai.provider_retry.wait_to_reopen(request.reopen, request.model.provider, retry, refusal)?
+        retry += 1
+    }
     defer http.Client.close_body_quiet(move handle)
-    if status != 200 { fail read_error(name, status, reply_headers, mut handle)? }
     let done = on_chunk([])?
     while !done {
         let chunk = http.Client.read_body(mut handle, 16_384) catch { e => fail client_failure(e) }
         done = on_chunk(chunk.data)? || chunk.done
+    }
+}
+
+/// The reply to `post`, once the provider has accepted it.
+priv fn open(name: str, move post: http.ClientRequest) -> http.BodyHandle needs { http.Client, std.sys.Clock } fails { pi_blood.ai.provider_retry.Refusal } {
+    let opened = http.Client.open(post) catch { e => {
+        let failure = client_failure(e)
+        fail pi_blood.ai.provider_retry.Refusal { again: failure.stop is .Error && failure.retryable, failure }
+    } }
+    let (status, headers, handle) = http.OpenedResponse.into_parts(move opened)
+    if status == 200 { return move handle }
+    defer http.Client.close_body_quiet(move handle)
+    let failure = read_error(name, status, mut handle) catch { f => f }
+    fail pi_blood.ai.provider_retry.Refusal {
+        again: failure.stop is .Error && pi_blood.ai.provider_retry.is_worth_another(status, headers),
+        advised_ms: pi_blood.ai.provider_retry.advised_ms(headers),
+        failure,
     }
 }
 
@@ -266,29 +287,23 @@ priv fn read_events(
 priv fn client_failure(error: http.ClientError) -> Failure {
     if error is http.ClientError.Request { kind: .Cancelled, .. } { return Failure { stop: .Aborted, error: "cancelled" } }
     let retryable = error is http.ClientError.Request { kind: .Connect { .. } | .Dns { .. } | .Timeout { .. } | .Transport { .. } | .BodyRead { .. }, .. }
-    Failure { stop: .Error, error: http.ClientError.describe(error), retryable }
+    let said = http.ClientError.describe(error)
+    Failure { stop: .Error, retryable: retryable || pi_blood.ai.passing.may_pass(said), error: said }
 }
 
 /// What a refused request says went wrong. A proxy's error page is not JSON, so it shows its status.
-priv fn read_error(name: str, status: u16, headers: http.ClientHeaders, mut handle: http.BodyHandle) -> Failure needs { http.Client } fails { Failure } {
+priv fn read_error(name: str, status: u16, mut handle: http.BodyHandle) -> Failure needs { http.Client } fails { Failure } {
     let data = std.bytes.Bytes.new()
     while data.len() < 65_536 {
         let chunk = http.Client.read_body(mut handle, 16_384) catch { e => fail client_failure(e) }
         data.push_bytes(chunk.data)
         if chunk.done { break }
     }
-    let passes = status is 408 | 409 | 429 || status >= 500
-    let retryable = if headers.get("x-should-retry") is .Some(advice) { advice == "true" } else { passes && !is_spent(std.text.from_utf8_lossy(data)) }
     let failure = reported_error(name, std.json.Cursor.new(data)) ?? plain_error(name, status, std.json.Cursor.new(data)) ?? Failure { stop: .Error, error: "$name returned HTTP $status" }
-    Failure { retryable, ..failure }
-}
-
-/// Whether an error is about money or Google's quota for a day. Those come as HTTP 429 too, but
-/// waiting does not help:
-/// https://developers.openai.com/api/docs/guides/error-codes
-/// https://platform.claude.com/docs/en/api/errors
-priv fn is_spent(body: str) -> bool {
-    body.contains("spend_limit") || body.contains("usage_limit") || body.contains("credit_balance") || body.contains("insufficient_quota") || body.contains("PerDay")
+    // The words that tell a spent allowance from a rate limit can be outside of the message.
+    let spent = pi_blood.ai.passing.is_spent(std.text.from_utf8_lossy(data))
+    let passes = pi_blood.ai.passing.is_passing_status(status) || failure.retryable || pi_blood.ai.passing.may_pass(failure.error)
+    Failure { retryable: passes && !spent, ..failure }
 }
 
 /// Reads the `error` object that the providers send. OpenAI's `code` says more than its `type`, but
@@ -297,7 +312,8 @@ priv fn is_spent(body: str) -> bool {
 pub fn reported_error(name: str, data: std.json.Cursor) -> Failure fails { std.json.Bad } {
     let error = data.field("error")?
     let kind = error.opt_str("status")? ?? error.opt_str("code")? ?? error.field("type")?.as_str()?
-    Failure { stop: .Error, error: "$name error: ${error.field("message")?.as_str()?} ($kind)", retryable: is_passing(kind) }
+    let said = "$name error: ${error.field("message")?.as_str()?} ($kind)"
+    Failure { stop: .Error, retryable: passes(kind, said), error: said }
 }
 
 /// Reads an error that is only a `message`, as Mistral and Amazon send them, or Mistral's `detail`.
@@ -307,8 +323,13 @@ priv fn plain_error(name: str, status: u16, data: std.json.Cursor) -> Failure fa
     Failure { stop: .Error, error: "$name error: $said (HTTP $status)" }
 }
 
+/// Whether asking again can work after an error of `kind` with the text `message`.
+pub fn passes(kind: str, message: str) -> bool {
+    pi_blood.ai.passing.may_pass(message) || is_passing(kind) && !pi_blood.ai.passing.is_spent(message)
+}
+
 /// Whether `kind`, a provider's name for an error inside a reply, means that asking again can work.
-pub fn is_passing(kind: str) -> bool {
+priv fn is_passing(kind: str) -> bool {
     kind is "api_error" | "overloaded_error" | "rate_limit_error" | "timeout_error"
         | "rate_limit_exceeded" | "server_error" | "server_is_overloaded" | "slow_down"
         // https://ai.google.dev/gemini-api/docs/troubleshooting

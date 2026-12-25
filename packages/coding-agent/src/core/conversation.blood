@@ -91,7 +91,13 @@ pub enum Progress {
     User { message: pi_blood.ai.message.Message },
     CompactionStart { reason: CompactionReason },
     /// `Err` holds why nothing was compacted. The run goes on, except after an `Overflow`.
-    CompactionEnd { reason: CompactionReason, outcome: Result<Compacted, str> },
+    /// `again` is whether the model is now asked again for the reply that failed.
+    CompactionEnd { reason: CompactionReason, outcome: Result<Compacted, str>, again: bool },
+    /// The model has nothing more to do, and what was reported is a whole run. A compaction or a new
+    /// request can still follow.
+    RunEnd,
+    /// The session has a new entry that is not a message.
+    Appended { entry: std.json.Value },
     /// The reply failed, and the model is asked again after a wait.
     RetryWait { wait: pi_blood.ai.retry.Wait },
     /// Ends what the first `RetryWait` began, `attempt` retries later. Without an `error` one worked.
@@ -115,7 +121,7 @@ pub fn Progress.compaction_notice(progress: Progress) -> Option<str> {
         .RetryWait(wait) => .Some("Trying again in ${(wait.delay_ms + 999) / 1000} s (${wait.attempt} of ${wait.max_attempts})"),
         .SummaryRetry(.Wait(wait)) => .Some("${wait.error}\nAsking for the summary again (${wait.attempt} of ${wait.max_attempts})"),
         .Problem(message) => .Some(message.clone()),
-        .Agent(_) | .User(_) | .RetryEnd { .. } | .SummaryRetry(_) => .None,
+        .Agent(_) | .User(_) | .RetryEnd { .. } | .SummaryRetry(_) | .RunEnd | .Appended(_) => .None,
     }
 }
 
@@ -329,7 +335,7 @@ pub fn Conversation.run(
     needs { http.Client, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
     fails { ConversationError }
 {
-    c.run_inputs(cancel, { => [Input { text: text.clone() } for text in incoming()] }, report)?
+    c.run_inputs(cancel, { => [Input { text: text.clone() } for text in incoming()] }, { => false }, report)?
 }
 
 /// Runs until the model stops calling tools, and returns why it stopped. `cancel` ends it early,
@@ -337,9 +343,10 @@ pub fn Conversation.run(
 /// `AssistantEnd`.
 /// `incoming` is asked before every model request for the user messages to add, `/skill:name`
 /// expanded: the prompt first, then whatever is to steer the run between tool rounds.
-/// A context that is nearly full is compacted before a request. One that the provider refuses as
-/// too long is compacted and sent again, once. After a failure that may pass, the model is asked again
-/// as the `retry` settings say.
+/// `waiting` is whether the caller has more for the model, for which it then runs this again.
+/// A context that is nearly full is compacted before a request and after the last one. One that the
+/// provider refuses as too long is compacted and sent again, once. After a failure that may pass, the
+/// model is asked again as the `retry` settings say. A reply that is asked for again leaves the context.
 /// Each message is saved before it is reported. One that cannot be saved ends the run by
 /// cancelling `cancel`, and is dropped along with what follows it.
 /// It can run in a `fork`; the system `Env` cannot, so tools get the copy that `start` took.
@@ -347,6 +354,7 @@ pub fn Conversation.run_inputs(
     mut c: Conversation,
     cancel: std.tasks.CancelSource,
     incoming: () -> Vec<Input>,
+    waiting: () -> bool,
     report: Progress -> (),
 ) -> pi_blood.ai.message.StopReason
     needs { http.Client, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
@@ -358,11 +366,12 @@ pub fn Conversation.run_inputs(
     // The number of the last retry, whether it has been asked for or is waited for.
     let attempt: u64 = 0
     loop {
-        if c.auto_compact && c.is_nearly_full() { let _ = c.auto_compact(.Threshold, cancel, report) }
+        if c.auto_compact && is_nearly_full(c) { let _ = compact_unasked(mut c, .Threshold, false, cancel, report) }
         // The prompt still joins the conversation; what is to steer the run stays with the caller.
         if asked && cancel.is_cancelled() { return .Aborted }
         asked = true
         for input in incoming() {
+            recovered = false
             let message = c.add_user_message(input)?
             report(.User(message))
         }
@@ -371,31 +380,28 @@ pub fn Conversation.run_inputs(
         let offer = pi_blood.coding_agent.mcp.Mcp.offer(c.messages.view_of(), cancel)
         for problem in offer.problems { report(.Problem(problem.clone())) }
         let stop = c.run_round(offer, cancel) { event => report(.Agent(event.clone())) }?
-        if stop is .Error && c.wait_to_retry(attempt, cancel, { wait =>
+        if stop is .Error && next_wait(c, attempt) is .Some(wait) {
             attempt = wait.attempt
             report(.RetryWait(wait.clone()))
-        }) { continue }
+            omit_last(mut c, report)?
+            if pi_blood.ai.retry.sit_out(wait, cancel) { continue }
+            report(.RetryEnd { attempt, error: .Some("Retry cancelled") })
+            return stop
+        }
         if attempt > 0 {
             report(.RetryEnd { attempt, error: if stop is .Error | .Aborted { c.last_error() } else { .None } })
             attempt = 0
         }
-        if c.auto_compact && stop is .Error && !recovered && overflowed(c) {
-            recovered = true
-            if !c.auto_compact(.Overflow, cancel, report) { return stop }
-        } else if !(stop is .ToolUse && c.ends_with_tool_result()) {
-            return stop
-        }
+        if cancel.is_cancelled() && c.ends_with_tool_result() { add_cut_reply(mut c, report)? }
+        if !(stop is .Error | .Length) { recovered = false }
+        if stop is .ToolUse && c.ends_with_tool_result() { continue }
+        if stop is .Aborted || cancel.is_cancelled() || !(stop is .Error) && waiting() { return stop }
+        if !settle_context(mut c, stop, recovered, cancel, report)? { return stop }
+        recovered = true
     }
 }
 
-/// Whether to ask again now that the last reply has failed. If so, this has waited.
-priv fn Conversation.wait_to_retry(c: Conversation, retries: u64, cancel: std.tasks.CancelSource, on_wait: pi_blood.ai.retry.Wait -> ()) -> bool needs { std.sys.Clock } {
-    if c.messages.is_empty() { return false }
-    let .Assistant(reply) = c.messages[c.messages.len() - 1] else { return false }
-    pi_blood.ai.retry.wait_to_retry(c.retry_settings(), reply, retries, cancel, on_wait)
-}
-
-priv fn Conversation.retry_settings(c: Conversation) -> pi_blood.ai.retry.Settings {
+priv fn retry_settings(c: Conversation) -> pi_blood.ai.retry.Settings {
     let retry = c.settings.retry
     pi_blood.ai.retry.Settings {
         enabled: c.auto_retry, max_retries: retry.max_retries, base_delay_ms: retry.base_delay_ms, max_agent_delay_ms: retry.max_agent_delay_ms,
@@ -426,6 +432,20 @@ priv fn Conversation.add_user_message(mut c: Conversation, input: Input) -> pi_b
     save(mut c.session, .Message(message.clone()))?
     c.messages.push(message.clone())
     message
+}
+
+/// The reply to tool results that the model was not to see any more. It keeps the turns whole.
+priv fn add_cut_reply(mut c: Conversation, report: Progress -> ())
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { ConversationError }
+{
+    let reply = pi_blood.ai.message.Assistant {
+        stop: .Aborted, error: .Some("Cancelled before the model replied"), duration_ms: .Some(0), thinking: .Some(c.thinking),
+        ..pi_blood.ai.provider.unfinished_reply(c.model.api, c.model.provider, c.model.id, now_ms())
+    }
+    save(mut c.session, .Message(.Assistant(reply.clone())))?
+    c.messages.push(.Assistant(reply.clone()))
+    report(.Agent(.AssistantEnd(reply)))
 }
 
 priv fn now_ms() -> u64 needs { std.sys.Clock } {
@@ -514,26 +534,17 @@ priv fn Conversation.ends_with_tool_result(c: Conversation) -> bool {
     !c.messages.is_empty() && c.messages[c.messages.len() - 1] is .ToolResult(_)
 }
 
-priv fn Conversation.is_nearly_full(c: Conversation) -> bool {
+priv fn is_nearly_full(c: Conversation) -> bool {
     let used = pi_blood.coding_agent.compaction.context_tokens(c.messages.view_of())
     pi_blood.coding_agent.compaction.should_compact(used, c.model.context_window, c.budget.reserve)
 }
 
-/// Whether the last request was refused because the context is too long. OpenAI documents an error
-/// code for that. Anthropic documents only this message, under the type of every invalid request:
-/// https://platform.claude.com/docs/en/build-with-claude/context-windows
-/// https://developers.openai.com/api/docs/guides/error-codes
-priv fn overflowed(c: Conversation) -> bool {
-    if c.messages.is_empty() { return false }
-    let .Assistant(reply) = c.messages[c.messages.len() - 1] else { return false }
-    let error = reply.error.clone() ?? ""
-    error.contains("prompt is too long") || error.contains("context_length_exceeded")
-}
-
 /// Compacts and reports it. Returns whether it did. With nothing to summarise it reports nothing.
-priv fn Conversation.auto_compact(
+/// `again` is whether the model is asked again if it did.
+priv fn compact_unasked(
     mut c: Conversation,
     reason: CompactionReason,
+    again: bool,
     cancel: std.tasks.CancelSource,
     report: Progress -> (),
 ) -> bool needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
@@ -543,7 +554,7 @@ priv fn Conversation.auto_compact(
         ConversationError { message } => .Err(message),
     }
     let done = outcome.is_ok()
-    report(.CompactionEnd { reason, outcome })
+    report(.CompactionEnd { reason, outcome, again: again && done })
     done
 }
 
@@ -613,7 +624,7 @@ priv fn summarise(c: Conversation, request: pi_blood.ai.message.Message, extra: 
     let retries: u64 = 0
     let reply = loop {
         let reply = ask(c, pi_blood.coding_agent.compaction.SYSTEM_PROMPT, [question.clone()], [], cancel) { _ => () }
-        let again = pi_blood.ai.retry.wait_to_retry(c.retry_settings(), reply, retries, cancel) { wait => report(.SummaryRetry(.Wait(wait.clone()))) }
+        let again = pi_blood.ai.retry.wait_to_retry(retry_settings(c), reply, retries, cancel) { wait => report(.SummaryRetry(.Wait(wait.clone()))) }
         if !again { break reply }
         retries += 1
         report(.SummaryRetry(.Start))
@@ -677,6 +688,8 @@ priv enum Record {
     Thinking { level: pi_blood.ai.message.ThinkingLevel },
     Name { name: str },
     Label { target: str, label: Option<str> },
+    /// Takes the message of the entry `target` out of the context.
+    Omission { target: str },
     BranchSummary { from: str, summary: str, details: std.json.Value, usage: std.json.Value },
 }
 
@@ -693,6 +706,7 @@ priv fn save(mut session: pi_blood.coding_agent.session.Session, record: Record)
             .Thinking(level) => session.append_thinking_change(level)?,
             .Name(name) => session.append_session_info(name)?,
             .Label { target, label } => session.append_label(target, label)?,
+            .Omission { target } => session.append_omission(target)?,
             .BranchSummary { from, summary, details, usage } => session.append_branch_summary(from, summary, details, usage)?,
         }
     } catch {
@@ -732,7 +746,8 @@ priv fn ask(
             let question = pi_blood.ai.provider.Request {
                 model, api_key: ready.api_key.clone(), system: system.clone(), messages: messages.clone(), tools: tools.clone(),
                 thinking: c.thinking, budgets: c.settings.thinking_budgets,
-                timeout_ms: c.settings.retry.provider_timeout_ms,
+                timeout_ms: c.settings.retry.provider_timeout_ms, session_id: c.session.id.clone(),
+                reopen: pi_blood.ai.provider_retry.Policy { retries: c.settings.retry.provider_max_retries, max_delay_ms: c.settings.retry.provider_max_retry_delay_ms },
                 long_cache: c.registry.env_of(c.model.provider).get("PI_CACHE_RETENTION") == .Some("long"),
             }
             pi_blood.ai.provider.stream(question, emit)

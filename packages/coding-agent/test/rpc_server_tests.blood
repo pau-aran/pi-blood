@@ -111,7 +111,7 @@ test "abort, new_session and the end of stdin each kill a running command" {
         provide { std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
             let (records, left) = interrupt(r#"{"id":"x","type":"abort"}"#)?
             assert left == 0
-            assert pi_blood.coding_agent.rpc.shape(records).ends_with("tool_execution_end message_start:toolResult message_end:toolResult turn_end agent_end agent_settled response response")
+            assert pi_blood.coding_agent.rpc.shape(records).ends_with("tool_execution_end message_start:toolResult message_end:toolResult turn_end turn_start message_start:assistant message_end:assistant turn_end agent_end agent_settled response response")
             assert answer(records, "m").contains("Command aborted")
         }
         provide { std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
@@ -206,7 +206,7 @@ priv fn run_and_abort_late(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State
     provide { pi_blood.coding_agent.mcp.Mcp.None, LateAbort(cancel) } { run_agent(state, cancels, mut c, cancel) }
 }
 
-test "an abort that comes after the last reply lets the queue go on under a new way to cancel" {
+test "an abort that comes after the last reply leaves the queue and a new way to cancel" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         provide { std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig { default_reply: .Some(pi_blood.coding_agent.conversation.says("Hello")) }) } {
             let conversation = pi_blood.coding_agent.conversation.start_test("/")?
@@ -220,8 +220,7 @@ test "an abort that comes after the last reply lets the queue go on under a new 
             let usable_again = cancels.with { k => !k.work.is_cancelled() }
             let left = std.sync.Mutex.into_inner(move shared)
             close_cancels(std.sync.Mutex.into_inner(move cancels))
-            assert goes_on && usable_again
-            assert pi_blood.coding_agent.rpc.said(left.begin_turn(1)) == ["later"]
+            assert !goes_on && usable_again && left.has_queued()
         }
     }
 }
@@ -449,15 +448,15 @@ test "set_auto_retry turns retries on, and abort_retry ends the wait for one" {
             ])?
             assert answer(records, "r").contains(r#""success":true"#) && answer(records, "c").contains(r#""success":true"#)
             assert answer(records, "a").contains(r#""success":true"#) && answer(records, "again").contains(r#""success":true"#)
-            assert records.contains("{\"type\":\"auto_retry_end\",\"success\":false,\"attempt\":1,\"finalError\":\"anthropic returned HTTP 503\"}\n")
+            assert records.contains("{\"type\":\"auto_retry_end\",\"success\":false,\"attempt\":1,\"finalError\":\"Retry cancelled\"}\n")
             assert records.contains("{\"type\":\"agent_settled\",\"aborted\":false}\n")
             assert answer(records, "g").contains(r#""autoCompactionEnabled":false"#)
         }
     }
 }
 
-test "a message queued before an abort is answered after it, and one before the end of stdin is not" {
-    for (last, requests) in [(r#"{"id":"x","type":"abort"}"#, 2u64), ("", 1)] {
+test "a message queued before an abort or the end of stdin is not answered" {
+    for last in [r#"{"id":"x","type":"abort"}"#, ""] {
         provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
             provide { std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
                 let records = serve("/", .Unsaved, [pi_blood.coding_agent.conversation.calls("bash", r#"{"command":"sleep 300"}"#), pi_blood.coding_agent.conversation.says("Later")], [
@@ -466,8 +465,8 @@ test "a message queued before an abort is answered after it, and one before the 
                     (r#""id":"s""#, last.clone()),
                     (r#""id":"x""#, ""),
                 ])?
-                assert http.ClientStubCtrl.request_count() == requests
-                assert records.contains("{\"type\":\"agent_settled\",\"aborted\":${requests == 1}}\n")
+                assert http.ClientStubCtrl.request_count() == 1
+                assert records.contains("{\"type\":\"agent_settled\",\"aborted\":true}\n")
             }
         }
     }

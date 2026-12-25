@@ -241,7 +241,7 @@ test "steering goes one per turn and a follow-up waits for the agent to stop" {
     assert shape(s.after_run(.Stop).records) == "agent_end agent_settled"
 }
 
-test "queued messages go on after an abort, which is answered once nothing runs" {
+test "queued messages stay behind after an abort, which is answered once nothing runs" {
     let s = idle()
     let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
     let _ = start_turn(mut s, 1)
@@ -250,13 +250,10 @@ test "queued messages go on after an abort, which is answered once nothing runs"
     assert aborting.execute && aborting.records.is_empty()
     let _ = event(mut s, reply([], .Aborted))
     let step = s.after_run(.Aborted)
-    assert step.execute && shape(step.records) == "agent_end"
-    assert start_turn(mut s, 3)[3].contains("later")
-    let _ = event(mut s, reply([], .Stop))
-    let last = s.after_run(.Stop)
-    assert !last.execute && shape(last.records) == "agent_end agent_settled response"
-    assert last.records[1].contains("\"aborted\":false")
-    assert last.records[2] == "{\"id\":\"a\",\"type\":\"response\",\"command\":\"abort\",\"success\":true}\n"
+    assert !step.execute && shape(step.records) == "agent_end agent_settled response"
+    assert step.records[1].contains("\"aborted\":true")
+    assert send(mut s, r#"{"type":"get_state"}"#).records[0].contains(r#""pendingMessageCount":1"#)
+    assert step.records[2] == "{\"id\":\"a\",\"type\":\"response\",\"command\":\"abort\",\"success\":true}\n"
 }
 
 test "an abort with an empty queue settles, and so does leaving the session with a full one" {
@@ -424,8 +421,8 @@ test "compaction is announced, answered and replaces the conversation" {
     assert s.handle(request).records == ["{\"type\":\"compaction_start\",\"reason\":\"manual\"}\n"]
     assert send(mut s, r#"{"type":"get_state"}"#).records[0].contains(r#""isCompacting":true"#)
     let records = s.compaction_ended(request, compacted(), false)
-    assert records[0].contains(r#""aborted":false,"willRetry":false,"result":{"summary":"S","firstKeptEntryId":"e1","tokensBefore":900,"estimatedTokensAfter":2,"usage":{"input":100,"output":5,"#)
-    assert records[0].contains(r#""details":{"readFiles":["/a"]}}"#)
+    assert records[0].contains(r#""reason":"manual","result":{"summary":"S","firstKeptEntryId":"e1","tokensBefore":900,"estimatedTokensAfter":2,"usage":{"input":100,"output":5,"#)
+    assert records[0].contains(r#""details":{"readFiles":["/a"]}},"aborted":false,"willRetry":false}"#)
     assert records[1].contains(r#""command":"compact","success":true,"data":{"summary":"S""#)
     assert s.messages.len() == 1
     let _ = s.handle(request)
@@ -452,11 +449,15 @@ test "a compaction inside a run keeps what the run added, and one for overflow r
     let _ = start_turn(mut s, 1)
     assert shape(s.progress(.CompactionStart { reason: .Threshold }, false)) == "compaction_start"
     assert send(mut s, r#"{"type":"prompt","message":"m","streamingBehavior":"steer"}"#).records.len() == 2
-    assert s.progress(.CompactionEnd { reason: .Threshold, outcome: compacted() }, false)[0].contains(r#""reason":"threshold","aborted":false,"willRetry":false,"result""#)
+    let done = s.progress(.CompactionEnd { reason: .Threshold, outcome: compacted(), again: false }, false)[0].clone()
+    assert done.contains(r#""reason":"threshold","result""#) && done.ends_with("\"aborted\":false,\"willRetry\":false}\n")
     assert s.messages.len() == 1
-    let ended = s.progress(.CompactionStart { reason: .Overflow }, false)
+    let ended = s.progress(.RunEnd, false)
+    ended.append_move(s.progress(.CompactionStart { reason: .Overflow }, false))
     assert shape(ended) == "agent_end compaction_start" && ended[0].contains(r#""content":[{"type":"text","text":"go"}]"#)
-    assert s.progress(.CompactionEnd { reason: .Overflow, outcome: compacted() }, false)[0].contains(r#""reason":"overflow","aborted":false,"willRetry":true"#)
+    assert s.progress(.CompactionEnd { reason: .Overflow, outcome: compacted(), again: true }, false)[0].ends_with("\"aborted\":false,\"willRetry\":true}\n")
+    let failed = s.progress(.CompactionEnd { reason: .Overflow, outcome: .Err("no"), again: false }, false)
+    assert failed == ["{\"type\":\"compaction_end\",\"reason\":\"overflow\",\"aborted\":false,\"willRetry\":false,\"errorMessage\":\"Context overflow recovery failed: no\"}\n"]
     assert shape(start_turn(mut s, 2)).starts_with("agent_start turn_start")
 }
 
@@ -582,15 +583,27 @@ test "a retry ends the agent run and starts another" {
     records.append_move(s.progress(.Agent(reply([.Text { text: "ok" }], .Stop)), false))
     records.append_move(s.progress(.RetryEnd { attempt: 1, error: .None }, false))
     records.append_move(s.after_run(.Stop).records.clone())
-    assert shape(records) == "agent_start turn_start message_start:user message_end:user message_start:assistant message_end:assistant turn_end agent_end auto_retry_start agent_start turn_start message_start:assistant message_end:assistant turn_end auto_retry_end agent_end agent_settled"
+    assert shape(records) == "agent_start turn_start message_start:user message_end:user message_start:assistant message_end:assistant turn_end agent_end auto_retry_start agent_start turn_start message_start:assistant message_end:assistant auto_retry_end turn_end agent_end agent_settled"
     assert records[7].ends_with("\"willRetry\":true}\n") && records[15].ends_with("\"willRetry\":false}\n")
     assert records[8] == "{\"type\":\"auto_retry_start\",\"attempt\":1,\"maxAttempts\":3,\"delayMs\":2000,\"errorMessage\":\"529 overloaded\"}\n"
-    assert records[14] == "{\"type\":\"auto_retry_end\",\"success\":true,\"attempt\":1}\n"
+    assert records[13] == "{\"type\":\"auto_retry_end\",\"success\":true,\"attempt\":1}\n"
 }
 
 test "a retry given up reports the last error" {
     let s = idle()
+    let _ = s.progress(waits(3), false)
     assert s.progress(.RetryEnd { attempt: 3, error: .Some("529 overloaded") }, false) == ["{\"type\":\"auto_retry_end\",\"success\":false,\"attempt\":3,\"finalError\":\"529 overloaded\"}\n"]
+}
+
+test "a message taken out of the context is an entry, and gone from the messages" {
+    let s = idle()
+    let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
+    let _ = start_turn(mut s, 1)
+    let _ = s.progress(.Agent(reply([], .Error)), false)
+    let before = s.messages.len()
+    let entry = std.json.Value.parse_bytes(std.bytes.of_str(r#"{"type":"context_edit","id":"b","targetId":"a","replacement":null}"#))?
+    assert s.progress(.Appended(entry.clone()), false) == ["{\"type\":\"entry_appended\",\"entry\":${entry.encode()}}\n"]
+    assert s.messages.len() == before - 1
 }
 
 test "retries of a summary name what it is for" {

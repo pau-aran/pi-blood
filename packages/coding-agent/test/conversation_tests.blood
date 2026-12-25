@@ -264,6 +264,8 @@ priv fn overflowed_after(model: str, move reply: http.StubReply) -> bool
     let keys = std.sys.EnvMap.from([("ANTHROPIC_API_KEY", "test-key"), ("OPENAI_API_KEY", "test-key")])?
     provide { std.sys.Env.Fixed(keys), http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([reply]) } {
         let c = start(.Some(model.clone()), "/", .Unsaved, pi_blood.coding_agent.settings.load_settings("/", "/.pi/agent", "/", .Some(false)), pi_blood.coding_agent.registry.load("/.pi/agent", std.sys.Env.snapshot()))?
+        // A refused reply would leave the conversation to make room.
+        c.auto_compact = false
         let cancel = std.tasks.CancelSource.new()
         defer cancel.close()
         let _ = c.run_turn("one", cancel) { _ => () }?
@@ -297,6 +299,8 @@ priv fn describe(progress: Progress) -> str {
         .RetryEnd { attempt, error } => if error is .Some(reason) { "gave-up$attempt:$reason " } else { "recovered$attempt " },
         .SummaryRetry(step) => match step { .Wait(_) => "summary-wait ", .Start => "summary-again ", .Finished => "summary-done " },
         .Problem(_) => "problem ",
+        .RunEnd => "end ",
+        .Appended(_) => "omitted ",
     }
 }
 
@@ -353,7 +357,7 @@ test "a failed summary leaves the conversation whole and the turn goes on" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel(script) } {
         let c = start_test("/")?
         let (stop, reports) = run_long_turn(mut c)?
-        assert stop == .Stop && reports == "user reply tool threshold failed reply "
+        assert stop == .Stop && reports == "user reply tool threshold failed reply end threshold failed "
         assert sent(3)?.contains("\"one\"") && c.messages().len() == 6
     }
 }
@@ -379,8 +383,8 @@ test "a refusal to summarise leaves the conversation whole" {
 
 test "a request that is too long is compacted and sent again once" {
     for (last, stop, reports) in [
-        (says("Done"), pi_blood.ai.message.StopReason.Stop, "user reply overflow compacted reply "),
-        (too_long(), .Error, "user reply overflow compacted reply "),
+        (says("Done"), pi_blood.ai.message.StopReason.Stop, "user reply end omitted overflow compacted reply "),
+        (too_long(), .Error, "user reply end omitted overflow compacted reply end failed "),
     ] {
         provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([says("First"), too_long(), says("Notes"), last.clone()]) } {
             let c = start_test("/")?
@@ -394,8 +398,57 @@ test "a request that is too long is compacted and sent again once" {
 test "a request that stays too long because its summary failed ends the turn" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([says("First"), too_long(), says("Not", "max_tokens")]) } {
         let c = start_test("/")?
-        assert run_long_turn(mut c)? == (.Error, "user reply overflow failed ")
-        assert http.ClientStubCtrl.request_count() == 3 && c.messages().len() == 4
+        assert run_long_turn(mut c)? == (.Error, "user reply end omitted overflow failed ")
+        assert http.ClientStubCtrl.request_count() == 3 && c.messages().len() == 3
+    }
+}
+
+/// A reply of `output` tokens to a request of `input`.
+priv fn measured(stop: str, input: u64, output: u64) -> http.StubReply {
+    let sse = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"$stop\"},\"usage\":{\"input_tokens\":$input,\"output_tokens\":$output}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+    .Ok { status: 200, body: std.bytes.of_str(sse) }
+}
+
+test "a full context is compacted after the last reply, and a reply cut short is asked for again" {
+    for (answer, stop, reports) in [
+        (measured("end_turn", 990_000, 10), pi_blood.ai.message.StopReason.Stop, "user reply end threshold compacted "),
+        // The provider took more than the model can, and says nothing.
+        (measured("end_turn", 1_000_001, 10), .Stop, "user reply end overflow compacted "),
+        (measured("max_tokens", 50_000, 100), .Stop, "user reply end omitted overflow compacted reply "),
+        (measured("max_tokens", 50_000, 128_000), .Length, "user reply "),
+    ] {
+        provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([says("First"), answer.clone(), says("Notes"), says("Done")]) } {
+            let c = start_test("/")?
+            assert run_long_turn(mut c)? == (stop, reports.clone())
+        }
+    }
+}
+
+test "messages that wait go on with the run before its context is looked at" {
+    provide { std.sys.Host, std.tasks.PoolTasks, pi_blood.coding_agent.mcp.Mcp.None, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([measured("end_turn", 990_000, 10)]) } {
+        let c = start_test("/")?
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let prompts: Vec<Input> = [Input { text: "go" }]
+        let reports = ""
+        let _ = c.run_inputs(cancel, { => std.mem.take(mut prompts) }, { => true }) { progress => reports.push(describe(progress)) }?
+        assert reports == "user reply "
+    }
+}
+
+test "a cancel during a command leaves a reply that says so" {
+    provide { std.sys.Host, std.tasks.PoolTasks, pi_blood.coding_agent.mcp.Mcp.None, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([calls("read", "{}")]) } {
+        let c = start_test("/")?
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let prompts: Vec<str> = ["go"]
+        let reports = ""
+        let _ = c.run(cancel, { => std.mem.take(mut prompts) }) { progress =>
+            reports.push(describe(progress))
+            if progress is .Agent(.ToolMessage(_)) { cancel.cancel() }
+        }?
+        assert reports == "user reply tool reply " && c.messages().len() == 4
+        assert c.messages()[3] is .Assistant(reply) && reply.stop is .Aborted
     }
 }
 

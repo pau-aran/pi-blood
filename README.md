@@ -234,7 +234,7 @@ and answers any other with an error:
 - `get_commands`, for the prompt templates and skills
 - `bash`, `abort_bash`
 
-An `abort` lets queued messages go on; send `clear_queue` first to keep them back. Messages can have
+After an `abort`, queued messages stay queued until the next `prompt`; `clear_queue` removes them. Messages can have
 `images`. During a run, a new model, thinking level or session name and the two `set_auto` commands take effect
 when it ends, and so do queries for entries when the session is not saved. Closing stdin, or SIGTERM, cancels
 what is running, kills its processes and exits; a second signal
@@ -258,9 +258,12 @@ mode. Use `/trust` to save a decision for future runs. Context files and the ini
 lookup do not require trust. Trust does not sandbox tools.
 
 A request that fails for a reason that may pass, such as an overloaded provider, is sent again up to three
-times, after two, four and eight seconds. The `retry` settings change that.
+times, after two, four and eight seconds. The `retry` settings change that, and with `retry.provider.maxRetries`
+the request itself is opened again first, as soon as the provider's `retry-after` allows. A reply that failed stays
+in the session, but the model does not see it.
 
-When the context is nearly full, a summary replaces its older messages.
+When the context is nearly full, a summary replaces its older messages. That also happens, once, when the
+provider finds a request too long or cuts the reply short, and the model is then asked again.
 
 ## MCP servers
 
