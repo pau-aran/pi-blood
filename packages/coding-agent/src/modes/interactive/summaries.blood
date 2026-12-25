@@ -1,0 +1,81 @@
+/// The panels of what stands in for messages: the summary of a compaction or of a branch.
+namespace pi_blood.coding_agent.interactive
+
+/// Shows a session that goes on, which has been compacted `compactions` times.
+priv fn show_history(mut s: ViewState, items: [pi_blood.coding_agent.session.Shown], compactions: u64 = 0) {
+    show_items(mut s, items)
+    // The prompts are at hand in the editor.
+    for item in items {
+        if item is .Message(.User { content, .. }) { s.editor.remember(pi_blood.ai.message.text_of(content)) }
+    }
+    end_calls(mut s)
+    if compactions > 0 { say(mut s, "The session has been compacted ${if compactions == 1 { "once" } else { "$compactions times" }}") }
+}
+
+/// A session that ended during a call has no result for it.
+priv fn end_calls(mut s: ViewState) {
+    for entry in mut s.transcript { if entry.kind == .ToolRunning { entry.kind = .ToolFailed } }
+}
+
+/// Shows `items` below the transcript, as if they had just arrived.
+priv fn show_items(mut s: ViewState, items: [pi_blood.coding_agent.session.Shown]) {
+    for item in items {
+        match item {
+            .Message(message) => show_message(mut s, message),
+            .Command(run) => s.transcript.push(shell_entry(run)),
+            .Compaction { summary, tokens_before } => s.transcript.push(Entry { kind: .Compaction, text: summary.clone(), title: in_thousands(tokens_before) }),
+            .BranchSummary(summary) => s.transcript.push(Entry { kind: .Branch, text: summary.clone() }),
+        }
+    }
+}
+
+/// Shows the conversation anew after a compaction: what it kept, and below that the summary of the
+/// rest. `items` starts with that. Prompts on their way stay at the end.
+priv fn show_compacted(mut s: ViewState, items: [pi_blood.coding_agent.session.Shown]) {
+    let waiting: Vec<Entry> = []
+    for entry in s.transcript { if entry.is_expected { waiting.push(entry.clone()) } }
+    s.transcript = []
+    s.streaming = .None
+    s.said = .None
+    s.top = .None
+    if items.len > 0 && items[0] is .Compaction { tokens_before, .. } {
+        s.transcript.push(Entry { kind: .Kept, text: "", title: in_thousands(tokens_before) })
+        show_items(mut s, items[1..])
+        if s.transcript.len() == 1 { s.transcript = [] }
+        show_items(mut s, items[..1])
+    } else {
+        show_items(mut s, items)
+    }
+    end_calls(mut s)
+    s.transcript.append_move(waiting)
+}
+
+/// `n` with commas, such as `14,406`.
+priv fn in_thousands(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let rest = "00${n % 1000}"
+    "${in_thousands(n / 1000)},${rest[rest.len() - 3..]}"
+}
+
+priv fn push_summary(mut r: pi_blood.tui.StyledRows, entry: Entry, theme: pi_blood.coding_agent.theme.Theme, display: Display) {
+    let words = theme.style("customMessageText")
+    let (label, title) = match entry.kind {
+        .Kept => ("earlier messages compacted", ""),
+        .Compaction => ("compaction", "Compacted from ${entry.title} tokens"),
+        _ => ("branch", "Branch summary"),
+    }
+    pi_blood.tui.push_plain(mut r, "[$label]", tui.Style { bold: true, ..theme.style("customMessageLabel") })
+    r.rows.push([])
+    if entry.kind == .Kept {
+        pi_blood.tui.push_spans(mut r, [
+            pi_blood.tui.span("The summary below stands in for the messages before this point (${entry.title} tokens).", words),
+            pi_blood.tui.span(" /tree shows all of them.", theme.style("dim")),
+        ])
+    } else if display.full_output {
+        pi_blood.tui.push_markdown(mut r, "**$title**\n\n${entry.text}", theme.markdown(), .Styled(words))
+    } else if display.output_key.is_empty() {
+        pi_blood.tui.push_plain(mut r, title, words)
+    } else {
+        pi_blood.tui.push_spans(mut r, [pi_blood.tui.span("$title (", words), pi_blood.tui.span(display.output_key, theme.style("dim")), pi_blood.tui.span(" to expand)", words)])
+    }
+}
