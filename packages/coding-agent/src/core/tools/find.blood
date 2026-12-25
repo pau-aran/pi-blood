@@ -1,0 +1,97 @@
+/// The `find` built-in tool: searches for files and directories by glob pattern, respecting `.gitignore`.
+namespace pi_blood.coding_agent.find_tool
+
+const DEFAULT_LIMIT: u64 = 1000
+const MAX_BYTES: u64 = 50 * 1024
+
+pub fn spec() -> pi_blood.ai.message.ToolSpec {
+    pi_blood.ai.message.ToolSpec {
+        name: "find",
+        description: "Find files and directories matching a glob pattern, returning paths relative to the search directory and respecting .gitignore. Output stops at 1000 results or 50KB.",
+        parameters: r#"{"type":"object","properties":{"pattern":{"type":"string","description":"Glob pattern relative to the search directory, e.g. 'src/**/*.ts'. Without '/', e.g. '*.ts', it matches file names at any depth"},"path":{"type":"string","description":"Directory to search in (default: current directory)"},"limit":{"type":"integer","description":"Maximum number of results (default: 1000)"}},"required":["pattern"]}"#,
+    }
+}
+
+pub fn run(cwd: str, arguments: std.json.Value) -> str needs { std.sys.Fs } fails { pi_blood.coding_agent.file_tools.ToolError } {
+    let pattern = pattern_argument(arguments)?
+    let dir = resolve_dir(cwd, arguments)?
+    let limit = count_argument(arguments, "limit", DEFAULT_LIMIT)?
+    require_dir(dir)?
+    search(dir, walk.Glob.parse(pattern), limit)
+}
+
+priv fn pattern_argument(arguments: std.json.Value) -> str fails { pi_blood.coding_agent.file_tools.ToolError } {
+    let .Some(value) = arguments.get_view("pattern") else {
+        fail pi_blood.coding_agent.file_tools.ToolError { message: "pattern must be a non-empty string." }
+    }
+    let pattern = value.as_str() ?? ""
+    if pattern.is_empty() {
+        fail pi_blood.coding_agent.file_tools.ToolError { message: "pattern must be a non-empty string." }
+    }
+    pattern
+}
+
+priv fn resolve_dir(cwd: str, arguments: std.json.Value) -> str fails { pi_blood.coding_agent.file_tools.ToolError } {
+    let .Some(value) = arguments.get_view("path") else { return cwd.clone() }
+    if value.is_null() { return cwd.clone() }
+    let .Some(path) = value.as_str() else {
+        fail pi_blood.coding_agent.file_tools.ToolError { message: "path must be a string." }
+    }
+    if path.is_empty() { return cwd.clone() }
+    std.path.join(cwd, path)
+}
+
+priv fn count_argument(arguments: std.json.Value, key: str, fallback: u64) -> u64 fails { pi_blood.coding_agent.file_tools.ToolError } {
+    let .Some(value) = arguments.get_view(key) else { return fallback }
+    if value.is_null() { return fallback }
+    let count = value.as_u64() ?? 0
+    if count == 0 { fail pi_blood.coding_agent.file_tools.ToolError { message: "$key must be a positive integer." } }
+    count
+}
+
+priv fn require_dir(dir: str) needs { std.sys.Fs } fails { pi_blood.coding_agent.file_tools.ToolError } {
+    let stat = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dir))? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail pi_blood.coding_agent.file_tools.ToolError { message: "Path not found: $dir" },
+        std.sys.IoError { kind, path } => fail pi_blood.coding_agent.file_tools.ToolError { message: "$path: ${kind.message()}" },
+    }
+    if !(stat.kind is .Dir) {
+        fail pi_blood.coding_agent.file_tools.ToolError { message: "Not a directory: $dir" }
+    }
+}
+
+priv fn search(dir: str, glob: walk.Glob, limit: u64) -> str needs { std.sys.Fs } {
+    let opts = walk.Options.new([dir.clone()])
+    opts.hidden = true
+    opts.gitignore = .Always
+    let w = walk.Walk.new(opts)
+    let out = ""
+    let shown: u64 = 0
+    let hit_limit = false
+    let hit_bytes = false
+    while w.next() is .Some(entry) {
+        if entry.rel.is_empty() { continue }
+        let is_dir = entry.kind is .Dir
+        let ek = if is_dir { walk.EntryKind.Dir } else { walk.EntryKind.File }
+        if !glob.matches(entry.rel, ek) { continue }
+        if shown >= limit {
+            hit_limit = true
+            break
+        }
+        let line = if is_dir { "${entry.rel}/" } else { entry.rel }
+        let gap = if shown > 0 { "\n" } else { "" }
+        if out.len() + gap.len() + line.len() > MAX_BYTES {
+            hit_bytes = true
+            break
+        }
+        out.push(gap)
+        out.push(line)
+        shown += 1
+    }
+    if shown == 0 && !hit_bytes { return "No files found matching pattern" }
+    if hit_limit {
+        out.push("\n\n[$limit results limit reached. Use limit=${limit * 2} for more, or refine pattern]")
+    } else if hit_bytes {
+        out.push("\n\n[50KB limit reached. Refine pattern or path to narrow results]")
+    }
+    out
+}

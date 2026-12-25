@@ -24,6 +24,7 @@ git diff | ./pi_blood -p "Review this change"
 OpenAI models read `OPENAI_API_KEY` instead. Blood's TLS is unaudited, so use a separate key with a low spending limit.
 
 The model can use `read`, `bash`, `edit` and `write` in the current directory, without asking first.
+`grep`, `find` and `ls` are off until a tool option turns them on; they skip what `.gitignore` names.
 
 In a terminal, `pi_blood` opens the interactive view and asks the prompt, if there is one, at once.
 
@@ -82,6 +83,10 @@ happens, print mode on stderr.
 | `-n`, `--name <name>` | Name the session |
 | `--no-session` | Do not save the session |
 | `--export <file> [output]` | Write a session file as one HTML page and exit; the default is `pi-session-<file>.html` |
+| `-t`, `--tools <list>` | Only these tools, separated by commas; `*` matches any characters. `+name` and `-name` change the default set instead |
+| `-xt`, `--exclude-tools <list>` | Turn these tools off; `*` works here too |
+| `-nbt`, `--no-builtin-tools` | Start from no built-in tools; `--tools` can add some |
+| `-nt`, `--no-tools` | No tools, except those `--tools` names |
 | `-a`, `--approve` | Trust project settings and skills for this run |
 | `--no-approve` | Skip protected project settings and skills for this run |
 
