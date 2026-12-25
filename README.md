@@ -185,7 +185,9 @@ with 1 if one does not work or an entry is invalid; `--json` is for programs.
 
 The model sees tools with `"exposure": "direct"` at once and finds all others with `tool_search`,
 because there is no codemode here. `--exclude-tools` and entries of `--tools` that start with `mcp__` choose among
-MCP tools too. A `--tools` list without such entries has to name `tool_search` for the model to find them. What a server logs goes to `~/.pi/agent/mcp.log`. Not supported yet: `/mcp`.
+MCP tools too. A `--tools` list without such entries has to name `tool_search` for the model to find them. What a server logs goes to
+`~/.pi/agent/mcp.log`. A session that goes on in another directory gets the servers of that project in place of the
+earlier ones. Not supported yet: `/mcp`.
 
 A server over HTTP that wants a sign-in needs nothing in `mcp.json`. `login` opens its page in the browser and
 waits for the answer on this machine; if the browser runs elsewhere, paste the address it ends at. Tokens are
@@ -285,6 +287,9 @@ variables that count for this provider only. Sign-ins that Pi saved there are le
 That model is `ollama/qwen2.5-coder:7b`. The fields are those of
 [Pi's reference](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models-configuration.md) for chat models;
 [PLAN.md](PLAN.md) lists what is left out. Keys and headers are written as in `auth.json`, but their commands run for every request.
+
+Programs that `pi_blood` starts see `AI_AGENT=pi` and `PI_CODING_AGENT=true`. Commands of the model's `bash` tool also see
+`PI_SESSION_ID`, `PI_SESSION_FILE` if the session is saved, `PI_PROVIDER`, `PI_MODEL` and `PI_REASONING_LEVEL`.
 
 ## Develop
 

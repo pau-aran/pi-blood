@@ -68,6 +68,8 @@ milestone is done when every documented item in its pages has a test or is liste
   images are not resized; `promptCache`, as caches are not kept warm; and `cost.imageOutput`.
 - Models: `rank` and `label`, which only extensions set, and catalog updates from pi.dev (`pi update --models`): the
   list of built-in models is part of the program, and other ids of a provider work without being on it.
+- Environment: `PI_OFFLINE`, `PI_SKIP_VERSION_CHECK`, `PI_SELF_UPDATE_COMMAND`, `PI_PACKAGE_DIR` and `PI_RADIUS_GATEWAY` are
+  about services and packages that are not here. The clipboard and `trash` programs do not get the markers.
 - Virtual models, `refreshModels` and custom streaming, which extensions register.
 - Vertex AI with a service account, workload identity or the metadata server. A service account signs with
   RSA, and Blood has no RSA signing. An API key and a `gcloud` sign-in work.
