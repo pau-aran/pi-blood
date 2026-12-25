@@ -134,7 +134,7 @@ end. A scrollbar shows while the view moves and under the pointer, and can be dr
 `"always"`, `"hidden"`) changes that, and `fullscreenWheelScrollLines` how many rows a step of the wheel moves.
 
 Ctrl-Shift-F searches the conversation, whatever the capitals: Enter and Shift-Enter go to the next and the previous match,
-Escape closes the search. The mouse selects text, a double click words and a triple click rows, and what is selected is
+Escape closes the search. The mouse selects text, also in the editor and below it, a double click words and a triple click rows, and what is selected is
 copied. With `fullscreenCopyOnSelect` `false` Ctrl-X copies it instead. A click opens a link.
 
 With `"notices": {"cacheMisses": true}` the conversation says when much of a prompt that the cache should have is billed
@@ -235,11 +235,8 @@ something in it changes, as with the key for full tool output. The usual full sc
 main screen when it ends, unless `fullscreenExitOutput` is `"resume-hint"`. Both end with the command that goes on
 with the session.
 
-Below the editor, one row shows the directory and the next the tokens sent (`↑`), received (`↓`), read
-from the cache (`R`) and written to it (`W`), the cost, and how full the context is, with the model and
-its thinking level on the right.
-
-The view uses the terminal's own colors. The built-in `dark` and `light` themes take their greys, red accent
+The view uses the terminal's own colors, and mixes panels and faint text from them where the terminal tells
+what they are. The built-in `dark` and `light` themes take their greys, red accent
 and other inks from Blood's `ui.tokens`.
 `--use-theme` or the `theme` setting picks `dark`, `light` or a theme of yours; `light/dark` follows the terminal's background. Themes are files in
 [Pi's format](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/themes.md), read

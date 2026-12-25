@@ -13,6 +13,11 @@ priv const WHEEL_GESTURE_MS: f64 = 200.0
 priv const WHEEL_PACE_MS: f64 = 100.0
 priv const WHEEL_MOST: f64 = 6.0
 
+/// macOS does, but over SSH the terminal is on another machine.
+priv fn eases_wheel() -> bool needs { std.sys.Env } {
+    std.os.target_os() == 1 && !["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"].any({ name => std.sys.Env.var(name).is_some() })
+}
+
 /// The setting `fullscreenScrollbar`.
 @derive(Copy, Eq)
 priv enum BarMode { Auto, Always, Hidden }
@@ -21,6 +26,8 @@ priv struct Scrolling {
     priv bar: BarMode = .Auto,
     /// Rows for each step of the wheel, or 0 for as many as its pace asks for.
     priv wheel_rows: u64 = 0,
+    /// Whether the terminal already sends more steps the faster the wheel turns.
+    priv is_eased: bool = false,
     priv wheel: Wheel = Wheel {},
     /// Whether the view has moved since the last frame, and until when that shows the bar.
     priv moved: bool = false,
@@ -125,7 +132,7 @@ priv fn use_mouse(mut s: ViewState, kind: u8, button: u8, col: u64, row: u64, mo
     if s.regular { return .None }
     if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
         let down = kind == terminal.MOUSE_SCROLL_DOWN
-        let rows = if s.scrolling.wheel_rows > 0 { s.scrolling.wheel_rows } else { turn_wheel(mut s.scrolling.wheel, down, s.now_ns.to_f64() / 1_000_000.0) }
+        let rows = if s.scrolling.wheel_rows > 0 { s.scrolling.wheel_rows } else if s.scrolling.is_eased { 1 } else { turn_wheel(mut s.scrolling.wheel, down, s.now_ns.to_f64() / 1_000_000.0) }
         if (mods & terminal.MOD_ALT) != 0 { rows *= ALT_WHEEL }
         if down { scroll_down(mut s, rows) } else { scroll_up(mut s, rows) }
         note_pointer(mut s, col, row)
@@ -214,7 +221,9 @@ priv fn draw_scrolled(mut s: ViewState, top: u64, mut v: tui.View<Update>) {
     for y in 0..seen {
         let row = if y < rows.len() { rows[y].clone() } else { PrintedRow { spans: [], background: "" } }
         let ground = s.theme.color(row.background)
-        let spans = [pi_blood.tui.StyledText { style: tui.Style { background: ground, ..piece.style }, ..piece.clone() } for piece in row.spans]
+        let spans = [pi_blood.tui.StyledText { style: tui.Style { background: if piece.style.background.is_default() { ground } else { piece.style.background }, ..piece.style }, ..piece.clone() } for piece in row.spans]
+        // What is marked keeps the ground of the row on either side.
+        if !spans.is_empty() { spans = take_columns(spans, 0, cols, ground) }
         spans = mark_selected(s, top + y, mark_matches(s, top + y, spans, cols), cols)
         if y + 1 == seen && !label.is_empty() && !row.is_picture {
             let width = ui.tokens.str_width_with(label, .Unicode)

@@ -40,8 +40,10 @@ REAL_PI=/tmp/realpi/node_modules/.bin/pi python3 tools/compare/capture.py dark /
 
 ## Compared so far, and what was not
 
-Compared and matching: the header, a prompt, `read`, `bash` and a failed `edit` panel, a Markdown
-reply, the rules around the editor, the footer.
+Compared and matching: the header (closed and open), a prompt, `read`, `bash` and a failed `edit` panel, a Markdown
+reply, the editor (growth, wrapping, movement, paste markers, clicks), the footer, regular mode, and what full screen
+puts over the conversation (scrollbar, selection, search). To see which color role a program uses, compare both with a theme
+file that has another color for each role.
 
 Not yet compared with the real Pi, so assume differences:
 
@@ -49,7 +51,7 @@ Not yet compared with the real Pi, so assume differences:
   `/session`, `/mcp`, the login prompt.
 - Completion menus for `/`, `@` and paths; the queue shown while a turn runs; `!` commands.
 - Images.
-- The light theme, the `system` theme, and narrow terminals.
+- Narrow terminals, but for the header, the editor and the footer.
 
 ## Known differences in the interactive view
 
@@ -60,6 +62,7 @@ Not yet compared with the real Pi, so assume differences:
 - **Tools.** The path of a tool is in the theme's `accent`, which is red here and purple in Pi's
   theme. `Took` is shown for `bash` only; check which other tools Pi shows it for. A successful
   `edit` or `write` has no diff. Our error texts are our own.
+- **Themes.** `system` mixes its panels and faint text with shares of our own.
 - **Header.** Pi's line about explaining itself is replaced by one about `/hotkeys`.
 - **Keys.** Names are lowercase as in Pi, but `pi_blood.tui.key_label` still decides the words
   (`escape`, `ctrl+c`); check the rest against Pi's `keybindings.md`.
@@ -77,8 +80,7 @@ From comparing `pi --help` and Pi's `slash-commands.md` with ours, and the lists
 - **Providers without a module:** Cloudflare, GitHub Copilot, OpenCode, Kimi, Meta, MiniMax, Qwen,
   Xiaomi, Moonshot China, Ant Ling, TypeSafe, llama.cpp router.
 - **Settings read by nothing:** cache warming; the list in `PLAN.md` has the others.
-- **Interactive:** search in the transcript, copy of a selection, `!` commands beside a running
-  turn, `/resume` switching between this directory and
+- **Interactive:** `!` commands beside a running turn, `/resume` switching between this directory and
   all, `trash` on delete, `@image` arguments in interactive mode.
 - Everything under "Left out of milestone N" in `PLAN.md`. Each entry there has its reason;
   several reasons are limits of Blood (such as no RSA signing).
@@ -121,8 +123,10 @@ context files, skills and prompt templates. Remaining differences:
 
 ## Working notes
 
-- The view is in `packages/coding-agent/src/modes/interactive/`: `chrome.blood` (header, rules,
-  footer), `interactive.blood` (transcript, panels), `built_in_themes.blood` (colors).
+- The view is in `packages/coding-agent/src/modes/interactive/`: `chrome.blood` and `header.blood` (rules, header),
+  `footer.blood`, `interactive.blood` (transcript), `tool_panels.blood`, `editor_view.blood`, `scrolling.blood`,
+  `selection.blood`, `screen_selection.blood` and `conversation_search.blood`, `view_loop.blood` (terminal),
+  `built_in_themes.blood` and `system_theme.blood` (colors).
   Markdown is in `packages/tui/src/markdown*.blood`, code in `highlight*.blood` beside it.
 - Most interactive tests run with the header hidden (`open_screen` sets `startup = .Quiet`).
 - `conversation.start(model, cwd, storage, settings, options: StartOptions = {})`. Anything that
