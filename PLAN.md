@@ -97,8 +97,7 @@ milestone is done when every documented item in its pages has a test or is liste
 
 ### Left out of milestone 11
 
-- **Commands.** `/share` and `/bug` upload to Pi's own services or a GitHub account. `/login` and `/logout`:
-  subscription sign-in is an open decision. `/changelog` and `/llama`: Pi's release notes, and a provider that is
+- **Commands.** `/share` and `/bug` upload to Pi's own services or a GitHub account. `/changelog` and `/llama`: Pi's release notes, and a provider that is
   out of scope. `/debug` writes a file for Pi's developers. `!` commands typed during a turn wait for its end,
   where Pi runs them beside it.
 - **Keys.** The Windows and WSL defaults: Windows is out of scope, and WSL is not told apart. The actions

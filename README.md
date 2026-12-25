@@ -22,7 +22,7 @@ git diff | ./pi_blood -p "Review this change"
 ```
 
 Each provider has its own key. Models are named `<provider>/<id>`, and `--list-models` shows those that the keys give access to.
-The first provider in this table with a key is the one to start with.
+The first provider in this table with a key is the one to start with. Without any key the interactive mode opens all the same, and `/login` saves one.
 
 | Provider | Key |
 |---|---|
@@ -145,6 +145,8 @@ A line that starts with `/` is a command:
 | Command | Action |
 |---|---|
 | `/model [provider/model]` | Switch to a model, or choose from those that have a key. Tab goes between all of them and the scoped ones |
+| `/login [provider]` | Sign in with an account or save an API key; what is typed is saved in `auth.json` |
+| `/logout [provider]` | Remove what `/login` saved |
 | `/thinking [level]` | Set how much the model thinks, or choose from the levels it has |
 | `/new` | Start a new session, cancelling the turn |
 | `/resume [id]` | Continue another session, or choose from the saved ones |
@@ -389,7 +391,7 @@ Tokens are renewed when they are about to expire, and the new ones are written b
 |---|---|
 | `pi_blood auth login <provider>` | Signs in with an account in the browser, or asks for a key if the provider has no accounts; `--api-key` always asks for a key, and `--no-browser` signs in with a device code or a code to paste |
 | `pi_blood auth logout <provider>` | Removes what is saved |
-| `pi_blood auth check --provider <provider>` | Prints `ready`, `not_ready` or `invalid` and exits with 0, 1 or 2; takes `--json`, `--credentials` and `--no-refresh` |
+| `pi_blood auth check --provider <provider>`, or `status` | Prints `ready`, `not_ready` or `invalid` and exits with 0, 1 or 2; takes `--json`, `--credentials` and `--no-refresh` |
 | `pi_blood auth print-api-key --provider <provider>` | Prints the key |
 | `pi_blood auth print-bearer-token --provider <provider>` | Prints the token of a sign-in, good for `--min-expiry` (30m) |
 
