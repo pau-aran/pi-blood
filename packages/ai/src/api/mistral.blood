@@ -6,29 +6,41 @@ namespace pi_blood.ai.mistral
 /// Fails when a tool's `parameters` is not JSON.
 priv fn encode_request(request: pi_blood.ai.provider.Request) -> str fails { std.json.Bad } {
     let model = request.model
-    let messages = encode_messages(request)
     let body = std.json.object()
-    body.push("model", .Str(model.id.clone()))
+    body.push("model", .Str(model.wire_name()))
     body.push("stream", .Bool(true))
-    // The prompt and this limit together must fit the context, or Mistral refuses the request. A token
-    // is taken to be two bytes at the least; without a limit the reply can fill what is left.
-    if model.max_output + messages.encode().len() / 2 <= model.context_window {
-        body.push("max_tokens", std.json.Value.from_u64(model.max_output))
-    }
-    if model.effort(request.thinking) is .Some(effort) && !effort.value.is_empty() { body.push("reasoning_effort", .Str(effort.value.clone())) }
-    if !request.session_id.is_empty() { body.push("prompt_cache_key", .Str(request.session_id.clone())) }
-    body.push("messages", messages)
-    if !request.tools.is_empty() { body.push("tools", encode_tools(request.tools)?) }
+    body.push("messages", encode_messages(request))
+    if !request.tools.is_empty() { body.push("tools", encode_tools(request)?) }
+    body.push("max_tokens", std.json.Value.from_u64(request.reply_limit()))
+    push_effort(mut body, model, request.thinking)
+    if caches(request) { body.push("prompt_cache_key", .Str(request.session_id.clone())) }
     body.finish().encode()
 }
 
-priv fn encode_tools(tools: Vec<pi_blood.ai.message.ToolSpec>) -> std.json.Value fails { std.json.Bad } {
+/// A model that has names for its levels gets one, and the others only a word to think.
+priv fn push_effort(mut body: std.json.ObjectBuilder, model: pi_blood.ai.provider.Model, level: pi_blood.ai.message.ThinkingLevel) {
+    let Option.Some(effort) = model.effort(level) else { return }
+    let off = effort.level is .Off
+    // Without names, it has all the levels up to high.
+    if model.efforts.len() != 5 || model.efforts.any({ known => known.named }) {
+        if effort.named || !off { body.push("reasoning_effort", .Str(if effort.named { effort.value } else { "high" })) }
+    } else if !off {
+        body.push("prompt_mode", .Str("reasoning"))
+    }
+}
+
+/// Mistral's models can fall silent for minutes before a strict call, so only a model's own flag asks for it.
+priv fn encode_tools(request: pi_blood.ai.provider.Request) -> std.json.Value fails { std.json.Bad } {
     let items: Vec<std.json.Value> = []
-    for tool in tools {
+    let can_be_strict = request.model.flag("supportsStrictMode")
+    for tool in request.tools {
+        let schema = std.json.Value.parse(tool.parameters)?
+        let strict = if can_be_strict && tool.strict { pi_blood.ai.strict_schema.of(schema) } else { Option<std.json.Value>.None }
         let f = std.json.object()
         f.push("name", .Str(tool.name.clone()))
         f.push("description", .Str(tool.description.clone()))
-        f.push("parameters", std.json.Value.parse(tool.parameters)?)
+        f.push("parameters", if strict is .Some(exact) { exact.clone() } else { schema })
+        f.push("strict", .Bool(strict.is_some()))
         items.push(typed("function", "function", f.finish()))
     }
     list(items)
@@ -37,23 +49,17 @@ priv fn encode_tools(tools: Vec<pi_blood.ai.message.ToolSpec>) -> std.json.Value
 priv fn encode_messages(request: pi_blood.ai.provider.Request) -> std.json.Value {
     let items: Vec<std.json.Value> = []
     if !request.system.is_empty() { items.push(message("system", .Str(request.system.clone())).finish()) }
-    let after_result = false
     for m in pi_blood.ai.provider.replayable(request) {
         match m {
-            .User { content, .. } => {
-                // Mistral takes no prompt right after a result.
-                if after_result { items.push(message("assistant", .Str("OK")).finish()) }
-                items.push(message("user", encode_content(content)).finish())
-            },
+            .User { content, .. } => items.push(message("user", list([encode_part(part) for part in content])).finish()),
             .Assistant(reply) => items.push(encode_reply(reply)),
             .ToolResult(result) => {
-                let o = message("tool", encode_content(result.content))
+                let o = message("tool", encode_result(result))
                 o.push("tool_call_id", .Str(call_id(result.call_id)))
                 o.push("name", .Str(result.tool_name.clone()))
                 items.push(o.finish())
             },
         }
-        after_result = m is .ToolResult(_)
     }
     list(items)
 }
@@ -67,34 +73,34 @@ priv fn call_id(id: str) -> str {
     std.text.to_hex(digest[..5].to_vec())[..9].clone()
 }
 
-/// Text alone is a string.
-priv fn encode_content(content: Vec<pi_blood.ai.message.Part>) -> std.json.Value {
-    if !content.any({ part => part is .Image { .. } }) { return .Str(pi_blood.ai.message.text_of(content)) }
-    let chunks: Vec<std.json.Value> = []
-    for part in content {
-        chunks.push(match part {
-            .Text(text) => text_chunk(text),
-            .Image { data, mime_type } => typed("image_url", "image_url", .Str("data:$mime_type;base64,$data")),
-        })
+priv fn encode_part(part: pi_blood.ai.message.Part) -> std.json.Value {
+    match part {
+        .Text(text) => text_chunk(text),
+        .Image { data, mime_type } => typed("image_url", "image_url", .Str("data:$mime_type;base64,$data")),
     }
+}
+
+/// One text and then the images. The text says when the tool failed, as Mistral has no field for it.
+priv fn encode_result(result: pi_blood.ai.message.ToolResult) -> std.json.Value {
+    let texts: Vec<str> = []
+    let images: Vec<std.json.Value> = []
+    for part in result.content {
+        if part is .Text(text) { texts.push(text.clone()) } else { images.push(encode_part(part)) }
+    }
+    let text = std.text.join(texts, "\n").trim().clone()
+    if text.is_empty() { text = if images.is_empty() { "(the tool printed nothing)" } else { "(the image is attached)" } }
+    let chunks: Vec<std.json.Value> = [text_chunk(if result.is_error { "[error] $text" } else { text })]
+    chunks.append_move(move images)
     list(chunks)
 }
 
 priv fn encode_reply(reply: pi_blood.ai.message.Assistant) -> std.json.Value {
     let chunks: Vec<std.json.Value> = []
     let calls: Vec<std.json.Value> = []
-    let text = ""
-    let thinks = false
     for block in reply.content {
         match block {
-            .Text { text: part, .. } => {
-                text.push(part)
-                chunks.push(text_chunk(part))
-            },
-            .Thinking { text: part, signature, .. } => {
-                thinks = true
-                chunks.push(thinking_chunk(part, signature))
-            },
+            .Text { text, .. } => chunks.push(text_chunk(text)),
+            .Thinking { text, .. } => if !text.trim().is_empty() { chunks.push(typed("thinking", "thinking", list([text_chunk(text)]))) },
             .Call(call) => {
                 let f = std.json.object()
                 f.push("name", .Str(call.name.clone()))
@@ -103,21 +109,16 @@ priv fn encode_reply(reply: pi_blood.ai.message.Assistant) -> std.json.Value {
                 o.push("id", .Str(call_id(call.id)))
                 o.push("type", .Str("function"))
                 o.push("function", f.finish())
+                o.push("index", std.json.Value.from_u64(0))
                 calls.push(o.finish())
             },
         }
     }
-    let o = message("assistant", if thinks { list(chunks) } else { .Str(text) })
-    if !calls.is_empty() { o.push("tool_calls", list(calls)) }
-    o.finish()
-}
-
-priv fn thinking_chunk(text: str, signature: str) -> std.json.Value {
     let o = std.json.object()
-    o.push("type", .Str("thinking"))
-    o.push("thinking", list([text_chunk(text)]))
-    if !signature.is_empty() { o.push("signature", .Str(signature.clone())) }
-    o.push("closed", .Bool(true))
+    o.push("role", .Str("assistant"))
+    o.push("prefix", .Bool(false))
+    if !chunks.is_empty() { o.push("content", list(chunks)) }
+    if !calls.is_empty() { o.push("tool_calls", list(calls)) }
     o.finish()
 }
 
@@ -139,195 +140,187 @@ priv fn message(role: str, content: std.json.Value) -> std.json.ObjectBuilder {
 
 priv fn list(move items: Vec<std.json.Value>) -> std.json.Value { .List { items: items.items } }
 
-priv struct OpenCall { priv index: u64, priv id: str = "", priv name: str = "", priv arguments: str = "" }
-
-/// Turns the chunks of one stream into a reply. `text` and `signature` collect the block being
-/// streamed, which is thinking if `thought`.
+/// Turns the chunks of one stream into a reply. `open` is the place of the text or thinking that still
+/// grows, and `calls` pairs the numbers of the calls with their places.
 priv struct Decoder {
-    priv reply: pi_blood.ai.message.Assistant,
-    priv text: str = "",
-    priv signature: str = "",
-    priv thought: bool = false,
-    priv calls: Vec<OpenCall> = [],
+    priv b: pi_blood.ai.reply_stream.Builder,
+    priv open: Option<u64> = .None,
+    priv calls: Vec<(u64, u64)> = [],
     priv done: bool = false,
 }
 
-/// The deltas that a chunk carries. A finished block, of any kind, is reported by a `ThinkingDelta`
-/// without text; no other delta is empty.
-priv fn Decoder.push(mut d: Decoder, data: str) -> Vec<pi_blood.ai.message.Event> {
-    let events: Vec<pi_blood.ai.message.Event> = []
-    if d.done { return events }
+priv fn Decoder.push(mut d: Decoder, data: str) {
+    if d.done { return }
     if data == "[DONE]" {
         d.done = true
-        return events
+        return
     }
-    let bytes = std.bytes.of_str(data)
-    d.chunk(std.json.Cursor.new(bytes), mut events) catch {
-        std.json.Bad { .. } => d.end(.Error, "${d.reply.provider} sent a malformed event"),
+    d.chunk(std.json.Cursor.new(data)) catch {
+        std.json.Bad { .. } => d.fail_with("${d.b.reply.provider} sent a malformed event"),
     }
-    events
 }
 
-priv fn Decoder.end(mut d: Decoder, stop: pi_blood.ai.message.StopReason, error: str, retryable: bool = false) {
-    d.reply.stop = stop
-    d.reply.error = .Some(error.clone())
-    d.reply.retryable = retryable
+priv fn Decoder.fail_with(mut d: Decoder, error: str, retryable: bool = false) {
+    d.b.reply.stop = .Error
+    d.b.reply.error = .Some(error.clone())
+    d.b.reply.retryable = retryable
     d.done = true
 }
 
-/// The reply so far. Calls that no finish reason followed are dropped.
-priv fn Decoder.finish(move d: Decoder) -> pi_blood.ai.message.Assistant {
-    let _ = d.close_block()
-    d.reply
-}
-
-priv fn Decoder.chunk(mut d: Decoder, data: std.json.Cursor, mut events: Vec<pi_blood.ai.message.Event>) fails { std.json.Bad } {
+priv fn Decoder.chunk(mut d: Decoder, data: std.json.Cursor) fails { std.json.Bad } {
     if data.opt_field("error")?.is_some() {
-        let failure = pi_blood.ai.provider.reported_error(d.reply.provider, data)?
-        d.end(failure.stop, failure.error, failure.retryable)
+        let failure = pi_blood.ai.provider.reported_error(d.b.reply.provider, data)?
+        d.fail_with(failure.error, failure.retryable)
+        d.b.reply.stop = failure.stop
         return
     }
-    d.reply.identify(data.opt_str("id")?)
-    if data.opt_field("usage")? is .Some(usage) { read_usage(mut d.reply.usage, usage)? }
+    d.b.reply.identify(data.opt_str("id")?)
+    if data.opt_field("usage")? is .Some(usage) { read_usage(mut d.b.reply.usage, usage)? }
     let .Some(choices) = data.opt_field("choices")? else { return }
     let .Some(choice) = choices.next_elem()? else { return }
-    if choice.opt_field("delta")? is .Some(delta) { d.delta(delta, mut events)? }
+    if choice.opt_field("delta")? is .Some(delta) { d.delta(delta)? }
     if choice.opt_str("finish_reason")? is .Some(reason) {
-        if d.close_block() { events.push(.ThinkingDelta("")) }
-        for _ in d.calls { events.push(.ThinkingDelta("")) }
-        d.reply.raw_stop = .Some(reason.clone())
+        d.close()
+        for (_, at) in std.mem.take(mut d.calls) { d.b.end(at) }
+        d.b.reply.raw_stop = .Some(reason.clone())
         d.stop(reason)
     }
 }
 
-priv fn Decoder.delta(mut d: Decoder, delta: std.json.Cursor, mut events: Vec<pi_blood.ai.message.Event>) fails { std.json.Bad } {
-    if delta.opt_field("content")? is .Some(content) { d.content(content, mut events)? }
+priv fn Decoder.delta(mut d: Decoder, delta: std.json.Cursor) fails { std.json.Bad } {
+    if delta.opt_field("content")? is .Some(content) { d.content(content)? }
     let .Some(calls) = delta.opt_field("tool_calls")? else { return }
     while calls.next_elem()? is .Some(part) { d.call_part(part)? }
 }
 
-priv fn Decoder.content(mut d: Decoder, content: std.json.Cursor, mut events: Vec<pi_blood.ai.message.Event>) fails { std.json.Bad } {
+priv fn Decoder.content(mut d: Decoder, content: std.json.Cursor) fails { std.json.Bad } {
     if (try content.as_str()) is .Ok(text) {
-        d.add(text, false, mut events)
+        d.add(text, .Text)
         return
     }
     let chunks = content
     while chunks.next_elem()? is .Some(chunk) {
         match chunk.field("type")?.as_str()? {
-            "text" => d.add(chunk.field("text")?.as_str()?, false, mut events),
-            "thinking" => d.think(chunk, mut events)?,
+            "text" => d.add(chunk.str_or("text", "")?, .Text),
+            "thinking" => d.think(chunk)?,
             // References are to documents that only Mistral's own tools find.
             _ => {},
         }
     }
 }
 
-priv fn Decoder.think(mut d: Decoder, chunk: std.json.Cursor, mut events: Vec<pi_blood.ai.message.Event>) fails { std.json.Bad } {
-    let parts = chunk.field("thinking")?
-    while parts.next_elem()? is .Some(part) {
-        if part.str_or("type", "text")? == "text" { d.add(part.field("text")?.as_str()?, true, mut events) }
-    }
-    if chunk.opt_str("signature")? is .Some(signature) && d.thought { d.signature = signature }
+priv fn Decoder.think(mut d: Decoder, chunk: std.json.Cursor) fails { std.json.Bad } {
+    let .Some(parts) = chunk.opt_field("thinking")? else { return }
+    let text = ""
+    while parts.next_elem()? is .Some(part) { text.push(part.str_or("text", "")?) }
+    d.add(text, .Thinking)
 }
 
-priv fn Decoder.add(mut d: Decoder, text: str, thought: bool, mut events: Vec<pi_blood.ai.message.Event>) {
+/// Empty pieces start no block: some models send them in the middle of their thinking, and Mistral
+/// takes no thinking back that is in two parts.
+priv fn Decoder.add(mut d: Decoder, text: str, kind: pi_blood.ai.message.BlockKind) {
     if text.is_empty() { return }
-    if thought != d.thought && d.close_block() { events.push(.ThinkingDelta("")) }
-    d.thought = thought
-    d.text.push(text)
-    events.push(if thought { .ThinkingDelta(text.clone()) } else { .TextDelta(text.clone()) })
+    if d.open is .Some(at) && d.b.reply.content[at].kind() != kind { d.close() }
+    let at = d.open ?? d.b.start(if kind is .Thinking { .Thinking { text: "", signature: "", redacted: false } } else { .Text { text: "" } })
+    d.open = .Some(at)
+    d.b.extend(at, text)
+}
+
+priv fn Decoder.close(mut d: Decoder) {
+    if d.open is .Some(at) { d.b.end(at) }
+    d.open = .None
 }
 
 priv fn Decoder.call_part(mut d: Decoder, part: std.json.Cursor) fails { std.json.Bad } {
+    d.close()
     let index = part.u64_or("index", 0)?
-    let i: u64 = 0
-    while i < d.calls.len() && d.calls[i].index != index { i += 1 }
-    if i == d.calls.len() { d.calls.push(OpenCall { index }) }
-    // The SDK's default for a missing id is the text "null".
-    if part.opt_str("id")? is .Some(id) && !(id is "" | "null") { d.calls[i].id = id }
     let f = part.field("function")?
-    if f.opt_str("name")? is .Some(name) && !name.is_empty() { d.calls[i].name = name }
-    let .Some(arguments) = f.opt_field("arguments")? else { return }
-    if (try arguments.as_str()) is .Ok(text) {
-        d.calls[i].arguments.push(text)
-    } else {
-        d.calls[i].arguments = std.json.Value.parse_bytes(arguments.raw()?)?.encode()
+    let name = f.str_or("name", "")?
+    let known = Option<u64>.None
+    for (number, at) in d.calls { if number == index { known = .Some(at) } }
+    let at = known ?? {
+        // The SDK's default for a missing id is the text "null".
+        let id = part.str_or("id", "")?
+        if id is "" | "null" { id = call_id("call $index") }
+        let at = d.b.start(.Call(pi_blood.ai.message.ToolCall { id, name: name.clone(), arguments: std.json.object().finish() }))
+        d.calls.push((index, at))
+        at
     }
-}
-
-/// Whether there was a block to close.
-priv fn Decoder.close_block(mut d: Decoder) -> bool {
-    if d.text.is_empty() { return false }
-    let text = std.mem.take(mut d.text)
-    let signature = std.mem.take(mut d.signature)
-    d.reply.content.push(if d.thought { .Thinking { text, signature, redacted: false } } else { .Text { text } })
-    true
+    d.b.identify(at, "", name)
+    let .Some(arguments) = f.opt_field("arguments")? else { return }
+    d.b.extend(at, if (try arguments.as_str()) is .Ok(text) { text } else { std.json.Value.parse_bytes(arguments.raw()?)?.encode() })
 }
 
 /// Usage can still follow, so this does not end the reply.
 priv fn Decoder.stop(mut d: Decoder, reason: str) {
     match reason {
         "stop" | "tool_calls" => {
-            d.reply.stop = if d.calls.is_empty() { .Stop } else { .ToolUse }
-            if !d.close_calls() { return }
+            let called = d.b.reply.content.any { block => block is .Call(_) }
+            d.b.reply.stop = if called { .ToolUse } else { .Stop }
         },
-        // The limit can cut a call short, so none is kept.
-        "length" | "model_length" => { d.reply.stop = .Length },
+        "length" | "model_length" => { d.b.reply.stop = .Length },
         "error" => {
-            d.end(.Error, "${d.reply.provider} stopped the reply: error", true)
+            d.fail_with("${d.b.reply.provider} stopped the reply: error", true)
+            d.done = false
             return
         },
         _ => {
-            d.end(.Error, "${d.reply.provider} stopped the reply: $reason")
+            d.fail_with("${d.b.reply.provider} stopped the reply: $reason")
+            d.done = false
             return
         },
     }
-    d.reply.error = .None
-    d.reply.retryable = false
-}
-
-/// Whether all calls are complete.
-priv fn Decoder.close_calls(mut d: Decoder) -> bool {
-    for c in std.mem.take(mut d.calls) {
-        if c.name.is_empty() || c.id.is_empty() {
-            d.end(.Error, "${d.reply.provider} sent an incomplete tool call")
-            return false
-        }
-        // Arguments that are not JSON go through as a string, for the tool to reject.
-        let arguments = if c.arguments.is_empty() { std.json.object().finish() } else { std.json.Value.parse(c.arguments) ?? std.json.Value.Str { value: c.arguments.clone() } }
-        d.reply.content.push(.Call(pi_blood.ai.message.ToolCall { id: c.id.clone(), name: c.name.clone(), arguments }))
-    }
-    true
+    d.b.reply.error = .None
+    d.b.reply.retryable = false
 }
 
 /// Mistral counts cache reads inside `prompt_tokens`; `Usage` keeps them apart.
 priv fn read_usage(mut u: pi_blood.ai.message.Usage, usage: std.json.Cursor) fails { std.json.Bad } {
-    if usage.opt_field("prompt_tokens_details")? is .Some(details) { u.cache_read = details.u64_or("cached_tokens", 0)? }
-    u.input = usage.u64_or("prompt_tokens", 0)?.saturating_sub(u.cache_read)
+    let prompt = usage.u64_or("prompt_tokens", 0)?
+    let cached = usage.u64_or("num_cached_tokens", 0)?
+    for key in ["prompt_token_details", "prompt_tokens_details"] {
+        if usage.opt_field(key)? is .Some(details) { cached = details.u64_or("cached_tokens", 0)? }
+    }
+    u.cache_read = std.num.min(cached, prompt)
+    u.input = prompt - u.cache_read
     u.output = usage.u64_or("completion_tokens", 0)?
 }
 
-/// Streams one reply, passing text and thinking to `on_event` as they arrive, and a `ThinkingDelta`
-/// without text after each finished block. A failure comes back in the reply's `stop` and `error`.
-/// Cancelling the task scope aborts the reply, even mid-wait.
+priv fn request_headers(request: pi_blood.ai.provider.Request) -> Vec<(str, str)> {
+    let headers: Vec<(str, str)> = [("authorization", "Bearer ${request.api_key}"), ("accept", "text/event-stream")]
+    if caches(request) { headers.push(("x-affinity", request.session_id.clone())) }
+    headers
+}
+
+priv fn caches(request: pi_blood.ai.provider.Request) -> bool { request.cache != .No && !request.session_id.is_empty() }
+
+/// Streams one reply. A failure comes back in its `stop` and `error`. Cancelling the task scope aborts
+/// the reply, even mid-wait.
 pub fn stream(
     request: pi_blood.ai.provider.Request,
     on_event: pi_blood.ai.message.Event -> () fails E,
 ) -> pi_blood.ai.message.Assistant needs { http.Client, std.sys.Clock } fails E {
-    let d = Decoder { reply: pi_blood.ai.provider.new_reply(request) }
+    let reply = pi_blood.ai.provider.new_reply(request)
+    let blank = reply.clone()
+    let d = Decoder { b: pi_blood.ai.reply_stream.builder(reply) }
     try {
         let body = encode_request(request)?
-        pi_blood.ai.provider.exchange(request, "/v1/chat/completions", [("authorization", "Bearer ${request.api_key}")], body) { event =>
-            for delta in d.push(event.data) { on_event(delta)? }
+        pi_blood.ai.provider.exchange_from(request, "/v1/chat/completions", request_headers(request), body) { arrival =>
+            match arrival {
+                .Open => on_event(pi_blood.ai.reply_stream.open(blank))?,
+                .Event(event) => d.push(event.data),
+            }
+            for change in d.b.take_events() { on_event(change)? }
             d.done
         }?
     } catch {
-        std.json.Bad { .. } => d.end(.Error, "a tool's parameters are not valid JSON"),
+        std.json.Bad { .. } => d.fail_with("a tool's parameters are not valid JSON"),
         pi_blood.ai.provider.Failure { stop, error, retryable, refusal } => {
-            d.end(stop, error, retryable)
-            d.reply.refusal = refusal
+            d.fail_with(error, retryable)
+            d.b.reply.stop = stop
+            d.b.reply.refusal = refusal
         },
         _ => ?,
     }
-    Decoder.finish(move d)
+    pi_blood.ai.reply_stream.Builder.finish(move d.b)
 }
