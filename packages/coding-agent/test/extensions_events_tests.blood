@@ -41,10 +41,27 @@ pub fn main() {
 }
 "##
 
+/// Proposes a message after each turn.
+priv const PROPOSER: str = r##"namespace proposer
+
+pub fn main() {
+    provide { pi_blood.extension.Runtime } {
+        pi_blood.extension.run { event, mut pi =>
+            if event.name == "setup" { pi.on("turn_end") }
+            if event.name != "turn_end" { return .None }
+            let note = pi_blood.extension.object([("type", .Str("custom_message")), ("customType", .Str("note")), ("content", .Str("proposed")), ("display", .Bool(true))])
+            pi_blood.extension.reply([("entries", pi_blood.extension.list([note]))])
+        }
+    }
+}
+"##
+
 /// The lines of `log` that are events of the kind `kind`.
 priv fn heard(log: str, kind: str) -> Vec<std.json.Value> { [std.json.Value.parse(line) ?? .Null for line in log.lines() if line.starts_with("{\"type\":\"$kind\"")] }
 
 priv fn field(value: std.json.Value, name: str) -> std.json.Value { value.get(name) ?? .Null }
+
+priv fn at(items: std.json.Value, i: u64) -> std.json.Value { if items.at_view(i) is .Some(item) { item.to_owned() } else { .Null } }
 
 test "no key reaches an extension, whatever it listens to or asks for" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
@@ -74,6 +91,47 @@ test "no key reaches an extension, whatever it listens to or asks for" {
             let headers = http.ClientStubCtrl.requests()[0].headers.clone()
             assert headers.get("x-api-key") == .Some("test-key") && headers.get("x-gateway-token") == .Some("header-key")
             assert headers.get("x-trace") == .Some("t1") && headers.get("x-team").is_none()
+        }
+    }
+}
+
+test "events have the fields of Pi's, and a handler sees what the one before it proposes" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !pi_blood.coding_agent.extensions.can_build() { return }
+        let dir = std.r#test.TempDir.with_prefix("listener")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (first, second, log) = (dir.join("proposer.blood")?, dir.join("listener.blood")?, dir.join("log")?)
+        std.sys.write_text(first, PROPOSER)?
+        std.sys.write_text(second, LISTENER.replace("LOG", log))?
+        provide { std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let records = serve_extended([first, second], [pi_blood.coding_agent.conversation.says("Hello")], [
+                ("", r#"{"id":"1","type":"prompt","message":"/say it"}"#),
+                (r#""id":"1""#, r#"{"id":"2","type":"prompt","message":"hello"}"#),
+                ("agent_settled", ""),
+            ], "/")?
+            let named = records.find_index({ record => record.contains("session_info_changed") }) ?? 99
+            assert named < (records.find_index({ record => record.contains(r#""customType":"c""#) }) ?? 0)
+            assert records.filter({ record => record.contains("session_info_changed") }).len() == 1
+            let all = std.sys.Fs.read_text(log)?
+            for event in heard(all, "agent_end") { assert event.get_view("willRetry").is_none() }
+            assert !heard(all, "message_start").any({ event => event.encode().contains(r#""customType":"c""#) })
+            let options = field(heard(all, "before_agent_start")[0], "systemPromptOptions")
+            let absent = [name.clone() for name in ["selectedTools", "hiddenTools", "toolSnippets", "toolGuidelines", "promptGuidelines", "appendSystemPrompt", "sections", "model", "cwd", "contextFiles", "skills"] if options.get_view(name).is_none()]
+            assert absent.is_empty()
+            assert field(field(options, "toolGuidelines"), "edit").encode().contains("Change part of a file with edit")
+            // The message came before the first run told of the system prompt.
+            let whole = field(heard(all, "context_with_system")[0], "messages")
+            assert [pi_blood.mcp.text_field(at(whole, i), "role") for i in 0..whole.len()] == ["custom", "system", "user"]
+            assert at(whole, 1).get_view("sections").is_some()
+            let context = field(heard(all, "turn_end")[0], "context")
+            let entries = field(context, "contextEntries")
+            let last = at(entries, entries.len() - 1)
+            assert pi_blood.mcp.text_field(field(last, "sourceEntry"), "customType") == "note" && field(last, "messages").encode().contains("proposed")
+            assert field(at(entries, 0), "messages").encode() == "[]"
+            assert field(context, "llmMessages").encode().contains("proposed") && field(context, "pendingMessages").encode() == "[]"
+            assert field(context, "canContinue").encode() == "true"
+            // It is in the session once.
+            assert records.filter({ record => record.contains("message_end") && record.contains("proposed") }).len() == 1
         }
     }
 }
