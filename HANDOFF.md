@@ -48,12 +48,7 @@ Not yet compared with the real Pi, so assume differences:
 - Every selector and dialog: `/model`, `/settings`, `/resume`, `/tree`, `/theme`, `/hotkeys`,
   `/session`, `/mcp`, the trust prompt, the login prompt.
 - Completion menus for `/`, `@` and paths; the queue shown while a turn runs; `!` commands.
-- A turn while it runs: Pi has an animated working line with its own messages; ours is a fixed
-  `Working...` on the upper rule.
-- Thinking blocks, shown and hidden; a running tool; live `bash` output; a long tool result cut
-  short; ctrl+o full output; `write`, `grep`, `find`, `ls` panels; an edit that works, which Pi
-  shows as a diff.
-- Images, compaction and retry notices, errors from the provider, cancelling.
+- Images.
 - The light theme, the `system` theme, and narrow terminals.
 - Print mode, `--mode json` and RPC mode output, byte for byte against Pi for the same script.
 
@@ -76,8 +71,7 @@ Not yet compared with the real Pi, so assume differences:
 
 From comparing `pi --help` and Pi's `slash-commands.md` with ours, and the lists in `PLAN.md`:
 
-- **Flags Pi has and we lack:** `--agent-dir`, `--theme`, `--no-themes`, `--tui-mode`,
-  `--offline`, `--verbose`, `--extension`, `--no-extensions`.
+- **Flags Pi has and we lack:** `--tui-mode`, `--extension`, `--no-extensions`.
 - **Subcommands:** `pi install`, `remove`, `uninstall`, `update`, `list`, `config`. All are about
   packages and extensions.
 - **Slash commands:** `/login`, `/logout`, `/share`, `/bug`, `/changelog`, `/llama`.
@@ -92,8 +86,6 @@ From comparing `pi --help` and Pi's `slash-commands.md` with ours, and the lists
 - **Interactive:** search in the transcript, copy of a selection, `!` commands beside a running
   turn, theme files reloaded when they change, `/resume` switching between this directory and
   all, `trash` on delete, `@image` arguments in interactive mode.
-- **Streaming:** tool calls arrive whole instead of as deltas; `message_update` has no usage
-  until the end.
 - Everything under "Left out of milestone N" in `PLAN.md`. Each entry there has its reason;
   several reasons are limits of Blood (no proxy support, no RSA signing).
 

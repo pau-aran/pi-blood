@@ -5,8 +5,10 @@ priv const LABEL: str = "--label"
 /// What becomes of the branch that is left. More instructions for the summary can follow on a second line.
 priv const QUIET: str = "--quiet"
 priv const SUMMARY: str = "--summary"
+/// Opens the tree on an entry.
+priv const FROM: str = "--from"
 
-priv fn tree_dialog(c: pi_blood.coding_agent.conversation.Conversation) -> Dialog {
+priv fn tree_dialog(c: pi_blood.coding_agent.conversation.Conversation, from: Option<str> = .None) -> Dialog {
     let session = c.history()
     let branches = session.tree()
     let t = TreeView { filter: filter_named(setting_at(c.settings, "treeFilterMode")) }
@@ -28,8 +30,9 @@ priv fn tree_dialog(c: pi_blood.coding_agent.conversation.Conversation) -> Dialo
     }
     if session.leaf is .Some(leaf) && session.index_of(leaf) is .Some(at) { t.leaf = place[at] }
     let leaf = t.leaf
-    let d = Dialog { tree: t, ..new_dialog(.Tree, pi_blood.tui.new_picker("", [], true), []) }
-    refresh_tree(mut d, leaf)
+    let d = Dialog { tree: t, ..new_dialog(.Tree, pi_blood.tui.new_picker("", []), []) }
+    let selected = if from is .Some(id) { d.tree.nodes.find_index({ node => node.id == id }) } else { leaf }
+    refresh_tree(mut d, selected)
     d
 }
 
@@ -38,9 +41,10 @@ priv fn run_tree_command(mut c: pi_blood.coding_agent.conversation.Conversation,
     needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks, terminal.TermWakeSys }
     fails { pi_blood.coding_agent.conversation.ConversationError }
 {
-    if argument.is_empty() {
-        if c.history().entries.is_empty() { fail refusal("The session is empty") }
-        send_update(reporter, .Open(tree_dialog(c)))
+    let from = after_flag(argument, FROM)
+    if argument.is_empty() || from.is_some() {
+        if c.history().entries.is_empty() { return "The session is empty" }
+        send_update(reporter, .Open(tree_dialog(c, from)))
         return ""
     }
     if after_flag(argument, LABEL) is .Some(rest) {
@@ -53,11 +57,11 @@ priv fn run_tree_command(mut c: pi_blood.coding_agent.conversation.Conversation,
     let (id, instructions) = two_lines(to_summarise ?? quietly ?? argument)
     let .Some(there) = c.history().destination(id) else { fail refusal("Entry not found: $id") }
     if there.text.is_empty() && there.leaf == c.history().leaf { return "The conversation is there already" }
-    if to_summarise.is_none() && quietly.is_none() && loses_messages(c, there.leaf) && setting_at(c.settings, "branchSummary.skipPrompt") != "true" {
+    if to_summarise.is_none() && quietly.is_none() && setting_at(c.settings, "branchSummary.skipPrompt") != "true" {
         send_update(reporter, .Open(summary_dialog(id)))
         return ""
     }
-    if to_summarise.is_some() { send_update(reporter, .Notice("Summarizing the branch that is left")) }
+    if to_summarise.is_some() { send_update(reporter, .Began(.Summarizing)) }
     let text = c.move_to(id, if to_summarise.is_some() { .Summarized(instructions) } else { .Quietly }, cancel)?
     show_session(c, reporter)
     send_update(reporter, .Edit(text))
@@ -69,21 +73,11 @@ priv fn two_lines(text: str) -> (str, str) {
     (text[..end].trim(), text[end..].trim())
 }
 
-priv fn loses_messages(c: pi_blood.coding_agent.conversation.Conversation, leaf: Option<str>) -> bool {
-    for i in c.history().abandoned(leaf) {
-        if c.history().entries[i].kind == "message" { return true }
-    }
-    false
-}
-
-/// The last item asks for instructions first.
+/// The last answer asks for instructions first.
 priv fn summary_dialog(id: str) -> Dialog {
-    let items: Vec<pi_blood.tui.PickerItem> = [
-        pi_blood.tui.PickerItem { text: "Leave it", detail: "it stays in the session" },
-        pi_blood.tui.PickerItem { text: "Summarize it", detail: "for the branch you go to" },
-        pi_blood.tui.PickerItem { text: "Summarize it with instructions" },
-    ]
-    new_dialog(.Summary, pi_blood.tui.new_picker("The branch you leave", items, true), ["$QUIET $id", "$SUMMARY $id", "$SUMMARY $id"])
+    choice_dialog(.Summary, "Summarize the branch that you leave?", [
+        ("Leave it as it is", "$QUIET $id"), ("Summarize it", "$SUMMARY $id"), ("Summarize it with instructions", "$SUMMARY $id"),
+    ], .Run("/tree $FROM $id"))
 }
 
 priv fn run_fork_command(mut c: pi_blood.coding_agent.conversation.Conversation, argument: str, reporter: Reporter) -> str
@@ -92,9 +86,9 @@ priv fn run_fork_command(mut c: pi_blood.coding_agent.conversation.Conversation,
 {
     if argument.is_empty() {
         let messages = c.history().user_messages()
-        if messages.is_empty() { fail refusal("There is no prompt to fork from") }
+        if messages.is_empty() { return "There is no prompt to fork from" }
         let items = [pi_blood.tui.PickerItem { text: message.text.clone() } for message in messages]
-        let picker = pi_blood.tui.new_picker("Fork from before", items, true)
+        let picker = pi_blood.tui.new_picker("", items)
         picker.select(messages.len() - 1)
         send_update(reporter, .Open(new_dialog(.Fork, move picker, [message.entry_id.clone() for message in messages])))
         return ""

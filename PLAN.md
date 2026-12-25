@@ -74,8 +74,7 @@ milestone is done when every documented item in its pages has a test or is liste
 - Environment: `PI_OFFLINE`, `PI_SKIP_VERSION_CHECK`, `PI_SELF_UPDATE_COMMAND`, `PI_PACKAGE_DIR` and `PI_RADIUS_GATEWAY` are
   about services and packages that are not here. `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` and the setting
   `httpProxy` do nothing, as Blood's HTTP client has no proxy support. The clipboard and `trash` programs do not get the markers.
-- The llama.cpp router with its `/llama` command, whose models `models.json` can name one by one, and `/scoped-models`, for which
-  there are `--models` and `enabledModels`.
+- The llama.cpp router with its `/llama` command, whose models `models.json` can name one by one.
 - Virtual models, `refreshModels` and custom streaming, which extensions register.
 - Vertex AI with a service account, workload identity or the metadata server. A service account signs with
   RSA, and Blood has no RSA signing. An API key and a `gcloud` sign-in work.
@@ -124,9 +123,8 @@ milestone is done when every documented item in its pages has a test or is liste
 - **Commands during a run.** The model, the thinking level, the session name, `set_auto_compaction`, `set_auto_retry` and
   the entries of an unsaved session wait until the run ends, because the run holds the conversation.
 - **Images.** `@image` arguments work with `-p` and `--mode json`; interactive mode refuses them.
-- **Streaming.** A tool call arrives whole, as one `toolcall_delta`, and `message_update` has no usage until the reply ends.
-- **Second signal.** Pi's RPC mode exits at once on a second signal. Ours first ends the commands that still run, so
-  that none is left behind.
+- **Print mode.** A reply that was cut off or that did not fit the context is an error with status 1. Pi prints nothing
+  then and exits with 0.
 - **Retries.** A reply cut at the output limit is not compacted and asked again, unless the context left no room for any reply.
   `retry-after` as a date is not read, only as a number.
 
