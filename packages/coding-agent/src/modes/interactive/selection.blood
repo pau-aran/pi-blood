@@ -29,6 +29,9 @@ priv struct Selection {
     /// Where the pointer is while it drags at the edge of the screen, and up to when that has scrolled.
     priv pulls: Option<(u64, u64)> = .None,
     priv pulled_ns: u64 = 0,
+    /// Whether it is outside of the conversation, where a row is one of the screen, and what is there.
+    priv is_below: bool = false,
+    priv lower: Vec<str> = [],
 }
 
 /// What the view tells for a moment at its top right.
@@ -39,11 +42,7 @@ priv fn flash(mut s: ViewState, text: str) { s.flash = Flash { text: text.clone(
 priv fn select_with_mouse(mut s: ViewState, kind: u8, button: u8, col: u64, row: u64) -> Request {
     if kind == terminal.MOUSE_PRESS && button == 0 {
         let clicked = s.selection.last_click
-        s.selection = Selection {}
-        if row >= seen_rows(s) {
-            click_editor(mut s, col, row)
-            return .None
-        }
+        s.selection = Selection { is_below: row >= seen_rows(s), lower: std.mem.take(mut s.selection.lower) }
         let point = point_at(s, col, row)
         let (from, to) = word_at(row_text(s, point.row), point)
         let count: u64 = 1
@@ -57,7 +56,7 @@ priv fn select_with_mouse(mut s: ViewState, kind: u8, button: u8, col: u64, row:
         let link = link_at(s, col, row)
         s.selection = Selection {
             anchor: .Some(first), focus: .Some(last), unit, link: if count == 1 && !link.is_empty() { .Some(link) } else { .None }, first: .Some((first, last)), is_pressed: true,
-            last_click: .Some(Click { at_ms: s.now_ms, from, to, count }),
+            last_click: .Some(Click { at_ms: s.now_ms, from, to, count }), is_below: s.selection.is_below, lower: std.mem.take(mut s.selection.lower),
         }
         return .None
     }
@@ -67,7 +66,7 @@ priv fn select_with_mouse(mut s: ViewState, kind: u8, button: u8, col: u64, row:
         s.selection.link = .None
         extend_selection(mut s, col, row)
         if s.selection.pulls.is_none() { s.selection.pulled_ns = s.now_ns }
-        s.selection.pulls = if row == 0 || row + 1 >= seen_rows(s) { .Some((col, row)) } else { .None }
+        s.selection.pulls = if !s.selection.is_below && (row == 0 || row + 1 >= seen_rows(s)) { .Some((col, row)) } else { .None }
         return .None
     }
     if kind != terminal.MOUSE_RELEASE { return .None }
@@ -78,6 +77,10 @@ priv fn select_with_mouse(mut s: ViewState, kind: u8, button: u8, col: u64, row:
     if !link.is_empty() {
         s.selection = Selection {}
         return .OpenLink(link)
+    }
+    if s.selection.is_below && selected_range(s).is_none() {
+        click_editor(mut s, col, row)
+        return .None
     }
     if s.copies_selection { copy_selection(mut s) } else { .None }
 }
@@ -110,11 +113,13 @@ priv fn copy_selection(mut s: ViewState) -> Request {
 }
 
 priv fn point_at(s: ViewState, col: u64, row: u64) -> Point {
+    if s.selection.is_below { return Point { row: std.num.max(row, seen_rows(s)), col } }
     let last = s.scrolling.total.saturating_sub(2)
     Point { row: std.num.min((s.top ?? s.last_top) + std.num.min(row, seen_rows(s).saturating_sub(1)), last), col: std.num.min(col, s.scrolling.cols.saturating_sub(1)) }
 }
 
 priv fn row_text(s: ViewState, row: u64) -> str {
+    if s.selection.is_below { return if row >= seen_rows(s) { s.selection.lower.get_cloned(row - seen_rows(s)) ?? "" } else { "" } }
     let rows = rows_between(s, row, row + 1)
     if rows.is_empty() { return "" }
     std.text.join([piece.text.clone() for piece in rows[0].spans], "")
@@ -193,7 +198,7 @@ priv fn cell_around(line: str, col: u64) -> (u64, u64) {
 
 priv fn selected_text(s: ViewState) -> str {
     let .Some((first, last)) = selected_range(s) else { return "" }
-    let rows = rows_between(s, first.row, last.row + 1)
+    let rows = if s.selection.is_below { lower_rows(s, first.row, last.row) } else { rows_between(s, first.row, last.row + 1) }
     let lines: Vec<str> = []
     for i in 0..rows.len() {
         let line = std.text.join([piece.text.clone() for piece in rows[i].spans], "")
@@ -207,6 +212,7 @@ priv fn selected_text(s: ViewState) -> str {
 
 /// Shows what of row `row` is selected. Only the gaps between entries have no width.
 priv fn mark_selected(s: ViewState, row: u64, spans: Vec<pi_blood.tui.StyledText>, cols: u64) -> Vec<pi_blood.tui.StyledText> {
+    if s.selection.is_below { return spans.clone() }
     let .Some(bounds) = selected_range(s) else { return spans.clone() }
     let line = std.text.join([piece.text.clone() for piece in spans], "")
     let (from, to) = selected_columns(bounds, row, line, if spans.is_empty() { 0 } else { cols })

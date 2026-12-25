@@ -107,8 +107,7 @@ milestone is done when every documented item in its pages has a test or is liste
 
 - **Commands.** `/share` and `/bug` upload to Pi's own services or a GitHub account. `/changelog` and `/llama`: Pi's release notes, and a provider that is
   out of scope. `/debug` writes a file for Pi's developers.
-- **Keys.** The Windows and WSL defaults: Windows is out of scope, and WSL is not told apart. The mouse selects only in
-  the conversation, where Pi also takes the editor and the footer. Words of Chinese and
+- **Keys.** The Windows and WSL defaults: Windows is out of scope, and WSL is not told apart. Words of Chinese and
   Japanese are not told apart by a dictionary: the keys for words take a run of such characters as one. Ctrl-V pastes no
   images or files on macOS, which has no command for them, and takes only the formats that models do.
 - **Themes.** `system` takes the terminal's 16 colors by their numbers, and mixes panels, borders and faint text from

@@ -63,7 +63,6 @@ Not yet compared with the real Pi, so assume differences:
   theme. `Took` is shown for `bash` only; check which other tools Pi shows it for. A successful
   `edit` or `write` has no diff. Our error texts are our own.
 - **Themes.** `system` mixes its panels and faint text with shares of our own.
-- **Full screen.** The rows of a selection that are empty stay marked, where Pi forgets some of them.
 - **Header.** Pi lists `[Extensions]` and their issues too. Its line about explaining itself is
   replaced by one about `/hotkeys`.
 - **Keys.** Names are lowercase as in Pi, but `pi_blood.tui.key_label` still decides the words
@@ -129,8 +128,8 @@ context files, skills and prompt templates. Remaining differences:
 ## Working notes
 
 - The view is in `packages/coding-agent/src/modes/interactive/`: `chrome.blood` and `header.blood` (rules, header),
-  `footer.blood`, `interactive.blood` (transcript), `tool_panels.blood`, `editor_view.blood`, `page_view.blood`,
-  `selection.blood` and `transcript_search.blood` (over the conversation), `view_loop.blood` (terminal),
+  `footer.blood`, `interactive.blood` (transcript), `tool_panels.blood`, `editor_view.blood`, `scrolling.blood`,
+  `selection.blood`, `screen_selection.blood` and `conversation_search.blood`, `view_loop.blood` (terminal),
   `built_in_themes.blood` and `system_theme.blood` (colors).
   Markdown is in `packages/tui/src/markdown*.blood`, code in `highlight*.blood` beside it.
 - Most interactive tests run with the header hidden (`open_screen` sets `startup = .Quiet`).

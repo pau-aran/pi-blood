@@ -134,7 +134,7 @@ end. A scrollbar shows while the view moves and under the pointer, and can be dr
 `"always"`, `"hidden"`) changes that, and `fullscreenWheelScrollLines` how many rows a step of the wheel moves.
 
 Ctrl-Shift-F searches the conversation, whatever the capitals: Enter and Shift-Enter go to the next and the previous match,
-Escape closes the search. The mouse selects text, a double click words and a triple click rows, and what is selected is
+Escape closes the search. The mouse selects text, also in the editor and below it, a double click words and a triple click rows, and what is selected is
 copied. With `fullscreenCopyOnSelect` `false` Ctrl-X copies it instead. A click opens a link.
 
 With `"notices": {"cacheMisses": true}` the conversation says when much of a prompt that the cache should have is billed
