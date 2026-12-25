@@ -311,9 +311,11 @@ describes the file.
 `add` and `remove` take `-l` for the project's file. `list` connects to every enabled server and exits
 with 1 if one does not work or an entry is invalid; `--json` is for programs.
 
-The model sees tools with `"exposure": "direct"` at once and finds all others with `tool_search`,
-because there is no codemode here. `--exclude-tools` and entries of `--tools` that start with `mcp__` choose among
-MCP tools too. A `--tools` list without such entries has to name `tool_search` for the model to find them. What a server logs goes to
+The model sees tools with `"exposure": "direct"` at once. The tools of other servers are for `codemode`, a tool that runs
+scripts the model writes; a server that needs it turns it on. Pi's scripts are JavaScript and ours are Blood, so this needs the
+`blood` toolchain, and without it the model finds those tools with `tool_search`. [docs/codemode.md](docs/codemode.md)
+describes the scripts and the `codemode` settings. `--exclude-tools` and entries of `--tools` that start with `mcp__` choose among
+MCP tools too. A `--tools` list without such entries has to name `codemode` or `tool_search` for the model to reach them. What a server logs goes to
 `~/.pi/agent/mcp.log`. A session that goes on in another directory gets the servers of that project in place of the
 earlier ones.
 
