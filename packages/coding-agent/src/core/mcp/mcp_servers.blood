@@ -15,6 +15,18 @@ pub struct Status {
     /// Whether a prompt has waited for its `direct` tools.
     priv was_awaited: bool,
     priv problems: Vec<str>,
+    /// How often it has been connected, to notice a new connection.
+    priv connections: u64,
+    /// What the server said when it wanted a sign-in, and the token that it did not take.
+    priv challenge: str,
+    priv refused: str,
+}
+
+priv fn new_status(state: State) -> Status {
+    Status {
+        state: state.clone(), tools: [], instructions: "", has_resources: false, is_stale: false, was_awaited: false, problems: [],
+        connections: 0, challenge: "", refused: "",
+    }
 }
 
 /// The lock on `client` is held for as long as a request runs, and `status` can be read meanwhile.
@@ -39,11 +51,10 @@ priv struct Place { session_dir: str, agent_dir: str, temp_dir: str, env: std.sy
 pub fn open_servers(config: Config, session_dir: str, agent_dir: str) -> Servers needs { std.sys.Env } {
     let list = Vec.new_linear<Server>()
     for server in config.servers {
-        let state: State = if server.enabled { .Connecting } else { .Disabled }
         list.push_linear(Server {
             config: server.clone(),
             client: Mutex.new(Vec.new_linear<pi_blood.mcp.Client>()),
-            status: Mutex.new(Status { state, tools: [], instructions: "", has_resources: false, is_stale: false, was_awaited: false, problems: [] }),
+            status: Mutex.new(new_status(if server.enabled { .Connecting } else { .Disabled })),
         })
     }
     let place = Place {
@@ -53,8 +64,8 @@ pub fn open_servers(config: Config, session_dir: str, agent_dir: str) -> Servers
     Servers { list, place, auto_enable_search: config.auto_enable_search, selection: config.selection.clone() }
 }
 
-/// Connects every enabled server, then follows what those over HTTP announce. Returns when there is
-/// nothing left to follow. Run it in a task of its own and cancel that task before `close`.
+/// Connects every enabled server, then follows what those over HTTP announce until the task that
+/// runs it is cancelled. Do that before `close`.
 pub fn Servers.connect_all(servers: Servers) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     std.tasks.for_n_unordered(servers.list.len(), servers.list.len() + 1) { i => attend(servers.list[i], servers.place) }
 }
@@ -91,41 +102,108 @@ pub fn close(move servers: Servers) needs { http.Client, std.sys.Process, std.ta
     }
 }
 
+priv fn Servers.index_of(servers: Servers, name: str) -> u64 fails { pi_blood.mcp.SignInError } {
+    for i in 0..servers.list.len() {
+        if servers.list[i].config.name == name { return i }
+    }
+    fail sign_in_failure("There is no MCP server \"$name\"")
+}
+
+/// Signs in to the server `name` and connects it. `show` and `pasted` are those of `sign_in`.
+/// Returns whether the user had to do anything: credentials that still work are kept.
+pub fn Servers.login(servers: Servers, name: str, show: str -> (), pasted: () -> str) -> bool
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    fails { pi_blood.mcp.Error, pi_blood.mcp.SignInError }
+{
+    let i = servers.index_of(name)?
+    let config = servers.list[i].config.clone()
+    let .Http { url, auth: .OAuth(_), .. } = config.transport else { fail sign_in_failure(why_no_sign_in(config)) }
+    // A refusal also says what to ask for.
+    connect_now(servers.list[i], servers.place)
+    let is_known = read_credentials(servers.place.agent_dir, credentials_key(name, url))?.is_some()
+    if is_known && state_of(servers.list[i]) is .Connected { return false }
+    let challenge = servers.list[i].status.with { status => status.challenge.clone() }
+    sign_in(config, servers.place, challenge, show, pasted)?
+    connect_now(servers.list[i], servers.place)
+    true
+}
+
+/// Deletes the credentials for the server `name`. Returns whether there were any.
+pub fn Servers.logout(servers: Servers, name: str) -> bool
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    fails { pi_blood.mcp.Error, pi_blood.mcp.SignInError }
+{
+    let i = servers.index_of(name)?
+    let found = sign_out(servers.list[i].config, servers.place)?
+    if found && servers.list[i].config.enabled {
+        drop_client(servers.list[i])
+        servers.list[i].status.with { mut status => status.state = .NeedsSignIn }
+    }
+    found
+}
+
 priv fn mark_stale(server: Server, is_stale: bool) { server.status.with { mut status => status.is_stale = is_stale } }
 
 priv fn drop_client(server: Server) needs { http.Client, std.sys.Process } {
-    server.client.with { mut client => close_clients(std.mem.replace(mut client, Vec.new_linear<pi_blood.mcp.Client>())) }
+    server.client.with { mut client => empty(mut client) }
+}
+
+priv fn empty(mut client: Vec<pi_blood.mcp.Client>) needs { http.Client, std.sys.Process } {
+    close_clients(std.mem.replace(mut client, Vec.new_linear<pi_blood.mcp.Client>()))
 }
 
 priv fn close_clients(move clients: Vec<pi_blood.mcp.Client>) needs { http.Client, std.sys.Process } {
     clients.drain_with { move client => pi_blood.mcp.close(move client) }
 }
 
+/// Connects the server and follows each connection for as long as it announces anything.
 priv fn attend(server: Server, place: Place) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     connect_first(server, place)
-    while !std.tasks.scope_cancelled() && follow(server) { std.tasks.sleep(std.time.millis(1000)) ?? () }
+    let silent: u64 = 0
+    while !std.tasks.scope_cancelled() {
+        let current = server.status.with { status => status.connections }
+        if current != silent && state_of(server) is .Connected && !follow(server, place) { silent = current }
+        std.tasks.sleep(std.time.millis(500)) ?? return
+    }
 }
 
 /// Listens once. Returns whether to do so again.
-priv fn follow(server: Server) -> bool needs { http.Client } {
-    let listener = server.client.with { mut client => if client.is_empty() { Option<pi_blood.mcp.Listener>.None } else { client[0].listener() } }
+priv fn follow(server: Server, place: Place) -> bool needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let used = (try authorization_for(server.config, place, "")).ok().unwrap_or("")
+    let listener = server.client.with { mut client =>
+        if client.is_empty() { Option<pi_blood.mcp.Listener>.None } else {
+            client[0].authorize(used)
+            client[0].listener()
+        }
+    }
     let .Some(open) = listener else { return false }
     let outcome = try open.follow({ notice => if notice is .ToolsChanged { mark_stale(server, true) } })
-    // Many servers offer no such stream and refuse.
-    outcome is .Ok(_) | .Err(.Network(_))
+    match outcome {
+        .Ok(_) | .Err(.Network(_)) => true,
+        .Err(.Unauthorized(_)) => !used.is_empty() && (try authorization_for(server.config, place, used)).is_ok(),
+        // Many servers offer no such stream and refuse.
+        .Err(_) => false,
+    }
 }
 
 priv fn connect_first(server: Server, place: Place) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     if !server.config.enabled { return }
+    connect_now(server, place)
+    let state = state_of(server)
+    if !(state is .Connected) {
+        let hint = if state is .NeedsSignIn { ". Use /mcp login ${server.config.name} or pi_blood mcp login ${server.config.name}" } else { "" }
+        server.status.with { mut status => status.problems.push("MCP server \"${server.config.name}\": ${state.describe()}$hint") }
+    }
+}
+
+/// Connects the server, in place of an earlier connection. Its state says how that went.
+priv fn connect_now(server: Server, place: Place) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     let cancel = std.tasks.CancelSource.new()
     defer cancel.close()
-    let outcome = try { server.client.with { mut client => connect_locked(server, mut client, place, cancel)? } }
-    if outcome is .Err(error) {
-        let state: State = if error is .Unauthorized(_) { .NeedsSignIn } else { .Failed(error.text()) }
-        let problem = "MCP server \"${server.config.name}\": ${state.describe()}"
-        server.status.with { mut status =>
-            status.state = state
-            status.problems.push(problem)
+    let _ = try {
+        server.client.with { mut client =>
+            empty(mut client)
+            connect_locked(server, mut client, place, cancel)?
         }
     }
 }
@@ -135,14 +213,57 @@ pub fn State.describe(state: State) -> str {
         .Disabled => "disabled",
         .Connecting => "connecting",
         .Connected => "connected",
-        .NeedsSignIn => "needs a sign-in, which is not supported yet",
+        .NeedsSignIn => "needs a sign-in",
         .Failed(message) => "failed: $message",
         .Disconnected(message) => "disconnected: $message",
     }
 }
 
-/// Fills the empty `client` and takes over the server's tools.
+/// Runs `attempt` with the `Authorization` header for the server, and again with a new one if the
+/// server does not take the first.
+@inline
+priv fn with_authorization<R>(server: Server, place: Place, attempt: str -> Result<R, pi_blood.mcp.Error>) -> R
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    fails { pi_blood.mcp.Error }
+{
+    let used = authorization_for(server.config, place, "")?
+    let may_renew = !used.is_empty()
+    loop {
+        let outcome = attempt(used)
+        let .Err(.Unauthorized(challenge)) = outcome else { return outcome? }
+        let next = used.clone()
+        if may_renew && pi_blood.mcp.parse_challenge(challenge).error != "insufficient_scope" {
+            next = authorization_for(server.config, place, used) catch {
+                pi_blood.mcp.Error.Unauthorized { .. } => used.clone(),
+                other => fail other,
+            }
+        }
+        if next == used {
+            server.status.with { mut status =>
+                status.challenge = challenge.clone()
+                status.refused = used.clone()
+            }
+            fail pi_blood.mcp.Error.Unauthorized(challenge.clone())
+        }
+        used = next
+        may_renew = false
+    }
+}
+
+/// Fills the empty `client` and takes over the server's tools, or notes why that did not work.
 priv fn connect_locked(server: Server, mut client: Vec<pi_blood.mcp.Client>, place: Place, cancel: std.tasks.CancelSource)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    fails { pi_blood.mcp.Error }
+{
+    server.status.with { mut status => status.state = .Connecting }
+    let outcome = try with_authorization(server, place) { authorization => try open_client(server, mut client, place, authorization, cancel) }
+    if outcome is .Err(error) {
+        server.status.with { mut status => status.state = if error is .Unauthorized(_) { .NeedsSignIn } else { .Failed(error.text()) } }
+        fail error
+    }
+}
+
+priv fn open_client(server: Server, mut client: Vec<pi_blood.mcp.Client>, place: Place, authorization: str, cancel: std.tasks.CancelSource)
     needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
     fails { pi_blood.mcp.Error }
 {
@@ -151,12 +272,12 @@ priv fn connect_locked(server: Server, mut client: Vec<pi_blood.mcp.Client>, pla
     }
     let config = pi_blood.mcp.Config {
         endpoint, root: place.session_dir.clone(), client_name: "pi_blood", client_version: "0.1.0",
-        timeout_ms: server.config.timeout_ms, stateless: server.config.stateless,
+        timeout_ms: server.config.timeout_ms, stateless: server.config.stateless, authorization: authorization.clone(),
     }
     client.push_linear(pi_blood.mcp.connect(config, cancel)?)
     let listed = try list_tools(server, mut client[0], place, cancel)
     if listed is .Err(error) {
-        close_clients(std.mem.replace(mut client, Vec.new_linear<pi_blood.mcp.Client>()))
+        empty(mut client)
         fail error
     }
 }
@@ -171,6 +292,7 @@ priv fn list_tools(server: Server, mut client: pi_blood.mcp.Client, place: Place
     let has_resources = client.has_resources
     server.status.with { mut status =>
         if !(status.state is .Connected) { status.problems.append_move(undeclarable(server.config, tools)) }
+        if !(status.state is .Connected) { status.connections += 1 }
         status.state = .Connected
         status.tools = tools
         status.instructions = instructions
@@ -224,15 +346,23 @@ priv fn request(server: Server, method: str, params: std.json.Value, place: Plac
     if !(state is .Connected | .Disconnected(_)) { fail pi_blood.mcp.Error.Closed("MCP server \"${server.config.name}\" ${state.describe()}") }
     server.client.with { mut client =>
         if client.is_empty() { connect_locked(server, mut client, place, cancel)? }
-        let outcome = try client[0].request(method, params, cancel)
+        let outcome = try with_authorization(server, place) { authorization =>
+            client[0].authorize(authorization)
+            try client[0].request(method, params, cancel)
+        }
         take_notices(server, mut client[0], place)
         if outcome is .Err(.Closed(message)) { disconnect(server, mut client, message) }
+        if outcome is .Err(.Unauthorized(_)) {
+            empty(mut client)
+            server.status.with { mut status => status.state = .NeedsSignIn }
+            fail pi_blood.mcp.Error.Malformed("MCP server \"${server.config.name}\" needs a sign-in")
+        }
         outcome?
     }
 }
 
 priv fn disconnect(server: Server, mut client: Vec<pi_blood.mcp.Client>, message: str) needs { http.Client, std.sys.Process } {
-    close_clients(std.mem.replace(mut client, Vec.new_linear<pi_blood.mcp.Client>()))
+    empty(mut client)
     server.status.with { mut status => status.state = .Disconnected(message.clone()) }
 }
 
@@ -240,7 +370,9 @@ priv fn disconnect(server: Server, mut client: Vec<pi_blood.mcp.Client>, message
 priv fn refresh(server: Server, place: Place, cancel: std.tasks.CancelSource)
     needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
 {
-    if !(server.status.with { status => status.state is .Connected }) { return }
+    let state = state_of(server)
+    if state is .NeedsSignIn && has_new_token(server, place) { connect_now(server, place) }
+    if !(state is .Connected) { return }
     server.client.with { mut client =>
         if client.is_empty() { return }
         let polled = try client[0].poll()
@@ -252,4 +384,12 @@ priv fn refresh(server: Server, place: Place, cancel: std.tasks.CancelSource)
             if (try list_tools(server, mut client[0], place, cancel)).is_err() { mark_stale(server, true) }
         }
     }
+}
+
+/// Whether there is another token than the one that the server refused, from a sign-in elsewhere.
+priv fn has_new_token(server: Server, place: Place) -> bool
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+{
+    let found = (try authorization_for(server.config, place, "")).ok().unwrap_or("")
+    !found.is_empty() && found != server.status.with { status => status.refused.clone() }
 }
