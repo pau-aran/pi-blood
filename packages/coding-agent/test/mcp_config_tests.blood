@@ -1,0 +1,115 @@
+namespace pi_blood.coding_agent.mcp
+
+/// Loads `user` and `project` as the two files of a trusted project.
+priv fn load(user: str, project: str = "{}") -> Config needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/agent")?
+    std.sys.Fs.make_dir_all("/work/.pi")?
+    std.sys.write_text("/agent/mcp.json", user)?
+    std.sys.write_text("/work/.pi/mcp.json", project)?
+    load_config("/agent", "/work", true)
+}
+
+/// What is wrong with the only entry of a file.
+priv fn refusal(name: str, entry: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let config = load("{\"mcpServers\":{\"$name\":$entry}}")?
+    if config.errors.is_empty() { "" } else { config.errors[0].replace("/agent/mcp.json: ", "") }
+}
+
+test "servers over both transports are read with their choices" {
+    provide { std.sys.MemFs } {
+        let config = load(r#"{"mcpServers":{
+            "files":{"command":"npx","args":["-y","fs"],"env":{"A":"${B}"},"cwd":"sub","timeout":1.5,"exposure":"codemode-deferred"},
+            "docs":{"type":"streamable-http","url":"https://x.test/mcp","headers":{"K":"v"},"description":" Search ","protocol":"2026-07-28","enabled":false}
+        },"autoEnableCodemode":false}"#)?
+        assert config.errors.is_empty() && config.servers.len() == 2 && !config.auto_enable_search
+        let files = config.servers[0].clone()
+        assert files.transport is .Stdio { command: "npx", cwd: "sub", args, env } && args == ["-y", "fs"] && env == [("A", "$${B}")]
+        assert files.enabled && files.exposure == .Codemode && files.timeout_ms == 1500 && !files.stateless
+        let docs = config.servers[1].clone()
+        assert docs.transport is .Http { url: "https://x.test/mcp", headers } && headers == [("K", "v")]
+        assert !docs.enabled && docs.description == "Search" && docs.stateless && docs.timeout_ms == 60_000
+    }
+}
+
+test "a bad entry is reported and does not hide the others" {
+    provide { std.sys.MemFs } {
+        let config = load(r#"{"mcpServers":{"old":{"type":"sse","url":"http://x"},"ok":{"command":"x"}}}"#)?
+        assert config.servers.len() == 1 && config.servers[0].name == "ok"
+        assert config.errors.len() == 1 && config.errors[0].starts_with("/agent/mcp.json: server \"old\": the old SSE transport")
+        for (entry, problem) in [
+            ("{}", "needs a command"),
+            (r#"{"command":3}"#, "needs a command"),
+            (r#"{"type":"http","command":"x"}"#, "needs a command"),
+            (r#"{"type":"pipe","command":"x"}"#, "type must be"),
+            (r#"{"url":"ftp://x"}"#, "url must start"),
+            (r#"{"command":"x","args":"y"}"#, "args must be"),
+            (r#"{"command":"x","env":{"A":3}}"#, "env must map"),
+            (r#"{"url":"http://x","headers":[]}"#, "headers must map"),
+            (r#"{"command":"x","timeout":0}"#, "timeout must be"),
+            (r#"{"command":"x","protocol":"1"}"#, "protocol must be"),
+            (r#"{"command":"x","exposure":"loud"}"#, "exposure must be"),
+            (r#"{"command":"x","toolExposure":{"a":"loud"}}"#, "toolExposure \"a\" must be"),
+        ] {
+            assert refusal("s", entry)?.contains(problem)
+        }
+        assert refusal("bad name", r#"{"command":"x"}"#)?.contains("may hold only letters")
+    }
+}
+
+test "names that differ only in - and _ are the same server" {
+    provide { std.sys.MemFs } {
+        let config = load(r#"{"mcpServers":{"a-b":{"command":"x"},"a_b":{"command":"y"}}}"#)?
+        assert config.servers.len() == 1 && config.errors[0].ends_with(r#"server "a_b" has the same name as "a-b""#)
+    }
+}
+
+test "an unreadable file is reported and a missing one is not" {
+    provide { std.sys.MemFs } {
+        assert load_config("/none", "/none", true).errors.is_empty()
+        assert load("{")?.errors == ["/agent/mcp.json: not valid JSON"]
+        assert load(r#"{"mcpServers":[]}"#)?.errors[0].contains("must be an object")
+    }
+}
+
+test "a project's entry replaces the user's, or changes only its choices" {
+    provide { std.sys.MemFs } {
+        let user = r#"{"mcpServers":{"a":{"command":"x","env":{"K":"v"},"exposure":"direct"},"b":{"command":"x","description":"old"}}}"#
+        let config = load(user, r#"{"mcpServers":{"a":{"enabled":false,"toolExposure":{"t":"hidden"},"command_":"y"},"b":{"command":"y"},"c":{"enabled":true}}}"#)?
+        assert config.servers.len() == 2
+        let a = config.servers[0].clone()
+        assert !a.enabled && !a.from_project && a.exposure == .Direct && a.exposure_of("t") == .Hidden
+        assert a.transport is .Stdio { command: "x", env, .. } && env.len() == 1
+        let b = config.servers[1].clone()
+        assert b.from_project && b.source == "/work/.pi/mcp.json" && b.description.is_empty() && b.transport is .Stdio { command: "y", .. }
+        assert config.errors.len() == 1 && config.errors[0].contains("server \"c\" needs")
+    }
+}
+
+test "a project that is not trusted has no servers" {
+    provide { std.sys.MemFs } {
+        let _ = load("{}", r#"{"mcpServers":{"a":{"command":"x"}}}"#)?
+        assert load_config("/agent", "/work", false).servers.is_empty()
+    }
+}
+
+test "an exact tool name wins over patterns, and the first pattern over later ones" {
+    provide { std.sys.MemFs } {
+        let config = load(r#"{"mcpServers":{"g":{"command":"x","exposure":"deferred","toolExposure":{"get_*":"codemode","*_all":"hidden","get_all":"direct","a*b*c":"hidden"}}}}"#)?
+        let g = config.servers[0].clone()
+        assert g.exposure_of("get_one") == .Codemode && g.exposure_of("get_all") == .Direct && g.exposure_of("drop_all") == .Hidden
+        assert g.exposure_of("other") == .Deferred && g.exposure_of("a1b2c") == .Hidden && g.exposure_of("ab") == .Deferred
+    }
+}
+
+test "changing a server leaves the rest of the file alone" {
+    provide { std.sys.MemFs } {
+        let _ = load(r#"{"$schema":"s","mcpServers":{"a":{"command":"x","mine":1},"b":{"command":"y"}},"other":true}"#)?
+        let entry = pi_blood.mcp.object([("url", .Str("http://z"))])
+        assert !write_server("/agent/mcp.json", "c", .Some(entry.clone()))?
+        assert write_server("/agent/mcp.json", "b", .Some(entry.clone()))?
+        assert write_server("/agent/mcp.json", "a", .None)? && !write_server("/agent/mcp.json", "a", .None)?
+        assert std.json.Value.parse(std.sys.Fs.read_text("/agent/mcp.json")?)?.encode() == r#"{"$schema":"s","mcpServers":{"b":{"url":"http://z"},"c":{"url":"http://z"}},"other":true}"#
+        std.sys.write_text("/agent/mcp.json", "{")?
+        assert (write_server("/agent/mcp.json", "c", .Some(entry.clone())) ?? true) && std.sys.Fs.read_text("/agent/mcp.json")? == "{"
+    }
+}

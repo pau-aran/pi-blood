@@ -342,6 +342,52 @@ test "--mode json streams JSONL on stdout and sends warnings to stderr" {
     }
 }
 
+test "MCP tools reach the model, unless --no-mcp is given" {
+    provide { std.sys.Host, std.tasks.PoolTasks, pi_blood.coding_agent.interactive.Terminal } {
+        let home = std.r#test.TempDir.with_prefix("home")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        std.sys.Fs.make_dir_all(home.join(".pi/agent")?)?
+        let server = pi_blood.coding_agent.mcp.scripted(home.join("log")?, "", r#","exposure":"direct""#)
+        std.sys.write_text(home.join(".pi/agent/mcp.json")?, "{\"mcpServers\":{\"talk\":$server,\"old\":{\"type\":\"sse\"}}}")?
+        let ran = run_in(home.path(), ["--no-session", "hi"], [pi_blood.coding_agent.conversation.calls("mcp__talk__echo", "{}"), pi_blood.coding_agent.conversation.says("Done")])?
+        assert ran.starts_with("0 Done\n") && ran.contains("server \"old\": the old SSE transport") && ran.contains("mcp__talk__echo {}\n")
+        assert ran.contains(r#""name":"mcp__talk__second""#)
+        assert std.sys.Fs.read_text(home.join("log")?)?.contains(r#""name":"echo","arguments":{}"#)
+        assert std.sys.Fs.read_text(home.join("log")?)?.ends_with("stdin closed\n")
+        let without = run_in(home.path(), ["--no-session", "--no-mcp", "hi"], [pi_blood.coding_agent.conversation.says("Hello")])?
+        assert without.starts_with("0 Hello\n") && !without.contains("mcp__") && !without.contains("SSE")
+    }
+}
+
+test "tool flags apply to MCP tools, and only a trusted project adds servers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, pi_blood.coding_agent.interactive.Terminal } {
+        let home = std.r#test.TempDir.with_prefix("home")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let work = home.join("work")?
+        std.sys.Fs.make_dir_all(home.join(".pi/agent")?)?
+        std.sys.Fs.make_dir_all(std.path.join(work, ".pi"))?
+        let script = std.path.join(std.sys.Fs.resolve(".")?, "packages/mcp/test/testdata/server.sh")
+        let server = "{\"command\":\"bash\",\"args\":[\"$script\"],\"env\":{\"MODE\":\"\",\"LOG\":\"/dev/null\"},\"exposure\":\"direct\"}"
+        std.sys.write_text(home.join(".pi/agent/mcp.json")?, "{\"mcpServers\":{\"talk\":$server}}")?
+        std.sys.write_text(std.path.join(work, ".pi/mcp.json"), "{\"mcpServers\":{\"local\":$server}}")?
+        let path = pi_blood.coding_agent.session.create(home.path(), work)?.path
+        let hi: Vec<http.StubReply> = [pi_blood.coding_agent.conversation.says("Hi")]
+
+        let plain = run_in(home.path(), ["--session", path.clone(), "hi"], hi.clone())?
+        assert plain.contains(r#""name":"mcp__talk__echo""#) && !plain.contains("mcp__local__")
+        let trusted = run_in(home.path(), ["-a", "--session", path.clone(), "hi"], hi.clone())?
+        assert trusted.contains(r#""name":"mcp__talk__echo""#) && trusted.contains(r#""name":"mcp__local__echo""#)
+        let one = run_in(home.path(), ["-a", "--tools", "read,mcp__local__*", "--session", path.clone(), "hi"], hi.clone())?
+        assert one.contains(r#""name":"read""#) && one.contains(r#""name":"mcp__local__echo""#) && !one.contains("mcp__talk__")
+        let excluded = run_in(home.path(), ["-xt", "*echo", "--session", path.clone(), "hi"], hi.clone())?
+        assert excluded.contains(r#""name":"mcp__talk__second""#) && !excluded.contains("mcp__talk__echo")
+        let searched = run_in(home.path(), ["--no-session", "--tools", "read,tool_search", "hi"], hi.clone())?
+        assert searched.contains(r#""name":"tool_search""#) && searched.contains("- talk") && !searched.contains(r#""name":"mcp__"#)
+        for flag in ["-nt", "-xt=mcp__*", "--tools=read"] {
+            assert !run_in(home.path(), ["--no-session", flag.clone(), "hi"], hi.clone())?.contains("mcp__")
+        }
+    }
+}
 
 test "a model of models.json answers, and its session resumes with it" {
     provide { std.sys.Host, std.tasks.PoolTasks, pi_blood.coding_agent.interactive.Terminal } {
