@@ -1,0 +1,58 @@
+/// What the user can ask to be told of in the conversation: prompts that were billed again, and what
+/// summaries cost.
+namespace pi_blood.coding_agent.interactive
+
+/// How long Anthropic keeps a prompt.
+priv const CACHE_LASTS_MS: u64 = 300_000
+/// Fewer tokens than this are the rest behind the last mark of the cache.
+priv const MISS_LEAST: u64 = 1024
+
+/// The setting `notices`, and the last request, whose prompt the cache should have.
+priv struct Notices { priv cache_misses: bool = false, priv compaction_costs: bool = false, priv last: Option<LastRequest> = .None }
+
+priv struct LastRequest { priv tokens: u64, priv model: str, priv at_ms: u64, priv cached: bool }
+
+/// Pi's older setting for all of them counts where the newer one says nothing.
+priv fn has_notice(settings: pi_blood.coding_agent.settings.Settings, name: str) -> bool {
+    let own = setting_at(settings, "notices.$name")
+    (if own.is_empty() { setting_at(settings, "showCacheMissNotices") } else { own }) == "true"
+}
+
+/// Takes note of a request, and tells what of the prompt before was billed once more.
+priv fn note_request(mut s: ViewState, message: pi_blood.ai.message.Assistant) {
+    let usage = message.usage
+    let tokens = usage.input + usage.cache_read + usage.cache_write
+    if tokens == 0 { return }
+    let model = "${message.provider}/${message.response_model.clone() ?? message.model}"
+    let is_cached = usage.cache_read + usage.cache_write > 0
+    let before = std.mem.replace(mut s.notices.last, .Some(LastRequest { tokens, model: model.clone(), at_ms: message.timestamp, cached: is_cached }))
+    let .Some(last) = before else { return }
+    // Without any sign of a cache there is nothing to miss.
+    if !is_cached && !last.cached { return }
+    if s.notices.last is .Some(now) { s.notices.last = .Some(LastRequest { cached: true, ..now.clone() }) }
+    if !s.notices.cache_misses || message.stop is .Aborted | .Error { return }
+    let missed = std.num.min(last.tokens, tokens).saturating_sub(usage.cache_read)
+    if missed <= MISS_LEAST { return }
+    let paid = usage.input + usage.cache_write
+    let price = if paid > 0 { (usage.cost.input + usage.cost.cache_write) / paid.to_f64() } else { 0.0 }
+    let read_price = if usage.cache_read > 0 { usage.cost.cache_read / usage.cache_read.to_f64() } else if message.model == s.status.model { s.status.read_price / 1_000_000.0 } else { 0.0 }
+    let cost = missed.to_f64() * std.num.max(price - read_price, 0.0)
+    if missed < 20_000 && cost < 0.1 { return }
+    let idle = message.timestamp.saturating_sub(last.at_ms)
+    let why = if model != last.model { " after another model" } else if idle >= CACHE_LASTS_MS { " after ${(idle + 30_000) / 60_000} idle minutes" } else { "" }
+    s.transcript.push(Entry { kind: .Warning, text: "Not in the cache$why: ${short_count(missed)} tokens billed again${about(cost)}" })
+}
+
+/// What a summary took to write.
+priv fn note_summary(mut s: ViewState, name: str, usage: Option<pi_blood.ai.message.Usage>) {
+    s.notices.last = .None
+    let .Some(took) = usage else { return }
+    if !s.notices.compaction_costs { return }
+    s.transcript.push(Entry { kind: .Warning, text: "$name: ${short_count(took.total_tokens())} tokens billed${about(took.cost.total)}" })
+}
+
+priv fn about(cost: f64) -> str {
+    if cost < 0.01 { return "" }
+    let cents = (cost * 100.0 + 0.5).to_u64()
+    " (~$$${cents / 100}.${cents % 100 / 10}${cents % 10})"
+}

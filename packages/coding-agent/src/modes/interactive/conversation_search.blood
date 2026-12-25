@@ -1,0 +1,262 @@
+/// Finding text in the conversation: a small box at the top right, with every match marked.
+namespace pi_blood.coding_agent.interactive
+
+priv const SEARCH_LEAST: u64 = 32
+
+/// What the next frame does about the match that is shown.
+@derive(Copy, Eq)
+priv enum SearchMove { Stay, FromHere, Next, Previous }
+
+priv struct Search {
+    priv open: bool = false,
+    priv input: tui.TextInputState = tui.TextInputState.single_line(),
+    priv memory: pi_blood.tui.EditMemory = pi_blood.tui.new_edit_memory(),
+    priv move_by: SearchMove = .Stay,
+    /// The matches of the last frame, and which one is shown.
+    priv found: Vec<Match> = [],
+    priv at: Option<u64> = .None,
+    /// Where a new query starts.
+    priv from: u64 = 0,
+    /// The columns of the two buttons in the last row of the box, and the one under the pointer.
+    priv buttons: Option<(Cells, Cells)> = .None,
+    priv pointed: SearchMove = .Stay,
+}
+
+/// Columns of a row.
+@derive(Copy, Eq)
+priv struct Cells { priv row: u64, priv from: u64, priv to: u64 }
+
+/// One match, which can go on in the rows below.
+@derive(Eq)
+priv struct Match { priv cells: Vec<Cells> }
+
+/// Handles keys of the search. While it is open it has all but those that scroll.
+priv fn search_key(mut s: ViewState, event: terminal.Event, key: tui.KeyEvent) -> bool {
+    if s.regular { return false }
+    if is_key(s.keys, "tui.altScreen.search", event) {
+        s.search = if s.search.open { Search {} } else { Search { open: true, from: s.top ?? s.last_top } }
+        return true
+    }
+    if !s.search.open { return false }
+    if is_key(s.keys, "tui.altScreen.searchNext", event) { s.search.move_by = .Next } else if is_key(s.keys, "tui.altScreen.searchPrevious", event) {
+        s.search.move_by = .Previous
+    } else if is_key(s.keys, "tui.altScreen.searchClose", event) { s.search = Search {} } else if !scroll_key(mut s, event) {
+        let before = s.search.input.text()
+        type_into(mut s.search.input, mut s.search.memory, s.keys, event, key)
+        note_query(mut s, before)
+    }
+    true
+}
+
+priv fn paste_in_search(mut s: ViewState, text: str) {
+    let before = s.search.input.text()
+    let _ = s.search.input.insert(terminal.sanitize(text.replace("\r", " ").replace("\n", " ")))
+    note_query(mut s, before)
+}
+
+/// A new query looks from the match that is shown, or from the top of the screen.
+priv fn note_query(mut s: ViewState, before: str) {
+    if s.search.input.text() == before { return }
+    s.search.from = s.top ?? s.last_top
+    if s.search.at is .Some(at) && at < s.search.found.len() { s.search.from = s.search.found[at].cells[0].row }
+    s.search.move_by = .FromHere
+}
+
+/// Whether the mouse did something in the box.
+priv fn search_mouse(mut s: ViewState, kind: u8, button: u8, col: u64, row: u64) -> bool {
+    let over = SearchMove.Stay
+    if s.search.buttons is .Some((previous, next)) {
+        if row == previous.row && col >= previous.from && col < previous.to { over = .Previous }
+        if row == next.row && col >= next.from && col < next.to { over = .Next }
+    }
+    s.search.pointed = over
+    if over == .Stay || kind != terminal.MOUSE_PRESS || button != 0 { return false }
+    s.search.move_by = over
+    true
+}
+
+/// Looks through the rows of the conversation and scrolls to the match that is to be shown.
+priv fn find_matches(mut s: ViewState, total: u64) {
+    if !s.search.open { return }
+    let kept: Option<Match> = if s.search.at is .Some(at) && at < s.search.found.len() { .Some(s.search.found[at].clone()) } else { .None }
+    let query = s.search.input.text()
+    let found = matches_in(rows_between(s, 0, total), query)
+    let move_by = std.mem.replace(mut s.search.move_by, .Stay)
+    let count = found.len()
+    let same: Option<u64> = if kept is .Some(old) { found.find_index({ m => m == old }) } else { .None }
+    let at = if same.is_some() { same } else { s.search.at.map({ move at => std.num.min(at, count.saturating_sub(1)) }) }
+    let from = s.search.from
+    s.search.at = if count == 0 { .None } else {
+        .Some(match move_by {
+            .FromHere => found.find_index({ m => m.cells[0].row >= from }) ?? 0,
+            .Next => if at is .Some(n) { (n + 1) % count } else { 0 },
+            .Previous => if at is .Some(n) { (n + count - 1) % count } else { count - 1 },
+            .Stay => at ?? 0,
+        })
+    }
+    s.search.found = found
+    let .Some(shown) = s.search.at else { return }
+    if move_by == .Stay { return }
+    let first = s.search.found[shown].cells[0].row
+    let last = s.search.found[shown].cells[s.search.found[shown].cells.len() - 1].row
+    let top = s.top ?? s.last_top
+    if first < top || last >= top + seen_rows(s) { scroll_to(mut s, first.saturating_sub(seen_rows(s) / 3)) }
+}
+
+/// Where `query` stands in `rows`, whatever its capitals, with any space or line end for a space.
+priv fn matches_in(rows: Vec<PrintedRow>, query: str) -> Vec<Match> {
+    let wanted = std.text.lower(one_spaced(query))
+    if wanted.is_empty() { return [] }
+    let text = ""
+    // Which cells the bytes of `text` from each place on are in; in a plain word each byte has one.
+    let places: Vec<(u64, Cells, bool)> = []
+    for y in 0..rows.len() {
+        let line = std.text.join([piece.text.clone() for piece in rows[y].spans], "")
+        let col: u64 = 0
+        let is_apart = true
+        for word in line.split(" ") {
+            if !word.is_empty() {
+                if is_apart && !text.is_empty() { text.push(" ") }
+                is_apart = false
+                let is_plain = ui.tokens.str_width_with(word, .Unicode) == word.len()
+                if is_plain {
+                    places.push((text.len(), Cells { row: y, from: col, to: col + word.len() }, true))
+                    text.push(std.text.lower(word))
+                    col += word.len()
+                } else {
+                    for c in word.chars() {
+                        let sign = std.text.from_scalar(c)
+                        let width = ui.tokens.str_width_with(sign, .Unicode)
+                        places.push((text.len(), Cells { row: y, from: col, to: col + width }, false))
+                        text.push(std.text.lower(sign))
+                        col += width
+                    }
+                }
+            }
+            is_apart = true
+            col += 1
+        }
+    }
+    let found: Vec<Match> = []
+    let next: u64 = 0
+    let from: u64 = 0
+    while (try text.find_from(wanted, from)).ok() is .Some(start) {
+        let end = start + wanted.len()
+        while next + 1 < places.len() && places[next + 1].0 <= start { next += 1 }
+        let cells: Vec<Cells> = []
+        for i in next..places.len() {
+            let (begins, place, is_plain) = places[i]
+            if begins >= end { break }
+            let here = place
+            if is_plain {
+                here.from = place.from + start.saturating_sub(begins)
+                here.to = std.num.min(place.to, place.from + end - begins)
+                if here.from >= here.to { continue }
+            }
+            if !cells.is_empty() && cells[cells.len() - 1].row == here.row && cells[cells.len() - 1].to >= here.from {
+                let last = cells.len() - 1
+                cells[last].to = std.num.max(cells[last].to, here.to)
+            } else { cells.push(here) }
+        }
+        if !cells.is_empty() { found.push(Match { cells }) }
+        from = end
+    }
+    found
+}
+
+/// Marks the matches in row `row` of the conversation, whose cells are `spans`.
+priv fn mark_matches(s: ViewState, row: u64, spans: Vec<pi_blood.tui.StyledText>, cols: u64) -> Vec<pi_blood.tui.StyledText> {
+    let marked = spans.clone()
+    if !s.search.open { return marked }
+    let base = tui.Style { background: s.theme.color("searchMatchBg"), foreground: s.theme.color("searchMatchText") }
+    for i in 0..s.search.found.len() {
+        if s.search.found[i].cells[0].row > row { break }
+        for cells in s.search.found[i].cells {
+            if cells.row != row { continue }
+            let is_shown = s.search.at == .Some(i)
+            marked = restyled(marked, cells.from, cells.to, cols) { style =>
+                if is_shown { tui.Style { bold: true, reverse: true, italic: style.italic, ..base } } else { tui.Style { bold: style.bold, italic: style.italic, underline: true, ..base } }
+            }
+        }
+    }
+    marked
+}
+
+/// `spans` with `change` made to the columns `from..to`.
+@inline
+priv fn restyled(spans: Vec<pi_blood.tui.StyledText>, from: u64, to: u64, cols: u64, change: (tui.Style) -> tui.Style) -> Vec<pi_blood.tui.StyledText> {
+    let end = std.num.min(to, cols)
+    if from >= end { return spans.clone() }
+    let all = take_columns(spans, 0, from, tui.Color {})
+    for piece in take_columns(spans, from, end, tui.Color {}) { all.push(pi_blood.tui.StyledText { style: change(piece.style), ..piece.clone() }) }
+    all.append_move(take_columns(spans, end, cols, tui.Color {}))
+    all
+}
+
+/// The three rows of the box, and the column it begins at.
+priv fn search_box(mut s: ViewState, cols: u64) -> Option<(u64, Vec<Vec<pi_blood.tui.StyledText>>)> {
+    s.search.buttons = .None
+    if !s.search.open || cols < 6 { return .None }
+    let width = std.num.min(std.num.max(cols * 40 / 100, SEARCH_LEAST), cols - 2)
+    let inner = width - 2
+    let left = cols - 1 - width
+    let plain = tui.Style {}
+    let dim = tui.Style { dim: true }
+    let query = s.search.input.text()
+    let result = if query.is_empty() { "" } else if s.search.found.is_empty() { " Nothing found " } else { " ${(s.search.at ?? 0) + 1}/${s.search.found.len()} " }
+    let result_room = std.num.min(ui.tokens.str_width_with(result, .Unicode), inner.saturating_sub(1))
+    let room = inner - result_room
+    let line: Vec<pi_blood.tui.StyledText> = [pi_blood.tui.span(" ", plain)]
+    if query.is_empty() {
+        line.push(pi_blood.tui.span("S", tui.Style { reverse: true, dim: true }))
+        line.push(pi_blood.tui.span("earch the conversation", dim))
+    } else {
+        let caret = s.search.input.caret()
+        let before = ui.tokens.str_width_with(query[..caret], .Unicode)
+        let whole: Vec<pi_blood.tui.StyledText> = [pi_blood.tui.span("$query ", plain)]
+        let step = std.num.max(room, 3) - 2
+        let skipped = (before + 1).saturating_sub(step)
+        let under = if caret < query.len() { std.num.max(ui.tokens.str_width_with(std.text.from_scalar(std.text.decode_char(query, caret).c), .Unicode), 1) } else { 1 }
+        let shown = restyled(whole, before, before + under, before + under + room) { style => tui.Style { reverse: true, ..style } }
+        line.append_move(take_columns(shown, skipped, skipped + room, tui.Color {}))
+    }
+    let middle: Vec<pi_blood.tui.StyledText> = [pi_blood.tui.span("│", plain)]
+    middle.append_move(take_columns(line, 0, room, tui.Color {}))
+    middle.append_move(take_columns([pi_blood.tui.span(result, dim)], 0, result_room, tui.Color {}))
+    middle.push(pi_blood.tui.span("│", plain))
+    let up = "↑ ${first_key(key_title(s.keys, "tui.altScreen.searchPrevious"))}"
+    let down = "↓ ${first_key(key_title(s.keys, "tui.altScreen.searchNext"))}"
+    let between = " · "
+    if columns_in(up) + 3 + columns_in(down) + 3 > inner {
+        up = "↑"
+        down = "↓"
+        between = " "
+    }
+    let taken = columns_in(up) + columns_in(between) + columns_in(down)
+    let foot: Vec<pi_blood.tui.StyledText> = if taken + 3 > inner { [pi_blood.tui.span("└${"─".repeat(inner)}┘", plain)] } else {
+        let rule = inner - taken - 3
+        let from = left + 1 + rule + 1
+        let to = from + columns_in(up)
+        let second = to + columns_in(between)
+        s.search.buttons = .Some((Cells { row: 3, from, to }, Cells { row: 3, from: second, to: second + columns_in(down) }))
+        [
+            pi_blood.tui.span("└${"─".repeat(rule)} ", plain), pi_blood.tui.span(up, tui.Style { underline: s.search.pointed == .Previous }),
+            pi_blood.tui.span(between, plain), pi_blood.tui.span(down, tui.Style { underline: s.search.pointed == .Next }), pi_blood.tui.span(" ─┘", plain),
+        ]
+    }
+    .Some((left, [[pi_blood.tui.span("┌${"─".repeat(inner)}┐", plain)], middle, foot]))
+}
+
+priv fn columns_in(text: str) -> u64 { ui.tokens.str_width_with(text, .Unicode) }
+
+priv fn first_key(keys: str) -> str { if keys.is_empty() { "no key" } else { keys.split("/")[0].clone() } }
+
+/// `spans` with `over` laid on it from column `at` on.
+priv fn laid_over(spans: Vec<pi_blood.tui.StyledText>, over: Vec<pi_blood.tui.StyledText>, at: u64, cols: u64, ground: tui.Color) -> Vec<pi_blood.tui.StyledText> {
+    let width: u64 = 0
+    for piece in over { width += columns_in(piece.text) }
+    let whole = take_columns(spans, 0, at, ground)
+    whole.append_cloned(over)
+    if at + width < cols { whole.append_move(take_columns(spans, at + width, cols, ground)) }
+    whole
+}
