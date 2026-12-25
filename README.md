@@ -28,6 +28,7 @@ Each provider has its own key. Models are named `<provider>/<id>`; the ids that 
 | `anthropic` | `ANTHROPIC_API_KEY` | `claude-*` |
 | `openai` | `OPENAI_API_KEY` | `gpt-*` |
 | `google` | `GEMINI_API_KEY` | `gemini-*` |
+| `mistral` | `MISTRAL_API_KEY` | `mistral-*` |
 
 Blood's TLS is unaudited, so use a separate key with a low spending limit.
 
