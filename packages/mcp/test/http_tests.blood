@@ -199,6 +199,59 @@ layer Silence: http.Client needs { http.Client, std.tasks.Tasks } {
     ..
 }
 
+priv fn stream(body: str) -> http.StubReply { answer(200, "text/event-stream", body) }
+
+test "a dropped answer is continued where it broke off, without a second call" {
+    let broken = std.bytes.of_str("retry: 10\nid: e1\ndata:\n\nid: e2\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n")
+    let headers = http.ClientHeaders.new()
+    headers.set("Content-Type", "text/event-stream")?
+    let script: Vec<(str, http.StubReply)> = [
+        ("initialize", hello("s-1")), ("tools/call", .BodyErr { headers, prefix: broken, kind: .Transport { detail: "gone" } }),
+        ("GET", stream("id: e3\ndata:\n\n")), ("GET", stream("data: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"ok\":1}}\n\n")),
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), FakeServer(script) } {
+        with_client() { mut c, cancel =>
+            assert c.request("tools/call", tool_params("echo", "{}"), cancel)?.encode() == r#"{"ok":1}"#
+            assert c.notices.len() == 1
+        }?
+        assert count_sent("tools/call") == 1
+        assert [req.headers.get("Last-Event-ID") ?? "" for req in sent("GET")] == ["e2", "e3"]
+        assert sent("GET")[0].headers.get("Mcp-Session-Id") == .Some("s-1")
+    }
+}
+
+test "a stream that gets no further is given up" {
+    let script: Vec<(str, http.StubReply)> = [("initialize", hello("s-1")), ("tools/call", stream("retry: 1\nid: e1\ndata:\n\n")), ("GET", stream(""))]
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), FakeServer(script) } {
+        let outcome = try with_client() { mut c, cancel => let _ = c.request("tools/call", tool_params("echo", "{}"), cancel)? }
+        assert outcome is .Err(.Network("The server ended its answer early")) && count_sent("GET") == 3
+    }
+}
+
+test "a call refused for its headers is repeated once with those of the present tools" {
+    let mismatch = answer(400, "application/json", r#"{"jsonrpc":"2.0","id":ID,"error":{"code":-32020,"message":"bad headers"}}"#)
+    let schema = r#"{"type":"object","properties":{"region":{"type":"string","x-mcp-header":"NAME"}}}"#
+    let tools = ["{\"tools\":[{\"name\":\"sql\",\"inputSchema\":${schema.replace("NAME", name)}}]}" for name in ["Old", "New"]]
+    let script: Vec<(str, http.StubReply)> = [
+        ("server/discover", json(r#"{"supportedVersions":["2026-07-28"],"capabilities":{"tools":{}}}"#)),
+        ("tools/list", json(tools[0])), ("tools/list", json(tools[1])), ("tools/call", mismatch.clone()), ("tools/call", json(r#"{"ok":1}"#)), ("tools/call", mismatch),
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), FakeServer(script) } {
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let c = connect(Config { stateless: true, ..http_config() }, cancel)?
+        defer close(move c)
+        let _ = c.tools(cancel)?
+        let params = tool_params("sql", r#"{"region":"eu"}"#)
+        assert c.request("tools/call", params, cancel)?.encode() == r#"{"ok":1}"#
+        let calls = sent("tools/call")
+        assert calls.len() == 2 && calls[0].headers.get("Mcp-Param-Old") == .Some("eu") && calls[1].headers.get("Mcp-Param-New") == .Some("eu")
+        assert c.notices.len() == 1 && c.notices[0] is .ToolsChanged
+        assert (try c.request("tools/call", params, cancel)) is .Err(.Rpc { code: -32020, .. })
+        assert count_sent("tools/call") == 4 && count_sent("tools/list") == 3
+    }
+}
+
 test "a call without an answer ends at its time limit and is called off" {
     let script: Vec<(str, http.StubReply)> = [("initialize", hello("s-1"))]
     provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), FakeServer(script) } {

@@ -4,6 +4,10 @@ namespace pi_blood.mcp
 priv const CHUNK: u64 = 65_536
 /// The most that is read of a JSON answer.
 priv const MAX_REPLY: u64 = 64 << 20
+/// The longest pause that a server can ask for before it is asked again.
+priv const MAX_RETRY_MS: u64 = 30_000
+/// The server says that the headers of a request do not fit its arguments.
+priv const HEADER_MISMATCH: i64 = -32020
 
 /// Where and how to reach a server. `session` is empty when the server gave none.
 priv struct HttpEndpoint { url: str, headers: Vec<(str, str)>, authorization: str, version: str, session: str }
@@ -23,9 +27,12 @@ priv fn new_request(e: HttpEndpoint, method: http.Method, extra: Vec<(str, str)>
     request
 }
 
+/// How far an event stream was read, to go on from there after it has dropped.
+priv struct StreamPosition { last_id: str = "", retry_ms: u64 = 1000 }
+
 /// Sends `request` and passes on each message of the answer until `on_message` returns true or the
 /// answer ends. Returns the session id if the server sent one.
-priv fn exchange(request: http.ClientRequest, on_message: std.json.Value -> bool fails E) -> str needs { http.Client } fails { Error, E } {
+priv fn exchange(request: http.ClientRequest, mut position: StreamPosition, on_message: std.json.Value -> bool fails E) -> str needs { http.Client } fails { Error, E } {
     let opened = http.Client.open(request) catch { e => fail network_error(e) }
     let (status, headers, handle) = http.OpenedResponse.into_parts(move opened)
     defer http.Client.close_body_quiet(move handle)
@@ -35,7 +42,7 @@ priv fn exchange(request: http.ClientRequest, on_message: std.json.Value -> bool
         fail status_error(status, headers.get("WWW-Authenticate") ?? "", body)
     }
     if (headers.get("Content-Type") ?? "").starts_with("text/event-stream") {
-        read_events(mut handle, on_message)?
+        read_events(mut handle, mut position, on_message)?
     } else {
         let body = read_all(mut handle)?
         if !body.is_empty() {
@@ -49,16 +56,19 @@ priv fn exchange(request: http.ClientRequest, on_message: std.json.Value -> bool
 /// Sends what gets no answer. Returns whether the server took it.
 priv fn tell(endpoint: HttpEndpoint, method: http.Method, body: str) -> bool needs { http.Client } {
     let brief = http.ClientTimeout { headers_ms: 2000, ..http.ClientTimeout.default() }
-    let outcome = try { exchange(new_request(endpoint, method, [], body)?.with_timeout(brief)) { _ => false }? }
+    let position = StreamPosition {}
+    let outcome = try { exchange(new_request(endpoint, method, [], body)?.with_timeout(brief), mut position) { _ => false }? }
     outcome.is_ok()
 }
 
-priv fn read_events(mut handle: http.BodyHandle, on_message: std.json.Value -> bool fails E) needs { http.Client } fails { Error, E } {
+priv fn read_events(mut handle: http.BodyHandle, mut position: StreamPosition, on_message: std.json.Value -> bool fails E) needs { http.Client } fails { Error, E } {
     let sse = http.SseParser.new()
     loop {
         let chunk = http.Client.read_body(mut handle, CHUNK) catch { e => fail network_error(e) }
         let at: u64 = 0
         while (sse.step(chunk.data, mut at) catch { http.BadReply { .. } => fail Error.Malformed("The server sent a malformed event stream") }) is .Some(event) {
+            position.last_id = event.id.clone()
+            if event.retry is .Some(ms) { position.retry_ms = std.num.min(ms, MAX_RETRY_MS) }
             // An event without a message only carries an id.
             let message = std.json.Value.parse(event.data) ?? .Null
             if !message.is_null() && on_message(message)? { return }
@@ -87,6 +97,7 @@ priv fn status_error(status: u16, challenge: str, body: std.bytes.Bytes) -> Erro
     if status == 401 || status == 403 && parse_challenge(challenge).error == "insufficient_scope" { return .Unauthorized(challenge.clone()) }
     let error = (std.json.Value.parse_bytes(body) ?? .Null).get("error") ?? .Null
     let message = text_field(error, "message")
+    if (error.get("code") ?? .Null).as_i64() == .Some(HEADER_MISMATCH) { return .Rpc { code: HEADER_MISMATCH, message } }
     if message.is_empty() { message = std.text.from_utf8_lossy(body.view_range(0, std.num.min(body.len(), 500))).trim() }
     .Http { status, message }
 }
