@@ -137,7 +137,8 @@ the action off. Mistakes in the file are reported at startup and by `/reload`.
 Typing `/` lists the commands, and `@` searches the files of the directory, without those that `.gitignore`
 names. Up, Down and Tab or Enter choose, and Escape closes the list. Enter also sends a command that it completes,
 and the arguments of `/model` and `/thinking` are completed too. The `@` goes when a file is chosen, and a path with
-spaces gets quotes. What starts with `/` but is no command is sent as a prompt. `autocompleteMaxVisible` in the settings is
+spaces gets quotes. What starts with `/` but is no command is sent as a prompt,
+and so is a command with an argument that it does not take. `autocompleteMaxVisible` in the settings is
 its height, from 3 to 20.
 
 A line that starts with `/` is a command:
@@ -151,7 +152,7 @@ A line that starts with `/` is a command:
 | `/tree` | Go back to an earlier point of the session, on any of its branches |
 | `/fork` | Start a new session from an earlier prompt |
 | `/scoped-models` | Choose and order the models that Ctrl-P goes through, at once for this session; Ctrl-S saves them as `enabledModels` |
-| `/settings [key] [value]` | Change common settings, such as the theme, in the settings file of the agent directory |
+| `/settings` | Change settings in the settings file of the agent directory. Enter goes through the values, and typing searches |
 | `/name [name]` | Name the session, or show its name |
 | `/session` | Show the session's file, id, messages, tokens and cost |
 | `/clone` | Go on in a copy of the session |
