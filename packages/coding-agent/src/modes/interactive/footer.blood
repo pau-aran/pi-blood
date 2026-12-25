@@ -1,0 +1,134 @@
+/// The two rows below the editor: where the session is, and what it has used of which model.
+namespace pi_blood.coding_agent.interactive
+
+/// What the footer says about the conversation, apart from its directory.
+priv struct Status {
+    priv model: str,
+    priv provider: str = "",
+    /// Whether the model has thinking levels, which is when the footer names the one in use.
+    priv thinks: bool = false,
+    priv thinking: pi_blood.ai.message.ThinkingLevel = .Off,
+    priv window: u64 = 0,
+    /// How many providers there are models to choose from. With several the footer names the one in use.
+    priv providers: u64 = 1,
+    priv session_name: str = "",
+    /// Of the whole session, with what is no longer in context.
+    priv usage: pi_blood.ai.message.Usage = pi_blood.ai.message.Usage {},
+    /// How much of the last request came from the cache, from 0 to 1.
+    priv cache_hit: Option<f64> = .None,
+    priv gauge: pi_blood.coding_agent.conversation.Gauge = pi_blood.coding_agent.conversation.Gauge {},
+}
+
+priv fn status_of(c: pi_blood.coding_agent.conversation.Conversation) -> Status {
+    let providers = Set.new<str>()
+    for model in c.models_to_choose() { let _ = providers.insert(model.provider.clone()) }
+    Status {
+        model: pi_blood.tui.printable(c.model().id), provider: c.model().provider.clone(), thinks: !c.model().efforts.is_empty(), thinking: c.thinking(),
+        window: c.model().context_window, providers: providers.len(), session_name: one_line(c.history().name() ?? ""),
+        usage: c.history().usage(), cache_hit: pi_blood.coding_agent.conversation.last_cache_hit(c.history()), gauge: c.gauge(),
+    }
+}
+
+priv fn show_status(c: pi_blood.coding_agent.conversation.Conversation, reporter: Reporter) needs { terminal.TermWakeSys } {
+    send_update(reporter, .Status(status_of(c)))
+}
+
+/// The first `room` columns of `text`, with `mark` at the end of one that is cut.
+priv fn cut_text(text: str, room: u64, mark: str) -> str {
+    if columns(text) <= room { return text.clone() }
+    if room <= mark.len() { return mark[..room].clone() }
+    // `fit` takes one column for a mark of its own.
+    let cut = ui.tokens.fit(text, room - mark.len() + 1, .Right)
+    "${cut[..cut.len() - "…".len()]}$mark"
+}
+
+priv fn footer_rows(s: ViewState, width: u64) -> Vec<Vec<pi_blood.tui.StyledText>> {
+    let faint = s.theme.style("dim")
+    let place = short_path(s, s.cwd)
+    if !s.branch.is_empty() { place.push(" (${s.branch})") }
+    if !s.status.session_name.is_empty() { place.push(" • ${s.status.session_name}") }
+
+    let used = footer_usage(s)
+    let gauge = footer_gauge(s)
+    let joined = if used.is_empty() { gauge.clone() } else { "$used $gauge" }
+    let left: Vec<pi_blood.tui.StyledText> = []
+    if columns(joined) > width {
+        left.push(part(cut_text(joined, width, "..."), faint))
+    } else {
+        if !used.is_empty() { left.push(part("$used ", faint)) }
+        left.push(part(gauge, s.theme.style(gauge_color(s))))
+    }
+    let taken = std.num.min(columns(joined), width)
+    let right = footer_model(s, width.saturating_sub(taken + 2))
+    if !right.is_empty() { left.push(part("${" ".repeat(width - taken - columns(right))}$right", faint)) }
+    [[part(cut_text(place, width, "..."), faint)], left]
+}
+
+/// The model and how much it thinks, in at most `room` columns. The provider goes in front only if all of it fits.
+priv fn footer_model(s: ViewState, room: u64) -> str {
+    let name = s.status.model.clone()
+    if s.status.thinks { name.push(if s.status.thinking == .Off { " • thinking off" } else { " • ${s.status.thinking.name()}" }) }
+    let named = "(${s.status.provider}) $name"
+    if s.status.providers > 1 && columns(named) <= room { return named }
+    cut_text(name, room, "")
+}
+
+/// Tokens sent, received, read from the cache and written to it, how much of the last request the cache had, and the cost.
+priv fn footer_usage(s: ViewState) -> str {
+    let u = s.status.usage
+    let parts: Vec<str> = []
+    if u.input > 0 { parts.push("↑${short_count(u.input)}") }
+    if u.output > 0 { parts.push("↓${short_count(u.output)}") }
+    if u.cache_read > 0 { parts.push("R${short_count(u.cache_read)}") }
+    if u.cache_write > 0 { parts.push("W${short_count(u.cache_write)}") }
+    if (u.cache_read > 0 || u.cache_write > 0) && s.status.cache_hit is .Some(hit) {
+        let tenths = (hit * 1000.0 + 0.5).to_u64()
+        parts.push("CH${tenths / 10}.${tenths % 10}%")
+    }
+    if u.cost.total > 0.0 {
+        let thousandths = (u.cost.total * 1000.0 + 0.5).to_u64()
+        let cents = thousandths % 1000
+        parts.push("$$${thousandths / 1000}.${if cents < 10 { "00" } else if cents < 100 { "0" } else { "" }}$cents")
+    }
+    std.text.join(parts, " ")
+}
+
+/// How full the context is. After a compaction nobody knows until the next reply.
+priv fn footer_gauge(s: ViewState) -> str {
+    let window = s.status.window
+    let filled = "?"
+    if s.status.gauge.known {
+        let tenths = if window == 0 { 0 } else { (s.status.gauge.tokens * 1000 + window / 2) / window }
+        filled = "${tenths / 10}.${tenths % 10}%"
+    }
+    "$filled/${short_count(window)}${if s.auto_compact { " (auto)" } else { "" }}"
+}
+
+priv fn gauge_color(s: ViewState) -> str {
+    let (tokens, window) = (s.status.gauge.tokens, s.status.window)
+    if !s.status.gauge.known || window == 0 { "dim" } else if tokens * 10 > window * 9 { "error" } else if tokens * 10 > window * 7 { "warning" } else { "dim" }
+}
+
+/// Counts to three digits at most: `999`, `1.2k`, `28k`, `1.3M`.
+priv fn short_count(tokens: u64) -> str {
+    if tokens < 1000 { return "$tokens" }
+    if tokens < 10_000 { return "${in_tenths(tokens, 1000)}k" }
+    if tokens < 1_000_000 { return "${(tokens + 500) / 1000}k" }
+    if tokens < 10_000_000 { return "${in_tenths(tokens, 1_000_000)}M" }
+    "${(tokens + 500_000) / 1_000_000}M"
+}
+
+/// `count` in units of `unit`, rounded to one decimal.
+priv fn in_tenths(count: u64, unit: u64) -> str {
+    let tenths = (count * 10 + unit / 2) / unit
+    "${tenths / 10}.${tenths % 10}"
+}
+
+/// What sets the terminal's title to the session's name and directory, if that is not what it is.
+priv fn new_title(mut s: ViewState) -> str {
+    let dir = pi_blood.tui.printable(std.path.file_name(s.dir) ?? s.dir)
+    let title = if s.status.session_name.is_empty() { "pi-blood - $dir" } else { "pi-blood - ${s.status.session_name} - $dir" }
+    if title == s.title { return "" }
+    s.title = title
+    "\u{1b}]2;${s.title}\u{7}"
+}

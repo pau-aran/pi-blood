@@ -59,11 +59,7 @@ Not yet compared with the real Pi, so assume differences:
 
 ## Known differences in the interactive view
 
-- **Footer.** Pi adds the git branch and the session name after the directory, `CH<n>%` (cache hit
-  rate) when a cache was used, and a billing label for subscriptions. It colors the context
-  figure as a warning above 70% and as an error above 90%, and shows `?` after a compaction until
-  the next reply. Pi's context figure adds an estimate for messages after the last reply; ours
-  is the last reply's usage only.
+- **Footer.** Pi adds a billing label for subscriptions, which are out of scope.
 - **Code.** Our highlighter is one small scanner for every language (keywords, strings, numbers,
   comments, defined names). Pi highlights per language and also colors parameters and types.
 - **Tools.** The path of a tool is in the theme's `accent`, which is red here and purple in Pi's

@@ -27,3 +27,52 @@ pub fn tally(messages: [pi_blood.ai.message.Message]) -> Tally {
     }
     t
 }
+
+/// How much of the context window is taken.
+@derive(Copy, Eq, Show)
+pub struct Gauge {
+    pub tokens: u64 = 0,
+    /// False after a compaction, until a reply says how much is left.
+    pub known: bool = true,
+}
+
+/// Counts one more message. The usage of a reply covers all before it. `system` is for a first
+/// message, which the system prompt and the tools go in front of.
+pub fn Gauge.add(mut g: Gauge, message: pi_blood.ai.message.Message, system: u64) {
+    let reported = pi_blood.coding_agent.compaction.reported_tokens(message)
+    if reported > 0 { g = Gauge { tokens: reported }; return }
+    if g.tokens == 0 { g.tokens = system }
+    g.tokens += pi_blood.coding_agent.compaction.estimate_tokens(message)
+}
+
+pub fn Conversation.gauge(c: Conversation) -> Gauge {
+    let messages = c.messages.view_of()
+    let measured = pi_blood.coding_agent.compaction.is_measured(messages)
+    if c.summary.is_some() && !measured { return Gauge { known: false } }
+    let system = if measured || messages.is_empty() { 0 } else { c.system_tokens() }
+    Gauge { tokens: system + pi_blood.coding_agent.compaction.context_tokens(messages) }
+}
+
+/// About what the system prompt and the tools take.
+pub fn Conversation.system_tokens(c: Conversation) -> u64 {
+    let bytes = c.system.len()
+    for tool in c.tools { bytes += tool.name.len() + tool.description.len() + tool.parameters.len() }
+    (bytes + 3) / 4
+}
+
+/// The part of the prompt that the cache had, from 0 to 1; `.None` when no prompt was counted.
+pub fn cache_hit(usage: pi_blood.ai.message.Usage) -> Option<f64> {
+    let prompt = usage.input + usage.cache_read + usage.cache_write
+    if prompt == 0 { .None } else { .Some(usage.cache_read.to_f64() / prompt.to_f64()) }
+}
+
+/// `cache_hit` of the last reply in `session`, on whatever branch it is.
+pub fn last_cache_hit(session: pi_blood.coding_agent.session.Session) -> Option<f64> {
+    let hit: Option<f64> = .None
+    for entry in session.entries {
+        let .Some(message) = entry.value.get_view("message") else { continue }
+        if message.get_view("role").and_then({ move role => role.as_str() }) != .Some("assistant") { continue }
+        hit = if message.get_view("usage") is .Some(usage) { cache_hit(pi_blood.coding_agent.message_json.usage_from(usage)) } else { .None }
+    }
+    hit
+}

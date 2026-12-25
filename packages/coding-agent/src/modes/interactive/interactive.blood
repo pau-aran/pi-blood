@@ -3,6 +3,8 @@ namespace pi_blood.coding_agent.interactive
 
 priv const MAX_EDITOR_ROWS: u64 = 8
 priv const WHEEL_ROWS: u64 = 3
+/// Ctrl-C twice within this exits.
+priv const TWICE_WITHIN_MS: u64 = 500
 
 /// What the worker task reports to the view.
 priv enum Update {
@@ -13,8 +15,13 @@ priv enum Update {
     TurnDone,
     /// A queued prompt has reached the model.
     Delivered { text: str },
-    /// The model for the next turn.
-    Model { id: str, thinking: pi_blood.ai.message.ThinkingLevel, window: u64 = 0 },
+    /// What the footer shows, after anything that can change it.
+    Status { status: Status },
+    /// How full the context is, during a turn.
+    Gauge { gauge: pi_blood.coding_agent.conversation.Gauge },
+    Branch { name: str },
+    /// The file of the theme in use has changed.
+    Theme { theme: pi_blood.coding_agent.theme.Theme },
     /// The images that go along with a prompt.
     Attached { text: str, images: Vec<pi_blood.ai.message.Part> },
     /// The view sends itself these two: see `picture_frame` and `settle_later`.
@@ -65,8 +72,9 @@ priv struct ViewState {
     priv cwd: str,
     /// `cwd` as the system knows it.
     priv dir: str,
-    priv model: str,
-    priv thinking: pi_blood.ai.message.ThinkingLevel = .Off,
+    priv status: Status,
+    /// The git branch, or empty.
+    priv branch: str = "",
     priv editor: tui.TextInputState,
     /// What is shown in place of the editor.
     priv dialog: Option<Dialog> = .None,
@@ -84,7 +92,11 @@ priv struct ViewState {
     priv transcript: Vec<Entry> = [],
     priv running: bool = false,
     priv cancelling: bool = false,
-    priv exit_armed: bool = false,
+    /// When the last event came, and when a key last cleared the editor.
+    priv now_ms: u64 = 0,
+    priv cleared_at: Option<u64> = .None,
+    /// What the terminal's title was last set to.
+    priv title: str = "",
     /// The command for a second Escape in an empty editor, or nothing.
     priv double_escape: str = "/tree",
     priv escape_armed: bool = false,
@@ -99,9 +111,7 @@ priv struct ViewState {
     priv hide_thinking: bool = false,
     /// How much is shown above the conversation, and the context files it names.
     priv startup: Startup = .Full,
-    /// The model's context window, how much of it the last reply filled, and whether it is compacted when full.
-    priv window: u64 = 0,
-    priv context_used: u64 = 0,
+    /// Whether a context that is nearly full is compacted.
     priv auto_compact: bool = true,
     priv home: str = "",
     priv context: Vec<str> = [],
@@ -112,7 +122,6 @@ priv struct ViewState {
     /// Commands and prompts to run when the turn has ended.
     priv after_turn: Vec<str> = [],
     priv last_reply: str = "",
-    priv usage: pi_blood.ai.message.Usage = pi_blood.ai.message.Usage {},
     /// The first transcript row on screen, or none to follow the end.
     priv top: Option<u64> = .None,
     /// Rows above the last full screen, and rows on one screen, as last drawn.
@@ -126,7 +135,7 @@ priv fn new_view_state(cwd: str, model: str) -> ViewState {
     let themes = pi_blood.coding_agent.theme.built_in()
     ViewState {
         theme: themes.current(), themes,
-        cwd: pi_blood.tui.printable(cwd), dir: cwd.clone(), model: pi_blood.tui.printable(model), editor: tui.TextInputState.multiline(),
+        cwd: pi_blood.tui.printable(cwd), dir: cwd.clone(), status: Status { model: pi_blood.tui.printable(model) }, editor: tui.TextInputState.multiline(),
         memory: pi_blood.tui.new_edit_memory(), keys: default_keybindings(),
     }
 }
@@ -184,10 +193,12 @@ priv fn apply_update(mut s: ViewState, move update: Update) {
             s.running = false
             s.cancelling = false
         },
-        .Model { id, thinking, window } => {
-            if window > 0 { s.window = window }
-            s.model = pi_blood.tui.printable(id)
-            s.thinking = thinking
+        .Status(status) => s.status = status,
+        .Gauge(gauge) => s.status.gauge = gauge,
+        .Branch(name) => s.branch = pi_blood.tui.printable(name),
+        .Theme(theme) => {
+            s.themes.renew(theme)
+            apply_theme(mut s)
         },
         .Attached { text, images } => attach_pictures(mut s, text, images),
         .Settle => s.pictures.is_settling = false,
@@ -205,12 +216,10 @@ priv fn apply_update(mut s: ViewState, move update: Update) {
         .Session { cwd, model, commands, messages } => {
             s.cwd = pi_blood.tui.printable(cwd)
             s.dir = cwd
-            s.model = pi_blood.tui.printable(model)
+            s.status = Status { model: pi_blood.tui.printable(model) }
             s.commands = commands
             s.exit_on_close = false
             s.transcript = []
-            s.usage = pi_blood.ai.message.Usage {}
-            s.context_used = 0
             s.last_reply = ""
             s.top = .None
             show_history(mut s, messages)
@@ -243,8 +252,8 @@ priv fn append_text(mut s: ViewState, kind: EntryKind, text: str) {
 }
 
 priv fn finish_assistant(mut s: ViewState, message: pi_blood.ai.message.Assistant) {
-    s.usage.add(message.usage)
-    if message.usage.total_tokens() > 0 { s.context_used = message.usage.total_tokens() }
+    s.status.usage.add(message.usage)
+    s.status.cache_hit = pi_blood.coding_agent.conversation.cache_hit(message.usage)
     let text = ""
     for block in message.content {
         if block is .Text { text: part, .. } { text.push(part) }
@@ -305,7 +314,6 @@ priv fn handle_input(mut s: ViewState, event: terminal.Event, input: [u8]) -> Re
             if is_text(key) || is_deletion(edit_for(s.keys, event)) { follow_typing(mut s) } else { refresh_completion(mut s) }
         },
         .Paste(span) => {
-            s.exit_armed = false
             s.escape_armed = false
             let start = span.off.to_u64()
             let text = std.text.from_utf8_lossy(input[start..start + span.len.to_u64()])
@@ -337,7 +345,6 @@ priv fn is_deletion(command: Option<pi_blood.tui.Edit>) -> bool {
 
 priv fn press_key(mut s: ViewState, event: terminal.Event, key: tui.KeyEvent) -> Request {
     if s.dialog.is_some() { return press_dialog_key(mut s, event, key) }
-    let exit_armed = std.mem.replace(mut s.exit_armed, false)
     let escape_armed = std.mem.replace(mut s.escape_armed, false)
     if s.memory.is_jumping() {
         let typed = is_text(key)
@@ -346,9 +353,8 @@ priv fn press_key(mut s: ViewState, event: terminal.Event, key: tui.KeyEvent) ->
     }
     if completion_key(mut s, event) is .Some(request) { return request }
     if is_key(s.keys, "app.clear", event) {
-        if exit_armed { return .Exit }
-        s.exit_armed = true
-        if s.editor.is_empty() { return cancel_turn(mut s) }
+        if s.cleared_at.map({ move before => s.now_ms - before < TWICE_WITHIN_MS }) ?? false { return .Exit }
+        s.cleared_at = .Some(s.now_ms)
         clear_editor(mut s)
         return .None
     }
@@ -505,14 +511,14 @@ priv fn draw_screen(mut s: ViewState, mut v: tui.View<Update>) {
             draw_rule(s, "", mut v)
         }
         draw_rows(menu, mut v)
-        draw_footer(s, mut v)
+        for row in footer_rows(s, v.width().to_u64()) { draw_header_row(row, mut v) }
     }
 }
 
 /// Shows how much the model thinks, and tells a `!` command from a prompt.
 priv fn editor_border(s: ViewState) -> tui.Color {
     if s.editor.text().starts_with("!") { return s.theme.color("bashMode") }
-    s.theme.color(match s.thinking {
+    s.theme.color(match s.status.thinking {
         .Off => "thinkingOff",
         .Minimal => "thinkingMinimal",
         .Low => "thinkingLow",
@@ -599,12 +605,4 @@ priv fn draw_row(entry: Entry, i: u64, theme: pi_blood.coding_agent.theme.Theme,
             for part in entry.rows[i] { v.span(part.text, tui.Style { background: color, ..part.style }) }
         }
     }
-}
-
-priv fn short_count(tokens: u64) -> str {
-    if tokens < 1000 { return "$tokens" }
-    if tokens < 10_000 { return "${tokens / 1000}.${tokens % 1000 / 100}k" }
-    if tokens < 1_000_000 { return "${(tokens + 500) / 1000}k" }
-    if tokens < 10_000_000 { return "${tokens / 1_000_000}.${tokens % 1_000_000 / 100_000}M" }
-    "${(tokens + 500_000) / 1_000_000}M"
 }
