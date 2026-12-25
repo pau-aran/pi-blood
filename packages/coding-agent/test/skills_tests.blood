@@ -15,6 +15,21 @@ priv fn listing(found: Skills) -> str {
     std.text.join(out, ",")
 }
 
+/// What is loaded for a user with these `settings` and a trusted project with settings of its own.
+priv fn load(home: str, agent: str, cwd: str, settings: str = "{}", project: str = "{}") -> Skills needs { std.sys.Fs } {
+    let places = pi_blood.coding_agent.packages.Places { home: home.clone(), agent: agent.clone(), cwd: cwd.clone() }
+    let user = std.json.Value.parse(settings) ?? .Null
+    load_skills(pi_blood.coding_agent.packages.find_resources(places, user, .Some(std.json.Value.parse(project) ?? .Null)).enabled(.Skills), cwd)
+}
+
+/// `load` for a project that is not trusted.
+priv fn load_untrusted(home: str, agent: str, cwd: str) -> Skills needs { std.sys.Fs } {
+    let places = pi_blood.coding_agent.packages.Places { home: home.clone(), agent: agent.clone(), cwd: cwd.clone() }
+    let found = load_skills(pi_blood.coding_agent.packages.find_resources(places, std.json.object().finish(), .None).enabled(.Skills), cwd)
+    note_untrusted(mut found, home, agent, cwd)
+    found
+}
+
 test "configured skill files and exclusions apply before name collisions" {
     provide { std.sys.MemFs } {
         skill("/w/.pi/skills/first", "dup", "first")?
@@ -22,10 +37,8 @@ test "configured skill files and exclusions apply before name collisions" {
         skill("/agent/skills/drop", "drop", "hidden")?
         skill("/agent/skills/keep", "keep", "visible")?
         skill("/outside", "extra", "configured")?
-        let found = load_skills("/h", "/agent", "/w", true, [
-            "-/w/.pi/skills/first", "!/agent/skills/**", "+/agent/skills/keep", "/outside/SKILL.md",
-        ])
-        assert listing(found) == "dup=second,keep=visible,extra=configured"
+        let found = load("/h", "/agent", "/w", r#"{"skills":["!skills/**","+skills/keep","/outside/SKILL.md"]}"#, r#"{"skills":["-skills/first"]}"#)
+        assert listing(found) == "dup=second,extra=configured,keep=visible"
     }
 }
 
@@ -38,17 +51,17 @@ test "a name collision keeps the first location and warns" {
         skill("/h/agent/skills/x", "dup", "4-agent")?
         skill("/h/.agents/skills/x", "dup", "5-home")?
         skill("/.agents/skills/x", "above", "outside the repository")?
-        let found = load_skills("/h", "/h/agent", "/repo/w", true)
+        let found = load("/h", "/h/agent", "/repo/w")
         assert listing(found) == "dup=1-pi"
         assert found.warnings.len() == 4
         std.sys.Fs.remove_tree("/repo/w/.pi")?
-        assert listing(load_skills("/h", "/h/agent", "/repo/w", true)) == "dup=2-cwd"
+        assert listing(load("/h", "/h/agent", "/repo/w")) == "dup=2-cwd"
         std.sys.Fs.remove_tree("/repo/w/.agents")?
-        assert listing(load_skills("/h", "/h/agent", "/repo/w", true)) == "dup=3-root"
+        assert listing(load("/h", "/h/agent", "/repo/w")) == "dup=3-root"
         std.sys.Fs.remove_tree("/repo/.agents")?
-        assert listing(load_skills("/h", "/h/agent", "/repo/w", true)) == "dup=4-agent"
+        assert listing(load("/h", "/h/agent", "/repo/w")) == "dup=4-agent"
         std.sys.Fs.remove_tree("/h/agent")?
-        assert listing(load_skills("/h", "/h/agent", "/repo/w", true)) == "dup=5-home"
+        assert listing(load("/h", "/h/agent", "/repo/w")) == "dup=5-home"
     }
 }
 
@@ -59,14 +72,14 @@ test "skills are found recursively, but not inside a skill, hidden or node_modul
         skill("/h/agent/skills/top/child", "child", "c")?
         skill("/h/agent/skills/.hidden", "hidden", "h")?
         skill("/h/agent/skills/node_modules/m", "module", "m")?
-        assert listing(load_skills("/h", "/h/agent", "/w", true)) == "deep=d,top=t"
+        assert listing(load("/h", "/h/agent", "/w")) == "deep=d,top=t"
     }
 }
 
 test "a directory reached twice is scanned once" {
     provide { std.sys.MemFs } {
         skill("/h/.agents/skills/a", "a", "d")?
-        let found = load_skills("/h", "/h/agent", "/h/w", true)
+        let found = load("/h", "/h/agent", "/h/w")
         assert listing(found) == "a=d"
         assert found.warnings.is_empty()
     }
@@ -78,7 +91,7 @@ test "frontmatter accepts quoted, block and continued values" {
         put("/h/agent/skills/b/SKILL.md", "---\ndescription: >-\n  folded\n  text\nmetadata:\n  name: nested\n---\n")?
         put("/h/agent/skills/c/SKILL.md", "---\ndescription: |\n  two\n  lines\n---\n")?
         put("/h/agent/skills/d/SKILL.md", "---\ndescription: plain\n  continued\n---\n")?
-        let found = load_skills("/h", "/h/agent", "/w", true)
+        let found = load("/h", "/h/agent", "/w")
         assert listing(found) == "a=it's quoted,b=folded text,c=two\nlines,d=plain continued"
         assert found.skills[0].disable_model_invocation
         assert !found.skills[1].disable_model_invocation
@@ -90,7 +103,7 @@ test "a skill without a description or frontmatter is skipped with a warning" {
         put("/h/agent/skills/a/SKILL.md", "---\nname: a\n---\n")?
         put("/h/agent/skills/b/SKILL.md", "description: no fence\n")?
         put("/h/agent/skills/c/SKILL.md", "---\ndescription: never closed\n")?
-        let found = load_skills("/h", "/h/agent", "/w", true)
+        let found = load("/h", "/h/agent", "/w")
         assert found.skills.is_empty()
         assert found.warnings.len() == 3
     }
@@ -104,7 +117,7 @@ test "invalid names and long descriptions load with a warning" {
         }
         skill("/h/agent/skills/wordy", "wordy", "é".repeat(1025))?
         skill("/h/agent/skills/fits", "fits-64", "é".repeat(1024))?
-        let found = load_skills("/h", "/h/agent", "/w", true)
+        let found = load("/h", "/h/agent", "/w")
         assert found.skills.len() == 8
         assert found.warnings.len() == 7
     }
@@ -113,7 +126,7 @@ test "invalid names and long descriptions load with a warning" {
 test "a skill command expands to the instructions and arguments" {
     provide { std.sys.MemFs } {
         skill("/h/agent/skills/pdf", "pdf", "d")?
-        let found = load_skills("/h", "/h/agent", "/w", true)
+        let found = load("/h", "/h/agent", "/w")
         let header = "Follow the \"pdf\" skill. Its files are in /h/agent/skills/pdf; resolve relative paths against that directory.\n\nDo pdf."
         assert expand_skill("/skill:pdf", found.skills)? == header
         assert expand_skill("/skill:pdf  extract a.pdf", found.skills)? == "$header\n\nextract a.pdf"
@@ -133,7 +146,7 @@ test "symlinked skill directories are followed, without looping" {
         std.sys.Fs.make_dir_all(std.path.join(root, "agent/skills"))?
         std.sys.Fs.symlink(std.path.join(root, "store/linked"), std.path.join(root, "agent/skills/linked"))?
         std.sys.Fs.symlink(std.path.join(root, "agent/skills"), std.path.join(root, "agent/skills/loop"))?
-        let found = load_skills(std.path.join(root, "home"), std.path.join(root, "agent"), root, true)
+        let found = load(std.path.join(root, "home"), std.path.join(root, "agent"), root)
         assert listing(found) == "linked=d"
         assert found.warnings.is_empty()
     }
@@ -144,7 +157,7 @@ test "frontmatter allows a byte order mark, padded fences, comments and capitali
         put("/h/agent/skills/a/SKILL.md", "\u{FEFF}--- \ndescription: does a # short\ndisable-model-invocation: true # manual only\n---\t\n")?
         put("/h/agent/skills/b/SKILL.md", "---\ndescription: \"Say \\\"hi\\\" # not a comment\" # but this is\ndisable-model-invocation: True\n---\n")?
         put("/h/agent/skills/c/SKILL.md", "---\ndescription: 'C#' # language\ndisable-model-invocation: \"TRUE\"\n---\n")?
-        let found = load_skills("/h", "/h/agent", "/w", true)
+        let found = load("/h", "/h/agent", "/w")
         assert listing(found) == "a=does a,b=Say \"hi\" # not a comment,c=C#"
         assert found.warnings.is_empty()
         for s in found.skills { assert s.disable_model_invocation }
@@ -159,7 +172,7 @@ test "an untrusted project's skills are skipped with one warning, and the user's
         skill("/h/repo/.agents/skills/c", "c", "root")?
         skill("/h/agent/skills/d", "d", "agent")?
         skill("/h/.agents/skills/e", "e", "home")?
-        let found = load_skills("/h", "/h/agent", "/h/repo/w", false)
+        let found = load_untrusted("/h", "/h/agent", "/h/repo/w")
         assert listing(found) == "d=agent,e=home"
         assert found.warnings == ["project skills not loaded from /h/repo/w/.pi/skills, /h/repo/w/.agents/skills, /h/repo/.agents/skills: the project is not trusted"]
     }
@@ -169,7 +182,7 @@ test "the user's own skills are not project skills when the project is under hom
     provide { std.sys.MemFs } {
         skill("/h/.agents/skills/e", "e", "home")?
         std.sys.Fs.symlink("/h", "/home")?
-        let found = load_skills("/home", "/home/agent", "/h/w", false)
+        let found = load_untrusted("/home", "/home/agent", "/h/w")
         assert listing(found) == "e=home"
         assert found.warnings.is_empty()
     }
@@ -180,10 +193,7 @@ test "extra skill paths load directories, files, and standalone markdown even wi
         skill("/h/agent/skills/disc", "disc", "discovered")?
         skill("/w/extra_dir/sub", "sub", "from-dir")?
         put("/w/standalone.md", "---\ndescription: standalone desc\n---\nGo.\n")?
-        let found = load_skills("/h", "/h/agent", "/w", false, [], LoadOptions {
-            discover: false,
-            extra_paths: ["extra_dir", "standalone.md", "missing.md"],
-        })
+        let found = load_skills([], "/w", ["extra_dir", "standalone.md", "missing.md"])
         assert listing(found) == "sub=from-dir,standalone=standalone desc"
         assert found.warnings == ["skill path not found: /w/missing.md"]
     }

@@ -1,0 +1,293 @@
+/// `pi_blood install`, `remove`, `update`, `list` and `config`: changes the packages without a session.
+namespace pi_blood.coding_agent.package_commands
+
+/// What the words after the command ask for. The first mistake counts.
+priv struct Request {
+    command: str,
+    source: str = "",
+    local: bool = false,
+    help: bool = false,
+    approval: Option<bool> = .None,
+    /// Of `update`.
+    of_self: bool = false,
+    extensions: bool = false,
+    models: bool = false,
+    all: bool = false,
+    extension: str = "",
+    bad_option: str = "",
+    extra: str = "",
+    lacks_value: bool = false,
+    conflict: str = "",
+}
+
+/// Whether `word` is one of these commands.
+pub fn is_command(word: str) -> bool { word is "install" | "remove" | "uninstall" | "update" | "list" | "config" }
+
+priv fn usage(command: str) -> str {
+    let trust = "[--approve|--no-approve]"
+    match command {
+        "install" => "pi_blood install <source> [-l] $trust",
+        "remove" => "pi_blood remove <source> [-l] $trust",
+        "update" => "pi_blood update [source] [--extensions] [--extension <source>] $trust",
+        "config" => "pi_blood config [-l] $trust",
+        _ => "pi_blood list $trust",
+    }
+}
+
+priv const TRUST_HELP: str = "  -a, --approve      Trust the project's files for this command
+  -na, --no-approve  Leave out the project's files for this command
+"
+
+priv fn help(command: str) -> str {
+    let rest = match command {
+        "install" => "Installs a package and adds it to the settings. A package has extensions, skills, prompts or themes.
+
+Options:
+  -l, --local        Install for this project, in .pi/settings.json
+$TRUST_HELP
+Examples:
+  pi_blood install git:github.com/user/repo
+  pi_blood install git:github.com/user/repo@v1
+  pi_blood install git:git@github.com:user/repo
+  pi_blood install https://github.com/user/repo
+  pi_blood install ./local/path
+",
+        "remove" => "Removes a package and takes it out of the settings. uninstall does the same.
+
+Options:
+  -l, --local        Remove from this project's .pi/settings.json
+$TRUST_HELP
+Example:
+  pi_blood remove git:github.com/user/repo
+",
+        "update" => "Updates installed packages to the newest commit of their branch, or to the one that their source names.
+pi_blood does not update itself or its list of models.
+
+Options:
+  --extensions            Update every package
+  --extension <source>    Update this package
+$TRUST_HELP",
+        "config" => "Chooses in the terminal which extensions, skills, prompts and themes to use.
+Starts with the settings of all projects; Tab changes to those of this project.
+
+Options:
+  -l, --local        Start with this project, in .pi/settings.json
+$TRUST_HELP",
+        _ => "Lists the packages in the settings of the user and of the project.
+
+Options:
+$TRUST_HELP",
+    }
+    "Usage:\n  ${usage(command)}\n\n$rest"
+}
+
+priv fn parse(command: str, words: Vec<str>) -> Request {
+    let r = Request { command: command.clone() }
+    let i: u64 = 0
+    while i < words.len() {
+        let word = words[i].clone()
+        i = i + 1
+        let known = match word {
+            "-h" | "--help" => { r.help = true; true },
+            "-a" | "--approve" => { r.approval = .Some(true); true },
+            "-na" | "--no-approve" => { r.approval = .Some(false); true },
+            "-l" | "--local" => { r.local = true; command is "install" | "remove" | "config" },
+            "--self" => { r.of_self = true; command == "update" },
+            "--extensions" => { r.extensions = true; command == "update" },
+            "--models" => { r.models = true; command == "update" },
+            "--all" => { r.all = true; command == "update" },
+            "--force" => command == "update",
+            "--extension" => {
+                if command == "update" {
+                    if i >= words.len() || words[i].is_empty() || words[i].starts_with("-") {
+                        r.lacks_value = true
+                    } else {
+                        if r.extension.is_empty() { r.extension = words[i].clone() } else if r.conflict.is_empty() { r.conflict = "--extension can only be given once" }
+                        i = i + 1
+                    }
+                }
+                command == "update"
+            },
+            _ => {
+                if word.starts_with("-") {
+                    false
+                } else {
+                    if r.source.is_empty() && command is "install" | "remove" | "update" | "list" { r.source = word.clone() } else if r.extra.is_empty() { r.extra = word.clone() }
+                    true
+                }
+            },
+        }
+        if !known && r.bad_option.is_empty() { r.bad_option = word.clone() }
+    }
+    if command == "update" && r.conflict.is_empty() { r.conflict = conflict_of(r) }
+    r
+}
+
+priv fn conflict_of(r: Request) -> str {
+    let named = !r.source.is_empty()
+    let one = !r.extension.is_empty()
+    let of_self = r.source is "self" | "pi"
+    if r.all && (r.of_self || r.extensions || r.models || one) { return "--all cannot be combined with --self, --extensions, --models, or --extension" }
+    if r.all && named { return "--all cannot be combined with a source" }
+    if r.models && (r.of_self || r.extensions || one) { return "--models cannot be combined with --self, --extensions, --all, or --extension" }
+    if r.models && named { return "--models cannot be combined with a source" }
+    if one && (r.of_self || r.extensions) { return "--extension cannot be combined with --self, --extensions, or --all" }
+    if one && named { return "--extension cannot be combined with a source" }
+    if named && !of_self && (r.of_self || r.extensions) { return "A source cannot be combined with --self, --extensions, or --all" }
+    ""
+}
+
+/// What is wrong with `r`, as Pi words it, or nothing.
+priv fn mistake_of(r: Request) -> str {
+    let how = "Usage: ${usage(r.command)}"
+    if !r.bad_option.is_empty() { return "Unknown option ${r.bad_option} for \"${r.command}\".\nUse \"pi_blood --help\" or \"${usage(r.command)}\"." }
+    if r.lacks_value { return "Missing value for --extension.\n$how" }
+    if !r.extra.is_empty() { return "Unexpected argument ${r.extra}.\n$how" }
+    if !r.conflict.is_empty() { return "${r.conflict}\n$how" }
+    if r.command is "install" | "remove" && r.source.is_empty() { return "Missing ${r.command} source.\n$how" }
+    ""
+}
+
+/// Runs `command` with `words`, what follows it, and returns the exit status.
+pub fn run(command: str, words: Vec<str>, home: str, agent_dir: str, cwd: str) -> u8
+    needs { pi_blood.coding_agent.interactive.Terminal, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+{
+    let r = parse(if command == "uninstall" { "remove" } else { command }, words)
+    if r.help {
+        print_line(help(r.command))
+        return 0
+    }
+    let mistake = mistake_of(r)
+    if !mistake.is_empty() { return complain(mistake) }
+    let settings = pi_blood.coding_agent.settings.load_settings(home, agent_dir, cwd, r.approval)
+    for warning in settings.warnings { std.sys.Stdio.eprintln("Warning: $warning") }
+    let trusted = settings.trusted || r.approval.is_none() && !pi_blood.coding_agent.trust.needs_approval(home, cwd)
+    if r.local && !trusted { return complain("This project is not trusted. Use --approve to change its packages.") }
+    let manager = pi_blood.coding_agent.packages.Manager {
+        places: pi_blood.coding_agent.packages.Places { home: home.clone(), agent: agent_dir.clone(), cwd: cwd.clone() }, loud: true,
+    }
+    try {
+        match r.command {
+            "install" => install(manager, r)?,
+            "remove" => return remove(manager, r)?,
+            "update" => return update(manager, r, trusted)?,
+            "config" => return config(manager, settings, r, trusted)?,
+            _ => list(manager, trusted)?,
+        }
+    } catch { pi_blood.coding_agent.packages.PackageError { message } => return complain("Error: $message") }
+    0
+}
+
+priv fn complain(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+    1
+}
+
+priv fn scope_of(r: Request) -> pi_blood.coding_agent.packages.Scope { if r.local { .Project } else { .User } }
+
+/// `text` between terminal codes, if stdout is a terminal that takes them.
+priv fn painted(code: str, text: str) -> str needs { std.sys.Env, std.sys.Stdio } {
+    if std.sys.Stdio.is_tty(1) && (std.sys.Env.var("NO_COLOR") ?? "").is_empty() { "\u{1B}[${code}m$text\u{1B}[0m" } else { text.clone() }
+}
+
+/// To stdout. Nothing is left to do if that is closed.
+priv fn print_line(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$text\n") ?? () }
+
+priv const DIM: str = "2"
+priv const GREEN: str = "32"
+priv const BOLD: str = "1"
+
+priv fn say(code: str, text: str) needs { std.sys.Env, std.sys.Stdio } { print_line(if code.is_empty() { text.clone() } else { painted(code, text) }) }
+
+priv fn install(m: pi_blood.coding_agent.packages.Manager, r: Request)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { pi_blood.coding_agent.packages.PackageError }
+{
+    say(DIM, "Installing ${r.source}...")
+    m.install(r.source, scope_of(r))?
+    m.add_setting(r.source, scope_of(r))?
+    say(GREEN, "Installed ${r.source}")
+}
+
+priv fn remove(m: pi_blood.coding_agent.packages.Manager, r: Request) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { pi_blood.coding_agent.packages.PackageError }
+{
+    say(DIM, "Removing ${r.source}...")
+    m.delete(r.source, scope_of(r))?
+    if !m.remove_setting(r.source, scope_of(r))? { return complain("No matching package found for ${r.source}") }
+    say(GREEN, "Removed ${r.source}")
+    if r.source.starts_with("npm:") { std.sys.Stdio.eprintln("Its files stay in ${m.places.installed_path(pi_blood.coding_agent.packages.parse_source(r.source), scope_of(r))}, where npm put them.") }
+    0
+}
+
+priv fn list(m: pi_blood.coding_agent.packages.Manager, trusted: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { pi_blood.coding_agent.packages.PackageError } {
+    let user = m.declared(.User)?
+    let project = if trusted { m.declared(.Project)? } else { [] }
+    if user.is_empty() && project.is_empty() {
+        say(DIM, "No packages installed.")
+        return
+    }
+    if !user.is_empty() { list_scope(m, "User packages:", user) }
+    if !project.is_empty() {
+        if !user.is_empty() { say("", "") }
+        list_scope(m, "Project packages:", project)
+    }
+}
+
+priv fn list_scope(m: pi_blood.coding_agent.packages.Manager, title: str, entries: Vec<pi_blood.coding_agent.packages.Declared>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    say(BOLD, title)
+    for entry in entries {
+        say("", "  ${entry.source}${if entry.filter.is_some() { " (filtered)" } else { "" }}")
+        let path = m.places.installed_path(pi_blood.coding_agent.packages.parse_source(entry.source), entry.scope)
+        if std.sys.Fs.exists(path) ?? false { say(DIM, "    $path") }
+    }
+}
+
+priv fn config(m: pi_blood.coding_agent.packages.Manager, settings: pi_blood.coding_agent.settings.Settings, r: Request, trusted: bool) -> u8
+    needs { pi_blood.coding_agent.interactive.Terminal, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { pi_blood.coding_agent.packages.PackageError }
+{
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) { return complain("pi_blood config needs a terminal") }
+    let project: Option<std.json.Value> = if trusted { .Some(m.read(.Project)?) } else { .None }
+    let status = pi_blood.coding_agent.interactive.run_config(m, settings, m.read(.User)?, project, r.local)
+    if status == 0 { 0 } else { complain("Cannot use the terminal: ${std.os.Errno { code: status }.message()}") }
+}
+
+priv fn update(m: pi_blood.coding_agent.packages.Manager, r: Request, trusted: bool) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { pi_blood.coding_agent.packages.PackageError }
+{
+    let of_self = r.source is "self" | "pi"
+    let only = if !r.extension.is_empty() { r.extension.clone() } else if of_self { "" } else { r.source.clone() }
+    let with_packages = r.all || r.extensions || !only.is_empty()
+    if !with_packages { return complain("pi_blood updates neither itself nor its models. For the packages, use pi_blood update --extensions.") }
+    let all: Vec<pi_blood.coding_agent.packages.Declared> = m.declared(.User)?
+    if trusted { all.append_move(m.declared(.Project)?) }
+    let named: Option<str> = if only.is_empty() { .None } else { .Some(only.clone()) }
+    let chosen = m.chosen(all, named)?
+    if pi_blood.coding_agent.packages.is_offline() {
+        say(DIM, "Skipped package updates (offline mode)")
+        return 0
+    }
+    let changed: Vec<pi_blood.coding_agent.packages.Updated> = []
+    for entry in chosen {
+        match pi_blood.coding_agent.packages.parse_source(entry.source) {
+            .Npm { .. } => { let _ = complain("Skipped ${entry.source}: pi_blood has no npm") },
+            .Git { .. } => {
+                say(DIM, "Updating ${entry.source}...")
+                if m.update(entry)? is .Some(done) { changed.push(done) }
+            },
+            .Local(_) => {},
+        }
+    }
+    if changed.is_empty() {
+        say(GREEN, if only.is_empty() { "Packages are already up to date" } else { "$only is already up to date" })
+        return 0
+    }
+    say(GREEN, "Updated ${changed.len()} package${if changed.len() == 1 { "" } else { "s" }}:")
+    for done in changed {
+        let place = if done.scope == .Project { " (project)" } else { "" }
+        say("", "  ${done.source}$place ${short(done.before)} -> ${short(done.after)}")
+    }
+    0
+}
+
+priv fn short(commit: str) -> str { if commit.is_empty() { "(none)" } else { commit[..std.num.min(commit.len(), 7)].clone() } }

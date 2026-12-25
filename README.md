@@ -299,6 +299,43 @@ with the server, or uses `oauth.clientId`: it has no Client ID Metadata Document
 `"clientRegistration": "cimd"` is refused. With `"auth": { "provider": "..." }` a server gets the key of a
 model provider instead.
 
+## Packages
+
+A package brings extensions, skills, prompt templates and themes from a git repository or a local directory:
+
+```sh
+./pi_blood install git:github.com/user/repo@v1     # a tag, branch or commit; without one the newest commit
+./pi_blood install https://github.com/user/repo
+./pi_blood install ./local/path
+./pi_blood list
+./pi_blood update --extensions                     # or: update <source>
+./pi_blood remove git:github.com/user/repo
+./pi_blood config                                  # choose single resources in the terminal
+```
+
+`-l` changes the project's `.pi/settings.json` instead of the user's. Commands, the setting `packages` with its
+filters, and the directories are those of
+[Pi's page](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/packages.md), so the two
+programs see each other's packages. A package that is in the settings but not on the disk is fetched at the start,
+unless `PI_OFFLINE` is `1`.
+
+A package says what it contains in `pi.json`, or in the key `pi` of `package.json` if it is made for Pi:
+
+```json
+{ "extensions": ["./extensions"], "skills": ["./skills"], "prompts": ["./prompts/*.md"], "themes": ["./themes"] }
+```
+
+Without either, its directories `extensions/`, `skills/`, `prompts/` and `themes/` are searched. An extension is a
+Blood package, a directory with `package.blood`.
+
+What is different from Pi:
+
+- **No npm.** Blood has no registry, and pi_blood does not run npm. An `npm:` source cannot be installed or updated,
+  but what Pi has installed from npm is found.
+- **Extensions in TypeScript or JavaScript are not loaded.** They are named in a warning at the start. The skills,
+  prompt templates and themes of the same package work.
+- `update` never updates pi_blood itself or its list of models.
+
 ## Options
 
 | Option | Meaning |

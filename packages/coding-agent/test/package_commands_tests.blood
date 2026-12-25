@@ -1,0 +1,78 @@
+namespace pi_blood.coding_agent.package_commands
+
+/// The exit status and what `command` writes, for the user at home in `/h` in the project `/w`.
+priv fn output(command: str, words: Vec<str>) -> str
+    needs { pi_blood.coding_agent.interactive.Terminal, std.sys.Clock, std.sys.Fs, std.sys.Process }
+{
+    provide { std.sys.Env.Empty, std.sys.Stdio.Capture } {
+        let status = run(command, words, "/h", "/h/.pi/agent", "/w")
+        "$status ${std.sys.Stdio.Capture.stdout_text() ?? ""}${std.sys.Stdio.Capture.stderr_text() ?? ""}"
+    }
+}
+
+priv fn settings(dir: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text("$dir/settings.json") ?? "" }
+
+test "install, list and remove keep the settings of the user and of the project" {
+    provide { std.sys.Host, std.tasks.PoolTasks, pi_blood.coding_agent.interactive.Terminal } {
+        provide { std.sys.MemFs } {
+            for dir in ["/h/.pi/agent", "/w/.pi", "/p/prompts", "/q"] { std.sys.Fs.make_dir_all(dir)? }
+            std.sys.write_text("/h/.pi/agent/settings.json", r#"{"packages":["npm:x"],"theme":"dark"}"#)?
+            assert output("list", []) == "0 User packages:\n  npm:x\n"
+            assert output("install", ["../p"]) == "0 Installing ../p...\nInstalled ../p\n"
+            assert output("install", ["../q", "-l"]) == "0 Installing ../q...\nInstalled ../q\n"
+            assert settings("/h/.pi/agent") == "{\n  \"packages\": [\n    \"npm:x\",\n    \"../../../p\"\n  ],\n  \"theme\": \"dark\"\n}"
+            assert settings("/w/.pi") == "{\n  \"packages\": [\n    \"../../q\"\n  ]\n}"
+            // The project has settings now, so it needs trust.
+            assert output("remove", ["../q", "-l"]).starts_with("1 This project is not trusted")
+            assert output("list", ["-a"]) == "0 User packages:\n  npm:x\n  ../../../p\n    /p\n\nProject packages:\n  ../../q\n    /q\n"
+            assert output("uninstall", ["../q", "-l", "-a"]) == "0 Removing ../q...\nRemoved ../q\n"
+            assert output("remove", ["../q"]) == "1 Removing ../q...\nNo matching package found for ../q\n"
+            assert output("install", ["../gone"]) == "1 Installing ../gone...\nError: Path does not exist: /gone\n"
+            assert output("install", ["npm:y"]).contains("has no npm")
+            assert output("remove", ["npm:x"]).contains("/h/.pi/agent/npm/node_modules/x")
+        }
+    }
+}
+
+test "installing again keeps the filters of the entry" {
+    provide { std.sys.Host, std.tasks.PoolTasks, pi_blood.coding_agent.interactive.Terminal } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/h/.pi/agent")?
+            std.sys.Fs.make_dir_all("/p")?
+            std.sys.write_text("/h/.pi/agent/settings.json", r#"{"packages":[{"source":"/p","skills":[]}]}"#)?
+            assert output("list", []) == "0 User packages:\n  /p (filtered)\n    /p\n"
+            let _ = output("install", ["/p"])
+            assert settings("/h/.pi/agent").replace(" ", "").replace("\n", "") == r#"{"packages":[{"source":"../../../p","skills":[]}]}"#
+        }
+    }
+}
+
+test "mistakes in the command line change nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, pi_blood.coding_agent.interactive.Terminal } {
+        provide { std.sys.MemFs } {
+            let cases: Vec<(str, Vec<str>, str)> = [
+                ("install", [], "Missing install source."), ("install", ["a", "b"], "Unexpected argument b."),
+                ("list", ["-l"], "Unknown option -l for \"list\"."), ("update", ["--extension"], "Missing value for --extension."),
+                ("update", ["--all", "x"], "--all cannot be combined with a source"), ("config", ["x"], "Unexpected argument x."),
+                ("update", ["x"], "Error: No matching package found for x"), ("update", [], "pi_blood updates neither itself"),
+                ("config", [], "pi_blood config needs a terminal"),
+            ]
+            for (command, words, expected) in cases {
+                let said = output(command, words)
+                assert said.starts_with("1 $expected")
+            }
+            assert output("install", ["--help", "--bad"]).starts_with("0 Usage:\n  pi_blood install <source> [-l]")
+        }
+    }
+}
+
+test "update looks at the packages of all settings and names one that is meant" {
+    provide { std.sys.Host, std.tasks.PoolTasks, pi_blood.coding_agent.interactive.Terminal } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/h/.pi/agent")?
+            std.sys.write_text("/h/.pi/agent/settings.json", r#"{"packages":["/p","git:a.test/u/r@v1"]}"#)?
+            assert output("update", ["/p"]) == "0 /p is already up to date\n"
+            assert output("update", ["a.test/u/r"]).contains("Did you mean git:a.test/u/r@v1?")
+        }
+    }
+}
