@@ -8,32 +8,51 @@ priv const SUMMARY: str = "--summary"
 /// Opens the tree on an entry.
 priv const FROM: str = "--from"
 
-priv fn tree_dialog(c: pi_blood.coding_agent.conversation.Conversation, from: Option<str> = .None) -> Dialog {
+priv fn tree_dialog(c: pi_blood.coding_agent.conversation.Conversation, from: Option<str> = .None) -> Dialog needs { std.sys.Clock } {
     let session = c.history()
     let branches = session.tree()
     let t = TreeView { filter: filter_named(setting_at(c.settings, "treeFilterMode")) }
+    let home = provide { std.sys.Env.Fixed(c.env.clone()) } { pi_blood.coding_agent.conversation.home() }
+    let calls: Map<str, KnownCall> = Map.new()
     // The node of each entry, or the closest above an entry that has none.
     let place: Vec<Option<u64>> = []
     for i in 0..session.entries.len() {
         let above: Option<u64> = if branches.nodes[i].parent is .Some(p) { place[p] } else { .None }
-        let .Some(found) = pi_blood.coding_agent.session.outline(session.entries[i]) else {
+        let .Some(text) = node_text(session.entries[i], mut calls, home) else {
             place.push(above)
             continue
         }
         place.push(.Some(t.nodes.len()))
-        let node = TreeNode { id: session.entries[i].id.clone(), parent: above, role: found.role, text: found.text.clone() }
+        let node = TreeNode { id: session.entries[i].id.clone(), parent: above, text }
         if branches.nodes[i].label is .Some(label) {
             node.label = label.text.clone()
-            node.labelled_at = label.timestamp.clone()
+            node.labelled_at = label_time(label.timestamp)
         }
         t.nodes.push(node)
     }
     if session.leaf is .Some(leaf) && session.index_of(leaf) is .Some(at) { t.leaf = place[at] }
-    let leaf = t.leaf
+    t.at = if from is .Some(id) { t.nodes.find_index({ node => node.id == id }) } else { t.leaf }
     let d = Dialog { tree: t, ..new_dialog(.Tree, pi_blood.tui.new_picker("", []), []) }
-    let selected = if from is .Some(id) { d.tree.nodes.find_index({ node => node.id == id }) } else { leaf }
-    refresh_tree(mut d, selected)
+    refresh_tree(mut d)
     d
+}
+
+/// The part of `t` that `format` names, without a zero in front.
+priv fn plain_number(t: std.time.DateTime, format: str) -> str {
+    let digits = std.time.format_civil(t, format)
+    (try std.text.strip_prefix(digits, "0")).ok() ?? digits
+}
+
+/// The time of today, or with the day and, for another year, the year.
+priv fn label_time(timestamp: str) -> str needs { std.sys.Clock } {
+    let .Ok(at) = try std.time.parse_rfc3339(timestamp) else { return "" }
+    let then = std.time.local(at) ?? std.time.utc(at)
+    let now = std.sys.Clock.wall()
+    let today = std.time.local(now) ?? std.time.utc(now)
+    let time = std.time.format_civil(then, "%H:%M")
+    if std.time.format_civil(then, "%F") == std.time.format_civil(today, "%F") { return time }
+    let day = "${plain_number(then, "%m")}/${plain_number(then, "%d")} $time"
+    if then.date.year == today.date.year { day } else { "${std.time.format_civil(then, "%Y")[2..]}/$day" }
 }
 
 /// Returns what to tell the user; nothing when a dialog opens.
@@ -62,9 +81,16 @@ priv fn run_tree_command(mut c: pi_blood.coding_agent.conversation.Conversation,
         return ""
     }
     if to_summarise.is_some() { send_update(reporter, .Began(.Summarizing)) }
-    let text = c.move_to(id, if to_summarise.is_some() { .Summarized(instructions) } else { .Quietly }, cancel)?
+    let text = c.move_to(id, if to_summarise.is_some() { .Summarized(instructions) } else { .Quietly }, cancel) catch {
+        pi_blood.coding_agent.conversation.ConversationError { message } => {
+            if !cancel.is_cancelled() { fail refusal(message) }
+            // The user would rather go somewhere else.
+            send_update(reporter, .Open(tree_dialog(c, .Some(id))))
+            return ""
+        },
+    }
     show_session(c, reporter)
-    send_update(reporter, .Edit(text))
+    send_update(reporter, .Offer(text))
     "Continuing from an earlier point"
 }
 

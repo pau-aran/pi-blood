@@ -149,7 +149,7 @@ A line that starts with `/` is a command:
 | `/thinking [level]` | Set how much the model thinks, or choose from the levels it has |
 | `/new` | Start a new session, cancelling the turn |
 | `/resume` | Continue another session. Tab switches between those of this directory and all; typing searches what was said, with `"phrases"` and `re:patterns`. Ctrl+S orders, Ctrl+N shows only named ones, Ctrl+R renames and Ctrl+D deletes, with the `trash` command if there is one |
-| `/tree` | Go back to an earlier point of the session, on any of its branches |
+| `/tree` | Go back to an earlier point of the session, on any of its branches. Typing searches the entries, the keys on top fold branches, filter the entries, copy one and label it |
 | `/fork` | Start a new session from an earlier prompt |
 | `/scoped-models` | Choose and order the models that Ctrl-P goes through, at once for this session; Ctrl-S saves them as `enabledModels` |
 | `/settings` | Change settings in the settings file of the agent directory. Enter goes through the values, and typing searches |

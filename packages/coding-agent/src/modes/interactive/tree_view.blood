@@ -1,4 +1,4 @@
-/// The session's entries as a tree on screen: what is shown of it, and how to move in it.
+/// The session's entries as a tree: which of them are shown, how they are indented, and how to move there.
 namespace pi_blood.coding_agent.interactive
 
 @derive(Copy, Eq)
@@ -15,132 +15,163 @@ priv struct TreeNode {
     priv id: str,
     /// Always an earlier node.
     priv parent: Option<u64>,
-    priv role: pi_blood.coding_agent.session.OutlineRole,
-    priv text: str,
+    priv text: NodeText,
     priv label: str = "",
+    /// When the label was given, as it is shown.
     priv labelled_at: str = "",
-    priv folded: bool = false,
+    priv is_folded: bool = false,
 }
 
 priv struct TreeView {
     priv nodes: Vec<TreeNode> = [],
     /// Where the conversation is.
     priv leaf: Option<u64> = .None,
+    /// The node that is selected, or was before nothing matched.
+    priv at: Option<u64> = .None,
     priv filter: TreeFilter = .Default,
     priv with_times: bool = false,
 }
 
-/// The tree without the nodes that the filter hides: the children of a hidden node are its parent's.
-priv struct Shape { priv up: Vec<Option<u64>>, priv kids: Vec<Vec<u64>>, priv roots: Vec<u64> }
+/// A row of the tree. `lead` is the space and the lines in front of it.
+priv struct TreeRow { priv node: u64, priv lead: str, priv has_connector: bool }
 
-priv fn is_shown(node: TreeNode, filter: TreeFilter) -> bool {
-    match filter {
-        .Default => node.role != .Setting || !node.label.is_empty(),
-        .NoTools => (node.role != .Setting && node.role != .Tool) || !node.label.is_empty(),
-        .UserOnly => node.role == .User,
+/// What is shown of a tree. What hides between two nodes is left out, so that the lower one hangs on the upper.
+priv struct Shape { priv up: Vec<Option<u64>>, priv kids: Vec<Vec<u64>>, priv roots: Vec<u64>, priv is_shown: Vec<bool>, priv rows: Vec<TreeRow> }
+
+priv fn passes(t: TreeView, i: u64, words: Vec<str>) -> bool {
+    let node = t.nodes[i]
+    let kind = node.text.kind
+    if kind == .Calls && t.leaf != .Some(i) { return false }
+    let is_wanted = match t.filter {
+        .Default => kind != .Setting,
+        .NoTools => kind != .Setting && kind != .ToolResult,
+        .UserOnly => kind == .User,
         .LabeledOnly => !node.label.is_empty(),
         .All => true,
     }
+    if !is_wanted || words.is_empty() { return is_wanted }
+    let text = std.text.ascii_lower_str("${node.label} ${node.text.search}")
+    for word in words { if !text.contains(word) { return false } }
+    true
 }
 
-priv fn shape(t: TreeView) -> Shape {
-    let x = Shape { up: [], kids: [[] for _ in t.nodes], roots: [] }
-    for i in 0..t.nodes.len() {
-        x.up.push(if t.nodes[i].parent is .Some(p) { shown_at(t, x, p) } else { .None })
-        if !is_shown(t.nodes[i], t.filter) { continue }
+priv fn tree_shape(t: TreeView, query: str) -> Shape {
+    let n = t.nodes.len()
+    let words = [word.clone() for word in std.text.ascii_lower_str(query).split(" ") if !word.is_empty()]
+    let x = Shape { up: [], kids: [[] for _ in t.nodes], roots: [], is_shown: [], rows: [] }
+    let under_fold: Vec<bool> = []
+    for i in 0..n {
+        let hides = if t.nodes[i].parent is .Some(p) { t.nodes[p].is_folded || under_fold[p] } else { false }
+        under_fold.push(hides)
+        x.is_shown.push(!hides && passes(t, i, words))
+        x.up.push(if t.nodes[i].parent is .Some(p) { nearest_shown(x, p) } else { .None })
+    }
+    for i in reading_order(t) {
+        if !x.is_shown[i] { continue }
         if x.up[i] is .Some(p) { x.kids[p].push(i) } else { x.roots.push(i) }
     }
+    x.rows = indented(x)
     x
 }
 
-/// `node`, or the closest above it that is shown.
-priv fn shown_at(t: TreeView, x: Shape, node: u64) -> Option<u64> {
-    if is_shown(t.nodes[node], t.filter) { .Some(node) } else { x.up[node] }
-}
-
-priv struct TreeStep { node: u64, lead: str, below: str }
-
-/// The items from top to bottom, and the node of each. Only where a branch starts does the tree indent.
-priv fn tree_items(t: TreeView) -> (Vec<pi_blood.tui.PickerItem>, Vec<u64>) {
-    let x = shape(t)
-    let items: Vec<pi_blood.tui.PickerItem> = []
-    let nodes: Vec<u64> = []
-    let current = if t.leaf is .Some(leaf) { shown_at(t, x, leaf) } else { Option<u64>.None }
-    let steps: Vec<TreeStep> = []
-    push_steps(mut steps, x.roots, "")
-    while (try steps.pop()).ok() is .Some(step) {
-        let node = t.nodes[step.node]
-        let mark = if node.folded && !x.kids[step.node].is_empty() { "⊞ " } else { "" }
-        let label = if node.label.is_empty() { "" } else if t.with_times { "[${node.label} ${node.labelled_at}] " } else { "[${node.label}] " }
-        items.push(pi_blood.tui.PickerItem {
-            text: "$label${role_name(node.role)}${node.text}", lead: "${step.lead}$mark", current: current == .Some(step.node),
-        })
-        nodes.push(step.node)
-        if !node.folded { push_steps(mut steps, x.kids[step.node], step.below) }
-    }
-    (items, nodes)
-}
-
-priv fn push_steps(mut steps: Vec<TreeStep>, nodes: Vec<u64>, below: str) {
-    let last = nodes.len().saturating_sub(1)
-    for back in 0..nodes.len() {
-        let i = last - back
-        if nodes.len() == 1 {
-            steps.push(TreeStep { node: nodes[i], lead: below.clone(), below: below.clone() })
-        } else {
-            steps.push(TreeStep { node: nodes[i], lead: "$below${if i == last { "└ " } else { "├ " }}", below: "$below${if i == last { "  " } else { "│ " }}" })
+/// Every node before those below it. Where the tree branches, the branch that the conversation is on comes first.
+priv fn reading_order(t: TreeView) -> Vec<u64> {
+    let is_active = active_path(t)
+    let kids: Vec<Vec<u64>> = [[] for _ in t.nodes]
+    let roots: Vec<u64> = []
+    for active in [true, false] {
+        for i in 0..t.nodes.len() {
+            if is_active[i] != active { continue }
+            if t.nodes[i].parent is .Some(p) { kids[p].push(i) } else { roots.push(i) }
         }
     }
-}
-
-priv fn role_name(role: pi_blood.coding_agent.session.OutlineRole) -> str {
-    match role {
-        .User => "you: ",
-        .Assistant | .Tool | .Summary | .Setting => "",
+    let order: Vec<u64> = []
+    let open = roots
+    open.reverse()
+    while !open.is_empty() {
+        let i = open[open.len() - 1]
+        open.truncate(open.len() - 1)
+        order.push(i)
+        let n = kids[i].len()
+        for back in 0..n { open.push(kids[i][n - 1 - back]) }
     }
+    order
 }
 
-/// The first node of the unbranched stretch that `node` is in.
-priv fn stretch_start(x: Shape, node: u64) -> u64 {
-    let at = node
-    while x.up[at] is .Some(p) {
-        if x.kids[p].len() != 1 { break }
-        at = p
+/// Whether each node is on the way from the start to where the conversation is.
+priv fn active_path(t: TreeView) -> Vec<bool> {
+    let is_active: Vec<bool> = [false for _ in t.nodes]
+    let at = t.leaf
+    while at is .Some(i) {
+        is_active[i] = true
+        at = t.nodes[i].parent
     }
-    at
+    is_active
 }
 
-/// Folds the stretch if `node` starts it, or returns the start to go to: its own, or else the one before.
-priv fn fold_or_up(mut t: TreeView, node: u64) -> u64 {
-    let x = shape(t)
-    let start = stretch_start(x, node)
-    if start != node { return start }
-    if !t.nodes[node].folded && !x.kids[node].is_empty() {
-        t.nodes[node].folded = true
-        return node
+/// `node`, or the closest above it that is shown.
+priv fn nearest_shown(x: Shape, node: u64) -> Option<u64> { if x.is_shown[node] { .Some(node) } else { x.up[node] } }
+
+/// A node still to be indented. `below` has the lines of the branches that it is in.
+priv struct TreeStep { node: u64, indent: u64, has_branched: bool, has_connector: bool, is_last: bool, below: str }
+
+/// The rows from top to bottom. A branch moves to the right, and what follows its first node once more.
+priv fn indented(x: Shape) -> Vec<TreeRow> {
+    let rows: Vec<TreeRow> = []
+    let has_many_roots = x.roots.len() > 1
+    let steps: Vec<TreeStep> = []
+    for back in 0..x.roots.len() {
+        // Several roots count as branches of one that is not there, and so does not move them.
+        steps.push(TreeStep { node: x.roots[x.roots.len() - 1 - back], indent: 0, has_branched: has_many_roots, has_connector: false, is_last: back == 0, below: "" })
     }
-    if x.up[node] is .Some(p) { stretch_start(x, p) } else { node }
-}
-
-/// Unfolds `node`, or returns the start of the next branch or the end of this one.
-priv fn unfold_or_down(mut t: TreeView, node: u64) -> u64 {
-    if t.nodes[node].folded {
-        t.nodes[node].folded = false
-        return node
+    while !steps.is_empty() {
+        let step = steps[steps.len() - 1].clone()
+        steps.truncate(steps.len() - 1)
+        let room = 3 * step.indent - if step.has_connector { 3 } else { 0 }
+        let lead = padded(step.below, room)
+        let below = step.below.clone()
+        if step.has_connector {
+            below = "$lead${if step.is_last { "   " } else { "│  " }}"
+            let mark = if x.up[step.node].is_some() && !x.kids[step.node].is_empty() { "⊟" } else { "─" }
+            lead = "$lead${if step.is_last { "└" } else { "├" }}$mark "
+        }
+        rows.push(TreeRow { node: step.node, lead, has_connector: step.has_connector })
+        let kids = x.kids[step.node].clone()
+        let is_branch = kids.len() > 1
+        let is_moved = is_branch || (step.has_branched && (step.indent > 0 || has_many_roots))
+        for back in 0..kids.len() {
+            steps.push(TreeStep {
+                node: kids[kids.len() - 1 - back], indent: step.indent + if is_moved { 1 } else { 0 }, has_branched: is_branch, has_connector: is_branch, is_last: back == 0, below: below.clone(),
+            })
+        }
     }
-    let x = shape(t)
-    let at = node
-    while x.kids[at].len() == 1 { at = x.kids[at][0] }
-    if x.kids[at].is_empty() { at } else { x.kids[at][0] }
+    rows
 }
 
-priv fn refresh_tree(mut d: Dialog, selected: Option<u64>) {
-    let (items, nodes) = tree_items(d.tree)
-    d.values = [d.tree.nodes[node].id.clone() for node in nodes]
-    d.picker.title = "Session tree${if d.tree.filter == .Default { "" } else { ", ${filter_name(d.tree.filter)}" }}"
-    let x = shape(d.tree)
-    let target = if selected is .Some(node) { shown_at(d.tree, x, node) } else { Option<u64>.None }
-    d.picker.replace(items, nodes.find_index({ node => target == .Some(node) }))
+priv fn padded(text: str, width: u64) -> str { "$text${" ".repeat(width.saturating_sub(columns(text)))}" }
+
+/// Whether `node` starts a branch, or the tree, and has something below it.
+priv fn is_foldable(x: Shape, node: u64) -> bool {
+    if x.kids[node].is_empty() { return false }
+    if x.up[node] is .Some(p) { x.kids[p].len() > 1 } else { true }
+}
+
+/// Shows what the filter, the query and the folds leave, and selects `t.at` or what is closest above it.
+priv fn refresh_tree(mut d: Dialog) {
+    let x = tree_shape(d.tree, d.picker.query.text())
+    d.values = [node.id.clone() for node in d.tree.nodes]
+    d.picker.items = [pi_blood.tui.PickerItem { text: "" } for _ in d.tree.nodes]
+    d.picker.show_only([row.node for row in x.rows])
+    if x.rows.is_empty() { return }
+    let target: Option<u64> = if d.tree.at is .Some(node) { nearest_shown(x, node) } else { .None }
+    d.picker.select(target ?? x.rows[x.rows.len() - 1].node)
+    d.tree.at = d.picker.selected()
+}
+
+/// The filter or the query has changed, and with it what there is to fold.
+priv fn show_other_nodes(mut d: Dialog) {
+    for node in mut d.tree.nodes { node.is_folded = false }
+    refresh_tree(mut d)
 }
 
 priv fn filter_name(filter: TreeFilter) -> str {
@@ -153,61 +184,118 @@ priv fn filter_named(name: str) -> TreeFilter {
     .Default
 }
 
-priv fn selected_node(d: Dialog) -> Option<u64> {
-    let id = chosen_value(d)?
-    d.tree.nodes.find_index({ node => node.id == id })
+/// The start of the branch that `node` is in or, from there, of the one before.
+priv fn branch_above(x: Shape, node: u64) -> u64 {
+    let at = node
+    while x.up[at] is .Some(p) {
+        if x.kids[p].len() > 1 && at != node { return at }
+        at = p
+    }
+    at
 }
 
-/// Returns whether `event` is a key for the tree.
-priv fn tree_key(mut s: ViewState, mut d: Dialog, event: terminal.Event, mut request: Request) -> bool {
-    let selected = selected_node(d)
+/// The start of the next branch, or the end of this one.
+priv fn branch_below(x: Shape, node: u64) -> u64 {
+    let at = node
+    while x.kids[at].len() == 1 { at = x.kids[at][0] }
+    if x.kids[at].is_empty() { at } else { x.kids[at][0] }
+}
+
+/// A key in the tree. Those of a label are for `answer_key`.
+priv fn tree_key(mut s: ViewState, mut d: Dialog, event: terminal.Event, key: tui.KeyEvent, mut request: Request) -> DialogStep {
+    if is_key(s.keys, "tui.select.cancel", event) {
+        if d.picker.query.is_empty() { return .Close(.None) }
+        d.picker.query.clear()
+        show_other_nodes(mut d)
+        return .Stay
+    }
+    if is_key(s.keys, "tui.select.confirm", event) {
+        return if chosen_value(d) is .Some(id) { .Close(run_or_wait(mut s, "/tree $id")) } else { .Stay }
+    }
+    if tree_filter_key(s.keys, mut d, event) { return .Stay }
+    if is_key(s.keys, "app.tree.toggleLabelTimestamp", event) {
+        d.tree.with_times = !d.tree.with_times
+        return .Stay
+    }
+    if d.picker.selected() is .Some(node) && node_key(mut s, mut d, node, event, mut request) { return .Stay }
+    if is_key(s.keys, "tui.editor.deleteCharBackward", event) {
+        if d.picker.query.is_empty() { return .Stay }
+        pi_blood.tui.edit(mut d.picker.query, mut d.memory, .DeleteCharBackward)
+        show_other_nodes(mut d)
+    } else if is_text(key) {
+        let _ = d.picker.query.insert(std.text.from_scalar(key.code))
+        show_other_nodes(mut d)
+    }
+    .Stay
+}
+
+priv fn tree_filter_key(keys: Keybindings, mut d: Dialog, event: terminal.Event) -> bool {
     for i in 0..TREE_FILTERS.len() {
         let (filter, action, _) = TREE_FILTERS[i]
-        if is_key(s.keys, action, event) {
+        if is_key(keys, action, event) {
             // The key of the filter in use switches it off.
             d.tree.filter = if d.tree.filter == filter { .Default } else { filter }
-            refresh_tree(mut d, selected)
+            show_other_nodes(mut d)
             return true
         }
     }
     for (action, step) in [("app.tree.filter.cycleForward", 1u64), ("app.tree.filter.cycleBackward", TREE_FILTERS.len() - 1)] {
-        if is_key(s.keys, action, event) {
+        if is_key(keys, action, event) {
             let at: u64 = 0
             for i in 0..TREE_FILTERS.len() { if TREE_FILTERS[i].0 == d.tree.filter { at = i } }
             d.tree.filter = TREE_FILTERS[(at + step) % TREE_FILTERS.len()].0
-            refresh_tree(mut d, selected)
+            show_other_nodes(mut d)
             return true
         }
     }
-    if is_key(s.keys, "app.tree.toggleLabelTimestamp", event) {
-        d.tree.with_times = !d.tree.with_times
-        refresh_tree(mut d, selected)
-        return true
-    }
-    let .Some(node) = selected else { return false }
-    if is_key(s.keys, "app.tree.foldOrUp", event) {
-        let target = fold_or_up(mut d.tree, node)
-        refresh_tree(mut d, .Some(target))
+    false
+}
+
+/// Whether `event` is a key for the selected `node`.
+priv fn node_key(mut s: ViewState, mut d: Dialog, node: u64, event: terminal.Event, mut request: Request) -> bool {
+    if is_key(s.keys, "tui.select.up", event) {
+        d.picker.step(false)
+    } else if is_key(s.keys, "tui.select.down", event) {
+        d.picker.step(true)
+    } else if is_key(s.keys, "tui.editor.cursorLeft", event) || is_key(s.keys, "tui.select.pageUp", event) {
+        d.picker.turn_page(false)
+    } else if is_key(s.keys, "tui.editor.cursorRight", event) || is_key(s.keys, "tui.select.pageDown", event) {
+        d.picker.turn_page(true)
+    } else if is_key(s.keys, "app.tree.foldOrUp", event) {
+        let x = tree_shape(d.tree, d.picker.query.text())
+        if is_foldable(x, node) && !d.tree.nodes[node].is_folded {
+            d.tree.nodes[node].is_folded = true
+            refresh_tree(mut d)
+        } else { d.picker.select(branch_above(x, node)) }
     } else if is_key(s.keys, "app.tree.unfoldOrDown", event) {
-        let target = unfold_or_down(mut d.tree, node)
-        refresh_tree(mut d, .Some(target))
+        if d.tree.nodes[node].is_folded {
+            d.tree.nodes[node].is_folded = false
+            refresh_tree(mut d)
+        } else { d.picker.select(branch_below(tree_shape(d.tree, d.picker.query.text()), node)) }
     } else if is_key(s.keys, "app.tree.editLabel", event) {
         let input = tui.TextInputState.single_line()
         let _ = input.insert(d.tree.nodes[node].label)
         d.picker.question = .Some(pi_blood.tui.Question { label: "Label", input })
     } else if is_key(s.keys, "app.message.copy", event) {
-        request = .Copy(d.tree.nodes[node].text.clone())
+        let text = d.tree.nodes[node].text.copy.clone()
+        if text.trim().is_empty() {
+            show_error(mut s, "This entry has no text to copy")
+        } else {
+            say(mut s, "Copied the entry")
+            request = .Copy(text)
+        }
     } else {
         return false
     }
+    d.tree.at = d.picker.selected()
     true
 }
 
 /// The worker does the same to the session. An empty label removes it.
 priv fn label_node(mut s: ViewState, mut d: Dialog, label: str, mut request: Request) {
-    let .Some(node) = selected_node(d) else { return }
+    let .Some(node) = d.picker.selected() else { return }
     d.tree.nodes[node].label = label.clone()
     d.tree.nodes[node].labelled_at = "now"
-    refresh_tree(mut d, .Some(node))
-    request = run_or_wait(mut s, "/tree $LABEL ${d.tree.nodes[node].id}\n$label")
+    refresh_tree(mut d)
+    request = run_silently(mut s, "/tree $LABEL ${d.tree.nodes[node].id}\n$label")
 }
