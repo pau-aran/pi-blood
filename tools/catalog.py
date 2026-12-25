@@ -27,9 +27,9 @@ def levels(m):
     for name, letter in LETTERS:
         if name in known:
             if known[name] is None: continue
-            # Only Bedrock's API needs to know that the model names a level as everyone does.
+            # Only these APIs need to know that the model names a level as everyone does.
             plain = known[name] == name and name not in ("off", "minimal")
-            out.append(letter + ("=" if m["api"].startswith("bedrock") else "") if plain else f"{letter}={known[name]}")
+            out.append(letter + ("=" if m["api"].startswith(("bedrock", "mistral")) else "") if plain else f"{letter}={known[name]}")
         elif name not in ("xhigh", "max"): out.append(letter)
     return ",".join(out)
 

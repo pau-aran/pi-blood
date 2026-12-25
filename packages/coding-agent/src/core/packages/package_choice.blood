@@ -1,0 +1,152 @@
+/// Turns single resources on and off in the settings, as `config` does.
+namespace pi_blood.coding_agent.packages
+
+/// What the project's settings say about a resource.
+@derive(Copy, Eq)
+pub enum Override { Inherit, Load, Unload }
+
+/// What the settings files of the user and of the project hold right now.
+priv fn Manager.setting(m: Manager, scope: Scope, key: str) -> Vec<str> needs { std.sys.Fs } {
+    let settings = m.read(scope) ?? return []
+    texts(settings.get_view(key) ?? return []) ?? []
+}
+
+/// An entry without what says that it is a rule.
+priv fn target_of(entry: str) -> str { if is_rule(entry) { entry[1..].clone() } else { entry.clone() } }
+
+/// How an entry in the settings of its own scope names `item`.
+priv fn own_pattern(item: Resource) -> str { if item.found is .Builtin { item.path.clone() } else { std.path.relative(item.base, item.path) } }
+
+/// Enables or disables `item` where it is from.
+pub fn Manager.toggle(m: Manager, kind: Kind, item: Resource, on: bool) needs { std.sys.Fs } fails { PackageError } {
+    let pattern = own_pattern(item)
+    let rule = "${if on { "+" } else { "-" }}$pattern"
+    let .Package { source } = item.found else {
+        let entries = [entry.clone() for entry in m.setting(item.scope, kind.key()) if target_of(entry) != pattern]
+        entries.push(rule)
+        return m.save_list(item.scope, kind.key(), entries)?
+    }
+    let entries = entries_of(m.read(item.scope)?)
+    let at = entries.find_index({ entry => (source_of(entry) ?? "") == source }) ?? return
+    entries[at] = with_rule(entries[at], kind, pattern, .Some(rule))
+    m.write(move entries, item.scope)?
+}
+
+priv fn Manager.save_list(m: Manager, scope: Scope, key: str, entries: Vec<str>) needs { std.sys.Fs } fails { PackageError } {
+    pi_blood.coding_agent.settings.write_setting(m.settings_path(scope), key, list_of(entries)) catch {
+        pi_blood.coding_agent.settings.InvalidSetting { message } => fail PackageError { message },
+        std.sys.IoError { kind, path } => fail failed("$path: ${kind.message()}"),
+    }
+}
+
+priv fn list_of(entries: Vec<str>) -> std.json.Value {
+    let items: Vec<std.json.Value> = [.Str(entry.clone()) for entry in entries]
+    .List { items: items.items }
+}
+
+/// `entry` of `packages` with `rule` as the only one about `pattern`. An entry that filters nothing is its source alone.
+priv fn with_rule(entry: std.json.Value, kind: Kind, pattern: str, rule: Option<str>) -> std.json.Value {
+    let source = source_of(entry) ?? ""
+    let given = if entry.get_view(kind.key()) is .Some(value) { texts(value) ?? [] } else { [] }
+    let rules = [old.clone() for old in given if target_of(old) != pattern]
+    if rule is .Some(text) { rules.push(text.clone()) }
+    let out = std.json.object()
+    let has_filter = !rules.is_empty()
+    let is_placed = false
+    if entry is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == kind.key() {
+                is_placed = true
+                if !rules.is_empty() { out.push(keys[i].clone(), list_of(rules)) }
+                continue
+            }
+            has_filter = has_filter || keys[i] is "extensions" | "skills" | "prompts" | "themes"
+            out.push(keys[i].clone(), values[i].clone())
+        }
+    } else {
+        out.push("source", .Str(source.clone()))
+    }
+    if !is_placed && !rules.is_empty() { out.push(kind.key(), list_of(rules)) }
+    if has_filter { out.finish() } else { .Str(source) }
+}
+
+/// Whether two sources in the settings of `a` and `b` are the same text or the same directory.
+priv fn Manager.is_same(m: Manager, source: str, a: Scope, other: str, b: Scope) -> bool {
+    source == other || parse_source(source) is .Local(_) && parse_source(other) is .Local(_) && m.identity_of(source, a) == m.identity_of(other, b)
+}
+
+/// Every way in which the project's settings can name `item`, which is not from a package.
+priv fn Manager.project_names(m: Manager, item: Resource) -> Vec<str> {
+    [m.project_pattern(item), item.path.clone(), std.path.relative(m.places.base(.Project), item.path), std.path.relative(item.base, item.path)]
+}
+
+priv fn Manager.project_pattern(m: Manager, item: Resource) -> str {
+    if item.scope == .Project { own_pattern(item) } else { item.path.clone() }
+}
+
+/// What the project's settings say about `item`.
+pub fn Manager.override_of(m: Manager, kind: Kind, item: Resource) -> Override needs { std.sys.Fs } {
+    let .Package { source } = item.found else { return said_by(m.setting(.Project, kind.key()), m.project_names(item), false) }
+    let settings = m.read(.Project) ?? return .Inherit
+    for entry in entries_of(settings) {
+        if !m.is_same(source, item.scope, source_of(entry) ?? "", .Project) { continue }
+        let .Some(value) = entry.get_view(kind.key()) else { return .Inherit }
+        let loads_all = !(entry.get_view("autoload") is .Some(flag) && flag.as_bool() == .Some(false))
+        return said_by(texts(value) ?? [], [own_pattern(item)], loads_all)
+    }
+    .Inherit
+}
+
+priv fn said_by(entries: Vec<str>, names: Vec<str>, empty_is_off: bool) -> Override {
+    if entries.is_empty() && empty_is_off { return .Unload }
+    let said = Override.Inherit
+    for entry in entries {
+        if names.contains(target_of(entry)) { said = if entry.starts_with("!") || entry.starts_with("-") { .Unload } else { .Load } }
+    }
+    said
+}
+
+/// Makes the project's settings say `wanted` about `item`. `inherited` is whether the user's settings know it too.
+pub fn Manager.set_override(m: Manager, kind: Kind, item: Resource, inherited: bool, wanted: Override) needs { std.sys.Fs } fails { PackageError } {
+    let sign = if wanted == .Load { "+" } else { "-" }
+    if item.found is .Package { source } { return m.override_package(kind, item, source, if wanted == .Inherit { .None } else { .Some("$sign${own_pattern(item)}") })? }
+    let pattern = if inherited { item.path.clone() } else { m.project_pattern(item) }
+    let names = m.project_names(item)
+    let entries: Vec<str> = []
+    for entry in m.setting(.Project, kind.key()) {
+        let target = target_of(entry)
+        if is_rule(entry) && names.contains(target) || wanted == .Inherit && inherited && target == pattern { continue }
+        entries.push(entry.clone())
+    }
+    if wanted != .Inherit {
+        // The project has to list a file of the user's before it can have a rule about it.
+        if inherited && !(item.found is .Builtin) && !entries.contains(pattern) { entries.push(pattern.clone()) }
+        entries.push("$sign$pattern")
+    }
+    m.save_list(.Project, kind.key(), entries)?
+}
+
+priv fn Manager.override_package(m: Manager, kind: Kind, item: Resource, source: str, rule: Option<str>) needs { std.sys.Fs } fails { PackageError } {
+    let entries = entries_of(m.read(.Project)?)
+    let at = entries.find_index({ entry => m.is_same(source, item.scope, source_of(entry) ?? "", .Project) }) ?? entries.len()
+    if at == entries.len() {
+        if rule.is_none() { return }
+        let named = if parse_source(source) is .Local(path) {
+            let relative = std.path.relative(m.places.base(.Project), local_path(m.places.home, m.places.base(item.scope), path))
+            if relative.is_empty() { "." } else { relative }
+        } else {
+            source.clone()
+        }
+        let added = std.json.object()
+        added.push("source", .Str(named))
+        added.push("autoload", .Bool(false))
+        entries.push(added.finish())
+    }
+    let changes_only = entries[at].get_view("autoload") is .Some(flag) && flag.as_bool() == .Some(false)
+    let next = with_rule(entries[at], kind, own_pattern(item), rule)
+    let kept: Vec<std.json.Value> = []
+    for i in 0..entries.len() {
+        if i != at { kept.push(entries[i].clone()) } else if next.as_str().is_none() || !changes_only { kept.push(next.clone()) }
+    }
+    m.write(move kept, .Project)?
+}

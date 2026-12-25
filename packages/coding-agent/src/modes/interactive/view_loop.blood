@@ -1,0 +1,217 @@
+/// Runs the view on the terminal: on its alternate screen, or in regular mode on the main one, where
+/// what scrolls off the top stays in the terminal's own history.
+namespace pi_blood.coding_agent.interactive
+
+/// The most rows that the view takes in regular mode.
+priv const MOST_ROWS: u16 = 1000
+/// When a frame is drawn again that did not come to rest.
+priv const RETRY_NS: u64 = 16_000_000
+/// Updates taken in between two frames.
+priv const MOST_UPDATES: u64 = 64
+
+/// A row that is in the terminal's history, and the color role of its background.
+@derive(std.Eq)
+priv struct PrintedRow { priv spans: Vec<pi_blood.tui.StyledText>, priv background: str }
+
+priv fn run_config(regular: bool) -> tui.RunConfig { tui.RunConfig { alt_screen: !regular, inline_rows: if regular { MOST_ROWS } else { 0 } } }
+
+/// `tui.run`, which cannot leave rows behind. Returns 0 or the terminal's error number, also when
+/// the view is to go on in the other mode.
+priv fn run_loop(
+    mut rt: tui.Runtime<Update>,
+    mut state: ViewState,
+    wake: terminal.WakeChannel,
+    updates: std.sync.Channel<Update>,
+    draw: |mut ViewState, mut tui.View<Update>| -> (),
+    on: |mut ViewState, move Update| -> tui.Action,
+    on_event: |mut ViewState, terminal.Event, [u8]| -> tui.Action,
+) -> i32 needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    let regular = state.regular
+    let h = tui.open_host(run_config(regular))
+    if !h.is_tty() { return terminal.Host.close(move h) }
+    let size = h.size()
+    if size.ws_col > 0 && size.ws_row > 0 {
+        rt.resize(size.ws_col, size.ws_row)
+        rt.note_host_size(size)
+    }
+    let scratch: [u8; 4096] = [0; 4096]
+    let events: Vec<terminal.Event> = []
+    let quit = false
+    let status: i32 = 0
+    while !quit && h.is_tty() && state.regular == regular {
+        let taken: u64 = 0
+        while taken < MOST_UPDATES && !quit {
+            let .Ok(update) = updates.try_recv() else { break }
+            match on(mut state, move update) {
+                .Quit => quit = true,
+                .Redraw => rt.mark_dirty(),
+                .None => {},
+            }
+            taken += 1
+        }
+        // Nothing is drawn here for the other mode.
+        if quit || state.regular != regular { break }
+        let again: u64 = 0
+        if rt.is_dirty() {
+            let shown = if regular { print_frames(mut rt, mut state, mut h, draw) } else {
+                let _ = rt.render(h.now()) { mut v => draw(mut state, mut v) }
+                rt.flush(mut h)
+            }
+            if !shown { status = 1; break }
+            if rt.is_dirty() { again = h.now() + RETRY_NS }
+        }
+        rt.compact_rx()
+        let due = rt.keys.wait_deadline(again)
+        let ready = rt.poll_host(mut h, wake, if taken == MOST_UPDATES { 1 } else { due }, mut scratch)
+        if ready < 0 { status = 1; break }
+        let now = h.now()
+        if (ready & terminal.WAIT_INPUT) == 0 && rt.rx.len() == 0 && (rt.keys.deadline == 0 || now < rt.keys.deadline) { continue }
+        events.clear()
+        rt.step_host_bytes([], false, now, mut events)
+        h.sync_input_deadline(rt.keys.deadline)
+        for event in events {
+            let routed = rt.route_event(event)
+            let action = if routed is .Some(at) && rt.msg_at(at) is .Some(update) { on(mut state, update.clone()) } else { on_event(mut state, event, rt.rx.view_of()) }
+            match action {
+                .Quit => { quit = true; break },
+                .Redraw => rt.mark_dirty(),
+                .None => {},
+            }
+        }
+    }
+    let closed = terminal.Host.close(move h)
+    if closed != 0 { closed } else { status }
+}
+
+/// Draws the view in regular mode. Rows that no longer fit on the screen are drawn alone first, and the
+/// view then goes on below them. Returns whether the terminal still takes it.
+priv fn print_frames(mut rt: tui.Runtime<Update>, mut s: ViewState, mut h: terminal.Host, draw: |mut ViewState, mut tui.View<Update>| -> ()) -> bool
+    needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup }
+{
+    let size = h.size()
+    let plan = plan_print(mut s, std.num.max(size.ws_col.to_u64(), 1), std.num.max(size.ws_row.to_u64(), 1))
+    if plan.restart {
+        if !h.write(std.bytes.of_str("\u{1b}[0m\u{1b}[2J\u{1b}[H\u{1b}[3J")) { return false }
+        rt.enc.note_resume()
+        rt.resize(size.ws_col, 1)
+    }
+    for rows in plan.pages {
+        s.paging = .Some(rows)
+        rt.resize(size.ws_col, rows.to_u16())
+        let _ = rt.render(h.now()) { mut v => draw(mut s, mut v) }
+        if !rt.flush(mut h) { return false }
+        let down = rows.saturating_sub(rt.enc.row + 1)
+        if !h.write(std.bytes.of_str("${if down > 0 { "\u{1b}[${down}B" } else { "" }}\r\n")) { return false }
+        rt.enc.note_resume()
+        note_printed(mut s, rows)
+    }
+    s.paging = .None
+    if !plan.pages.is_empty() || plan.restart || rt.rows != plan.rows.to_u16() || rt.cols != size.ws_col { rt.resize(size.ws_col, plan.rows.to_u16()) }
+    let _ = rt.render(h.now()) { mut v => draw(mut s, mut v) }
+    rt.flush(mut h)
+}
+
+/// What is to be printed: from the start again if the history is out of date, then `pages` with so many
+/// rows each, and the view itself in `rows` rows.
+priv struct PrintPlan { priv restart: bool, priv pages: Vec<u64>, priv rows: u64 }
+
+priv fn plan_print(mut s: ViewState, cols: u64, screen: u64) -> PrintPlan {
+    let plan = PrintPlan { restart: false, pages: [], rows: 1 }
+    // A place on the screen is not known here, and pictures need one.
+    if s.pictures.settings.protocol.is_some() {
+        s.pictures.settings.protocol = .None
+        rewrap(mut s)
+    }
+    if s.screen_rows != 0 && (s.screen_cols != cols || s.screen_rows != screen) { plan.restart = true }
+    s.screen_cols = cols
+    s.screen_rows = screen
+    s.header = header_rows(s, std.num.max(cols, 3) - 2)
+    let total = wrap_transcript(mut s, std.num.max(cols, 3) - 2)
+    if plan.restart || !is_printed(s) {
+        plan.restart = true
+        s.printed = []
+    }
+    let needed = total + arrange(mut s, cols, screen).below
+    let printed = s.printed.len()
+    let gone = std.num.max(printed, std.num.min(needed.saturating_sub(screen), total))
+    let left = gone - printed
+    while left > 0 {
+        let rows = std.num.min(left, screen)
+        plan.pages.push(rows)
+        left -= rows
+    }
+    plan.rows = std.num.clamp(needed.saturating_sub(gone), 1, screen)
+    plan
+}
+
+/// The rows of the header and the conversation, and the one after each entry, from `from` up to `to`.
+priv fn rows_between(s: ViewState, from: u64, to: u64) -> Vec<PrintedRow> {
+    let rows: Vec<PrintedRow> = []
+    let at: u64 = 0
+    for row in s.header {
+        if at >= from && at < to { rows.push(PrintedRow { spans: row.clone(), background: "" }) }
+        at += 1
+    }
+    for entry in s.transcript {
+        for i in 0..=entry.rows.len() {
+            if at >= to { return rows }
+            if at >= from {
+                let is_gap = i == entry.rows.len()
+                rows.push(PrintedRow { spans: if is_gap { [] } else { entry.rows[i].clone() }, background: if is_gap { "" } else { background_role(entry.kind) } })
+            }
+            at += 1
+        }
+    }
+    rows
+}
+
+priv fn note_printed(mut s: ViewState, rows: u64) {
+    let from = s.printed.len()
+    for row in rows_between(s, from, from + rows) { s.printed.push(row.clone()) }
+}
+
+/// Whether the terminal's history is what the conversation now begins with.
+priv fn is_printed(s: ViewState) -> bool {
+    let n = s.printed.len()
+    if n == 0 { return true }
+    rows_between(s, 0, n) == s.printed
+}
+
+/// Writes the whole view to the main screen, as Pi does when it leaves the alternate one.
+priv fn print_view(mut s: ViewState, caps: terminal.Caps) needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    let config = tui.RunConfig { mouse: false, kitty: false, probes: false, ..run_config(true) }
+    let rt = tui.Runtime.new<Update>(80, 24, ui.tokens.Theme.Dark, caps, config)
+    rt.set_theme(s.theme.widgets(caps.color))
+    let h = tui.open_host(config)
+    s.regular = true
+    s.printed = []
+    s.screen_rows = 0
+    s.top = .None
+    s.dialog = .None
+    s.activity_since = .None
+    if h.is_tty() { let _ = print_frames(mut rt, mut s, mut h, { mut s, mut v => draw_view(mut s, mut v) }) }
+    let _ = terminal.Host.close(move h)
+}
+
+/// The command that goes on with the session of `c`, or `.None` if it has no file.
+priv fn resume_command(c: pi_blood.coding_agent.conversation.Conversation) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path = c.history().path
+    if path.is_empty() || !(std.sys.Fs.exists(path) ?? false) { return .None }
+    let words: Vec<str> = ["pi_blood"]
+    let home = pi_blood.coding_agent.conversation.home()
+    let store = c.store()
+    if store.agent_dir != std.path.join(home, ".pi/agent") { words.append_cloned(["--agent-dir", store.agent_dir.clone()]) }
+    if c.session_dir is .Some(dir) { words.append_cloned(["--session-dir", dir.clone()]) }
+    let is_found = std.path.join(store.dir(c.cwd()), std.path.file_name(path) ?? "") == path
+    words.append_cloned(["--session", if is_found { c.history().id.clone() } else { path.clone() }])
+    .Some(std.text.join([quoted(word) for word in words], " "))
+}
+
+/// `word` as a shell takes it.
+priv fn quoted(word: str) -> str {
+    let plain = !word.is_empty()
+    for c in std.bytes.of_str(word) {
+        plain = plain && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || "_-./:=@~+,".contains(std.text.from_utf8_lossy([c])))
+    }
+    if plain && !word.starts_with("~") { word.clone() } else { "'${word.replace("'", "'\\''")}'" }
+}
