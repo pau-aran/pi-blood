@@ -1,0 +1,106 @@
+namespace pi_blood.coding_agent.interactive
+
+priv fn press_at(col: u64, row: u64) -> str { "\u{1b}[<0;$col;${row}M" }
+priv fn drag_to(col: u64, row: u64) -> str { "\u{1b}[<32;$col;${row}M" }
+priv fn release_at(col: u64, row: u64) -> str { "\u{1b}[<0;$col;${row}m" }
+
+/// The first row of the screen, counted from 1, that has `text`.
+priv fn row_with(screen: Screen, text: str) -> u64 {
+    for y in 0..screen.state.page { if screen.app.row(y).contains(text) { return y + 1 } }
+    0
+}
+
+test "a search goes through the matches from the top of the screen, around the end" {
+    let screen = long_screen(24)
+    let _ = send_keys(mut screen, "\u{1b}[102;6u")
+    assert screen.app.contains("┌") && screen.app.contains("Search the conversation")
+    let _ = send_keys(mut screen, "LINE  7")
+    assert screen.app.contains(" 1/2 ") && screen.app.contains(" first line 7") && screen.state.top.is_some()
+    assert screen.state.editor.is_empty()
+    let first = screen.state.top
+    let _ = send_keys(mut screen, "\r")
+    assert screen.app.contains(" 2/2 ") && screen.app.contains(" second line 7") && screen.state.top != first
+    let _ = send_keys(mut screen, "\r")
+    assert screen.app.contains(" 1/2 ") && screen.state.top == first
+    let _ = send_keys(mut screen, "\u{1b}[13;2u")
+    assert screen.app.contains(" 2/2 ")
+    let _ = send_keys(mut screen, "zz")
+    assert screen.app.contains(" Nothing found ")
+    let _ = send_keys(mut screen, "\u{1b}[27u")
+    assert !screen.app.contains("Nothing found") && !screen.state.search.open
+    let _ = send_keys(mut screen, "x")
+    assert screen.state.editor.text() == "x"
+}
+
+test "a match can go on in the next row, and wide characters count as two columns" {
+    let rows: Vec<PrintedRow> = [
+        PrintedRow { spans: [pi_blood.tui.span(" 日本 One", tui.Style {})], background: "" },
+        PrintedRow { spans: [pi_blood.tui.span(" two one", tui.Style {})], background: "" },
+    ]
+    assert matches_in(rows, "one TWO") == [Match { cells: [Cells { row: 0, from: 6, to: 9 }, Cells { row: 1, from: 1, to: 4 }] }]
+    assert matches_in(rows, "本") == [Match { cells: [Cells { row: 0, from: 3, to: 5 }] }]
+    assert matches_in(rows, "one").len() == 2 && matches_in(rows, "  ").is_empty()
+}
+
+test "a click on the arrows of the search box goes to another match" {
+    let screen = long_screen(16)
+    let _ = send_keys(mut screen, "\u{1b}[102;6uline 7")
+    assert screen.app.contains(" 1/2 ")
+    if screen.state.search.buttons is .Some((previous, next)) {
+        let _ = send_keys(mut screen, "${press_at(next.from + 1, next.row + 1)}${release_at(next.from + 1, next.row + 1)}")
+        assert screen.app.contains(" 2/2 ")
+        let _ = send_keys(mut screen, press_at(previous.from + 1, previous.row + 1))
+        assert screen.app.contains(" 1/2 ")
+    } else { assert false }
+}
+
+test "text that the mouse drags over is copied when the button goes up" {
+    let screen = long_screen(16)
+    let row = row_with(screen, "second line 19")
+    assert send_keys(mut screen, "${press_at(2, row)}${drag_to(9, row)}") == []
+    assert send_keys(mut screen, release_at(7, row + 2)) == [Request.Copy("second line 19\n\n second")]
+    assert screen.app.row(0).ends_with(" Copied") && moves(screen.state)
+    screen.app.tick(1_100_000_000)
+    redraw(mut screen)
+    assert !screen.app.contains("Copied") && !moves(screen.state)
+    // A click alone selects nothing.
+    assert send_keys(mut screen, "${press_at(2, row)}${release_at(2, row)}") == []
+    assert selected_range(screen.state).is_none()
+}
+
+test "a double click takes a word and a triple click a row" {
+    let screen = open_screen(60, 16)
+    receive(mut screen, .TextDelta("see src/a_b.rs, and more"))
+    let row = row_with(screen, "see src")
+    let click = "${press_at(8, row)}${release_at(8, row)}"
+    assert send_keys(mut screen, "$click$click") == [Request.Copy("src/a_b.rs")]
+    assert send_keys(mut screen, click) == [Request.Copy(" see src/a_b.rs, and more")]
+}
+
+test "without copying at once, the key for the last reply copies the selection" {
+    let screen = long_screen(16)
+    screen.state.copies_selection = false
+    let row = row_with(screen, "second line 19")
+    assert send_keys(mut screen, "${press_at(2, row)}${drag_to(7, row)}${release_at(7, row)}") == []
+    assert send_keys(mut screen, "\u{18}") == [Request.Copy("second")]
+}
+
+test "a selection held at the top scrolls on, and is dropped when the terminal loses the focus" {
+    let screen = long_screen(16)
+    let end = screen.state.last_top
+    let _ = send_keys(mut screen, "${press_at(4, 5)}${drag_to(4, 1)}")
+    assert moves(screen.state)
+    screen.app.tick(210_000_000)
+    redraw(mut screen)
+    assert screen.state.top == .Some(end - 4) && selected_range(screen.state).is_some()
+    let _ = send_keys(mut screen, "\u{1b}[O")
+    assert selected_range(screen.state).is_none() && screen.state.selection.pulls.is_none()
+}
+
+test "a click on a link opens it" {
+    let screen = open_screen(60, 16)
+    screen.state.features = Features { links: true }
+    receive(mut screen, .TextDelta("see [the page](https://example.com/a) now"))
+    let row = row_with(screen, "the page")
+    assert send_keys(mut screen, "${press_at(8, row)}${release_at(8, row)}") == [Request.OpenLink("https://example.com/a")]
+}

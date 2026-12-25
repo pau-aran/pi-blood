@@ -1,7 +1,6 @@
 /// The interactive view: what is on screen, how keys and agent events change it, how it is drawn.
 namespace pi_blood.coding_agent.interactive
 
-priv const WHEEL_ROWS: u64 = 3
 priv const MIN_PAGE: u64 = 3
 /// Ctrl-C twice within this exits.
 priv const TWICE_WITHIN_MS: u64 = 500
@@ -78,7 +77,7 @@ priv enum Update {
 
 /// What a key press asks the caller to do.
 @derive(Eq, Show)
-priv enum Request { None, Submit { prompt: str }, RunShell { line: str }, StopShell, Queue { text: str, delivery: Delivery }, Dequeue, ListServers, ListFiles { listing: Listing }, Copy { text: str }, Reply { text: str }, Visit { url: str, code: str }, Save { key: str, value: bool }, PasteClipboard, EditOutside, Suspend, Aside { aside: Aside }, Cancel, Exit }
+priv enum Request { None, Submit { prompt: str }, RunShell { line: str }, StopShell, Queue { text: str, delivery: Delivery }, Dequeue, ListServers, ListFiles { listing: Listing }, Copy { text: str }, OpenLink { url: str }, Reply { text: str }, Visit { url: str, code: str }, Save { key: str, value: bool }, PasteClipboard, EditOutside, Suspend, Aside { aside: Aside }, Cancel, Exit }
 
 @derive(Copy, Eq)
 priv enum EntryKind { User, Skill, Shell, Kept, Compaction, Branch, Thinking, Assistant, ToolRunning, ToolOk, ToolFailed, Error, Warning, Notice, Facts, Hotkeys, Begun, Own }
@@ -199,12 +198,16 @@ priv struct ViewState {
     priv coming: Vec<(u64, u64)> = [],
     /// The first transcript row on screen, or none to follow the end.
     priv top: Option<u64> = .None,
-    /// Free columns on either side of the editor.
-    /// How far a step of the mouse wheel goes.
-    priv wheel_rows: u64 = WHEEL_ROWS,
     priv progress: Progress = Progress {},
     /// Rows above the last full screen, and rows on one screen, as last drawn.
     priv last_top: u64 = 0,
+    priv scrolling: Scrolling = Scrolling {},
+    priv search: Search = Search {},
+    priv selection: Selection = Selection {},
+    /// The setting `fullscreenCopyOnSelect`.
+    priv copies_selection: bool = true,
+    priv flash: Flash = Flash {},
+    priv notices: Notices = Notices {},
     priv page: u64 = 0,
     /// The mode in place of the one in the settings, unless empty.
     priv fixed_mode: str = "",
@@ -354,6 +357,8 @@ priv fn apply_update(mut s: ViewState, move update: Update) {
             set_resources(mut s, resources)
             s.exit_on_close = false
             s.transcript = []
+            s.selection = Selection {}
+            s.notices.last = .None
             s.aside = []
             s.streaming = .None
             s.said = .None
@@ -426,6 +431,7 @@ priv fn finish_assistant(mut s: ViewState, message: pi_blood.ai.message.Assistan
         s.retries = 0
         s.coming = []
     }
+    note_request(mut s, message)
     if message.stop == .Length {
         s.transcript.push(Entry { kind: .Error, text: "The reply was cut off at the output limit" })
     }
@@ -466,6 +472,10 @@ priv fn finish_tool(mut s: ViewState, result: pi_blood.ai.message.ToolResult) {
             entry.image_notes = image_notes(result.content)
             entry.pictures = std.mem.take(mut pictures)
             entry.took = result.duration_ms
+            // A command that was refused did not run, but its panel says how long it was there.
+            if entry.took.is_none() && result.is_error && entry.runs && entry.call is .Some(call) && call.name == "bash" {
+                entry.took = .Some((s.now_ns - (entry.started_ns ?? s.now_ns)) / 1_000_000)
+            }
             entry.wrapped_at = 0
         }
     }
@@ -495,6 +505,7 @@ priv fn handle_input(mut s: ViewState, event: terminal.Event, input: [u8]) -> Re
                 s.dialog = .Some(d)
                 return .None
             }
+            if s.search.open { paste_in_search(mut s, text); return .None }
             s.editor.paste(text)
             s.completion = Completion {}
             .None
@@ -504,12 +515,11 @@ priv fn handle_input(mut s: ViewState, event: terminal.Event, input: [u8]) -> Re
             apply_theme(mut s)
             .None
         },
-        .Mouse { kind, button, col, row, .. } if kind == terminal.MOUSE_PRESS && button == 0 => {
-            click_editor(mut s, col.to_u64(), row.to_u64())
+        .Mouse { kind, button, col, row, mods, .. } => use_mouse(mut s, kind, button, col.to_u64(), row.to_u64(), mods),
+        .Focus(has_focus) if !has_focus => {
+            drop_press(mut s)
             .None
         },
-        .Mouse { kind, .. } if kind == terminal.MOUSE_SCROLL_UP => scroll_up(mut s, s.wheel_rows),
-        .Mouse { kind, .. } if kind == terminal.MOUSE_SCROLL_DOWN => scroll_down(mut s, s.wheel_rows),
         _ => .None,
     }
 }
@@ -523,6 +533,7 @@ priv fn is_deletion(command: Option<pi_blood.tui.Edit>) -> bool {
 
 priv fn press_key(mut s: ViewState, event: terminal.Event, key: tui.KeyEvent) -> Request {
     if s.dialog.is_some() { return press_dialog_key(mut s, event, key) }
+    if search_key(mut s, event, key) { return .None }
     let escape_armed = std.mem.replace(mut s.escape_armed, false)
     if s.editor.is_jumping() {
         let typed = is_text(key)
@@ -550,7 +561,7 @@ priv fn press_key(mut s: ViewState, event: terminal.Event, key: tui.KeyEvent) ->
         s.escape_armed = !escape_armed
         return if escape_armed { run_or_wait(mut s, s.double_escape.clone()) } else { .None }
     }
-    if is_key(s.keys, "app.message.copy", event) { return copy_reply(mut s) }
+    if is_key(s.keys, "app.message.copy", event) { return copy_with_key(mut s) }
     if is_key(s.keys, "app.clipboard.pasteImage", event) { return .PasteClipboard }
     if is_key(s.keys, "app.editor.external", event) { return .EditOutside }
     if is_key(s.keys, "app.suspend", event) { return .Suspend }
@@ -621,7 +632,6 @@ priv fn start_prompt(mut s: ViewState, prompt: str) -> Request {
     expect_prompt(mut s, prompt)
     s.running = true
     begin(mut s, .Working)
-    s.top = .None
     .Submit(if read_builtin(prompt).is_some() { "$AS_PROMPT$prompt" } else { prompt.clone() })
 }
 
@@ -629,49 +639,6 @@ priv fn cancel_turn(mut s: ViewState) -> Request {
     if !s.running || s.cancelling { return .None }
     s.cancelling = true
     .Cancel
-}
-
-priv fn scroll_up(mut s: ViewState, rows: u64) -> Request {
-    // In regular mode the terminal scrolls.
-    if !s.regular && s.last_top > 0 { s.top = .Some((s.top ?? s.last_top).saturating_sub(rows)) }
-    .None
-}
-
-priv fn scroll_down(mut s: ViewState, rows: u64) -> Request {
-    let next = (s.top ?? s.last_top) + rows
-    s.top = if next >= s.last_top { .None } else { .Some(next) }
-    .None
-}
-
-/// Scrolls if `event` is a key for that.
-priv fn scroll_key(mut s: ViewState, event: terminal.Event) -> bool {
-    let up: Vec<(str, u64)> = [("tui.altScreen.pageUp", s.page), ("tui.altScreen.halfPageUp", s.page / 2), ("tui.altScreen.lineUp", 1), ("tui.altScreen.top", s.last_top)]
-    for (action, rows) in up {
-        if is_key(s.keys, action, event) { let _ = scroll_up(mut s, rows); return true }
-    }
-    let down: Vec<(str, u64)> = [("tui.altScreen.pageDown", s.page), ("tui.altScreen.halfPageDown", s.page / 2), ("tui.altScreen.lineDown", 1), ("tui.altScreen.bottom", s.last_top)]
-    for (action, rows) in down {
-        if is_key(s.keys, action, event) { let _ = scroll_down(mut s, rows); return true }
-    }
-    if is_key(s.keys, "tui.altScreen.previousPrompt", event) { scroll_to_prompt(mut s, false); return true }
-    if is_key(s.keys, "tui.altScreen.nextPrompt", event) { scroll_to_prompt(mut s, true); return true }
-    false
-}
-
-/// Puts the nearest prompt above or below the top of the screen at the top.
-priv fn scroll_to_prompt(mut s: ViewState, below: bool) {
-    if s.regular { return }
-    let top = s.top ?? s.last_top
-    let row: u64 = s.header.len()
-    let target: Option<u64> = .None
-    for entry in s.transcript {
-        if entry.kind == .User {
-            if below && row > top { target = .Some(row); break }
-            if !below && row < top { target = .Some(row) }
-        }
-        row += entry.rows.len() + 1
-    }
-    if target is .Some(at) { s.top = if at >= s.last_top { .None } else { .Some(at) } } else if below { s.top = .None }
 }
 
 priv fn draw_view(mut s: ViewState, mut v: tui.View<Update>) {
@@ -740,14 +707,21 @@ priv fn draw_screen(mut s: ViewState, mut v: tui.View<Update>) {
     }
     s.page = height.saturating_sub(below)
     s.editor_place.is_shown = false
-    s.header = header_rows(s, width)
-    let total = wrap_transcript(mut s, width)
+    let text_width = if s.scrolling.bar == .Always && !s.regular { width - 1 } else { width }
+    hold_place(mut s, text_width)
+    s.header = header_rows(s, text_width)
+    let total = wrap_transcript(mut s, text_width)
+    find_place(mut s)
     s.last_top = if s.regular { s.printed.len() } else { total.saturating_sub(s.page) }
+    s.scrolling.total = total
+    pull_selection(mut s)
+    find_matches(mut s, total)
     if s.top is .Some(row) && row >= s.last_top { s.top = .None }
     let top = s.top ?? s.last_top
+    settle_scrolling(mut s, v.width().to_u64())
     v.col(tui.Box.fill()) { mut v =>
         v.col(tui.Box { width: .Fill, height: .fixed(s.page.to_u16()) }) { mut v =>
-            draw_transcript(mut s, top, mut v)
+            if !s.regular && s.page > 1 && (s.top.is_some() || has_bar(s) || has_marks(s)) { draw_scrolled(mut s, top, mut v) } else { draw_transcript(mut s, top, mut v) }
         }
         let at: u64 = 0
         for entry in s.aside { draw_entry(entry, s.theme, beside - aside_rows, aside_rows, mut at, mut v) }
@@ -756,7 +730,7 @@ priv fn draw_screen(mut s: ViewState, mut v: tui.View<Update>) {
         if !panel.is_empty() {
             for row in panel { draw_header_row(row, mut v) }
         } else {
-            draw_editor(mut s, editor, s.page + aside_rows + waiting.len(), mut v)
+            draw_editor(mut s, editor, s.page + aside_rows + waiting.len() + above.len(), mut v)
         }
         for row in under { draw_header_row(row, mut v) }
         for row in menu { draw_header_row(row, mut v) }
@@ -840,19 +814,26 @@ priv fn is_panel(kind: EntryKind) -> bool { kind is .User | .Skill | .Own | .Kep
 
 priv fn draw_transcript(mut s: ViewState, top: u64, mut v: tui.View<Update>) {
     let at: u64 = 0
-    let wanted: Vec<pi_blood.tui.Placement> = []
-    let links: Vec<pi_blood.tui.LinkSpot> = []
     for row in s.header {
         if at >= top && at < top + s.page { draw_header_row(row, mut v) }
         at += 1
     }
+    for entry in s.transcript { draw_entry(entry, s.theme, top, s.page, mut at, mut v) }
+    let page = s.page
+    note_places(mut s, top, page)
+}
+
+/// Finds the pictures and links in the `page` rows from `top`.
+priv fn note_places(mut s: ViewState, top: u64, page: u64) {
+    let at = s.header.len()
+    let wanted: Vec<pi_blood.tui.Placement> = []
+    let links: Vec<pi_blood.tui.LinkSpot> = []
     for entry in s.transcript {
-        want_pictures(mut wanted, entry, at, top, s.page, s.pictures.settings.protocol)
-        let first = at
-        draw_entry(entry, s.theme, top, s.page, mut at, mut v)
+        want_pictures(mut wanted, entry, at, top, page, s.pictures.settings.protocol)
         for i in 0..entry.rows.len() {
-            if first + i >= top && first + i < top + s.page { pi_blood.tui.note_links(mut links, entry.rows[i], first + i - top, 1) }
+            if at + i >= top && at + i < top + page { pi_blood.tui.note_links(mut links, entry.rows[i], at + i - top, 1) }
         }
+        at += entry.rows.len() + 1
     }
     s.pictures.wanted = wanted
     s.links = links
