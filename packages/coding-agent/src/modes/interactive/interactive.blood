@@ -37,6 +37,8 @@ priv struct ViewState {
     priv cwd: str,
     priv model: str,
     priv editor: tui.TextInputState,
+    priv memory: pi_blood.tui.EditMemory,
+    priv keys: Keybindings,
     priv transcript: Vec<Entry> = [],
     priv running: bool = false,
     priv cancelling: bool = false,
@@ -50,7 +52,10 @@ priv struct ViewState {
 }
 
 priv fn new_view_state(cwd: str, model: str) -> ViewState {
-    ViewState { cwd: pi_blood.tui.printable(cwd), model: pi_blood.tui.printable(model), editor: tui.TextInputState.multiline() }
+    ViewState {
+        cwd: pi_blood.tui.printable(cwd), model: pi_blood.tui.printable(model), editor: tui.TextInputState.multiline(),
+        memory: pi_blood.tui.new_edit_memory(), keys: default_keybindings(),
+    }
 }
 
 /// Shows the messages of a resumed session as if they had just arrived.
@@ -175,25 +180,43 @@ priv fn is_modifier_key(code: u32) -> bool { code >= 57441 && code <= 57454 }
 
 priv fn press_key(mut s: ViewState, event: terminal.Event, key: tui.KeyEvent) -> Request {
     let exit_armed = std.mem.replace(mut s.exit_armed, false)
-    if tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), event) {
+    if s.memory.is_jumping() {
+        let typed = is_text(key)
+        s.memory.finish_jump(mut s.editor, if typed { .Some(key.code) } else { .None })
+        if typed { return .None }
+    }
+    if is_key(s.keys, "app.clear", event) {
         if exit_armed { return .Exit }
         s.exit_armed = true
-        return cancel_turn(mut s)
+        if s.editor.is_empty() { return cancel_turn(mut s) }
+        s.editor.clear()
+        return .None
     }
-    if tui.matches_chord(tui.chord('d', terminal.MOD_CTRL), event) && s.editor.is_empty() { return .Exit }
-    if key.code == terminal.KEY_PAGE_UP { return scroll_up(mut s, s.page) }
-    if key.code == terminal.KEY_PAGE_DOWN { return scroll_down(mut s, s.page) }
-    match s.editor.handle_key(key) {
-        .Submit => submit_prompt(mut s),
-        .Cancel => cancel_turn(mut s),
-        _ => .None,
+    if is_key(s.keys, "app.exit", event) && s.editor.is_empty() { return .Exit }
+    if is_key(s.keys, "app.interrupt", event) { return cancel_turn(mut s) }
+    if scroll_key(mut s, event) { return .None }
+    if edit_for(s.keys, event) is .Some(command) {
+        pi_blood.tui.edit(mut s.editor, mut s.memory, command)
+        return .None
     }
+    if is_key(s.keys, "tui.input.submit", event) { return submit_prompt(mut s) }
+    if is_key(s.keys, "app.message.followUp", event) || is_text(key) {
+        let _ = s.editor.insert(if is_text(key) { std.text.from_scalar(key.code) } else { "\n" })
+    }
+    .None
+}
+
+/// Whether the key types a character. AltGr can report Ctrl and Alt with one that is not ASCII.
+priv fn is_text(key: tui.KeyEvent) -> bool {
+    key.code >= 32 && key.code != 127 && !(key.code >= 57344 && key.code <= 63743) && !terminal.is_term_hazard(key.code)
+        && (key.mods & ~terminal.MOD_SHIFT) == 0
 }
 
 priv fn submit_prompt(mut s: ViewState) -> Request {
     let prompt = s.editor.text().trim()
     if s.running || prompt.is_empty() { return .None }
     s.editor.clear()
+    s.memory.remember(prompt)
     s.transcript.push(Entry { kind: .User, text: prompt.clone() })
     s.running = true
     s.top = .None
@@ -215,6 +238,36 @@ priv fn scroll_down(mut s: ViewState, rows: u64) -> Request {
     let next = (s.top ?? s.last_top) + rows
     s.top = if next >= s.last_top { .None } else { .Some(next) }
     .None
+}
+
+/// Scrolls if `event` is a key for that.
+priv fn scroll_key(mut s: ViewState, event: terminal.Event) -> bool {
+    let up: Vec<(str, u64)> = [("tui.altScreen.pageUp", s.page), ("tui.altScreen.halfPageUp", s.page / 2), ("tui.altScreen.lineUp", 1), ("tui.altScreen.top", s.last_top)]
+    for (action, rows) in up {
+        if is_key(s.keys, action, event) { let _ = scroll_up(mut s, rows); return true }
+    }
+    let down: Vec<(str, u64)> = [("tui.altScreen.pageDown", s.page), ("tui.altScreen.halfPageDown", s.page / 2), ("tui.altScreen.lineDown", 1), ("tui.altScreen.bottom", s.last_top)]
+    for (action, rows) in down {
+        if is_key(s.keys, action, event) { let _ = scroll_down(mut s, rows); return true }
+    }
+    if is_key(s.keys, "tui.altScreen.previousPrompt", event) { scroll_to_prompt(mut s, false); return true }
+    if is_key(s.keys, "tui.altScreen.nextPrompt", event) { scroll_to_prompt(mut s, true); return true }
+    false
+}
+
+/// Puts the nearest prompt above or below the top of the screen at the top.
+priv fn scroll_to_prompt(mut s: ViewState, below: bool) {
+    let top = s.top ?? s.last_top
+    let row: u64 = 0
+    let target: Option<u64> = .None
+    for entry in s.transcript {
+        if entry.kind == .User {
+            if below && row > top { target = .Some(row); break }
+            if !below && row < top { target = .Some(row) }
+        }
+        row += entry.rows.len() + 1
+    }
+    if target is .Some(at) { s.top = if at >= s.last_top { .None } else { .Some(at) } } else if below { s.top = .None }
 }
 
 priv fn draw_view(mut s: ViewState, mut v: tui.View<Update>) {
@@ -309,7 +362,7 @@ priv fn draw_row(entry: Entry, i: u64, mut v: tui.View<Update>) {
 
 priv fn footer_status(s: ViewState) -> str {
     let activity = if s.cancelling { "cancelling · " } else if s.running { "working · " } else { "" }
-    let hint = if s.exit_armed { "Ctrl-C again to exit · " } else { "" }
+    let hint = if s.exit_armed { "${key_hint(s.keys, "app.clear")} again to exit · " } else { "" }
     let used = "${short_count(s.usage.input + s.usage.cache_write)} in · ${short_count(s.usage.cache_read)} cached"
     "$activity$hint${s.model} · $used · ${short_count(s.usage.output)} out"
 }

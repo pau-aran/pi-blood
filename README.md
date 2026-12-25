@@ -42,11 +42,17 @@ In a terminal, `pi_blood` opens the interactive view and asks the prompt, if the
 | Key | Action |
 |---|---|
 | Enter | Send the prompt; while a turn runs, it stays in the editor |
-| Shift-Enter, Alt-Enter | New line |
+| Shift-Enter, Ctrl-J | New line |
+| Up, Down | Move, and past the first or last line go through the prompts sent before |
 | Escape | Cancel the turn and kill the running command |
-| Ctrl-C | The same; twice in a row exits |
+| Ctrl-C | Clear the editor, or cancel if it is empty; twice in a row exits |
 | Ctrl-D | Exit when the editor is empty |
-| Page Up, Page Down, mouse wheel | Scroll |
+| Page Up, Page Down, mouse wheel | Scroll; Ctrl-Home and Ctrl-End go to the ends, Ctrl-Up and Ctrl-Down to a prompt |
+
+The keys, their action names and `keybindings.json` in the agent directory follow
+[Pi's keybindings](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/keybindings.md),
+with the editor's word, delete, yank and undo keys. A value replaces the default, and an empty list turns
+the action off. Mistakes in the file are reported at startup.
 
 With `-p`, the reply streams to stdout; tool calls and errors go to stderr. Ctrl-C aborts the turn
 and kills the running command. In both modes SIGTERM, SIGHUP and closing the terminal do that too,
