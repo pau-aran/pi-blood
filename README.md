@@ -230,8 +230,8 @@ that cannot be used is reported at startup and by `/reload`. Saving the file of 
 
 With `-p`, the last reply goes to stdout once every prompt has been answered. If it failed, the reason goes to stderr
 instead and the exit status is 1; it is 0 only when that reply is complete. Of tools, retries and compaction nothing is said. Ctrl-C, SIGTERM and SIGHUP
-abort the turn, kill the running command and exit with 130, 143 or 129; a second one does not wait for the turn to end. Piped stdin
-goes in front of the prompt.
+abort the turn, kill the running command and exit with 130, 143 or 129; a second one does not wait for the turn to end. Piped stdin,
+without the space around it, goes right in front of the first prompt; without any prompt nothing happens.
 
 When the model asks for several tools at once, they run at the same time. Only `edit` and `write` calls for the same
 file, and calls to the same MCP server, wait for each other. The model gets the results in the order it asked.
@@ -264,11 +264,14 @@ and answers any other with an error:
 - `new_session`, `switch_session`, `fork`, `clone`, `set_session_name`
 - `get_fork_messages`, `get_entries`, `get_tree`, `export_html`
 - `get_commands`, for the prompt templates and skills
+- `extension_ui_response`, which is passed over because there are no extensions
 - `bash`, `abort_bash`
 
-An `abort` lets queued messages go on; send `clear_queue` first to keep them back. Messages can have
-`images`. During a run, a new model, thinking level or session name and the two `set_auto` commands take effect
-when it ends, and so do queries for entries when the session is not saved. Closing stdin, or SIGTERM, cancels
+After an `abort`, queued messages stay queued until the next `prompt`; `clear_queue` removes them. Messages can have
+`images`. A new model or thinking level goes for the next request, also during a run; `compact` ends the run first. The
+queue modes and the two `set_auto` commands are kept in `settings.json`, as in Pi. Up to eight `bash` commands run
+beside each other, and `abort_bash` ends them all. Only queries for the entries of a session that is not saved wait for the
+end of a run. Closing stdin, or SIGTERM, cancels
 what is running, kills its processes and exits; a second signal
 only kills the processes and exits.
 
@@ -290,14 +293,17 @@ mode. Use `/trust` to save a decision for future runs. Context files and the ini
 lookup do not require trust. Trust does not sandbox tools.
 
 A request that fails for a reason that may pass, such as an overloaded provider, is sent again up to three
-times, after two, four and eight seconds. The `retry` settings change that.
+times, after two, four and eight seconds. The `retry` settings change that, and with `retry.provider.maxRetries`
+the request itself is opened again first, as soon as the provider's `retry-after` allows. A reply that failed stays
+in the session, but the model does not see it.
 
 Anthropic forgets a cached prompt after five minutes. As in Pi, the last request is sent again for a single token shortly before
 that, for up to an hour in a run and half an hour after it, when it is likely to save at least 5 cents. `"cacheWarming"` in the
 agent directory's settings can be `"idle"`, the default, `"streaming"` for only while a run goes on, or `"off"`;
 `notices.cacheWarming` shows what it costs, and `promptCache` in `models.json` says how long another provider keeps prompts.
 
-When the context is nearly full, a summary replaces its older messages.
+When the context is nearly full, a summary replaces its older messages. That also happens, once, when the
+provider finds a request too long or cuts the reply short, and the model is then asked again.
 
 ## MCP servers
 
@@ -380,7 +386,7 @@ What is different from Pi:
 | Option | Meaning |
 |---|---|
 | `-p`, `--print` | Run the prompt and exit; implied when stdin or stdout is redirected |
-| `--mode <mode>` | `text`, the default; `json`: write events as JSON lines; `rpc`: serve JSON commands on stdin, without a prompt |
+| `--mode <mode>` | `text`, the default; `json`: write events as JSON lines; `rpc`: serve JSON commands on stdin; a prompt on the command line is passed over |
 | `--model <id>` | `<provider>/<id>`, an id, or part of one; defaults to the resumed model, then settings, then the usual model of the first provider with a key |
 | `-c`, `--continue` | Continue the newest session of the current directory |
 | `-r`, `--resume` | Choose the session to continue from all saved ones |

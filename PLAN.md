@@ -127,16 +127,17 @@ milestone is done when every documented item in its pages has a test or is liste
 ### Left out of milestone 12
 
 - **Extension UI.** The records of Pi's `rpc-extension-ui.md` wait for the decision on extensions. No
-  `extension_ui_request` is sent, and `extension_ui_response` is answered as an unknown command. With extensions go the
-  events `extension_error` and `entry_appended`, the disposition `handled`, `cancelled: true` for a session command, and
+  `extension_ui_request` is sent, and `extension_ui_response` is passed over. With extensions go the
+  event `extension_error`, the disposition `handled`, `cancelled: true` for a session command, and
   extension commands in `get_commands`.
-- **Commands during a run.** The model, the thinking level, the session name, `set_auto_compaction`, `set_auto_retry` and
-  the entries of an unsaved session wait until the run ends, because the run holds the conversation.
+- **Queries during a run.** `get_entries`, `get_tree` and `get_fork_messages` wait for the end of the run if the session is
+  not saved. For a saved one a change of model, level or name is answered at once but shows there only with the next message.
+- **RPC without a key.** Without a key for any model pi_blood does not start; Pi starts with a model named `unknown`.
+- **Models in RPC.** `promptCache` and `inputLimits` are not sent, and `thinkingLevelMap` leaves out a level that the
+  provider calls by its own name.
+- **Arguments in RPC.** An unknown thinking level, queue mode or `streamingBehavior`, an empty message and a line that is
+  `null` get an error. Pi takes the first four as they are, and ends on the last.
 - **Images.** `@image` arguments work with `-p` and `--mode json`; interactive mode refuses them.
-- **Print mode.** A reply that was cut off or that did not fit the context is an error with status 1. Pi prints nothing
-  then and exits with 0.
-- **Retries.** A reply cut at the output limit is not compacted and asked again, unless the context left no room for any reply.
-  `retry-after` as a date is not read, only as a number.
 
 ### Left out of milestone 13
 
