@@ -141,3 +141,46 @@ test "an extension sees what a run has come to, and has the model go on" {
         }
     }
 }
+
+/// What print mode writes, or JSON mode if `is_json`, while the example extensions `names` run.
+priv fn play_prompts(is_json: bool, names: Vec<str>, move replies: Vec<http.StubReply>, prompts: Vec<str>) -> (str, u64)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.test.Asserts }
+    fails { std.Malformed, std.sys.IoError, pi_blood.ai.provider.SetupError, pi_blood.coding_agent.conversation.ConversationError }
+{
+    let hub = pi_blood.coding_agent.extensions.open_examples(names, pi_blood.coding_agent.extensions.Facts { mode: if is_json { "json" } else { "print" } })?
+    defer pi_blood.coding_agent.extensions.close(move hub)
+    let conversation = pi_blood.coding_agent.conversation.start_test("/")?
+    scope {
+        let attending = fork { hub.attend() }
+        defer std.tasks.Task.cancel(move attending)
+        provide {
+            std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()), pi_blood.coding_agent.extensions.Extensions.Running(hub),
+            pi_blood.coding_agent.mcp.Mcp.None, pi_blood.coding_agent.conversation.ScriptedModel(replies),
+        } {
+            conversation.adopt_additions()
+            let typed = pi_blood.coding_agent.conversation.typed(prompts)
+            let status = if is_json { pi_blood.coding_agent.json_mode.run(mut conversation, typed)? } else { pi_blood.coding_agent.print_mode.run(mut conversation, typed)? }
+            assert status == 0
+            (std.sys.Stdio.Capture.stdout_text()?, http.ClientStubCtrl.request_count())
+        }
+    }
+}
+
+test "in print mode extensions answer commands, change prompts and block calls that nobody can allow" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let (out, requests) = play_prompts(false, ["hello.blood", "notes.blood"], [
+            pi_blood.coding_agent.conversation.calls("bash", r#"{"command":"rm -rf /nowhere/at/all"}"#), pi_blood.coding_agent.conversation.says("It was not allowed"),
+        ], ["/note milk", "/hello", "? why"])?
+        assert out == "It was not allowed\n" && requests == 2
+    }
+}
+
+test "in JSON mode what extensions change is in the records" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let (out, requests) = play_prompts(true, ["hello.blood", "notes.blood"], [
+            pi_blood.coding_agent.conversation.calls("greet", r#"{"name":"Ann"}"#), pi_blood.coding_agent.conversation.says("Done"),
+        ], ["/note milk", "? greet Ann"])?
+        assert out.contains("Answer in one sentence: greet Ann") && out.contains("Hello, Ann! You are number 1.") && requests == 2
+        assert !out.contains("extension_ui_request") && out.contains(r#""type":"agent_settled""#)
+    }
+}

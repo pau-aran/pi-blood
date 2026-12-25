@@ -25,6 +25,33 @@ priv struct Status {
     /// Not in the footer: what a million tokens from the cache cost.
     priv read_price: f64 = 0.0,
     priv gauge: pi_blood.coding_agent.conversation.Gauge = pi_blood.coding_agent.conversation.Gauge {},
+    /// Whether a subscription pays for the model, and not an account by use.
+    priv is_subscription: bool = false,
+    /// Whether to say what a sign-in with Anthropic costs.
+    priv warns_of_cost: bool = false,
+}
+
+/// Kimi's plan for coding has a key instead of a sign-in.
+priv fn has_subscription(c: pi_blood.coding_agent.conversation.Conversation) -> bool {
+    let provider = c.model().provider.clone()
+    provider == "kimi-coding" || (c.registry.is_signed_in(provider) && pi_blood.ai.oauth.sign_in_for(provider) is .Some(way) && way.is_subscription)
+}
+
+/// `ANTHROPIC_OAUTH_TOKEN` is a sign-in too, though the footer does not count it as one in Pi either.
+priv fn may_cost_extra(c: pi_blood.coding_agent.conversation.Conversation) -> bool {
+    c.model().provider == "anthropic" && setting_at(c.settings, "warnings.anthropicExtraUsage") != "false"
+        && (c.registry.is_signed_in("anthropic") || !(c.registry.env_of("anthropic").get("ANTHROPIC_OAUTH_TOKEN") ?? "").is_empty())
+}
+
+priv const EXTRA_USAGE: str = "You are signed in to Anthropic. It may bill what other programs than its own use by the token, as extra usage on top of your plan: see https://claude.ai/settings/usage. Set warnings.anthropicExtraUsage to false to leave out this warning."
+
+/// Takes a new status, and warns once in a session of what Anthropic may bill.
+priv fn take_status(mut s: ViewState, status: Status) {
+    s.status = status.clone()
+    if status.warns_of_cost && !s.has_warned_of_cost {
+        s.has_warned_of_cost = true
+        show_warning(mut s, EXTRA_USAGE)
+    }
 }
 
 priv fn status_of(c: pi_blood.coding_agent.conversation.Conversation) -> Status {
@@ -35,6 +62,7 @@ priv fn status_of(c: pi_blood.coding_agent.conversation.Conversation) -> Status 
         offers: offers_of(c), window: c.real_model().context_window, routed: if c.routed() is .Some(target) { routed_text(target) } else { "" }, providers: providers.len(), session_name: one_line(c.history().name() ?? ""),
         scope: [if choice.thinking is .Some(level) { "${choice.model.id}:${level.name()}" } else { choice.model.id.clone() } for choice in c.scoped_models()],
         usage: c.history().usage(), cache_hit: pi_blood.coding_agent.conversation.last_cache_hit(c.history()), gauge: c.gauge(), read_price: c.model().rates.cache_read,
+        is_subscription: has_subscription(c), warns_of_cost: may_cost_extra(c),
     }
 }
 
@@ -97,11 +125,12 @@ priv fn footer_usage(s: ViewState) -> str {
         let tenths = rounded(hit * 100.0, 10)
         parts.push("CH${tenths / 10}.${tenths % 10}%")
     }
-    if u.cost.total > 0.0 {
+    if u.cost.total > 0.0 || s.status.is_subscription {
         let thousandths = rounded(u.cost.total, 1000)
         let cents = thousandths % 1000
         parts.push("$$${thousandths / 1000}.${if cents < 10 { "00" } else if cents < 100 { "0" } else { "" }}$cents")
     }
+    if s.status.is_subscription { parts.push("(sub)") }
     std.text.join(parts, " ")
 }
 

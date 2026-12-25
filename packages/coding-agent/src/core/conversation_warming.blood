@@ -1,0 +1,94 @@
+/// What a conversation has done on the side: its prompt stays in the provider's cache (`cache_warming.blood`),
+/// and the list of OpenRouter's models up to date.
+namespace pi_blood.coding_agent.conversation
+
+/// Whether the next request begins like the one that is kept.
+priv fn Conversation.is_kept(c: Conversation) -> bool {
+    let .Some(kept) = c.warmer.kept.clone() else { return false }
+    if kept.request.model.key() != c.real_model().key() || kept.request.messages.len() > c.messages.len() { return false }
+    for i in 0..kept.request.messages.len() {
+        if pi_blood.coding_agent.message_json.to_value(kept.request.messages[i]).encode() != pi_blood.coding_agent.message_json.to_value(c.messages[i]).encode() { return false }
+    }
+    true
+}
+
+/// Puts what the warmer's requests took in the session, and returns the entries. One that cannot be
+/// saved is only lost from the sum.
+fn Conversation.save_warming(mut c: Conversation) -> Vec<std.json.Value> needs { pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let entries: Vec<std.json.Value> = []
+    for (provider, model, usage) in std.mem.take(mut c.warmer.spent) {
+        let id = c.session.append_usage("cache_warm", provider, model, usage) ?? ""
+        if id.is_empty() { continue }
+        c.share_last()
+        entries.push(c.session.entries[c.session.entries.len() - 1].value.clone())
+    }
+    entries
+}
+
+/// The request to send again now that no run goes on, and the key for it.
+fn Conversation.due_request(mut c: Conversation, now_ms: u64) -> Option<(pi_blood.coding_agent.cache_warming.Kept, pi_blood.coding_agent.registry.Ready)>
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+{
+    if !c.warmer.is_time(now_ms) { return .None }
+    c.warmer.mode = pi_blood.coding_agent.cache_warming.mode_of(c.settings)
+    let changed = !c.is_kept()
+    if changed || c.warmer.mode != .Idle {
+        c.warmer.stop(if changed { "conversation context changed" } else { "cache warming disabled" })
+        return .None
+    }
+    let kept = c.warmer.due(now_ms)?
+    c.registry.borrow_key(kept.request.model)
+    let ready = c.registry.ready(c.real_model()) catch { pi_blood.ai.provider.SetupError { message } => { c.warmer.stop(message); return .None } }
+    .Some((kept, ready))
+}
+
+/// Looks after the cache for as long as its task runs, whenever nothing else has the conversation.
+/// `report` gets the session entries of what it took.
+pub fn stay_warm(shared: std.sync.Mutex<Conversation>, report: std.json.Value -> ())
+    needs { http.Client, pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+{
+    while (try std.tasks.sleep(std.time.millis(500))).is_ok() {
+        let now = pi_blood.coding_agent.cache_warming.now_ms()
+        let due = shared.try_with({ mut c => c.due_request(now) }) ?? .None
+        let .Some((kept, ready)) = due else { continue }
+        // The user can go on meanwhile.
+        let reply = pi_blood.coding_agent.cache_warming.repeat(kept, ready)
+        let entries = shared.with { mut c =>
+            c.warmer.finish(kept.number, reply, pi_blood.coding_agent.cache_warming.now_ms())
+            c.save_warming()
+        }
+        for entry in entries { report(entry) }
+    }
+}
+
+/// Where to put the list of models, and the keys to ask with, if it is wanted.
+priv fn Conversation.take_wish(mut c: Conversation) -> Option<(str, std.sys.EnvMap)> {
+    if !c.wants_models { return .None }
+    c.wants_models = false
+    .Some((c.store().agent_dir, c.env.clone()))
+}
+
+/// Asks OpenRouter whenever the conversation wants it. A failure leaves the models as they were, and
+/// the next `/model` asks again.
+pub fn stay_listed(shared: std.sync.Mutex<Conversation>)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+{
+    while (try std.tasks.sleep(std.time.millis(200))).is_ok() {
+        let asked = shared.try_with { mut c => c.take_wish() }
+        let .Some(.Some((agent_dir, env))) = asked else { continue }
+        if pi_blood.coding_agent.registry.refresh_user_models(agent_dir, env) ?? false { shared.with { mut c => c.registry.reload(agent_dir) } }
+    }
+}
+
+/// What `/session` says about the cache: labels and values with a tab in between.
+pub fn Conversation.warming(c: Conversation) -> Vec<str> needs { std.sys.Clock } {
+    let w = pi_blood.coding_agent.cache_warming.Warmer { mode: pi_blood.coding_agent.cache_warming.mode_of(c.settings), ..c.warmer.clone() }
+    let is_current = c.is_kept()
+    let name = match w.mode { .Off => "off", .Streaming => "streaming", .Idle => "idle" }
+    let lines = ["Mode:\t$name", "Status:\t${w.describe(is_current, pi_blood.coding_agent.cache_warming.now_ms())}"]
+    if w.outlook(is_current) is .Some(d) {
+        lines.push("Cache miss penalty:\t${pi_blood.coding_agent.cache_warming.thousandths(d.miss_cost)}")
+        lines.push("Refresh cost:\t${pi_blood.coding_agent.cache_warming.thousandths(d.warm_cost)}")
+    }
+    lines
+}
