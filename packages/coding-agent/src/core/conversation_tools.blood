@@ -117,10 +117,10 @@ priv fn run_nested(parent: pi_blood.ai.message.ToolCall, number: u64, params: st
 priv fn overheard(again: pi_blood.ai.retry.ProviderSettings, question: pi_blood.ai.provider.Request, cancel: std.tasks.CancelSource, emit: pi_blood.ai.message.Event -> ()) -> pi_blood.ai.message.Assistant
     needs { http.Client, pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.tasks.Tasks }
 {
-    provide { Overheard(cancel) } { pi_blood.ai.retry.stream(again, question, emit) }
+    provide { Overheard(question.model, cancel, std.sync.Mutex.new(http.SseParser.new())) } { pi_blood.ai.retry.stream(again, question, emit) }
 }
 
-layer Overheard(cancel: std.tasks.CancelSource): http.Client needs { http.Client, pi_blood.coding_agent.extensions.Extensions } {
+layer Overheard(model: pi_blood.ai.provider.Model, cancel: std.tasks.CancelSource, move parser: std.sync.Mutex<http.SseParser>): http.Client needs { http.Client, pi_blood.coding_agent.extensions.Extensions } {
     fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
         let opened = http.Client.open(changed_request(req, cancel))?
         if !pi_blood.coding_agent.extensions.Extensions.listeners("after_provider_response").is_empty() {
@@ -130,7 +130,28 @@ layer Overheard(cancel: std.tasks.CancelSource): http.Client needs { http.Client
         }
         opened
     }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let chunk = http.Client.read_body(mut handle, max_bytes)?
+        if !pi_blood.coding_agent.extensions.Extensions.listeners("provider_stream_event").is_empty() {
+            for data in (parser.with { mut p => events_in(mut p, chunk.data) }) {
+                pi_blood.coding_agent.extensions.tell(pi_blood.coding_agent.extensions.event("provider_stream_event", [
+                    ("provider", .Str(model.provider.clone())), ("api", .Str(model.api.clone())), ("model", .Str(model.id.clone())), ("data", data.clone()),
+                ]), cancel)
+            }
+        }
+        chunk
+    }
     ..
+}
+
+/// The JSON of the server-sent events that `chunk` completes.
+priv fn events_in(mut parser: http.SseParser, chunk: [u8]) -> Vec<std.json.Value> {
+    let found: Vec<std.json.Value> = []
+    let at: u64 = 0
+    while (try parser.step(chunk, mut at)) is .Ok(.Some(event)) {
+        if (try std.json.Value.parse(event.data)) is .Ok(data) { found.push(data.clone()) }
+    }
+    found
 }
 
 /// `req` with the body and the headers that extensions want.

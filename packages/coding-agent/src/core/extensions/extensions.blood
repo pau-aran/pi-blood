@@ -388,8 +388,15 @@ priv fn reply_to(mut p: Process, call: std.json.Value, answer: Answer) fails { E
 priv fn Hub.take_call(hub: Hub, at: u64, method: str, params: std.json.Value, cancel: std.tasks.CancelSource, serve: (str, std.json.Value) -> Option<Answer>) -> Answer
     needs { std.sys.Clock }
 {
+    if method == "registerMcpServer" && hub.server_fault(at, params) is .Some(message) { return .Refused(message) }
     let registered = hub.slots[at].card.with { mut card => !card.is_empty() && file_in(mut card[0], method, params) }
-    if registered { return .Done(.Null) }
+    if registered {
+        // While extensions are loading there is no session.
+        if method is "registerMcpServer" | "unregisterMcpServer" && hub.facts.with_mutex({ facts => !facts.session_id.is_empty() }) {
+            hub.post(event("mcp_servers_change", [("servers", hub.servers_value())]))
+        }
+        return .Done(.Null)
+    }
     if method.starts_with("ui.") { return hub.ask_user(at, method, params, cancel) }
     if method == "abort" {
         cancel.cancel()
@@ -406,6 +413,23 @@ priv fn Hub.take_call(hub: Hub, at: u64, method: str, params: std.json.Value, ca
     .Done(.Null)
 }
 
+/// Why the extension at `at` cannot register this MCP server.
+priv fn Hub.server_fault(hub: Hub, at: u64, params: std.json.Value) -> Option<str> {
+    let name = text_in(params, "name")
+    for card in hub.cards() {
+        if card.at != at && card.servers.any({ item => item.0 == name }) { return .Some("MCP server \"$name\" is already registered by ${card.path}") }
+    }
+    pi_blood.coding_agent.mcp.fault_of(name, value_in(params, "config"))
+}
+
+priv fn Hub.servers_value(hub: Hub) -> std.json.Value {
+    let servers: Vec<std.json.Value> = []
+    for card in hub.cards() {
+        for (name, config) in card.servers { servers.push(object([("name", .Str(name.clone())), ("config", config.clone()), ("extensionPath", .Str(card.path.clone()))])) }
+    }
+    list(servers)
+}
+
 /// Whether the conversation can do it later.
 priv fn can_wait(method: str) -> bool {
     method is "sendMessage" | "sendUserMessage" | "appendEntry" | "appendUsage" | "setSessionName" | "setLabel" | "setActiveTools" | "setModel" | "setThinkingLevel"
@@ -415,13 +439,7 @@ priv fn can_wait(method: str) -> bool {
 /// Answers what only asks about the session.
 priv fn Hub.look_up(hub: Hub, at: u64, method: str, params: std.json.Value) -> Option<std.json.Value> {
     if method == "getFlag" { return .Some(hub.flag(at, text_in(params, "name"))) }
-    if method == "getMcpServers" {
-        let servers: Vec<std.json.Value> = []
-        for card in hub.cards() {
-            for (name, config) in card.servers { servers.push(object([("name", .Str(name.clone())), ("config", config.clone()), ("extensionPath", .Str(card.path.clone()))])) }
-        }
-        return .Some(list(servers))
-    }
+    if method == "getMcpServers" { return .Some(hub.servers_value()) }
     if method == "getAllTools" {
         let tools = hub.facts.with_mutex { facts => facts.tools.clone() }
         for card in hub.cards() { for tool in card.tools { tools.push(tool.info(card)) } }

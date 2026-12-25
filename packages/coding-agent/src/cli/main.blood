@@ -320,7 +320,7 @@ priv fn converse(
         pi_blood.coding_agent.conversation.ConversationError, E,
     }
 {
-    let settings = configuration(args, place.cwd)?
+    let settings = trusting(args, place.cwd)?
     let hub = pi_blood.coding_agent.extensions.open_hub(pi_blood.coding_agent.extensions.Facts { mode: mode_name(args), cwd: place.cwd.clone(), trusted: settings.trusted })
     defer pi_blood.coding_agent.extensions.close(move hub)
     let options = start_options(args)?
@@ -459,6 +459,34 @@ priv fn approval(args: Args) -> Option<bool> {
     if args.approve || args.no_approve { .Some(args.approve) } else { .None }
 }
 
+/// `configuration`, once extensions that are the user's own have had their say about the project. They run apart
+/// from those of the session, and without a view that could show dialogs.
+priv fn trusting(args: Args, cwd: str) -> pi_blood.coding_agent.settings.Settings
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, Refused, pi_blood.ai.provider.SetupError }
+{
+    let home = pi_blood.coding_agent.conversation.home()
+    let agent = pi_blood.coding_agent.conversation.agent_dir()
+    if approval(args).is_some() || !pi_blood.coding_agent.trust.needs_approval(home, cwd) { return configuration(args, cwd)? }
+    let untrusted = pi_blood.coding_agent.settings.load_settings(home, agent, cwd, .Some(false))
+    let offer = pi_blood.coding_agent.conversation.read_offer(untrusted, cwd)
+    let places = pi_blood.coding_agent.conversation.places_of(offer.packages, cwd, start_options(args)?)
+    let hub = pi_blood.coding_agent.extensions.open_hub(pi_blood.coding_agent.extensions.Facts { mode: "print", cwd: cwd.clone() })
+    defer pi_blood.coding_agent.extensions.close(move hub)
+    // What is wrong with them is said when they start for the session.
+    let _ = hub.start(places, true)
+    let answer = provide { pi_blood.coding_agent.extensions.Extensions.Running(hub) } { pi_blood.coding_agent.extensions.trust_answer(cwd) }
+    let .Some((trusted, remember)) = answer else { return configuration(args, cwd)? }
+    if remember { keep_decision(agent, cwd, trusted)? }
+    pi_blood.coding_agent.settings.load_settings(home, agent, cwd, .Some(trusted))
+}
+
+priv fn keep_decision(agent: str, cwd: str, trusted: bool) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    pi_blood.coding_agent.trust.save_decision(agent, cwd, trusted) catch {
+        pi_blood.coding_agent.settings.InvalidSetting { message } => fail Refused { reason: message },
+        _ => ?,
+    }
+}
+
 priv fn configuration(args: Args, cwd: str) -> pi_blood.coding_agent.settings.Settings
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused }
 {
@@ -473,10 +501,7 @@ priv fn configuration(args: Args, cwd: str) -> pi_blood.coding_agent.settings.Se
     let answer = (try input.to_str()).ok() ?? ""
     let yes = answer.trim() == "y"
     if !yes && answer.trim() != "n" { return settings }
-    pi_blood.coding_agent.trust.save_decision(agent, cwd, yes) catch {
-        pi_blood.coding_agent.settings.InvalidSetting { message } => fail Refused { reason: message },
-        _ => ?,
-    }
+    keep_decision(agent, cwd, yes)?
     pi_blood.coding_agent.settings.load_settings(home, agent, cwd, .Some(yes))
 }
 

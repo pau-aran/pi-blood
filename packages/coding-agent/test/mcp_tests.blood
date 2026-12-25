@@ -316,3 +316,30 @@ test "/mcp shows the servers and changes how they are used, in the file that say
     }
     assert read_command(" /mcp login x ") == .Some("login x") && read_command("/mcp") == .Some("") && read_command("/mcpx").is_none()
 }
+
+priv fn registered(name: str, entry: str) -> Registered { Registered { name: name.clone(), config: std.json.Value.parse(entry) ?? .Null, path: "/ext.blood" } }
+
+test "servers of an extension join those of the files, and leave with it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("mcp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let server = std.sys.Fs.resolve("packages/mcp/test/testdata/server.sh")?
+        let log = dir.join("log")?
+        let entry = "{\"command\":\"bash\",\"args\":[\"$server\"],\"env\":{\"LOG\":\"$log\"},\"exposure\":\"direct\"}"
+        while_connected(open("\"here\":$entry", dir.path())?) { servers, cancel =>
+            provide { Mcp.Connected(servers) } {
+                let _ = Mcp.offer([], [], cancel)
+                Mcp.adopt([registered("mine", entry), registered("here", entry)])
+                assert server_tools(Mcp.offer([], [], cancel)) == ["mcp__here__echo", "mcp__here__second", "mcp__mine__echo", "mcp__mine__second"]
+                assert ask("mcp__mine__echo", "{}", cancel)? == "done"
+                Mcp.adopt([registered("other", entry)])
+                assert server_tools(Mcp.offer([], [], cancel)) == ["mcp__here__echo", "mcp__here__second", "mcp__other__echo", "mcp__other__second"]
+                Mcp.adopt([])
+                assert server_tools(Mcp.offer([], [], cancel)) == ["mcp__here__echo", "mcp__here__second"]
+                // The server of the file has been connected all along.
+                assert Mcp.reports(0, cancel).len() == 1
+            }
+        }
+        assert fault_of("two words", .Null).is_some() && fault_of("good", std.json.Value.parse(entry)?).is_none()
+    }
+}

@@ -259,6 +259,15 @@ fn Conversation.prompt_options(c: Conversation) -> std.json.Value {
     pi_blood.coding_agent.extensions.object(fields)
 }
 
+/// Has the MCP servers that extensions want now.
+pub fn adopt_servers() needs { pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp } {
+    let all: Vec<pi_blood.coding_agent.mcp.Registered> = []
+    for card in pi_blood.coding_agent.extensions.Extensions.cards() {
+        for (name, config) in card.servers { all.push(pi_blood.coding_agent.mcp.Registered { name: name.clone(), config: config.clone(), path: card.path.clone() }) }
+    }
+    pi_blood.coding_agent.mcp.Mcp.adopt(all)
+}
+
 /// Whether extensions have sent something that keeps the run going once the model has finished.
 fn Conversation.has_drafts(mut c: Conversation, stop: pi_blood.ai.message.StopReason, cancel: std.tasks.CancelSource) -> bool {
     if cancel.is_cancelled() || stop is .Error | .Aborted { return false }
@@ -422,9 +431,16 @@ priv fn asked_openly(
     c: Conversation, to: Result<Target, str>, system: str, messages: Vec<pi_blood.ai.message.Message>, tools: Vec<pi_blood.ai.message.ToolSpec>, session_id: str,
     cache: pi_blood.ai.provider.CacheUse, cancel: std.tasks.CancelSource, emit: pi_blood.ai.message.Event -> (),
 ) -> pi_blood.ai.message.Assistant needs { http.Client, pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let (prompt, known, offered) = (system.clone(), messages.clone(), tools.clone())
+    if !pi_blood.coding_agent.extensions.Extensions.listeners("context_with_system").is_empty() {
+        let .Some(left) = whole_context(system, messages, tools, cancel) else { return unasked(c.model, "An extension took the system message out of the context") }
+        prompt = left.0.clone()
+        known = left.1.clone()
+        offered = left.2.clone()
+    }
     let wants_steps = !pi_blood.coding_agent.extensions.Extensions.listeners("message_update").is_empty()
     let started = false
-    let reply = ask(c, to, system, messages, tools, session_id, cache, cancel) { event =>
+    let reply = ask(c, to, prompt, known, offered, session_id, cache, cancel) { event =>
         if event is .Step { step, .. } {
             if step is .Open(reply) {
                 started = true
@@ -439,6 +455,27 @@ priv fn asked_openly(
     let changed = if started { end_message(whole, cancel) } else { start_and_end(whole, cancel) }
     if changed is .Some(value) && (pi_blood.coding_agent.message_json.from_value(value) ?? .None) is .Some(.Assistant(other)) { return pi_blood.ai.message.Assistant { loose_tools: reply.loose_tools, ..other } }
     reply
+}
+
+/// The system prompt, messages and tools that `context_with_system` handlers leave of a request; `.None` if they
+/// have dropped the system message, without which there is no request.
+priv fn whole_context(system: str, messages: Vec<pi_blood.ai.message.Message>, tools: Vec<pi_blood.ai.message.ToolSpec>, cancel: std.tasks.CancelSource)
+    -> Option<(str, Vec<pi_blood.ai.message.Message>, Vec<pi_blood.ai.message.ToolSpec>)>
+    needs { pi_blood.coding_agent.extensions.Extensions }
+{
+    let named = [pi_blood.coding_agent.extensions.object([("name", .Str(tool.name.clone())), ("description", .Str(tool.description.clone())), ("parameters", std.json.Value.parse(tool.parameters) ?? .Null)]) for tool in tools]
+    let all: Vec<std.json.Value> = [pi_blood.coding_agent.extensions.object([("role", .Str("system")), ("content", .Str(system.clone())), ("tools", pi_blood.coding_agent.extensions.list(named))])]
+    for message in messages { all.push(pi_blood.coding_agent.message_json.to_value(message)) }
+    let event = pi_blood.coding_agent.extensions.consult(pi_blood.coding_agent.extensions.event("context_with_system", [("messages", pi_blood.coding_agent.extensions.list(all))]), cancel) { answer, mut event =>
+        pi_blood.coding_agent.extensions.take_fields(answer, ["messages"], mut event)
+        true
+    }
+    let left = pi_blood.coding_agent.extensions.items_in(event, "messages")
+    if left.is_empty() || pi_blood.coding_agent.extensions.text_in(left[0], "role") != "system" { return .None }
+    let kept = [pi_blood.coding_agent.extensions.text_in(tool, "name") for tool in pi_blood.coding_agent.extensions.items_in(left[0], "tools")]
+    let rest: Vec<pi_blood.ai.message.Message> = []
+    for value in left[1..] { if (pi_blood.coding_agent.message_json.from_value(value) ?? .None) is .Some(message) { rest.push(message.clone()) } }
+    .Some((pi_blood.coding_agent.extensions.text_in(left[0], "content"), rest, [tool.clone() for tool in tools if kept.contains(tool.name)]))
 }
 
 /// A step of a reply as Pi's `assistantMessageEvent`.

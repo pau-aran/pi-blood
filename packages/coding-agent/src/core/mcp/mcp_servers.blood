@@ -49,6 +49,8 @@ pub struct Servers {
     /// What is wrong with the files of a directory that the session has moved to.
     priv problems: Shared<Mutex<Vec<str>>>,
     priv switch: Shared<Switch>,
+    /// What `adopt` was last given, to notice a change.
+    priv adopted: Shared<Mutex<str>>,
 }
 
 priv struct Switch {
@@ -103,7 +105,7 @@ pub fn open_servers(config: Config, session_dir: str, agent_dir: str) -> Servers
     }
     Servers {
         list, place: Shared.new_mutex(place), selection: config.selection.clone(), is_off: config.is_off,
-        problems: Shared.new_mutex([]),
+        problems: Shared.new_mutex([]), adopted: Shared.new_mutex(""),
         switch: Shared.new(Switch { count: Atomic.new(config.servers.len()), changes: Atomic.new(0), is_attended: Atomic.new(false), has_warned: Atomic.new(false) }),
     }
 }
@@ -138,6 +140,7 @@ pub fn Servers.reload(servers: Servers, session_dir: str, trusted: bool) needs {
         place.trusted = config.trusted
     }
     servers.problems.with_mutex { mut problems => problems.append_cloned(config.errors) }
+    servers.adopted.with_mutex { mut old => old = "" }
     servers.switch.with { s => s.count.store(config.servers.len(), .Release) }
     servers.switch.with { s => let _ = s.changes.fetch_add(1, .SeqCst) }
 }
@@ -185,6 +188,8 @@ pub struct Report { pub config: ServerConfig, pub status: Status }
 pub fn Servers.reports(servers: Servers) -> Vec<Report> {
     let reports: Vec<Report> = []
     for i in 0..servers.len() {
+        // Its extension has taken it back.
+        if config_of(servers.list[i]).name.is_empty() { continue }
         let status = servers.list[i].status.with { status => status.clone() }
         reports.push(Report { config: config_of(servers.list[i]).clone(), status })
     }
@@ -198,9 +203,10 @@ pub fn Servers.stop(servers: Servers) needs { http.Client, std.sys.Process, std.
 
 pub fn close(move servers: Servers) needs { http.Client, std.sys.Process, std.tasks.Tasks } {
     servers.stop()
-    let Servers { list, place, problems, switch, .. } = move servers
+    let Servers { list, place, problems, switch, adopted, .. } = move servers
     Shared.release_mutex(move place)
     Shared.release_mutex(move problems)
+    Shared.release_mutex(move adopted)
     Shared.release(move switch)
     list.drain_with { move server =>
         let Server { config, client, status } = move server
@@ -294,7 +300,7 @@ priv fn follow(server: Server, place: Place) -> bool needs { http.Client, std.sy
 }
 
 priv fn connect_first(server: Server, place: Place) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
-    if !config_of(server).enabled { return }
+    if !config_of(server).enabled || state_of(server) is .Connected { return }
     if connect_now(server, place) { return }
     let state = state_of(server)
     let hint = if state is .NeedsSignIn { ". Use /mcp login ${config_of(server).name} or pi_blood mcp login ${config_of(server).name}" } else { "" }
