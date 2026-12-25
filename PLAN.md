@@ -112,8 +112,8 @@ milestone is done when every documented item in its pages has a test or is liste
 - **Sessions.** `/resume` lists the sessions of every directory together, those of this one without a path, instead of
   switching between the two with a key. Deleting one removes the file; there is no `trash`.
 - **Settings.** `/settings` has only settings that something here reads. The others of Pi are for features that are
-  not there, such as `tuiMode: "regular"`, mermaid diagrams, cache warming and packages.
-- **Images.** None inside tmux, screen or Zellij, unless forced: they do not pass them on. iTerm2 cannot show part of an
+  not there, such as mermaid diagrams, cache warming and packages.
+- **Images.** None in regular mode, where the view does not know its place on the screen. None inside tmux, screen or Zellij, unless forced: they do not pass them on. iTerm2 cannot show part of an
   image, so one that is partly scrolled off is blank. Only the first frame of an animation is sent to Kitty.
 
 ### Left out of milestone 12

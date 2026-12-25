@@ -174,7 +174,8 @@ messages behind asks whether to summarize them. Shift-L labels an entry, Ctrl-O 
 Ctrl-Right fold and unfold a branch or jump between branches, and Ctrl-X copies the entry.
 
 The other commands wait for a running turn to end. A line that starts with `!` is a shell command, whose output the
-model gets to see; with `!!` it does not. Copying uses `pbcopy`, `wl-copy`, `xclip` or `xsel`. Over SSH,
+model gets to see; with `!!` it does not. It runs at once, also beside a turn, whose end it then waits for to
+join the conversation. Copying uses `pbcopy`, `wl-copy`, `xclip` or `xsel`. Over SSH,
 with `PI_CLIPBOARD_OSC52=1` and where those are missing, it also asks the terminal, by OSC 52.
 
 The view is laid out as Pi's is. A header stays above the conversation: Pi's mark in three reds, the
@@ -189,7 +190,14 @@ on, and an edit shows its diff. Replies, prompts and thoughts are laid out as Ma
 with framed tables, and a code block keeps its fences and is colored by the rules of the language it names; a language
 without rules has one color. The editor is
 between two rules in the color of the thinking level. While the model works, waits to retry or compacts, a sign
-turns on the upper one beside what goes on. Below, one row shows the directory and the next the tokens sent (`↑`), received (`↓`), read
+turns on the upper one beside what goes on. With `tuiMode` set to `regular`, or `--tui-mode regular`, the view stays on the terminal's main screen: it takes only the
+rows it needs, and what no longer fits goes into the terminal's own history, so that its scrolling, search and
+selection work. Images are not shown there. The history is written again when the terminal changes its size, or
+something in it changes, as with the key for full tool output. The usual full screen writes the conversation to the
+main screen when it ends, unless `fullscreenExitOutput` is `"resume-hint"`. Both end with the command that goes on
+with the session.
+
+Below the editor, one row shows the directory and the next the tokens sent (`↑`), received (`↓`), read
 from the cache (`R`) and written to it (`W`), the cost, and how full the context is, with the model and
 its thinking level on the right.
 
@@ -309,6 +317,43 @@ with the server, or uses `oauth.clientId`: it has no Client ID Metadata Document
 `"clientRegistration": "cimd"` is refused. With `"auth": { "provider": "..." }` a server gets the key of a
 model provider instead.
 
+## Packages
+
+A package brings extensions, skills, prompt templates and themes from a git repository or a local directory:
+
+```sh
+./pi_blood install git:github.com/user/repo@v1     # a tag, branch or commit; without one the newest commit
+./pi_blood install https://github.com/user/repo
+./pi_blood install ./local/path
+./pi_blood list
+./pi_blood update --extensions                     # or: update <source>
+./pi_blood remove git:github.com/user/repo
+./pi_blood config                                  # choose single resources in the terminal
+```
+
+`-l` changes the project's `.pi/settings.json` instead of the user's. Commands, the setting `packages` with its
+filters, and the directories are those of
+[Pi's page](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/packages.md), so the two
+programs see each other's packages. A package that is in the settings but not on the disk is fetched at the start,
+unless `PI_OFFLINE` is `1`.
+
+A package says what it contains in `pi.json`, or in the key `pi` of `package.json` if it is made for Pi:
+
+```json
+{ "extensions": ["./extensions"], "skills": ["./skills"], "prompts": ["./prompts/*.md"], "themes": ["./themes"] }
+```
+
+Without either, its directories `extensions/`, `skills/`, `prompts/` and `themes/` are searched. An extension is a
+Blood package, a directory with `package.blood`.
+
+What is different from Pi:
+
+- **No npm.** Blood has no registry, and pi_blood does not run npm. An `npm:` source cannot be installed or updated,
+  but what Pi has installed from npm is found.
+- **Extensions in TypeScript or JavaScript are not loaded.** They are named in a warning at the start. The skills,
+  prompt templates and themes of the same package work.
+- `update` never updates pi_blood itself or its list of models.
+
 ## Options
 
 | Option | Meaning |
@@ -335,6 +380,7 @@ model provider instead.
 | `--theme <path>` | Also load this theme file or directory. Repeatable |
 | `--no-themes` | Load only the built-in themes and those of `--theme` |
 | `--verbose` | Start with the header open, whatever `quietStartup` says |
+| `--tui-mode <mode>` | `fullscreen`, the default, or `regular`; goes before the setting `tuiMode` |
 | `--skill <path>` | Also load this skill file or directory. Repeatable |
 | `-ns`, `--no-skills` | Load only the skills of `--skill` |
 | `--prompt-template <path>` | Also load this template file or directory. Repeatable |
