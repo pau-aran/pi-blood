@@ -5,8 +5,11 @@ namespace pi_blood.coding_agent.interactive
 
 priv const VERSION: str = "0.1.0"
 
-/// Blood's drop beside the letter pi, in block elements: three rows of ten columns.
-priv const MARK: [str; 3] = [" █   ▀█▀█▀", "▟█▙   █ █ ", "▜█▛   █ █▄"]
+/// The reds of the mark: its bar and its two legs.
+priv const MARK_BAR: u32 = 0xe8605b
+priv const MARK_LEFT: u32 = 0xdc1f3a
+priv const MARK_RIGHT: u32 = 0xc52b30
+priv const MARK_WIDE: u64 = 5
 
 /// What `quietStartup` leaves above the conversation.
 @derive(Copy, Eq)
@@ -22,16 +25,14 @@ priv fn part(text: str, style: tui.Style) -> pi_blood.tui.StyledText {
     pi_blood.tui.StyledText { text: text.clone(), style }
 }
 
-/// Rows of `name meaning` pairs with dots between, as many to a row as fit beside `lead` columns.
-priv fn hint_rows(s: ViewState, hints: Vec<(str, str)>, width: u64, lead: u64) -> Vec<Vec<pi_blood.tui.StyledText>> {
-    let key = tui.Style { bold: true, ..s.theme.style("accent") }
+/// Rows of `name meaning` pairs with dots between, as many to a row as fit in `room` columns.
+priv fn hint_rows(s: ViewState, hints: Vec<(str, str)>, room: u64) -> Vec<Vec<pi_blood.tui.StyledText>> {
     let rows: Vec<Vec<pi_blood.tui.StyledText>> = []
     let row: Vec<pi_blood.tui.StyledText> = []
     let used: u64 = 0
     for (name, meaning) in hints {
         if name.is_empty() { continue }
         let wide = columns(name) + 1 + columns(meaning)
-        let room = width.saturating_sub(lead)
         if used > 0 && used + 3 + wide > room {
             rows.push(std.mem.take(mut row))
             used = 0
@@ -40,7 +41,7 @@ priv fn hint_rows(s: ViewState, hints: Vec<(str, str)>, width: u64, lead: u64) -
             row.push(part(" · ", s.theme.style("dim")))
             used += 3
         }
-        row.push(part(name, key))
+        row.push(part(name, s.theme.style("dim")))
         row.push(part(" $meaning", s.theme.style("muted")))
         used += wide
     }
@@ -48,57 +49,73 @@ priv fn hint_rows(s: ViewState, hints: Vec<(str, str)>, width: u64, lead: u64) -
     rows
 }
 
-/// `[label]` and, indented below it, `items` with commas between.
-priv fn push_section(mut rows: Vec<Vec<pi_blood.tui.StyledText>>, s: ViewState, label: str, items: Vec<str>, width: u64) {
+/// `path` as it is written from `s.dir`, or from the home directory.
+priv fn short_path(s: ViewState, path: str) -> str {
+    if (try std.text.strip_prefix(path, "${s.dir}/")).ok() is .Some(rest) { return rest }
+    if !s.home.is_empty() && s.home != "/" && (path == s.home || path.starts_with("${s.home}/")) { return "~${path[s.home.len()..]}" }
+    path.clone()
+}
+
+/// `[label]` at the left edge with one of `items` to a row below it, then an empty row.
+priv fn push_section(mut rows: Vec<Vec<pi_blood.tui.StyledText>>, s: ViewState, label: str, items: Vec<str>) {
     if items.is_empty() { return }
-    rows.push([])
     rows.push([part("[$label]", s.theme.style("mdHeading"))])
-    let wrapped = pi_blood.tui.new_rows(width.saturating_sub(2))
-    pi_blood.tui.push_plain(mut wrapped, std.text.join(items, ", "), s.theme.style("muted"))
-    for line in wrapped.rows {
-        let indented: Vec<pi_blood.tui.StyledText> = [part("  ", tui.Style {})]
-        for piece in line { indented.push(piece.clone()) }
-        rows.push(move indented)
-    }
+    for item in items { rows.push([part("  $item", s.theme.style("dim"))]) }
+    rows.push([])
+}
+
+/// The letter pi in tiles of half a row, two rows high: a bar over two legs.
+priv fn mark_rows() -> (Vec<pi_blood.tui.StyledText>, Vec<pi_blood.tui.StyledText>) {
+    let bar = tui.Style { foreground: tui.Color.hex(MARK_BAR) }
+    let left = tui.Color.hex(MARK_LEFT)
+    let right = tui.Color.hex(MARK_RIGHT)
+    let top: Vec<pi_blood.tui.StyledText> = [part(" ▀", bar), part("▀", tui.Style { background: left, ..bar }), part("▀", bar), part("▀", tui.Style { background: right, ..bar }), part("▀", bar)]
+    let bottom: Vec<pi_blood.tui.StyledText> = [part("  █", tui.Style { foreground: left }), part(" █ ", tui.Style { foreground: right })]
+    (top, bottom)
 }
 
 /// The mark with the version and the first keys beside it, then what was loaded. The key for full
-/// tool output also lists every key here.
+/// tool output also lists every key here. Each row starts at the edge of the screen.
 priv fn header_rows(s: ViewState, width: u64) -> Vec<Vec<pi_blood.tui.StyledText>> {
     if s.startup == .Quiet { return [] }
-    let mark = tui.Style { foreground: tui.Color.hex(0xdc1f3au32) }
     let faint = s.theme.style("dim")
-    // On a narrow screen the keys go below the mark, not beside it.
-    let is_wide = width >= 60
-    let lead = if is_wide { columns(MARK[0]) + 1 } else { 0 }
-    let rows: Vec<Vec<pi_blood.tui.StyledText>> = [
-        [part(MARK[0], mark), part(" pi_blood", tui.Style { bold: true, ..s.theme.style("text") }), part(" v$VERSION", faint)],
-    ]
+    let (top, bottom) = mark_rows()
+    top.push(part("  v$VERSION", faint))
+    let rows: Vec<Vec<pi_blood.tui.StyledText>> = [[], move top]
     let brief: Vec<(str, str)> = [
         (key_hint(s.keys, "app.interrupt"), "interrupt"), ("${key_hint(s.keys, "app.clear")}/${key_hint(s.keys, "app.exit")}", "clear/exit"),
-        ("/", "commands"), ("!", "shell"), (key_hint(s.keys, "app.tools.expand"), "more"),
+        ("/", "commands"), ("!", "bash"), (key_hint(s.keys, "app.tools.expand"), "more"),
     ]
-    let beside = hint_rows(s, brief, width, lead)
-    let more = key_hint(s.keys, "app.tools.expand")
-    if !s.full_output && !more.is_empty() { beside.push([part("$more lists every key.", faint)]) }
-    if !is_wide {
-        rows.push([part(MARK[1], mark)])
-        rows.push([part(MARK[2], mark)])
-    }
-    while is_wide && beside.len() < 2 { beside.push([]) }
+    // On a narrow screen the keys go below the mark, not beside it.
+    let is_wide = width >= 60
+    let lead = if is_wide { MARK_WIDE + 2 } else { 1 }
+    let beside = hint_rows(s, brief, width.saturating_sub(lead))
+    if !is_wide { rows.push(std.mem.take(mut bottom)) }
     for i in 0..beside.len() {
-        let line: Vec<pi_blood.tui.StyledText> = if is_wide && i < 2 { [part("${MARK[i + 1]} ", mark)] } else { [] }
+        let line: Vec<pi_blood.tui.StyledText> = if is_wide && i == 0 { std.mem.take(mut bottom) } else { [part(" ".repeat(lead - 1), faint)] }
+        line.push(part(" ", faint))
         for piece in beside[i] { line.push(piece.clone()) }
         rows.push(move line)
     }
+    let more = key_hint(s.keys, "app.tools.expand")
     if s.full_output {
         rows.push([])
         for (action, _, meaning) in ACTIONS {
             let name = key_hint(s.keys, action)
             if name.is_empty() || !action.starts_with("app.") || action.starts_with("app.tree.") || action.starts_with("app.session.") || action.starts_with("app.models.") { continue }
-            rows.push([part(name, tui.Style { bold: true, ..s.theme.style("accent") }), part("  $meaning", s.theme.style("muted"))])
+            rows.push([part(" $name", faint), part("  $meaning", s.theme.style("muted"))])
+        }
+    } else if !more.is_empty() {
+        let wrapped = pi_blood.tui.new_rows(width.saturating_sub(1))
+        pi_blood.tui.push_plain(mut wrapped, "Press $more to show every key and all that was loaded.", faint)
+        for line in wrapped.rows {
+            let lined: Vec<pi_blood.tui.StyledText> = [part(" ", faint)]
+            for piece in line { lined.push(piece.clone()) }
+            rows.push(move lined)
         }
     }
+    rows.push([])
+    rows.push([])
     if s.startup == .Full {
         let skills: Vec<str> = []
         let prompts: Vec<str> = []
@@ -108,15 +125,21 @@ priv fn header_rows(s: ViewState, width: u64) -> Vec<Vec<pi_blood.tui.StyledText
                 .None => prompts.push("/${c.name}"),
             }
         }
-        push_section(mut rows, s, "Context", s.context, width)
-        push_section(mut rows, s, "Skills", skills, width)
-        push_section(mut rows, s, "Prompts", prompts, width)
+        push_section(mut rows, s, "Context", [if s.full_output { path.clone() } else { short_path(s, path) } for path in s.context])
+        push_section(mut rows, s, "Skills", skills)
+        push_section(mut rows, s, "Prompts", prompts)
         let themes: Vec<str> = []
         for i in 3..s.themes.all.len() { themes.push(s.themes.all[i].name.clone()) }
-        push_section(mut rows, s, "Themes", themes, width)
+        push_section(mut rows, s, "Themes", themes)
+        rows.push([])
     }
-    rows.push([])
     rows
+}
+
+priv fn draw_header_row(row: Vec<pi_blood.tui.StyledText>, mut v: tui.View<Update>) {
+    v.rich(tui.TextOptions { width: .Fill, height: .fixed(1) }) { mut v =>
+        for piece in row { v.span(piece.text, piece.style) }
+    }
 }
 
 /// What the rule above the editor says while a turn runs.
@@ -142,7 +165,7 @@ priv fn draw_rule(s: ViewState, label: str, mut v: tui.View<Update>) {
 /// The directory, then what the session has used on the left and the model on the right.
 priv fn draw_footer(s: ViewState, mut v: tui.View<Update>) {
     let faint = s.theme.style("dim")
-    v.rich(tui.TextOptions { width: .Fill, height: .fixed(1) }) { mut v => v.span(s.cwd, faint) }
+    v.rich(tui.TextOptions { width: .Fill, height: .fixed(1) }) { mut v => v.span(short_path(s, s.cwd), faint) }
     v.row_keyed("footer", width: .Fill, height: .fixed(1), gap: 1) { mut v =>
         v.rich { mut v =>
             if s.exit_armed { v.span("${key_hint(s.keys, "app.clear")} again to exit ", s.theme.style("warning")) }
@@ -156,6 +179,21 @@ priv fn draw_footer(s: ViewState, mut v: tui.View<Update>) {
     }
 }
 
+/// Tokens sent, received, read from the cache and written to it, the cost, and how full the context is.
 priv fn footer_usage(s: ViewState) -> str {
-    "↑${short_count(s.usage.input + s.usage.cache_write)} ↓${short_count(s.usage.output)} R${short_count(s.usage.cache_read)}"
+    let parts: Vec<str> = []
+    if s.usage.input > 0 { parts.push("↑${short_count(s.usage.input)}") }
+    if s.usage.output > 0 { parts.push("↓${short_count(s.usage.output)}") }
+    if s.usage.cache_read > 0 { parts.push("R${short_count(s.usage.cache_read)}") }
+    if s.usage.cache_write > 0 { parts.push("W${short_count(s.usage.cache_write)}") }
+    if s.usage.cost.total > 0.0 {
+        let thousandths = (s.usage.cost.total * 1000.0 + 0.5).to_u64()
+        let cents = thousandths % 1000
+        parts.push("$$${thousandths / 1000}.${if cents < 10 { "00" } else if cents < 100 { "0" } else { "" }}$cents")
+    }
+    if s.window > 0 {
+        let tenths = s.context_used * 1000 / s.window
+        parts.push("${tenths / 10}.${tenths % 10}%/${short_count(s.window)}${if s.auto_compact { " (auto)" } else { "" }}")
+    }
+    std.text.join(parts, " ")
 }

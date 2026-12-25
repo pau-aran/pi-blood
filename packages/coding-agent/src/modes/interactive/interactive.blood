@@ -15,7 +15,7 @@ priv enum Update {
     /// A queued prompt has reached the model.
     Delivered { text: str },
     /// The model for the next turn.
-    Model { id: str, thinking: pi_blood.ai.message.ThinkingLevel },
+    Model { id: str, thinking: pi_blood.ai.message.ThinkingLevel, window: u64 = 0 },
     /// The images that go along with a prompt.
     Attached { text: str, images: Vec<pi_blood.ai.message.Part> },
     /// The view sends itself these two: see `picture_frame` and `settle_later`.
@@ -49,6 +49,8 @@ priv struct Entry {
     /// The width `rows` was wrapped at; 0 when `rows` is out of date.
     priv wrapped_at: u64 = 0,
     priv pictures: Vec<Picture> = [],
+    /// How long the tool ran, in milliseconds.
+    priv took: Option<u64> = .None,
     /// Where each of `pictures` is in `rows`; empty when they are not shown.
     priv spots: Vec<PictureSpot> = [],
 }
@@ -91,6 +93,11 @@ priv struct ViewState {
     priv hide_thinking: bool = false,
     /// How much is shown above the conversation, and the context files it names.
     priv startup: Startup = .Full,
+    /// The model's context window, how much of it the last reply filled, and whether it is compacted when full.
+    priv window: u64 = 0,
+    priv context_used: u64 = 0,
+    priv auto_compact: bool = true,
+    priv home: str = "",
     priv context: Vec<str> = [],
     /// The rows above the conversation, as last drawn.
     priv header: Vec<Vec<pi_blood.tui.StyledText>> = [],
@@ -169,7 +176,8 @@ priv fn apply_update(mut s: ViewState, move update: Update) {
             s.running = false
             s.cancelling = false
         },
-        .Model { id, thinking } => {
+        .Model { id, thinking, window } => {
+            if window > 0 { s.window = window }
             s.model = pi_blood.tui.printable(id)
             s.thinking = thinking
         },
@@ -194,6 +202,7 @@ priv fn apply_update(mut s: ViewState, move update: Update) {
             s.exit_on_close = false
             s.transcript = []
             s.usage = pi_blood.ai.message.Usage {}
+            s.context_used = 0
             s.last_reply = ""
             s.top = .None
             show_history(mut s, messages)
@@ -227,6 +236,7 @@ priv fn append_text(mut s: ViewState, kind: EntryKind, text: str) {
 
 priv fn finish_assistant(mut s: ViewState, message: pi_blood.ai.message.Assistant) {
     s.usage.add(message.usage)
+    if message.usage.total_tokens() > 0 { s.context_used = message.usage.total_tokens() }
     let text = ""
     for block in message.content {
         if block is .Text { text: part, .. } { text.push(part) }
@@ -261,6 +271,7 @@ priv fn finish_tool(mut s: ViewState, result: pi_blood.ai.message.ToolResult) {
             entry.kind = if result.is_error { .ToolFailed } else { .ToolOk }
             entry.text = pi_blood.ai.message.text_of(result.content)
             entry.pictures = std.mem.take(mut pictures)
+            entry.took = result.duration_ms
             entry.wrapped_at = 0
         }
     }
@@ -537,18 +548,7 @@ priv fn entry_rows(entry: Entry, width: u64, theme: pi_blood.coding_agent.theme.
         .Thinking if display.hide_thinking => pi_blood.tui.push_cut(mut r, "Thinking…${in_brackets(display.thinking_key, "shows it")}", theme.style("thinkingText")),
         .Thinking => pi_blood.tui.push_plain(mut r, entry.text, tui.Style { italic: true, ..theme.style("thinkingText") }),
         .Assistant => pi_blood.tui.push_markdown(mut r, entry.text, theme.markdown()),
-        .ToolRunning | .ToolOk | .ToolFailed if display.full_output => {
-            pi_blood.tui.push_plain(mut r, shown_title(entry.title), tui.Style { bold: true, ..theme.style("toolTitle") })
-            color_argument(mut r, entry.title, theme.style("mdLink"))
-            if !entry.text.trim().is_empty() { r.rows.push([]) }
-            pi_blood.tui.push_plain(mut r, entry.text, theme.style("toolOutput"))
-        },
-        .ToolRunning | .ToolOk | .ToolFailed => {
-            push_tool_title(mut r, shown_title(entry.title), theme.style("toolTitle"))
-            color_argument(mut r, entry.title, theme.style("mdLink"))
-            if !entry.text.trim().is_empty() { r.rows.push([]) }
-            push_tool_result(mut r, entry.text, theme.style("toolOutput"), display.output_key)
-        },
+        .ToolRunning | .ToolOk | .ToolFailed => push_tool(mut r, entry, theme, display),
     }
     r.rows
 }
@@ -559,6 +559,27 @@ priv fn push_tool_result(mut r: pi_blood.tui.StyledRows, text: str, style: tui.S
     let hidden = lines.len().saturating_sub(TOOL_RESULT_ROWS)
     if hidden > 0 { pi_blood.tui.push_cut(mut r, "… $hidden earlier lines${in_brackets(key, "shows all")}", style) }
     for i in hidden..lines.len() { pi_blood.tui.push_cut(mut r, lines[i], style) }
+}
+
+/// A tool call: its title, then what it returned unless that is folded away, then how long a command took.
+priv fn push_tool(mut r: pi_blood.tui.StyledRows, entry: Entry, theme: pi_blood.coding_agent.theme.Theme, display: Display) {
+    if display.full_output {
+        pi_blood.tui.push_plain(mut r, shown_title(entry.title), tui.Style { bold: true, ..theme.style("toolTitle") })
+    } else {
+        push_tool_title(mut r, shown_title(entry.title), theme.style("toolTitle"))
+    }
+    color_argument(mut r, entry.title, theme.style("mdLink"))
+    let output = if entry.kind == .ToolFailed { theme.style("error") } else { theme.style("toolOutput") }
+    // A file that was read is shown only when asked for.
+    let is_folded = !display.full_output && entry.kind == .ToolOk && entry.title.starts_with("read ")
+    if !is_folded && !entry.text.trim().is_empty() {
+        r.rows.push([])
+        if display.full_output { pi_blood.tui.push_plain(mut r, entry.text, output) } else { push_tool_result(mut r, entry.text, output, display.output_key) }
+    }
+    if entry.title.starts_with("bash ") && entry.took is .Some(ms) {
+        r.rows.push([])
+        pi_blood.tui.push_plain(mut r, "Took ${ms / 1000}.${ms % 1000 / 100}s", theme.style("toolOutput"))
+    }
 }
 
 /// A command is shown as it would be typed at a prompt; any other tool by its name and its argument.
@@ -591,7 +612,7 @@ priv fn draw_transcript(mut s: ViewState, top: u64, mut v: tui.View<Update>) {
     let at: u64 = 0
     let wanted: Vec<pi_blood.tui.Placement> = []
     for row in s.header {
-        if at >= top && at < top + s.page { draw_rows([row.clone()], mut v) }
+        if at >= top && at < top + s.page { draw_header_row(row, mut v) }
         at += 1
     }
     for entry in s.transcript {
@@ -625,6 +646,8 @@ priv fn draw_row(entry: Entry, i: u64, theme: pi_blood.coding_agent.theme.Theme,
 
 priv fn short_count(tokens: u64) -> str {
     if tokens < 1000 { return "$tokens" }
-    if tokens < 1_000_000 { return "${tokens / 1000}.${tokens % 1000 / 100}k" }
-    "${tokens / 1_000_000}.${tokens % 1_000_000 / 100_000}M"
+    if tokens < 10_000 { return "${tokens / 1000}.${tokens % 1000 / 100}k" }
+    if tokens < 1_000_000 { return "${(tokens + 500) / 1000}k" }
+    if tokens < 10_000_000 { return "${tokens / 1_000_000}.${tokens % 1_000_000 / 100_000}M" }
+    "${(tokens + 500_000) / 1_000_000}M"
 }
