@@ -5,7 +5,7 @@ namespace pi_blood.coding_agent.interactive
 priv const MAX_DIALOG_ROWS: u64 = 16
 
 @derive(Copy, Eq)
-priv enum DialogKind { Model, Thinking, Sessions, MissingDirectory }
+priv enum DialogKind { Model, Thinking, Sessions, MissingDirectory, Tree, Summary, Fork }
 
 priv struct Dialog {
     priv kind: DialogKind,
@@ -15,6 +15,8 @@ priv struct Dialog {
     priv memory: pi_blood.tui.EditMemory,
     /// Only for `Sessions`.
     priv sessions: SessionList = SessionList {},
+    /// Only for `Tree`.
+    priv tree: TreeView = TreeView {},
 }
 
 priv fn new_dialog(kind: DialogKind, move picker: pi_blood.tui.Picker, values: Vec<str>) -> Dialog {
@@ -30,6 +32,8 @@ priv fn DialogKind.command(kind: DialogKind) -> str {
         .Model => "/model",
         .Thinking => "/thinking",
         .Sessions | .MissingDirectory => "/resume",
+        .Tree | .Summary => "/tree",
+        .Fork => "/fork",
     }
 }
 
@@ -47,8 +51,12 @@ priv fn press_dialog_key(mut s: ViewState, event: terminal.Event, key: tui.KeyEv
 
 /// `request` is what to ask for while the dialog stays open.
 priv fn choice_key(mut s: ViewState, mut d: Dialog, event: terminal.Event, key: tui.KeyEvent, mut request: Request) -> DialogStep {
-    if is_key(s.keys, "tui.select.cancel", event) { return .Close(.None) }
     let command = d.kind.command()
+    if is_key(s.keys, "tui.select.cancel", event) { return .Close(if d.kind == .Summary { run_or_wait(mut s, command) } else { .None }) }
+    if d.kind == .Summary && d.picker.selected() == .Some(2) && is_key(s.keys, "tui.select.confirm", event) {
+        d.picker.question = .Some(pi_blood.tui.Question { label: "Instructions", input: tui.TextInputState.single_line() })
+        return .Stay
+    }
     if chosen_value(d) is .Some(value) {
         if is_key(s.keys, "tui.select.confirm", event) { return .Close(run_or_wait(mut s, "$command $value")) }
         let saves = d.kind == .Model || d.kind == .Thinking
@@ -56,7 +64,8 @@ priv fn choice_key(mut s: ViewState, mut d: Dialog, event: terminal.Event, key: 
     }
     let used = match d.kind {
         .Sessions => session_key(mut s, mut d, event, mut request),
-        .Model | .Thinking | .MissingDirectory => false,
+        .Tree => tree_key(mut s, mut d, event, mut request),
+        .Model | .Thinking | .MissingDirectory | .Summary | .Fork => false,
     }
     if !used { move_in_dialog(mut d, s.keys, event, key) }
     .Stay
@@ -67,7 +76,12 @@ priv fn answer_key(mut s: ViewState, mut d: Dialog, event: terminal.Event, key: 
     let .Some(question) = std.mem.take(mut d.picker.question) else { return .Stay }
     if is_key(s.keys, "tui.select.cancel", event) { return .Stay }
     if is_key(s.keys, "tui.select.confirm", event) {
-        rename_session(mut s, mut d, question.input.text().trim(), mut request)
+        let text = question.input.text().trim()
+        match d.kind {
+            .Sessions => rename_session(mut s, mut d, text, mut request),
+            .Tree => label_node(mut s, mut d, text, mut request),
+            _ => return .Close(run_or_wait(mut s, "${d.kind.command()} ${chosen_value(d) ?? ""}\n$text")),
+        }
         return .Stay
     }
     type_into(mut question.input, mut d.memory, s.keys, event, key)
@@ -124,7 +138,8 @@ priv fn dialog_hint(d: Dialog, keys: Keybindings) -> str {
     match d.kind {
         .Model | .Thinking => hints.push(("app.models.save", "choose and make it the default")),
         .Sessions => for (action, meaning) in SESSION_HINTS { hints.push((action.clone(), meaning.clone())) },
-        .MissingDirectory => (),
+        .Tree => for (action, meaning) in [("app.tree.editLabel", "label"), ("app.tree.filter.cycleForward", "filter"), ("app.tree.foldOrUp", "fold")] { hints.push((action.clone(), meaning.clone())) },
+        .MissingDirectory | .Summary | .Fork => (),
     }
     hints.push(("tui.select.cancel", "close"))
     hint(keys, hints)

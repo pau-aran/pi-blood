@@ -1,0 +1,106 @@
+namespace pi_blood.coding_agent.interactive
+
+priv fn tree_node(id: str, parent: Option<u64>, role: pi_blood.coding_agent.session.OutlineRole = .User) -> TreeNode {
+    TreeNode { id: id.clone(), parent, role, text: id.clone() }
+}
+
+/// a - b - c, where b also has the branch d - e, and a tool result t is in front of e.
+priv fn branched() -> TreeView {
+    TreeView {
+        nodes: [
+            tree_node("a", .None), tree_node("m", .Some(0), .Setting), tree_node("b", .Some(1), .Assistant), tree_node("c", .Some(2)),
+            tree_node("d", .Some(2)), tree_node("t", .Some(4), .Tool), tree_node("e", .Some(5), .Assistant),
+        ],
+        leaf: .Some(6),
+    }
+}
+
+priv fn drawn_tree(t: TreeView) -> str {
+    let (items, _) = tree_items(t)
+    std.text.join(["${item.lead}${item.text}${if item.current { "*" } else { "" }}" for item in items], "\n")
+}
+
+test "a tree indents where it branches and leaves out what the filter hides" {
+    let t = branched()
+    assert drawn_tree(t) == "you: a\nb\n├ you: c\n└ you: d\n  t\n  e*"
+    t.filter = .NoTools
+    assert drawn_tree(t) == "you: a\nb\n├ you: c\n└ you: d\n  e*"
+    t.filter = .UserOnly
+    assert drawn_tree(t) == "you: a\n├ you: c\n└ you: d*"
+    t.filter = .All
+    assert drawn_tree(t).starts_with("you: a\nm\nb\n")
+    t.filter = .LabeledOnly
+    assert drawn_tree(t) == ""
+    t.nodes[1].label = "mark"
+    t.nodes[1].labelled_at = "today"
+    t.with_times = true
+    assert drawn_tree(t) == "[mark today] m*"
+}
+
+test "folding hides a branch, and the keys jump between branches" {
+    let t = branched()
+    assert fold_or_up(mut t, 6) == 4
+    assert fold_or_up(mut t, 4) == 4 && t.nodes[4].folded
+    assert drawn_tree(t) == "you: a\nb\n├ you: c\n└ ⊞ you: d"
+    assert fold_or_up(mut t, 4) == 0
+    assert unfold_or_down(mut t, 4) == 4 && !t.nodes[4].folded
+    assert unfold_or_down(mut t, 4) == 6
+    assert unfold_or_down(mut t, 0) == 3
+}
+
+test "a long conversation does not make a deep tree" {
+    let t = TreeView {}
+    for i in 0..20_000u64 { t.nodes.push(tree_node("n", if i == 0 { .None } else { .Some(i - 1) })) }
+    let (items, _) = tree_items(t)
+    assert items.len() == 20_000 && items[19_999].lead.is_empty()
+}
+
+test "/tree goes back to a prompt, asks about the branch and can summarize it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let script: Vec<http.StubReply> = [
+            pi_blood.coding_agent.conversation.says("First"), pi_blood.coding_agent.conversation.says("Second"), pi_blood.coding_agent.conversation.says("They tried two"),
+        ]
+        let steps: Vec<str> = ["one\r", "two\r", "/tree\r", "Lkeep\r", "\u{1b}[A", "\r", "\u{1b}[27u", "\u{1b}[A\r", "\u{1b}[B\r"]
+        let screens = run_keys(move script, steps, "/")?
+        assert screens[2].contains("you: one\n   First\n   you: two\n ▸ Second ✓")
+        assert screens[3].contains("▸ [keep] Second")
+        assert screens[4].contains("▸ you: two")
+        assert screens[5].contains("The branch you leave") && screens[5].contains("▸ Leave it")
+        assert screens[6].contains("Session tree") && screens[6].contains("[keep] Second")
+        assert screens[8].contains("Summarizing") || screens[8].contains("Continuing from an earlier point")
+        assert screens[8].contains("│two ") && !screens[8].contains("▌ two") && screens[8].contains("They tried two")
+    }
+}
+
+test "/fork puts an earlier prompt back in the editor of a new session" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let script: Vec<http.StubReply> = [pi_blood.coding_agent.conversation.says("First"), pi_blood.coding_agent.conversation.says("Second")]
+        let screens = run_keys(move script, ["/fork\r", "one\r", "two\r", "/fork\r", "\r"], "/")?
+        assert screens[0].contains("There is no prompt to fork from")
+        assert screens[3].contains("   one\n ▸ two")
+        assert screens[4].contains("▌ one") && !screens[4].contains("▌ two") && screens[4].contains("│two ")
+    }
+}
+
+test "a second Escape in an empty editor opens what the settings say" {
+    let screen = open_screen(80, 24)
+    assert send_keys(mut screen, "\u{1b}[27u") == []
+    assert send_keys(mut screen, "x") == []
+    assert send_keys(mut screen, "\u{7f}\u{1b}[27u") == []
+    assert send_keys(mut screen, "\u{1b}[27u") == [Request.Submit("/tree")]
+    apply_update(mut screen.state, .TurnDone)
+    screen.state.double_escape = ""
+    assert send_keys(mut screen, "\u{1b}[27u\u{1b}[27u") == []
+}
+
+test "Ctrl-X in the tree copies the whole entry" {
+    let screen = open_screen(80, 24)
+    let t = branched()
+    t.nodes[6].text = "long\ntext"
+    let d = Dialog { tree: t, ..new_dialog(.Tree, pi_blood.tui.new_picker("", [], true), []) }
+    refresh_tree(mut d, .Some(6))
+    apply_update(mut screen.state, .Open(d))
+    assert send_keys(mut screen, "\u{18}") == [Request.Copy("long\ntext")]
+    let _ = send_keys(mut screen, "\u{14}")
+    assert screen.app.contains("Session tree, no-tools") && screen.app.contains("▸   long text ✓")
+}

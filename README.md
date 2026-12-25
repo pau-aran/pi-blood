@@ -52,7 +52,7 @@ In a terminal, `pi_blood` opens the interactive view and asks the prompt, if the
 | Shift-Enter, Ctrl-J | New line |
 | Up, Down | Move, and past the first or last line go through the prompts sent before |
 | Tab | Complete the command or path before the cursor |
-| Escape | Cancel the turn and kill the running command |
+| Escape | Cancel the turn and kill the running command; twice in an empty editor opens `/tree`, or what `doubleEscapeAction` says |
 | Ctrl-C | Clear the editor, or cancel if it is empty; twice in a row exits |
 | Ctrl-D | Exit when the editor is empty |
 | Ctrl-X | Copy the last reply |
@@ -77,6 +77,8 @@ A line that starts with `/` is a command:
 | `/thinking [level]` | Set how much the model thinks, or choose from the levels it has |
 | `/new` | Start a new session, cancelling the turn |
 | `/resume [id]` | Continue another session, or choose from the saved ones |
+| `/tree` | Go back to an earlier point of the session, on any of its branches |
+| `/fork` | Start a new session from an earlier prompt |
 | `/name [name]` | Name the session, or show its name |
 | `/session` | Show the session's file, id, messages, tokens and cost |
 | `/clone` | Go on in a copy of the session |
@@ -92,6 +94,9 @@ A line that starts with `/` is a command:
 In a list, typing narrows it down, Enter chooses and Escape closes it. In the lists of models and thinking levels
 Ctrl-S also makes the choice the default of new sessions. In the list of sessions Ctrl-R renames, Ctrl-D twice deletes,
 Ctrl-S sorts by name, Ctrl-N leaves out sessions without one and Ctrl-P shows the files.
+In the tree, choosing a prompt puts it back in the editor and choosing anything else goes on from there; leaving
+messages behind asks whether to summarize them. Shift-L labels an entry, Ctrl-O changes what is shown, Ctrl-Left and
+Ctrl-Right fold and unfold a branch or jump between branches, and Ctrl-X copies the entry.
 
 The other commands wait for a running turn to end. A line that starts with `!` is a shell command, whose output the
 model gets to see; with `!!` it does not. Copying uses `pbcopy`, `wl-copy`, `xclip` or `xsel`. Over SSH,
