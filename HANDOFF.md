@@ -46,7 +46,7 @@ reply, the rules around the editor, the footer.
 Not yet compared with the real Pi, so assume differences:
 
 - Every selector and dialog: `/model`, `/settings`, `/resume`, `/tree`, `/theme`, `/hotkeys`,
-  `/session`, `/mcp`, the trust prompt, the login prompt.
+  `/session`, `/mcp`, the login prompt.
 - Completion menus for `/`, `@` and paths; the queue shown while a turn runs; `!` commands.
 - Images.
 - The light theme, the `system` theme, and narrow terminals.
@@ -96,8 +96,18 @@ From comparing `pi --help` and Pi's `slash-commands.md` with ours, and the lists
 - The base URLs of the 14 Chat Completions providers were checked by web search only.
 - Inline images, clipboard paste with `xclip`, `xsel` and `pbpaste`, and the hidden key prompt of
   `pi_blood auth login` were not tried on a real terminal.
-- Pi resuming a session written here, and the reverse, has not been repeated since milestone 3.
-  With the real Pi installed as above, this is now easy to test.
+
+## Files shared with Pi
+
+Compared with Pi 1.11.0 by running both on the same directories: sessions of versions 1 to 3 continued by either
+program and handed back, compaction, `settings.json`, `auth.json`, `models.json`, `trust.json`, `keybindings.json`,
+context files, skills and prompt templates. Remaining differences:
+
+- System prompts and tool descriptions are our own, so the first turn after a switch records a changed prompt and the
+  tools anew. That costs one uncached request and nothing else.
+- Session files are only readable for the user here. Pi creates empty `auth.json` and `models-store.json`; pi_blood does not.
+- An unknown action in `keybindings.json` gets a warning here and nothing in Pi.
+- Frontmatter: a tag, an anchor or a nested value reads as no text.
 
 ## To trace
 
