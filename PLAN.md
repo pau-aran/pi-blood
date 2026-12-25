@@ -72,7 +72,8 @@ milestone is done when every documented item in its pages has a test or is liste
 - Models: `rank` and `label`, which only extensions set, and catalog updates from pi.dev (`pi update --models`): the
   list of built-in models is part of the program, and other ids of a provider work without being on it.
 - Environment: `PI_OFFLINE`, `PI_SKIP_VERSION_CHECK`, `PI_SELF_UPDATE_COMMAND`, `PI_PACKAGE_DIR` and `PI_RADIUS_GATEWAY` are
-  about services and packages that are not here. The clipboard and `trash` programs do not get the markers.
+  about services and packages that are not here. `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` and the setting
+  `httpProxy` do nothing, as Blood's HTTP client has no proxy support. The clipboard and `trash` programs do not get the markers.
 - The llama.cpp router with its `/llama` command, whose models `models.json` can name one by one, and `/scoped-models`, for which
   there are `--models` and `enabledModels`.
 - Virtual models, `refreshModels` and custom streaming, which extensions register.
