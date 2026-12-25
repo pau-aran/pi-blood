@@ -53,7 +53,7 @@ priv enum Update {
 priv enum Request { None, Submit { prompt: str }, Queue { text: str, delivery: Delivery }, Dequeue, ListFiles { listing: Listing }, Copy { text: str }, Save { key: str, value: bool }, PasteClipboard, EditOutside, Suspend, Cancel, Exit }
 
 @derive(Copy, Eq)
-priv enum EntryKind { User, Thinking, Assistant, ToolRunning, ToolOk, ToolFailed, Error, Warning, Notice, Status }
+priv enum EntryKind { User, Thinking, Assistant, ToolRunning, ToolOk, ToolFailed, Error, Warning, Notice }
 
 priv struct Entry {
     priv kind: EntryKind,
@@ -99,6 +99,8 @@ priv struct ViewState {
     /// The one of `themes` in use.
     priv theme: pi_blood.coding_agent.theme.Theme,
     priv transcript: Vec<Entry> = [],
+    /// The entry that `say` made last.
+    priv said: Option<u64> = .None,
     priv running: bool = false,
     priv cancelling: bool = false,
     priv activity: Activity = .None,
@@ -254,12 +256,21 @@ priv fn apply_update(mut s: ViewState, move update: Update) {
             s.exit_on_close = false
             s.transcript = []
             s.streaming = .None
+            s.said = .None
             s.last_reply = ""
             s.top = .None
             show_history(mut s, messages)
         },
         .Exit => {},
     }
+}
+
+/// Tells the user something in passing. It takes the place of the last such notice if nothing has come
+/// between them.
+priv fn say(mut s: ViewState, text: str) {
+    if s.said is .Some(at) && at + 1 == s.transcript.len() { s.transcript.truncate(at) }
+    s.said = .Some(s.transcript.len())
+    s.transcript.push(Entry { kind: .Notice, text: text.clone() })
 }
 
 priv fn apply_event(mut s: ViewState, event: pi_blood.ai.message.Event) {
@@ -530,8 +541,9 @@ priv fn draw_screen(mut s: ViewState, mut v: tui.View<Update>) {
         s.pictures.screen_rows = height
         s.pictures.on_screen = []
     }
-    let list_rows = if s.dialog is .Some(d) { dialog_rows(d, height) } else { 0 }
-    let below = if s.dialog.is_some() { pi_blood.tui.picker_height(list_rows) } else { editor_rows + 2 }
+    let panel: Vec<Vec<pi_blood.tui.StyledText>> = []
+    if s.dialog is .Some(d) { panel = dialog_panel(d, Page { keys: s.keys.clone(), theme: s.theme.clone(), width: v.width().to_u64(), height }) }
+    let below = if s.dialog.is_some() { panel.len() } else { editor_rows + 2 }
     s.page = height.saturating_sub(below + 2 + waiting.len() + menu.len())
     s.editor.sync_scroll(v.width(), editor_rows.to_u16())
     s.header = header_rows(s, width)
@@ -544,9 +556,8 @@ priv fn draw_screen(mut s: ViewState, mut v: tui.View<Update>) {
             draw_transcript(mut s, top, mut v)
         }
         draw_rows(waiting, mut v)
-        if std.mem.take(mut s.dialog) is .Some(d) {
-            draw_dialog(mut d, list_rows, s.keys, s.theme, mut v)
-            s.dialog = .Some(d)
+        if s.dialog.is_some() {
+            for row in panel { draw_header_row(row, mut v) }
         } else {
             draw_rule(s, activity_line(s), mut v)
             tui.text_input_themed(mut v, "editor", mut s.editor, "", tui.TextInputOptions { height: .fixed(editor_rows.to_u16()) })
@@ -603,7 +614,7 @@ priv fn entry_rows(entry: Entry, width: u64, theme: pi_blood.coding_agent.theme.
         .User => pi_blood.tui.push_plain(mut r, entry.text, theme.style("userMessageText")),
         .Error => pi_blood.tui.push_plain(mut r, entry.text, theme.style("error")),
         .Warning => pi_blood.tui.push_plain(mut r, entry.text, theme.style("warning")),
-        .Notice | .Status => pi_blood.tui.push_plain(mut r, entry.text, theme.style("dim")),
+        .Notice => pi_blood.tui.push_plain(mut r, entry.text, theme.style("dim")),
         .Thinking if display.hide_thinking => pi_blood.tui.push_cut(mut r, "Thinking…${in_brackets(display.thinking_key, "shows it")}", theme.style("thinkingText")),
         .Thinking => pi_blood.tui.push_plain(mut r, entry.text, tui.Style { italic: true, ..theme.style("thinkingText") }),
         .Assistant => pi_blood.tui.push_markdown(mut r, entry.text, theme.markdown()),
@@ -639,7 +650,7 @@ priv fn draw_row(entry: Entry, i: u64, theme: pi_blood.coding_agent.theme.Theme,
         .ToolRunning => "toolPendingBg",
         .ToolOk => "toolSuccessBg",
         .ToolFailed => "toolErrorBg",
-        .Assistant | .Thinking | .Notice | .Status | .Warning | .Error => "",
+        .Assistant | .Thinking | .Notice | .Warning | .Error => "",
     }
     let is_gap = i >= entry.rows.len()
     let color = if is_gap || is_picture_row(entry, i) { tui.Color {} } else { theme.color(background) }
