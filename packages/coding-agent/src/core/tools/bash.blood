@@ -359,10 +359,23 @@ priv fn kill_session(session: u32) needs { std.sys.Fs, std.sys.Process } {
 }
 
 priv fn is_in_session(pid: u64, session: u32) -> bool needs { std.sys.Fs } {
-    // "pid (name) state parent group session ...", where the name may hold anything.
+    stat_field(pid, 3) == .Some("$session")
+}
+
+/// "pid (name) state parent group session ...", counted from the state because the name may hold anything.
+priv fn stat_field(pid: u64, n: u64) -> Option<str> needs { std.sys.Fs } {
     let stat = std.sys.Fs.read_text("/proc/$pid/stat") ?? ""
     let fields = stat.split(") ")
-    fields[fields.len() - 1].split(" ").get_cloned(3) == .Some("$session")
+    fields[fields.len() - 1].split(" ").get_cloned(n)
+}
+
+/// Kills every process that process `parent` has started, with its session.
+pub fn kill_children(parent: u64) needs { std.sys.Fs, std.sys.Process } {
+    let mine = "$parent"
+    for entry in std.sys.Fs.list("/proc") ?? [] {
+        let pid = std.num.parse_u64(entry.name) ?? 0
+        if pid > 0 && (stat_field(pid, 1) ?? "") == mine { kill_session(pid.to_u32()) }
+    }
 }
 
 /// Copies what the exited command left in the pipes. That ends at once unless a background process
@@ -461,15 +474,15 @@ priv fn byte_limit_start(text: str) -> u64 {
 /// the task needs its own because watchers cannot cross threads. `@inline` is what lets `body` use
 /// services that are not shareable.
 @inline
-pub fn cancel_on_interrupt<R>(cancel: std.tasks.CancelSource, watch_stdout: bool = false, body: () -> R fails E) -> R
-    needs { std.os.Libc, std.sys.Fs, std.sys.Signals, std.tasks.Tasks }
+pub fn cancel_on_interrupt<R>(cancel: std.tasks.CancelSource, body: () -> R fails E) -> R
+    needs { std.sys.Fs, std.sys.Signals, std.tasks.Tasks }
     fails { std.sys.IoError, E }
 {
     let watcher = watch_signals()?
     defer std.sys.Signals.close(move watcher)?
     let done = std.sync.Atomic.new(false)
     scope {
-        let watching = fork { cancel_on_signal(done, cancel, watch_stdout)? }
+        let watching = fork { cancel_on_signal(done, cancel)? }
         defer std.tasks.Task.cancel(move watching)
         defer done.store(true, .Release)
         body()?
@@ -492,15 +505,13 @@ priv fn heeded_signals(status: str) -> Vec<std.sys.Signal> {
     [signal for signal in signals if ignored >> (signal.number() - 1).to_u64() & 1 == 0]
 }
 
-priv fn cancel_on_signal(done: std.sync.Atomic<bool>, cancel: std.tasks.CancelSource, watch_stdout: bool)
-    needs { std.os.Libc, std.sys.Fs, std.sys.Signals }
+priv fn cancel_on_signal(done: std.sync.Atomic<bool>, cancel: std.tasks.CancelSource)
+    needs { std.sys.Fs, std.sys.Signals }
     fails { std.sys.IoError }
 {
     let watcher = watch_signals()?
     defer std.sys.Signals.close(move watcher)?
     while !done.load(.Acquire) {
         if std.sys.Signals.wait(watcher, .Some(POLL_NS))?.is_some() { cancel.cancel() }
-        // With no requested events, poll reports only errors and hangups.
-        if watch_stdout && std.os.term_poll(1, 0, 0) > 0 { cancel.cancel() }
     }
 }
