@@ -98,7 +98,8 @@ priv fn stream_api(
         "google-vertex" => pi_blood.ai.google_vertex.stream(request, on_event)?,
         "mistral-conversations" => pi_blood.ai.mistral.stream(request, on_event)?,
         "openai-completions" => pi_blood.ai.openai_completions.stream(request, on_event)?,
-        "openai-responses" | "azure-openai-responses" => pi_blood.ai.openai.stream(request, on_event)?,
+        "google-interactions" => pi_blood.ai.google_interactions.stream(request, on_event)?,
+        "openai-responses" | "azure-openai-responses" | "openai-codex-responses" => pi_blood.ai.openai.stream(request, on_event)?,
         other => pi_blood.ai.message.Assistant { error: .Some("no support for the API $other"), retryable: false, ..new_reply(request) },
     }
 }
@@ -177,7 +178,7 @@ pub fn exchange(
     headers: Vec<(str, str)>,
     body: str,
     on_sse: http.SseEvent -> bool fails E,
-) needs { http.Client } fails { Failure, E } {
+) needs { http.Client, std.sys.Clock } fails { Failure, E } {
     exchange_from(request, path, headers, body) { arrival =>
         match arrival { .Open => false, .Event(event) => on_sse(event)? }
     }?
@@ -193,7 +194,7 @@ pub fn exchange_from(
     headers: Vec<(str, str)>,
     body: str,
     on_arrival: Arrival -> bool fails E,
-) needs { http.Client } fails { Failure, E } {
+) needs { http.Client, std.sys.Clock } fails { Failure, E } {
     let sse = http.SseParser.new()
     let opened = false
     exchange_opened(request, path, headers, body) { chunk =>
@@ -212,7 +213,7 @@ pub fn exchange_bytes(
     headers: Vec<(str, str)>,
     body: str,
     on_chunk: [u8] -> bool fails E,
-) needs { http.Client } fails { Failure, E } {
+) needs { http.Client, std.sys.Clock } fails { Failure, E } {
     exchange_opened(request, path, headers, body) { chunk => on_chunk(chunk)? }?
 }
 
@@ -223,11 +224,10 @@ priv fn exchange_opened(
     headers: Vec<(str, str)>,
     body: str,
     on_chunk: [u8] -> bool fails E,
-) needs { http.Client } fails { Failure, E } {
-    let name = request.model.provider.clone()
+) needs { http.Client, std.sys.Clock } fails { Failure, E } {
     let query = if request.model.query.is_empty() { "" } else { "?${request.model.query}" }
     let all = pi_blood.ai.identity.headers(request.model)
-    for more in [headers.clone(), pi_blood.ai.identity.session_headers(request.model, request.session_id), request.model.headers.clone()] { all.append_cloned(more) }
+    for more in [pi_blood.ai.copilot.headers(request), headers.clone(), pi_blood.ai.identity.session_headers(request.model, request.session_id), request.model.headers.clone()] { all.append_cloned(more) }
     let post = prepared(request, http.ClientRequest.post("${request.model.base_url}$path$query").with_json_body(body), all)?
     let opened = http.Client.open(post) catch {
         e => {
@@ -238,7 +238,7 @@ priv fn exchange_opened(
     }
     let (status, reply_headers, handle) = http.OpenedResponse.into_parts(move opened)
     defer http.Client.close_body_quiet(move handle)
-    if status != 200 { fail read_error(name, status, reply_headers, mut handle)? }
+    if status != 200 { fail read_error(request, status, reply_headers, mut handle)? }
     let done = on_chunk([])?
     while !done {
         let chunk = http.Client.read_body(mut handle, 16_384) catch { e => fail client_failure(e) }
@@ -246,7 +246,7 @@ priv fn exchange_opened(
     }
 }
 
-/// The status and body of a small reply that `request` needs first, such as to a sign-in. The model's
+/// Sends `ask` and reads the whole answer, whatever its status. `headers` are all that it gets: the model's
 /// own headers are not sent.
 pub fn fetch(request: Request, move ask: http.ClientRequest, headers: Vec<(str, str)>) -> (u16, str) needs { http.Client } fails { Failure } {
     let whole = prepared(request, move ask, headers)?
@@ -289,13 +289,21 @@ priv fn client_failure(error: http.ClientError) -> Failure {
 }
 
 /// What a refused request says went wrong. A proxy's error page is not JSON, so it shows its status.
-priv fn read_error(name: str, status: u16, headers: http.ClientHeaders, mut handle: http.BodyHandle) -> Failure needs { http.Client } fails { Failure } {
+priv fn read_error(request: Request, status: u16, headers: http.ClientHeaders, mut handle: http.BodyHandle) -> Failure needs { http.Client, std.sys.Clock } fails { Failure } {
+    let name = request.model.provider
     let data = std.bytes.Bytes.new()
     while data.len() < 65_536 {
         let chunk = http.Client.read_body(mut handle, 16_384) catch { e => fail client_failure(e) }
         data.push_bytes(chunk.data)
         if chunk.done { break }
     }
+    // Plans have limits of their own, which say when they end or what else to do.
+    let plan_limit: Option<Failure> = match request.model.api {
+        "openai-codex-responses" => pi_blood.ai.openai.codex_limit(status, std.text.from_utf8_lossy(data)),
+        "google-interactions" => .Some(pi_blood.ai.google_interactions.refusal(request.model.id, status, headers, std.text.from_utf8_lossy(data))),
+        _ => .None,
+    }
+    if plan_limit is .Some(limit) { return limit }
     let failure = reported_error(name, std.json.Cursor.new(data), "HTTP $status, ") ?? plain_error(name, status, std.json.Cursor.new(data))
         ?? unread_error(name, status, std.text.from_utf8_lossy(data))
     let passes = match headers.get("x-should-retry") {

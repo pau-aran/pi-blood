@@ -6,8 +6,10 @@ usage: tools/catalog.py <pi-ai package directory> <output file> <output file for
 Only the facts are taken: which models a provider has, their limits, prices, levels and flags."""
 import json, re, sys, os
 
-# Sign-ins only, and other people's protocols: not supported here.
-SKIP = {"github-copilot", "google-ai-ultra", "openai-codex", "radius", "typesafe"}
+# Pi's own service, and a protocol for decisions: not supported here.
+SKIP = {"radius", "typesafe"}
+# These say that the request comes from another program, which it does not.
+OTHERS = {"User-Agent", "Editor-Version", "Editor-Plugin-Version", "Copilot-Integration-Id"}
 LETTERS = [("off", "o"), ("minimal", "n"), ("low", "l"), ("medium", "m"), ("high", "h"), ("xhigh", "x"), ("max", "X")]
 
 def number(n):
@@ -48,7 +50,7 @@ def main(package, target):
         for group in (g for g in groups.values() if isinstance(g, dict)):
             for m in group.values():
                 if m["type"] != "chat": continue
-                here = f">{m['api']} {m['baseUrl']}" + "".join(f" {k}={v}" for k, v in (m.get("headers") or {}).items())
+                here = f">{m['api']} {m['baseUrl']}" + "".join(f" {k}={v}" for k, v in (m.get("headers") or {}).items() if k not in OTHERS)
                 if here != place: lines.append(here); place = here
                 compat = flags(m)
                 if compat and compat not in seen: seen.append(compat)
@@ -71,7 +73,7 @@ def main(package, target):
             f.write(f'    ("{provider}", r#"' + "\n".join(lines) + '"#),\n')
         f.write("]\n")
 
-# TypeSafe has no chat models. The others of SKIP need a sign-in for these models too.
+# TypeSafe has no chat models.
 SKIP_SPECIAL = SKIP - {"typesafe"}
 
 def special(package, target):
@@ -85,7 +87,7 @@ def special(package, target):
                 if m["type"] == "chat": continue
                 place = (provider, m["type"], m["api"], m["baseUrl"])
                 if not places or places[-1][0] != place: places.append((place, []))
-                places[-1][1].append(json.dumps({k: v for k, v in m.items() if k not in ("type", "provider", "api", "baseUrl")}, separators=(",", ":"), ensure_ascii=False))
+                places[-1][1].append(json.dumps({k: v for k, v in m.items() if k not in ("headers", "type", "provider", "api", "baseUrl")}, separators=(",", ":"), ensure_ascii=False))
     with open(target, "w") as f:
         f.write("/// Written by tools/catalog.py from the catalog of Pi 1.11.0: change that, not this.\nnamespace pi_blood.ai.special\n\n")
         f.write("/// The provider, type, API and address of some models, and their other fields: a line of JSON for each.\n")

@@ -6,6 +6,7 @@ priv const HELLO: str = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text
 /// Asks Gemini with these variables, and `file` as gcloud's saved sign-in unless it is empty. Gives the
 /// requests and the reply.
 priv fn vertex_reply(pairs: Vec<(str, str)>, file: str, token: (u16, str)) -> (Vec<http.ClientRequest>, pi_blood.ai.message.Assistant)
+needs { std.sys.Process, std.tasks.Tasks }
 fails { SetupError, std.Malformed, std.sys.IoError } {
     let routes: Vec<http.StubRoute> = [
         http.StubRoute.text(.Post, .Url { url: "https://oauth2.googleapis.com/token" }, token.0, token.1),
@@ -17,6 +18,7 @@ fails { SetupError, std.Malformed, std.sys.IoError } {
             std.sys.Fs.write("/h/.config/gcloud/application_default_credentials.json", std.bytes.of_str(file))?
         }
         let key = if (try api_key("google-vertex")) is .Ok(own) { own } else { saved_sign_in("google-vertex")? ?? api_key("google-vertex")? }
+        if pi_blood.ai.cloud.is_recipe(key) { key = pi_blood.ai.cloud.resolve(key, "")?.key }
         let model = configured(select_model("google-vertex/gemini-3.5-flash")?, key)?
         let reply = stream(Request { model, api_key: key, messages: [user("Hi")] }) { _ => () }
         (http.ClientStubCtrl.requests(), reply)
@@ -24,42 +26,43 @@ fails { SetupError, std.Malformed, std.sys.IoError } {
 }
 
 test "a key for Vertex AI needs no project" {
-    let (sent, reply) = vertex_reply([("GOOGLE_CLOUD_API_KEY", "k")], "", (500, ""))?
-    assert sent.len() == 1 && sent[0].headers.get("x-goog-api-key") == .Some("k")
-    assert sent[0].url == "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.5-flash:streamGenerateContent?alt=sse"
-    assert reply.stop is .Stop && reply.api == "google-vertex" && reply.content[0] is .Text { text: "Hi", .. }
-}
-
-test "a gcloud sign-in is renewed, then used at the project's location" {
-    for (location, host) in [
-        ("europe-west4", "europe-west4-aiplatform.googleapis.com"), ("global", "aiplatform.googleapis.com"), ("eu", "aiplatform.eu.rep.googleapis.com"),
-    ] {
-        let pairs: Vec<(str, str)> = [("HOME", "/h"), ("GOOGLE_CLOUD_PROJECT", "p"), ("GOOGLE_CLOUD_LOCATION", location.clone())]
-        let (sent, reply) = vertex_reply(pairs, SIGN_IN, (200, r#"{"access_token":"t","expires_in":3599}"#))?
-        assert sent.len() == 2 && reply.stop is .Stop
-        let form = if sent[0].body is .Bytes { data } { std.text.from_utf8_lossy(data) } else { "" }
-        assert form == "grant_type=refresh_token&client_id=id&client_secret=a%26b&refresh_token=1%2F%2Fr"
-        assert sent[1].url == "https://$host/v1/projects/p/locations/$location/publishers/google/models/gemini-3.5-flash:streamGenerateContent?alt=sse"
-        assert sent[1].headers.get("authorization") == .Some("Bearer t") && sent[1].headers.get("x-goog-user-project") == .Some("billed")
-        assert sent[1].headers.get("x-goog-api-key").is_none()
+    provide { std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let (sent, reply) = vertex_reply([("GOOGLE_CLOUD_API_KEY", "k")], "", (500, ""))?
+        assert sent.len() == 1 && sent[0].headers.get("x-goog-api-key") == .Some("k")
+        assert sent[0].url == "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.5-flash:streamGenerateContent?alt=sse"
+        assert reply.stop is .Stop && reply.api == "google-vertex" && reply.content[0] is .Text { text: "Hi", .. }
     }
 }
 
-test "a sign-in that Google refuses is not tried again" {
-    let pairs: Vec<(str, str)> = [("HOME", "/h"), ("GCLOUD_PROJECT", "p"), ("GOOGLE_CLOUD_LOCATION", "global")]
-    let (sent, reply) = vertex_reply(pairs, SIGN_IN, (400, r#"{"error":"invalid_grant","error_description":"Token has been revoked."}"#))?
-    assert sent.len() == 1 && reply.stop is .Error && !reply.retryable
-    assert reply.error == .Some("Google did not renew the sign-in (Token has been revoked.); run gcloud auth application-default login")
+test "a gcloud sign-in is renewed, then used at the project's location" {
+    provide { std.sys.SystemProcess, std.tasks.PoolTasks } {
+        for (location, host) in [
+            ("europe-west4", "europe-west4-aiplatform.googleapis.com"), ("global", "aiplatform.googleapis.com"), ("eu", "aiplatform.eu.rep.googleapis.com"),
+        ] {
+            let pairs: Vec<(str, str)> = [("HOME", "/h"), ("GOOGLE_CLOUD_PROJECT", "p"), ("GOOGLE_CLOUD_LOCATION", location.clone())]
+            let (sent, reply) = vertex_reply(pairs, SIGN_IN, (200, r#"{"access_token":"t","expires_in":3599}"#))?
+            assert sent.len() == 2 && reply.stop is .Stop
+            let form = if sent[0].body is .Bytes { data } { std.text.from_utf8_lossy(data) } else { "" }
+            assert form == "grant_type=refresh_token&client_id=id&client_secret=a%26b&refresh_token=1%2F%2Fr"
+            assert sent[1].url == "https://$host/v1/projects/p/locations/$location/publishers/google/models/gemini-3.5-flash:streamGenerateContent?alt=sse"
+            assert sent[1].headers.get("authorization") == .Some("Bearer t") && sent[1].headers.get("x-goog-user-project") == .Some("billed")
+            assert sent[1].headers.get("x-goog-api-key").is_none()
+        }
+    }
 }
 
-priv fn vertex_problem(pairs: Vec<(str, str)>, file: str) -> str fails { std.Malformed, std.sys.IoError } {
-    try { let _ = vertex_reply(pairs, file, (500, ""))?; "" } catch { SetupError { message } => message.clone(), _ => ? }
+priv fn vertex_problem(pairs: Vec<(str, str)>, file: str, token: (u16, str)) -> str needs { std.sys.Process, std.tasks.Tasks } fails { std.Malformed, std.sys.IoError } {
+    try { let _ = vertex_reply(pairs, file, token)?; "" } catch { SetupError { message } => message.clone(), _ => ? }
 }
 
 test "what Vertex AI cannot sign in with is named" {
-    let place: Vec<(str, str)> = [("HOME", "/h"), ("GOOGLE_CLOUD_PROJECT", "p"), ("GOOGLE_CLOUD_LOCATION", "global")]
-    assert vertex_problem(place, r#"{"type":"service_account"}"#)?.contains("credential of type \"service_account\"")
-    assert vertex_problem([("HOME", "/h")], SIGN_IN)?.contains("GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION")
-    assert vertex_problem([("GOOGLE_APPLICATION_CREDENTIALS", "/none.json")], "")?.contains("/none.json, which cannot be read")
-    assert vertex_problem(place, "")?.contains("GOOGLE_CLOUD_API_KEY")
+    provide { std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let place: Vec<(str, str)> = [("HOME", "/h"), ("GOOGLE_CLOUD_PROJECT", "p"), ("GOOGLE_CLOUD_LOCATION", "global")]
+        assert vertex_problem(place, r#"{"type":"gdch_service_account"}"#, (500, ""))?.contains("credential of type \"gdch_service_account\"")
+        assert vertex_problem(place, SIGN_IN, (400, r#"{"error":"invalid_grant","error_description":"Token has been revoked."}"#))?
+            == "Google did not renew the sign-in (Token has been revoked. (HTTP 400)); run gcloud auth application-default login"
+        assert vertex_problem([("HOME", "/h")], SIGN_IN, (500, ""))?.contains("GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION")
+        assert vertex_problem([("GOOGLE_APPLICATION_CREDENTIALS", "/none.json")], "", (500, ""))?.contains("/none.json, which cannot be read")
+        assert vertex_problem(place, "", (500, ""))?.contains("GOOGLE_CLOUD_API_KEY")
+    }
 }

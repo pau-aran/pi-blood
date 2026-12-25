@@ -1,0 +1,145 @@
+/// Keys that clouds lend for a while. What the environment has for a provider is a recipe, which says how
+/// to get one; `resolve` follows it when a request needs the key.
+namespace pi_blood.ai.cloud
+
+/// What goes where an API key would, and when it ends, in milliseconds since 1970.
+pub struct Lease { pub key: str, pub expires_ms: Option<u64> = .None }
+
+/// Longest wait for one answer.
+const ANSWER_LIMIT_MS: u64 = 30_000
+/// A service on the machine itself is there at once or not at all.
+const LOCAL_LIMIT_MS: u64 = 2_000
+const RENEW_BEFORE_MS: u64 = 300_000
+
+/// Whether what stands in for an API key has to be resolved first.
+pub fn is_recipe(key: str) -> bool { key.starts_with("{") && !recipe_name(key).is_empty() }
+
+priv fn recipe_name(key: str) -> str { std.json.Cursor.new(key).str_or("recipe", "") ?? "" }
+
+/// Whether `lease` is good for a while yet.
+pub fn Lease.is_fresh(l: Lease) -> bool needs { std.sys.Clock } {
+    if l.expires_ms is .Some(end) { end > now_ms() + RENEW_BEFORE_MS } else { true }
+}
+
+/// Whether `lease` has not ended yet.
+pub fn Lease.is_good(l: Lease) -> bool needs { std.sys.Clock } {
+    if l.expires_ms is .Some(end) { end > now_ms() } else { true }
+}
+
+/// The key that `recipe` leads to now. `url` is where the provider is asked.
+pub fn resolve(recipe: str, url: str) -> Lease
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    fails { pi_blood.ai.provider.SetupError }
+{
+    let data = std.json.Value.parse(recipe) ?? .Null
+    match recipe_name(recipe) {
+        "google" => google_lease(text_at(data, "path"))?,
+        "google-metadata" => google_metadata()?,
+        "anthropic-federation" => anthropic_lease(url)?,
+        _ => pi_blood.ai.aws.lease(data)?,
+    }
+}
+
+/// A recipe, whose other fields are texts.
+pub fn recipe(name: str, fields: Vec<(str, str)>) -> str {
+    let o = std.json.object()
+    o.push("recipe", .Str(name.clone()))
+    for (field, value) in fields { o.push(field, .Str(value.clone())) }
+    o.finish().encode()
+}
+
+pub fn problem(message: str) -> pi_blood.ai.provider.SetupError { pi_blood.ai.provider.SetupError { message: message.clone() } }
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+/// A time as RFC 3339 writes it, in milliseconds since 1970.
+pub fn time_ms(text: str) -> Option<u64> {
+    let at = std.time.parse_rfc3339(text) ?? return .None
+    if at.ns < 0 { .Some(0) } else { .Some((at.ns / 1_000_000).to_u64()) }
+}
+
+/// A field that is a text, or nothing.
+pub fn text_at(v: std.json.Value, name: str) -> str {
+    let found = v.get(name) ?? .Null
+    found.as_str() ?? ""
+}
+
+/// How many seconds from now an answer says that its token lasts.
+pub fn lasts_until(answer: std.json.Value, name: str) -> Option<u64> needs { std.sys.Clock } {
+    let found = answer.get(name) ?? .Null
+    let seconds = found.as_f64() ?? return .None
+    if seconds <= 0.0 { .None } else { .Some(now_ms() + seconds.to_u64() * 1000) }
+}
+
+pub struct Answer { pub status: u16, pub text: str, pub data: std.json.Value }
+
+pub struct Question {
+    pub url: str,
+    pub method: http.Method = .Get,
+    pub headers: Vec<(str, str)> = [],
+    pub body: str = "",
+    pub limit_ms: u64 = ANSWER_LIMIT_MS,
+}
+
+/// A form for a token service.
+pub fn form(url: str, fields: Vec<(str, str)>, headers: Vec<(str, str)> = []) -> Question {
+    let all = headers.clone()
+    all.push(("content-type", "application/x-www-form-urlencoded"))
+    let body = ""
+    for (name, value) in fields {
+        if !body.is_empty() { body.push("&") }
+        body.push("$name=${pi_blood.ai.aws.encoded(value)}")
+    }
+    Question { url: url.clone(), method: .Post, headers: all, body }
+}
+
+/// Asks, and asks again if the other side has a fault or is not there. `who` is in the messages.
+pub fn ask(who: str, question: Question) -> Answer needs { http.Client, std.tasks.Tasks } fails { pi_blood.ai.provider.SetupError } {
+    if question.headers.any({ header => header.1.contains("\n") || header.1.contains("\r") }) { fail problem("The token for $who has a line break in it") }
+    let left: u64 = 2
+    loop {
+        match try ask_once(question) {
+            .Ok(reply) if reply.status < 500 || left == 0 => return reply.clone(),
+            .Err(.Request { kind: .Cancelled, .. }) => fail problem("cancelled"),
+            .Err(e) if left == 0 => fail problem("Cannot reach $who: ${http.ClientError.describe(e)}"),
+            _ => pause()?,
+        }
+        left -= 1
+    }
+}
+
+priv fn pause() needs { std.tasks.Tasks } fails { pi_blood.ai.provider.SetupError } {
+    std.tasks.sleep(std.time.millis(200)) catch { std.tasks.Cancelled {} => fail problem("cancelled") }
+}
+
+priv fn ask_once(question: Question) -> Answer needs { http.Client } fails { http.ClientError } {
+    let request = http.ClientRequest.new(question.method, question.url)
+        .with_timeout(http.ClientTimeout { total_ms: question.limit_ms, connect_ms: question.limit_ms, ..http.ClientTimeout.default() })
+    if !question.body.is_empty() { request = request.with_bytes_body(std.bytes.of_str(question.body)) }
+    for (name, value) in question.headers {
+        // `ask` has seen to it that a header can carry them.
+        request = request.clone().with_header(name, value) ?? request
+    }
+    let reply = http.Client.execute(request)?
+    Answer { status: reply.status, text: std.text.from_utf8_lossy(reply.body), data: std.json.Value.parse_bytes(reply.body) ?? .Null }
+}
+
+/// The data of a good answer. `what` is what was asked for.
+pub fn good(answer: Answer, what: str) -> std.json.Value fails { pi_blood.ai.provider.SetupError } {
+    if answer.status < 200 || answer.status > 299 { fail problem("$what: ${reason_of(answer)}") }
+    if !answer.data.is_object() { fail problem("$what: the answer is not a JSON object") }
+    answer.data.clone()
+}
+
+/// What a refusal says. It may repeat the question, so only the fields that explain are shown.
+pub fn reason_of(answer: Answer) -> str {
+    let error = answer.data.get("error") ?? .Null
+    for text in [text_at(answer.data, "error_description"), text_at(error, "message"), text_at(answer.data, "message"), text_at(answer.data, "Message"), error.as_str() ?? ""] {
+        if !text.is_empty() { return "$text (HTTP ${answer.status})" }
+    }
+    "HTTP ${answer.status}"
+}
+
+pub fn read(path: str, what: str) -> str needs { std.sys.Fs } fails { pi_blood.ai.provider.SetupError } {
+    std.sys.Fs.read_text(path) catch { _ => fail problem("$path, which $what, cannot be read") }
+}

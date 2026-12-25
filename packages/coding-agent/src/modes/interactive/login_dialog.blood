@@ -1,0 +1,230 @@
+/// What `/login` and `/logout` show: the ways in, the providers, and a sign-in that is under way.
+namespace pi_blood.coding_agent.interactive
+
+/// A provider in the list. `mark` and `label` are fainter behind its name.
+priv struct LoginRow { name: str, mark: str = "", status: Vec<(str, str)> = [] }
+
+/// A line of a sign-in: text in the color `role`, what the keys of `keys` do, or the line to type in.
+priv struct LoginLine { text: str = "", role: str = "", keys: Vec<(str, str)> = [], is_input: bool = false }
+
+priv struct LoginView {
+    /// Of the sign-in; the picker has the title of a question.
+    priv title: str = "",
+    /// Only for the lists.
+    priv rows: Vec<LoginRow> = [],
+    priv lines: Vec<LoginLine> = [],
+    /// The page that is open, and the code to type in there.
+    priv url: str = "",
+    priv code: str = "",
+}
+
+/// How many providers are on screen at once.
+priv const PROVIDER_ROWS: u64 = 8
+
+priv fn kind_name(account: pi_blood.coding_agent.registry.Account, is_key: bool) -> str {
+    if is_key { "API key" } else if account.is_subscription { "subscription" } else { "account" }
+}
+
+/// What the list says about `account`, in pieces with their colors.
+priv fn status_words(account: pi_blood.coding_agent.registry.Account) -> Vec<(str, str)> {
+    let other: Vec<(str, str)> = [("muted", " • "), ("warning", "${kind_name(account, !account.is_key)} configured")]
+    match account.configured {
+        .No => [("muted", " • not configured")],
+        .Unresolved => [("muted", " • "), ("error", "stored key did not resolve")],
+        .SignIn => if account.is_key { other } else { [("success", " ✓ configured")] },
+        .Key(source) => if !account.is_key { other } else { [("success", " ✓ ${if source.is_empty() { "configured" } else { source.clone() }}")] },
+    }
+}
+
+/// `back` is the argument of `/login` that shows this list again.
+priv fn provider_dialog(accounts: Vec<pi_blood.coding_agent.registry.Account>, search: str, back: Option<str>) -> Dialog {
+    let is_mixed = accounts.any({ account => account.is_key }) && accounts.any({ account => !account.is_key })
+    let rows: Vec<LoginRow> = []
+    let items: Vec<pi_blood.tui.PickerItem> = []
+    let values: Vec<str> = []
+    for account in accounts {
+        let kind = kind_name(account, account.is_key)
+        let partner = if account.id == pi_blood.coding_agent.registry.PARTNER { " ✦" } else { "" }
+        rows.push(LoginRow { name: account.name.clone(), mark: "$partner${if is_mixed { " [$kind]" } else { "" }}", status: status_words(account) })
+        items.push(pi_blood.tui.PickerItem { text: account.name.clone(), search: "${account.name} ${account.id} $kind" })
+        values.push(if back is .Some(argument) { "${start_argument(account)}\n$argument" } else { account.id.clone() })
+    }
+    let is_login = back.is_some()
+    let picker = pi_blood.tui.new_picker(if is_login { "Select provider to configure:" } else { "Select provider to logout:" }, items, PROVIDER_ROWS)
+    picker.stops = true
+    if !search.is_empty() {
+        let _ = picker.query.insert(search)
+        picker.search()
+    }
+    let leave: Leave = if back is .Some(argument) && argument.starts_with("--") { .Run("/login") } else { .Quietly }
+    Dialog { leave, login: LoginView { rows }, ..new_dialog(if is_login { .LoginProvider } else { .Logout }, move picker, values) }
+}
+
+/// What starts a sign-in with `account`, behind `/login`.
+priv fn start_argument(account: pi_blood.coding_agent.registry.Account) -> str { "${if account.is_key { KEY_WAY } else { ACCOUNT_WAY }} ${account.id}" }
+
+priv const ACCOUNT_WAY: str = "--account"
+priv const KEY_WAY: str = "--key"
+
+priv fn provider_panel(mut p: Page, d: Dialog) {
+    p.rule()
+    p.blank()
+    p.title(d.picker.title, 1)
+    p.blank()
+    p.input(d.picker.query)
+    p.blank()
+    let shown = d.picker.matches()
+    let (start, end) = d.picker.window()
+    for at in start..end {
+        let row = d.login.rows[shown[at]]
+        let is_selected = at == d.picker.position()
+        let parts: Vec<pi_blood.tui.StyledText> = [part("${if is_selected { "→ " } else { "  " }}${row.name}", p.theme.style(if is_selected { "accent" } else { "text" }))]
+        parts.push(part(row.mark, p.theme.style("muted")))
+        for (role, text) in row.status { parts.push(part(text, p.theme.style(role))) }
+        p.push(pi_blood.tui.wrap_parts(parts, p.width.saturating_sub(2))[0], 1)
+    }
+    if shown.is_empty() { p.text("  No matching providers", "muted", 1) }
+    if shown.len() > d.picker.size { p.text("  (${d.picker.position() + 1}/${shown.len()})", "muted", 1) }
+    p.blank()
+    p.rule()
+}
+
+/// A sign-in that has just begun.
+priv fn sign_in_dialog(title: str, note: Vec<str>) -> Dialog {
+    let lines: Vec<LoginLine> = if note.is_empty() { [] } else { [LoginLine {}] }
+    for text in note { lines.push(LoginLine { text: text.clone(), role: "text" }) }
+    Dialog { login: LoginView { title: title.clone(), lines }, ..new_dialog(.SignIn, pi_blood.tui.new_picker("", []), []) }
+}
+
+priv const CANCEL_KEYS: (str, str) = ("tui.select.cancel", "to cancel")
+
+/// Shows the next step of the sign-in, or closes it after the last.
+priv fn show_sign_in(mut s: ViewState, event: Option<pi_blood.ai.oauth.Event>) {
+    let .Some(d) = std.mem.take(mut s.dialog) else { return }
+    if d.kind != .SignIn { s.dialog = .Some(d); return }
+    let .Some(step) = event else { return }
+    take_step(mut d, step)
+    s.dialog = .Some(d)
+}
+
+priv fn login_line(text: str, role: str) -> LoginLine { LoginLine { text: pi_blood.tui.printable(text), role: role.clone() } }
+
+priv fn take_step(mut d: Dialog, step: pi_blood.ai.oauth.Event) {
+    let click = if std.os.target() is .MacOs { "Cmd+click to open" } else { "Ctrl+click to open" }
+    match step {
+        .Page { url, hint } => {
+            d.login = LoginView { title: d.login.title.clone(), url: url.clone(), lines: [LoginLine {}, login_line(url, "accent"), LoginLine { text: click.clone(), role: "dim", keys: [("app.message.copy", "to copy")] }] }
+            if !hint.is_empty() {
+                d.login.lines.push(LoginLine {})
+                d.login.lines.push(login_line(hint, "warning"))
+            }
+        },
+        .Code { url, code } => {
+            d.login = LoginView {
+                title: d.login.title.clone(), url: url.clone(), code: code.clone(),
+                lines: [
+                    LoginLine {}, login_line(url, "accent"), login_line(click, "dim"), LoginLine {}, login_line("Enter code: $code", "warning"),
+                    LoginLine { keys: [("tui.select.confirm", OPEN_AND_COPY)] }, LoginLine {}, login_line("Waiting for authentication...", "dim"),
+                    LoginLine { keys: [CANCEL_KEYS] },
+                ],
+            }
+        },
+        .Progress(text) => d.login.lines.push(login_line(text, "dim")),
+        .Info { message, name, url } => {
+            d.login.lines.push(LoginLine {})
+            d.login.lines.push(login_line(message, "text"))
+            d.login.lines.push(login_line("$name: $url", "accent"))
+        },
+        .Paste { message, .. } => ask_in_sign_in(mut d, message, "dim", "", [CANCEL_KEYS]),
+        .Ask { message, example } => ask_in_sign_in(mut d, message, "text", example, SUBMIT_KEYS.to_vec()),
+        // As in Pi, a key is shown while it is typed, as it is pasted and nowhere kept.
+        .Secret(message) => ask_in_sign_in(mut d, message, "text", "", SUBMIT_KEYS.to_vec()),
+        .Choose { message, choices } => {
+            d.values = [id.clone() for (id, _) in choices]
+            d.picker = pi_blood.tui.new_picker(message, [pi_blood.tui.PickerItem { text: label.clone() } for (_, label) in choices])
+            d.picker.stops = true
+        },
+    }
+}
+
+priv const OPEN_AND_COPY: str = "to open browser and copy code"
+priv const SUBMIT_KEYS: [(str, str); 2] = [("tui.select.cancel", "to cancel,"), ("tui.select.confirm", "to submit")]
+
+priv fn ask_in_sign_in(mut d: Dialog, message: str, role: str, example: str, keys: Vec<(str, str)>) {
+    d.login.lines.push(LoginLine {})
+    d.login.lines.push(login_line(message, role))
+    if !example.is_empty() { d.login.lines.push(login_line("e.g., $example", "dim")) }
+    d.login.lines.push(LoginLine { is_input: true })
+    d.login.lines.push(LoginLine { keys: keys.clone() })
+    d.picker.question = .Some(pi_blood.tui.Question { label: "", input: tui.TextInputState.single_line() })
+}
+
+priv fn sign_in_panel(mut p: Page, d: Dialog) {
+    if !d.picker.items.is_empty() { choice_panel(mut p, d); return }
+    p.rule()
+    p.title(d.login.title, 1)
+    for line in d.login.lines {
+        if line.is_input {
+            if d.picker.question is .Some(q) { p.input(q.input) }
+            continue
+        }
+        if line.keys.is_empty() {
+            if line.text.is_empty() { p.blank() } else { p.text(line.text, line.role, 1) }
+            continue
+        }
+        let parts: Vec<pi_blood.tui.StyledText> = if line.text.is_empty() { [part("(", tui.Style {})] } else { [part("${line.text} • ", p.theme.style(line.role))] }
+        for i in 0..line.keys.len() {
+            if i > 0 { parts.push(part(" ", tui.Style {})) }
+            parts.append_cloned(p.key(line.keys[i].0, line.keys[i].1))
+        }
+        if line.text.is_empty() { parts.push(part(")", tui.Style {})) }
+        p.wrapped(parts, 1)
+    }
+    p.rule()
+}
+
+priv fn sign_in_key(mut s: ViewState, mut d: Dialog, event: terminal.Event, key: tui.KeyEvent, mut request: Request) -> DialogStep {
+    if is_key(s.keys, "tui.select.cancel", event) { return .Close(if s.running { .Cancel } else { .None }) }
+    let confirms = is_key(s.keys, "tui.select.confirm", event)
+    if chosen_value(d) is .Some(id) {
+        if confirms {
+            d.picker = pi_blood.tui.new_picker("", [])
+            request = .Reply(id)
+        } else { choice_move(mut d, s.keys, event, key) }
+        return .Stay
+    }
+    if !d.login.url.is_empty() && is_key(s.keys, "app.message.copy", event) {
+        request = .Copy(d.login.url.clone())
+        return .Stay
+    }
+    if std.mem.take(mut d.picker.question) is .Some(question) {
+        if confirms {
+            let text = question.input.text()
+            for i in 0..d.login.lines.len() { if d.login.lines[i].is_input { d.login.lines[i] = login_line("> $text", "") } }
+            request = .Reply(text)
+        } else {
+            type_into(mut question.input, mut d.memory, s.keys, event, key)
+            d.picker.question = .Some(question)
+        }
+        return .Stay
+    }
+    if confirms && !d.login.code.is_empty() {
+        for i in 0..d.login.lines.len() { if d.login.lines[i].keys == [("tui.select.confirm", OPEN_AND_COPY)] { d.login.lines[i] = login_line("Code copied to clipboard", "dim") } }
+        // Another Enter does not open it again.
+        request = .Visit { url: d.login.url.clone(), code: std.mem.take(mut d.login.code) }
+    }
+    .Stay
+}
+
+/// The providers as the completion of `/login` lists them, each once.
+priv fn login_offers(accounts: Vec<pi_blood.coding_agent.registry.Account>) -> Vec<Offered> {
+    let offers: Vec<Offered> = []
+    for i in 0..accounts.len() {
+        let account = accounts[i]
+        if i > 0 && accounts[i - 1].id == account.id { continue }
+        let kinds = [kind_name(other, other.is_key) for other in accounts if other.id == account.id]
+        let detail = if account.name == account.id { std.text.join(kinds, "/") } else { "${account.name} · ${std.text.join(kinds, "/")}" }
+        offers.push(Offered { label: account.id.clone(), detail, value: account.id.clone(), search: "${account.id} ${account.name} ${std.text.join(kinds, " ")}" })
+    }
+    offers
+}

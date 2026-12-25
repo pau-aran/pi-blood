@@ -9,15 +9,21 @@ pub struct Registry {
     priv special: Vec<std.json.Value>,
     /// The provider that `use_key` named, and its key.
     priv given: Option<(str, str)>,
+    priv agent_dir: str,
     priv env: std.sys.EnvMap,
     /// The object in `auth.json`: a credential for each provider.
     priv stored: std.json.Value,
+    /// The `oauth` of the user's own `settings.json`: the clients to sign in with. A project has no
+    /// say in where tokens go.
+    priv clients: std.json.Value,
     /// The `providers` in `models.json`.
     priv config: std.json.Value,
     /// What the commands in `auth.json` printed, by provider. They run once.
     priv printed: Map<str, str>,
     /// What providers found in place of a key, or why it is of no use.
     priv sign_ins: Vec<(str, Result<str, pi_blood.ai.provider.SetupError>)>,
+    /// What the clouds lent, by the recipe that led to it.
+    priv leases: Map<str, pi_blood.ai.cloud.Lease>,
 }
 
 /// Reads the files in `agent_dir`. Bad ones are left out with a warning.
@@ -25,9 +31,15 @@ pub fn load(agent_dir: str, env: std.sys.EnvMap) -> Registry needs { std.sys.Fs 
     let warnings: Vec<str> = []
     let stored = read_file(agent_dir, "auth.json", mut warnings)
     let config = member(read_file(agent_dir, "models.json", mut warnings), "providers")
-    let models = all_models(config, mut warnings)
-    let special = special_models(config, mut warnings)
-    let r = Registry { warnings, models, special, given: .None, env: env.clone(), stored, config, printed: Map.new(), sign_ins: [] }
+    let models = [model.clone() for model in all_models(config, mut warnings) if is_offered(model, stored)]
+    let special = [model.clone() for model in special_models(config, mut warnings) if has_access(model, stored)]
+    // What is wrong with the settings is said where they are read as a whole.
+    let settings: Vec<str> = []
+    let clients = member(read_file(agent_dir, "settings.json", mut settings), "oauth")
+    let r = Registry {
+        warnings, models, special, given: .None, agent_dir: agent_dir.clone(), env: env.clone(), clients, stored,
+        config, printed: Map.new(), sign_ins: [], leases: Map.new(),
+    }
     for provider in pi_blood.ai.provider.providers() {
         let found = provide { std.sys.Env.Fixed(r.env_of(provider.id)) } { try pi_blood.ai.provider.saved_sign_in(provider.id) }
         match found {
@@ -71,11 +83,28 @@ pub fn Registry.model(r: Registry, name: str) -> pi_blood.ai.provider.Model fail
 pub struct Ready { pub model: pi_blood.ai.provider.Model, pub api_key: str }
 
 /// Resolves what `models.json` says about the key and headers of `model`. Its commands run every time.
-pub fn Registry.ready(r: Registry, model: pi_blood.ai.provider.Model) -> Ready needs { std.sys.Process } fails { pi_blood.ai.provider.SetupError } {
-    let api_key = r.key(model.provider)?
+/// A sign-in that has expired is renewed.
+pub fn Registry.ready(r: Registry, model: pi_blood.ai.provider.Model) -> Ready
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    fails { pi_blood.ai.provider.SetupError }
+{
+    if model.provider == "unknown" { fail pi_blood.ai.provider.SetupError { message: "There is no model yet: use /login to sign in to a provider or to save an API key, and /model to choose" } }
+    let entry = renewed(r, model.provider)?
     let env = r.env_of(model.provider)
+    let api_key = if entry is .Some(found) { text_at(found, "access") ?? "" } else { r.key(model.provider)? }
+    if pi_blood.ai.cloud.is_recipe(api_key) { api_key = lent(r, model, api_key)?.key }
     let headers: Vec<(str, str)> = []
     if bearer_token(r, model.provider).is_some() {
+        headers.push(("authorization", "Bearer $api_key"))
+        api_key = ""
+    }
+    let base_url = model.base_url.clone()
+    if entry is .Some(found) {
+        if model.provider == "github-copilot" { base_url = pi_blood.ai.oauth.copilot_url(api_key, text_at(found, "enterpriseUrl") ?? "") }
+    }
+    // Anthropic itself tells its tokens from its keys by what is in them.
+    let takes_bearer = model.provider == "github-copilot" || (entry.is_some() && model.provider != "anthropic")
+    if model.api == "anthropic-messages" && takes_bearer {
         headers.push(("authorization", "Bearer $api_key"))
         api_key = ""
     }
@@ -91,6 +120,6 @@ pub fn Registry.ready(r: Registry, model: pi_blood.ai.provider.Model) -> Ready n
         }
         headers.push((name.clone(), value))
     }
-    let placed = provide { std.sys.Env.Fixed(env) } { pi_blood.ai.provider.configured(model, api_key)? }
+    let placed = provide { std.sys.Env.Fixed(env) } { pi_blood.ai.provider.configured(pi_blood.ai.provider.Model { base_url, ..model.clone() }, api_key)? }
     Ready { model: pi_blood.ai.provider.Model { headers, ..placed }, api_key }
 }
