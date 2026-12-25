@@ -7,11 +7,19 @@ pub struct PromptTemplate {
     pub argument_hint: Option<str>,
     pub content: str,
     pub path: str,
+    pub origin: pi_blood.coding_agent.resources.Origin = pi_blood.coding_agent.resources.Origin { scope: .User, usual: true },
 }
 
 pub struct PromptTemplates {
     pub templates: Vec<PromptTemplate>,
     pub warnings: Vec<str>,
+    /// What the `warnings` are about.
+    pub issues: Vec<pi_blood.coding_agent.resources.Issue> = [],
+}
+
+priv fn report(mut found: PromptTemplates, kind: pi_blood.coding_agent.resources.Kind, path: str, message: str, text: str, name: str = "", winner: str = "") {
+    found.warnings.push(text.clone())
+    found.issues.push(pi_blood.coding_agent.resources.Issue { kind, path: path.clone(), message: message.clone(), name: name.clone(), winner: winner.clone(), text: text.clone() })
 }
 
 pub struct LoadOptions {
@@ -20,6 +28,8 @@ pub struct LoadOptions {
     /// The `prompts` setting, with absolute paths.
     pub configured: Vec<str> = [],
     pub extra_paths: Vec<str> = [],
+    /// Those of `configured` that the project's settings list.
+    pub project_paths: Vec<str> = [],
 }
 
 /// Loads prompt templates from `<cwd>/.pi/prompts`, `<agent-dir>/prompts`, the paths of the `prompts`
@@ -34,15 +44,17 @@ pub fn load_templates(agent_dir: str, cwd: str, options: LoadOptions = LoadOptio
         let project_dir = std.path.join(cwd, ".pi/prompts")
         if exists(project_dir) && resolved(project_dir) != resolved(user_dir) {
             if options.trust_project {
-                load_dir(project_dir, options.configured, mut seen, mut found)
+                load_dir(project_dir, options.configured, pi_blood.coding_agent.resources.Origin { scope: .Project, usual: true }, mut seen, mut found)
             } else {
-                found.warnings.push("project prompt templates not loaded from $project_dir: the project is not trusted")
+                let text = "project prompt templates not loaded from $project_dir: the project is not trusted"
+                report(mut found, .Untrusted, project_dir, text, text)
             }
         }
-        if exists(user_dir) { load_dir(user_dir, options.configured, mut seen, mut found) }
+        if exists(user_dir) { load_dir(user_dir, options.configured, pi_blood.coding_agent.resources.Origin { scope: .User, usual: true }, mut seen, mut found) }
         for path in options.configured {
             if path.starts_with("!") || path.starts_with("-") { continue }
-            load_configured((try std.text.strip_prefix(path, "+")).ok() ?? path.clone(), options.configured, mut seen, mut found)
+            let origin = pi_blood.coding_agent.resources.configured_origin(path, options.project_paths)
+            load_configured((try std.text.strip_prefix(path, "+")).ok() ?? path.clone(), options.configured, origin, mut seen, mut found)
         }
     }
     for raw in options.extra_paths {
@@ -70,37 +82,38 @@ priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
 
 priv fn load_extra(path: str, mut seen: Set<str>, mut found: PromptTemplates) needs { std.sys.Fs } {
     let .Ok(meta) = try std.sys.Fs.stat(path) else {
-        found.warnings.push("prompt template path not found: $path")
+        report(mut found, .Prompt, path, "does not exist", "prompt template path not found: $path")
         return
     }
+    let origin = pi_blood.coding_agent.resources.Origin { scope: .Path }
     if meta.kind is .Dir {
-        load_dir(path, [], mut seen, mut found)
+        load_dir(path, [], origin, mut seen, mut found)
     } else {
-        add_template(path, mut found)
+        add_template(path, origin, mut found)
     }
 }
 
 /// Loads a file or, unlike the usual directories, a directory with everything below it.
-priv fn load_configured(path: str, rules: Vec<str>, mut seen: Set<str>, mut found: PromptTemplates) needs { std.sys.Fs } {
+priv fn load_configured(path: str, rules: Vec<str>, origin: pi_blood.coding_agent.resources.Origin, mut seen: Set<str>, mut found: PromptTemplates) needs { std.sys.Fs } {
     let .Ok(meta) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) else {
-        found.warnings.push("prompt template path not found: $path")
+        report(mut found, .Prompt, path, "does not exist", "prompt template path not found: $path")
         return
     }
     if !(meta.kind is .Dir) {
-        if pi_blood.coding_agent.skills.included(path, rules) && seen.insert(resolved(path)) { add_template(path, mut found) }
+        if pi_blood.coding_agent.skills.included(path, rules) && seen.insert(resolved(path)) { add_template(path, origin, mut found) }
         return
     }
-    load_dir(path, rules, mut seen, mut found)
+    load_dir(path, rules, origin, mut seen, mut found)
     let names: Vec<str> = []
     for entry in (try std.sys.Fs.list(path)).ok() ?? [] {
         if entry.kind is .Dir && !entry.name.starts_with(".") && entry.name != "node_modules" { names.push(entry.name.clone()) }
     }
     names.sort()
-    for name in names { load_configured(std.path.join(path, name), rules, mut seen, mut found) }
+    for name in names { load_configured(std.path.join(path, name), rules, origin, mut seen, mut found) }
 }
 
 /// Loads direct `.md` children of `dir` only, except what `rules` leave out.
-priv fn load_dir(dir: str, rules: Vec<str>, mut seen: Set<str>, mut found: PromptTemplates) needs { std.sys.Fs } {
+priv fn load_dir(dir: str, rules: Vec<str>, origin: pi_blood.coding_agent.resources.Origin, mut seen: Set<str>, mut found: PromptTemplates) needs { std.sys.Fs } {
     if !seen.insert(resolved(dir)) { return }
     let entries = (try std.sys.Fs.list(dir)).ok().unwrap_or([])
     let names: Vec<str> = []
@@ -112,30 +125,33 @@ priv fn load_dir(dir: str, rules: Vec<str>, mut seen: Set<str>, mut found: Promp
     names.sort()
     for name in names {
         let path = std.path.join(dir, name)
-        if !is_dir(path) && pi_blood.coding_agent.skills.included(path, rules) && seen.insert(resolved(path)) { add_template(path, mut found) }
+        if !is_dir(path) && pi_blood.coding_agent.skills.included(path, rules) && seen.insert(resolved(path)) { add_template(path, origin, mut found) }
     }
 }
 
-priv fn add_template(path: str, mut found: PromptTemplates) needs { std.sys.Fs } {
+priv fn add_template(path: str, origin: pi_blood.coding_agent.resources.Origin, mut found: PromptTemplates) needs { std.sys.Fs } {
     let name = template_name(path)
     if name.is_empty() { return }
     for other in found.templates {
         if other.name == name {
-            found.warnings.push("skipped $path: prompt template \"$name\" already loaded from ${other.path}")
+            let text = "skipped $path: prompt template \"$name\" already loaded from ${other.path}"
+            report(mut found, .Prompt, path, text, text, name, other.path)
             return
         }
     }
     let text = try { std.sys.Fs.read_text(path)? } catch {
         std.sys.IoError { .. } => {
-            found.warnings.push("cannot read prompt template $path")
+            report(mut found, .Prompt, path, "cannot be read", "cannot read prompt template $path")
             return
         },
         std.Malformed { .. } => {
-            found.warnings.push("prompt template $path is not UTF-8")
+            report(mut found, .Prompt, path, "not UTF-8", "prompt template $path is not UTF-8")
             return
         },
     }
-    found.templates.push(parse_template(name, path, text))
+    let template = parse_template(name, path, text)
+    template.origin = origin
+    found.templates.push(template)
 }
 
 priv fn template_name(path: str) -> str {
