@@ -73,6 +73,11 @@ milestone is done when every documented item in its pages has a test or is liste
 - Virtual models, `refreshModels` and custom streaming, which extensions register.
 - Vertex AI with a service account, workload identity or the metadata server. A service account signs with
   RSA, and Blood has no RSA signing. An API key and a `gcloud` sign-in work.
+- Bedrock with AWS profiles that sign in with SSO, a role or a process, and with the metadata server of EC2. Each
+  is a sign-in flow of its own, and `aws configure export-credentials` turns the first three into keys.
+- Built-in entries for the other providers in Pi's docs/providers.md, such as Groq, xAI, OpenRouter and Cloudflare.
+  Those that speak an API we have can be set up in `models.json`.
+- Strict tool schemas at any provider. No built-in tool needs them, and `ToolSpec` cannot ask for them.
 
 ### Left out of milestone 11
 

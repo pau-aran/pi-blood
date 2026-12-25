@@ -1,0 +1,141 @@
+namespace pi_blood.ai.bedrock
+
+/// Streams from a scripted server that answers with `reply`, `chunk_size` bytes at a time (0 for all
+/// at once), and renders the deltas and the reply as text, so a test can compare all of it.
+priv fn stream_stub(move reply: http.StubReply, chunk_size: u64) -> str {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig { chunk_size, default_reply: .Some(reply) }) } {
+        let model = pi_blood.ai.provider.Model { provider: "amazon-bedrock", id: "a.m-v1:0", api: "bedrock-converse-stream", base_url: "https://b" }
+        let log = ""
+        let message = stream(pi_blood.ai.provider.Request { model, api_key: "test-key", messages: [] }) { event => log.push(show_event(event)) }
+        for block in message.content { log.push(show_block(block)) }
+        let u = message.usage
+        log.push("usage ${u.input} ${u.output} ${u.cache_read} ${u.cache_write} ${u.cache_write_1h}\n")
+        let stop = match message.stop { .Stop => "stop", .Length => "length", .ToolUse => "tool_use", .Error => "error", .Aborted => "aborted" }
+        log.push("$stop ${message.error ?? "-"}${if message.retryable { " again" } else { "" }}\n")
+        assert http.ClientStubCtrl.open_body_count() == 0
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].url == "https://b/model/a.m-v1%3A0/converse-stream" && sent[0].headers.get("authorization") == .Some("Bearer test-key")
+        log
+    }
+}
+
+priv fn show_event(event: pi_blood.ai.message.Event) -> str {
+    match event {
+        .TextDelta(text) => "text+ [$text]\n",
+        .ThinkingDelta(text) => if text.is_empty() { "end\n" } else { "thinking+ [$text]\n" },
+        _ => "unexpected event\n",
+    }
+}
+
+priv fn show_block(block: pi_blood.ai.message.Block) -> str {
+    match block {
+        .Text { text, .. } => "text [$text]\n",
+        .Thinking { text, signature, redacted } => "thinking [$text] $signature${if redacted { " redacted" } else { "" }}\n",
+        .Call(call) => "call ${call.id} ${call.name} ${call.arguments.encode()}\n",
+    }
+}
+
+/// Written with AWS's framing by another program, and read back by AWS's own SDK for Python.
+const TOOL_CALLS_PATH: str = "packages/ai/test/testdata/bedrock/tool_calls.bin"
+priv const THROTTLED: str = "00000075000000482c177974023a6e04000000070f3a657863657074696f6e2d747970650700137468726f74746c696e67457863657074696f6e0d3a6d6573736167652d74797065070009657863657074696f6e7b226d657373616765223a22546f6f206d616e7920746f6b656e73227d36342e0d"
+priv const BROKEN: str = "0000005e0000004e7365c2540d3a6d6573736167652d747970650700056572726f720b3a6572726f722d636f646507000d496e7465726e616c4572726f720e3a6572726f722d6d65737361676507000a57656e742077726f6e67ff8c05cd"
+priv const HELLO: str = "000000a100000057dd6aad180b3a6576656e742d74797065070011636f6e74656e74426c6f636b44656c74610d3a636f6e74656e742d747970650700106170706c69636174696f6e2f6a736f6e0d3a6d6573736167652d747970650700056576656e747b22636f6e74656e74426c6f636b496e646578223a302c2264656c7461223a7b2274657874223a224869227d2c2270223a22616263646566227de526a4ba0000008700000056e4ec472a0b3a6576656e742d74797065070010636f6e74656e74426c6f636b53746f700d3a636f6e74656e742d747970650700106170706c69636174696f6e2f6a736f6e0d3a6d6573736167652d747970650700056576656e747b22636f6e74656e74426c6f636b496e646578223a302c2270223a22616263227dcba9ebb70000007a00000051ca2c46650b3a6576656e742d7479706507000b6d65737361676553746f700d3a636f6e74656e742d747970650700106170706c69636174696f6e2f6a736f6e0d3a6d6573736167652d747970650700056576656e747b2273746f70526561736f6e223a22656e645f7475726e227d5fbf09fc0000009a0000004e6ff08c4f0b3a6576656e742d747970650700086d657461646174610d3a636f6e74656e742d747970650700106170706c69636174696f6e2f6a736f6e0d3a6d6573736167652d747970650700056576656e747b227573616765223a7b22696e707574546f6b656e73223a332c226f7574707574546f6b656e73223a312c22746f74616c546f6b656e73223a347d7db50df771"
+
+test "streams thinking, text and tool calls from binary frames" {
+    let body = provide { std.sys.Host } { std.sys.Fs.read(TOOL_CALLS_PATH)? }
+    let want: Vec<str> = [
+        "thinking+ [Look at ]", "thinking+ [both.]", "end", "end", "text+ [I'll read – ]", "text+ [both.]", "end", "end", "end",
+        "thinking [Look at both.] c2ln",
+        "thinking [] aGlkZGVu redacted",
+        "text [I'll read – both.]",
+        r#"call tooluse_a read {"path":"a.txt"}"#,
+        "call tooluse_b ls {}",
+        "usage 12 90 2000 1000 400",
+        "tool_use -\n",
+    ]
+    assert stream_stub(.Ok { status: 200, body }, 0) == std.text.join(want, "\n")
+}
+
+test "a reply split at any byte decodes the same" {
+    let body = provide { std.sys.Host } { std.sys.Fs.read(TOOL_CALLS_PATH)? }
+    let whole = stream_stub(.Ok { status: 200, body: body.clone() }, 0)
+    for size in 1..body.len() {
+        assert stream_stub(.Ok { status: 200, body: body.clone() }, size) == whole
+    }
+}
+
+test "exceptions, errors and damage in the stream end the reply" {
+    let hello = std.enc.hex_decode_vec(HELLO)?
+    assert stream_stub(.Ok { status: 200, body: hello.clone() }, 0) == "text+ [Hi]\nend\ntext [Hi]\nusage 3 1 0 0 0\nstop -\n"
+    assert stream_stub(.Ok { status: 200, body: std.enc.hex_decode_vec(THROTTLED)? }, 0)
+        == "usage 0 0 0 0 0\nerror amazon-bedrock error: Too many tokens (throttlingException) again\n"
+    assert stream_stub(.Ok { status: 200, body: std.enc.hex_decode_vec(BROKEN)? }, 0)
+        == "usage 0 0 0 0 0\nerror amazon-bedrock error: Went wrong (InternalError)\n"
+    for at in [0u64, 9, 20, 150] {
+        let bad = hello.clone()
+        bad[at] = bad[at] ^ 1
+        assert stream_stub(.Ok { status: 200, body: bad }, 0) == "usage 0 0 0 0 0\nerror amazon-bedrock sent a malformed event stream\n"
+    }
+    assert stream_stub(.Ok { status: 200, body: hello[..170].to_vec() }, 0).ends_with("error the reply ended before it was complete again\n")
+    assert stream_stub(.Ok { status: 403, body: std.bytes.of_str(r#"{"message":"No access"}"#) }, 0).contains("error amazon-bedrock error: No access")
+}
+
+priv fn body_of(id: str, thinking: pi_blood.ai.message.ThinkingLevel, messages: Vec<pi_blood.ai.message.Message>, long_cache: bool) -> str
+fails { pi_blood.ai.provider.SetupError, std.json.Bad } {
+    let model = pi_blood.ai.provider.select_model("amazon-bedrock/$id")?
+    encode_request(pi_blood.ai.provider.Request { model, api_key: "k", system: "Be brief.", messages: messages.clone(), thinking, long_cache })?
+}
+
+priv fn hello() -> Vec<pi_blood.ai.message.Message> {
+    [.User { content: [.Text("Hi")], timestamp: 0 }]
+}
+
+test "each kind of model gets its own thinking fields and cache points" {
+    let start = r#"{"system":[{"text":"Be brief."},{"cachePoint":{"type":"default"}}],"messages":[{"role":"user","content":[{"text":"Hi"},{"cachePoint":{"type":"default"}}]}]"#
+    assert body_of("global.anthropic.claude-opus-5-5", .High, hello(), false)?
+        == "$start${r#","inferenceConfig":{"maxTokens":128000},"additionalModelRequestFields":{"thinking":{"type":"adaptive","display":"summarized"},"output_config":{"effort":"high"}}}"#}"
+    assert body_of("us.anthropic.claude-haiku-4-5-20251001-v1:0", .Low, hello(), false)?
+        == "$start${r#","inferenceConfig":{"maxTokens":64000},"additionalModelRequestFields":{"thinking":{"type":"enabled","budget_tokens":2048,"display":"summarized"}}}"#}"
+    assert body_of("global.anthropic.claude-haiku-5-5", .Off, hello(), false)?.ends_with(r#""additionalModelRequestFields":{"thinking":{"type":"disabled"}}}"#)
+    assert body_of("global.amazon.nova-2-lite-v1:0", .Low, hello(), false)?
+        == "$start${r#","inferenceConfig":{"maxTokens":65535},"additionalModelRequestFields":{"reasoningConfig":{"type":"enabled","maxReasoningEffort":"low"}}}"#}"
+    assert !body_of("global.amazon.nova-2-lite-v1:0", .High, hello(), false)?.contains("maxTokens")
+    assert body_of("zai.glm-5", .High, hello(), false)?
+        == r#"{"system":[{"text":"Be brief."}],"messages":[{"role":"user","content":[{"text":"Hi"}]}]}"#
+    assert body_of("global.anthropic.claude-opus-5-5", .High, hello(), true)?.contains(r#"{"cachePoint":{"type":"default","ttl":"1h"}}"#)
+    assert !body_of("global.amazon.nova-2-lite-v1:0", .Low, hello(), true)?.contains("ttl")
+}
+
+test "calls, results and thinking go back in alternating turns" {
+    let model = pi_blood.ai.provider.select_model("amazon-bedrock/global.anthropic.claude-opus-5-5")?
+    let blank = pi_blood.ai.provider.unfinished_reply("bedrock-converse-stream", "amazon-bedrock", model.id, 0)
+    let content: Vec<pi_blood.ai.message.Block> = [
+        .Thinking { text: "Hm.", signature: "s", redacted: false },
+        .Thinking { text: "", signature: "cg==", redacted: true },
+        .Call(pi_blood.ai.message.ToolCall { id: "a", name: "read", arguments: std.json.Value.parse(r#"{"path":"x"}"#)? }),
+        .Call(pi_blood.ai.message.ToolCall { id: "b", name: "look", arguments: std.json.Value.parse("{}")? }),
+    ]
+    let messages: Vec<pi_blood.ai.message.Message> = [
+        .User { content: [.Text("Hi"), .Image { data: "aQ==", mime_type: "image/png" }], timestamp: 0 },
+        .Assistant(pi_blood.ai.message.Assistant { content, stop: .ToolUse, error: .None, ..blank }),
+        .ToolResult(pi_blood.ai.message.ToolResult { call_id: "a", tool_name: "read", content: [.Text(" ")], is_error: true, timestamp: 0 }),
+        .ToolResult(pi_blood.ai.message.ToolResult { call_id: "b", tool_name: "look", content: [.Image { data: "aQ==", mime_type: "image/jpeg" }], is_error: false, timestamp: 0 }),
+        .User { content: [.Text("Go on")], timestamp: 0 },
+    ]
+    let request = pi_blood.ai.provider.Request {
+        model, api_key: "k", messages,
+        tools: [pi_blood.ai.message.ToolSpec { name: "read", description: "Reads.", parameters: r#"{"type":"object"}"# }],
+    }
+    let body = std.json.Value.parse(encode_request(request)?)?
+    let want: Vec<str> = [
+        r#"{"role":"user","content":[{"text":"Hi"},{"image":{"format":"png","source":{"bytes":"aQ=="}}}]}"#,
+        r#"{"role":"assistant","content":[{"reasoningContent":{"reasoningText":{"text":"Hm.","signature":"s"}}},{"reasoningContent":{"redactedContent":"cg=="}},{"toolUse":{"toolUseId":"a","name":"read","input":{"path":"x"}}},{"toolUse":{"toolUseId":"b","name":"look","input":{}}}]}"#,
+        r#"{"role":"user","content":[{"toolResult":{"toolUseId":"a","content":[{"text":"(empty)"}],"status":"error"}},{"toolResult":{"toolUseId":"b","content":[{"image":{"format":"jpeg","source":{"bytes":"aQ=="}}}],"status":"success"}},{"text":"Go on"},{"cachePoint":{"type":"default"}}]}"#,
+    ]
+    assert (body.get_view("messages") ?? std.json.Value.Null).encode() == "[${std.text.join(want, ",")}]"
+    assert (body.get_view("toolConfig") ?? std.json.Value.Null).encode() == r#"{"tools":[{"toolSpec":{"name":"read","description":"Reads.","inputSchema":{"json":{"type":"object"}}}}]}"#
+    request.tools = []
+    assert encode_request(request)?.contains(r#""toolSpec":{"name":"look","description":"No longer available.","inputSchema":{"json":{"type":"object"}}}"#)
+    request.model = pi_blood.ai.provider.select_model("amazon-bedrock/global.moonshotai.kimi-k3")?
+    assert !encode_request(request)?.contains("reasoningContent")
+}

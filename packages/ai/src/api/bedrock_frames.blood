@@ -1,0 +1,74 @@
+/// The binary framing of AWS event streams:
+/// https://docs.aws.amazon.com/transcribe/latest/dg/event-stream.html
+namespace pi_blood.ai.bedrock
+
+/// `kind` is the event's type or, if `failed`, the exception's.
+priv struct Frame { priv kind: str, priv failed: bool, priv payload: str }
+
+priv struct BadFrame {}
+
+/// Bytes that have arrived and are not yet read.
+priv struct Frames { priv data: std.bytes.Bytes }
+
+/// No reply has a frame near this size, so a longer one is not a frame.
+priv const MAX_FRAME: u64 = 16_777_216
+
+/// The next whole frame, if it is there. Its lengths are checked by the first sum, all of it by the last.
+priv fn next_frame(mut f: Frames) -> Option<Frame> fails { BadFrame } {
+    if f.data.len() < 12 { return .None }
+    let head = f.data.view_range(0, 12)
+    let total = std.bytes.load_u32_be(head, 0).to_u64()
+    let headers = std.bytes.load_u32_be(head, 4).to_u64()
+    if std.hash.crc32(head[..8]) != std.bytes.load_u32_be(head, 8) || total > MAX_FRAME || total < headers + 16 { fail BadFrame {} }
+    if f.data.len() < total { return .None }
+    let whole = f.data.view_range(0, total).to_vec()
+    f.data.consume(total)
+    if std.hash.crc32(whole[..total - 4]) != std.bytes.load_u32_be(whole, total - 4) { fail BadFrame {} }
+    let named = read_headers(whole[12..12 + headers])?
+    let payload = std.text.from_utf8_lossy(whole[12 + headers..total - 4])
+    .Some(match header_of(named, ":message-type") {
+        "event" => Frame { kind: header_of(named, ":event-type"), failed: false, payload },
+        "exception" => Frame { kind: header_of(named, ":exception-type"), failed: true, payload },
+        // An error has no payload.
+        _ => Frame { kind: header_of(named, ":error-code"), failed: true, payload: header_of(named, ":error-message") },
+    })
+}
+
+priv fn header_of(headers: Vec<(str, str)>, name: str) -> str {
+    for (key, value) in headers { if key == name { return value.clone() } }
+    ""
+}
+
+/// The headers whose value is text.
+priv fn read_headers(data: [u8]) -> Vec<(str, str)> fails { BadFrame } {
+    let out: Vec<(str, str)> = []
+    let at: u64 = 0
+    while at < data.len {
+        let length = take(data, mut at, 1)?[0].to_u64()
+        let name = take(data, mut at, length)?
+        let kind = take(data, mut at, 1)?[0]
+        let size: u64 = match kind {
+            0 | 1 => 0,
+            2 => 1,
+            3 => 2,
+            4 => 4,
+            5 | 8 => 8,
+            6 | 7 => {
+                let size = take(data, mut at, 2)?
+                size[0].to_u64() * 256 + size[1].to_u64()
+            },
+            9 => 16,
+            _ => fail BadFrame {},
+        }
+        let value = take(data, mut at, size)?
+        if kind == 7 { out.push((std.text.from_utf8_lossy(name), std.text.from_utf8_lossy(value))) }
+    }
+    out
+}
+
+priv fn take(data: [u8], mut at: u64, size: u64) -> Vec<u8> fails { BadFrame } {
+    if size > data.len - at { fail BadFrame {} }
+    let out = data[at..at + size].to_vec()
+    at += size
+    out
+}

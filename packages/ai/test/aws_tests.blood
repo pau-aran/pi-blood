@@ -1,0 +1,81 @@
+namespace pi_blood.ai.aws
+
+/// The signatures are from botocore, AWS's SDK for Python.
+test "requests are signed as AWS's own tools sign them" {
+    let url = "https://bedrock-runtime.us-west-2.amazonaws.com/model/global.anthropic.claude-haiku-4-5-20251001-v1%3A0/converse-stream"
+    let now = std.time.parse_rfc3339("2015-08-30T12:36:00.5Z")?
+    let keys = Keys { id: "AKIDEXAMPLE", secret: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY" }
+    let scope = "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-west-2/bedrock/aws4_request"
+    let headers = sign(keys, "us-west-2", "bedrock", url, r#"{"a":1}"#, now)
+    assert headers.len() == 2 && headers[1].0 == "x-amz-date" && headers[1].1 == "20150830T123600Z"
+    assert headers[0].1 == "$scope, SignedHeaders=host;x-amz-date, Signature=45cc9c497276fa374b613c53ec912ced6f6d99987c0d2e4f3b99ee4f08257c1b"
+    let short = sign(Keys { token: "tok/en==", ..keys }, "us-west-2", "bedrock", url, r#"{"a":1}"#, now)
+    assert short[0].1 == "$scope, SignedHeaders=host;x-amz-date;x-amz-security-token, Signature=d952350a4124d9f9de7a0d35336bf1af4ea5877443163e7c813df446d9bc525c"
+    assert short[2].0 == "x-amz-security-token" && short[2].1 == "tok/en=="
+}
+
+priv const SHARED: str = "[default]\naws_access_key_id = D\naws_secret_access_key = DS\n\n# work\n[work]\naws_access_key_id=W\naws_secret_access_key=W/S=\naws_session_token=WT\n"
+priv const CONFIG: str = "[default]\nregion = eu-west-1\n[profile work]\nregion = us-east-2\n[profile sso]\nsso_session = x\n"
+
+priv fn found(pairs: Vec<(str, str)>, files: bool) -> str fails { std.Malformed, std.sys.IoError } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from(pairs)?) } {
+        if files {
+            std.sys.Fs.make_dir_all("/h/.aws")?
+            std.sys.write_text("/h/.aws/credentials", SHARED)?
+            std.sys.write_text("/h/.aws/config", CONFIG)?
+        }
+        std.sys.write_text("/token", "jwt\n")?
+        try { credential()? ?? "none" } catch { pi_blood.ai.provider.SetupError { message } => "! $message" }
+    }
+}
+
+test "credentials are found where AWS's tools look, in their order" {
+    let home = ("HOME", "/h")
+    let id = ("AWS_ACCESS_KEY_ID", "E")
+    let secret = ("AWS_SECRET_ACCESS_KEY", "ES")
+    assert found([], false)? == "none"
+    assert found([home.clone()], true)? == r#"{"region":"eu-west-1","id":"D","secret":"DS","token":""}"#
+    assert found([home.clone(), id.clone(), secret.clone(), ("AWS_REGION", "ap-south-1")], true)? == r#"{"region":"ap-south-1","id":"E","secret":"ES","token":""}"#
+    assert found([home.clone(), id.clone(), secret.clone(), ("AWS_PROFILE", "work")], true)? == r#"{"region":"us-east-2","id":"W","secret":"W/S=","token":"WT"}"#
+    assert found([home.clone(), ("AWS_PROFILE", "sso")], true)?.starts_with("! the AWS profile sso has no access key")
+    assert found([id, secret, ("AWS_SESSION_TOKEN", "T"), ("AWS_DEFAULT_REGION", "x")], false)? == r#"{"region":"x","id":"E","secret":"ES","token":"T"}"#
+    assert found([("AWS_WEB_IDENTITY_TOKEN_FILE", "/token"), ("AWS_ROLE_ARN", "arn:r")], false)?
+        == r#"{"region":"us-east-1","role":"arn:r","identity":"jwt","session":"pi-blood"}"#
+    assert found([("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "/v2/x")], false)? == r#"{"region":"us-east-1","url":"http://169.254.170.2/v2/x","token":""}"#
+    assert found([("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://127.0.0.1/c"), ("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", "/token")], false)?
+        == r#"{"region":"us-east-1","url":"http://127.0.0.1/c","token":"jwt"}"#
+}
+
+/// Asks Bedrock with a credential, after AWS answered a request for keys with `status` and `body`.
+priv fn asked(key: str, status: u16, body: str) -> (Vec<http.ClientRequest>, pi_blood.ai.message.Assistant) fails { pi_blood.ai.provider.SetupError, std.Malformed } {
+    let routes: Vec<http.StubRoute> = [
+        http.StubRoute.any(.Url { url: "https://sts.us-west-2.amazonaws.com/" }, .Ok { status, body: std.bytes.of_str(body) }),
+        http.StubRoute.any(.Url { url: "http://169.254.170.2/v2/x" }, .Ok { status, body: std.bytes.of_str(body) }),
+        http.StubRoute.any(.Any, .Ok { status: 200 }),
+    ]
+    provide { std.sys.Clock.Fixed, std.sys.Env.Fixed(std.sys.EnvMap.from([("X", "")])?), http.Client.Stub(http.ClientStubConfig { routes }) } {
+        let model = pi_blood.ai.provider.configured(pi_blood.ai.provider.select_model("amazon-bedrock/global.anthropic.claude-opus-5")?, key)?
+        let reply = pi_blood.ai.provider.stream(pi_blood.ai.provider.Request { model, api_key: key.clone(), messages: [.User { content: [.Text("Hi")], timestamp: 0 }] }) { _ => () }
+        (http.ClientStubCtrl.requests(), reply)
+    }
+}
+
+test "a role or a container is asked for keys before the model" {
+    let sts = "<R xmlns=\"x\"><Credentials><AccessKeyId>A</AccessKeyId><SecretAccessKey>S</SecretAccessKey><SessionToken>T=</SessionToken></Credentials></R>"
+    let role = r#"{"region":"us-west-2","role":"arn:aws:iam::1:role/r","identity":"jwt","session":"s"}"#
+    let (sent, _) = asked(role, 200, sts)?
+    let form = if sent[0].body is .Bytes { data } { std.text.from_utf8_lossy(data) } else { "" }
+    assert form == "Action=AssumeRoleWithWebIdentity&Version=2011-06-15&RoleArn=arn%3Aaws%3Aiam%3A%3A1%3Arole%2Fr&RoleSessionName=s&WebIdentityToken=jwt"
+    assert sent[1].url == "https://bedrock-runtime.us-west-2.amazonaws.com/model/global.anthropic.claude-opus-5/converse-stream"
+    assert sent[1].headers.get("x-amz-security-token") == .Some("T=")
+    assert (sent[1].headers.get("authorization") ?? "").starts_with("AWS4-HMAC-SHA256 Credential=A/19700101/us-west-2/bedrock/")
+    let (refused, reply) = asked(role, 403, "<E><Message>Expired token</Message></E>")?
+    assert refused.len() == 1 && reply.error == .Some("AWS gave no credentials for the role: Expired token") && !reply.retryable
+    let (container, _) = asked(r#"{"region":"us-west-2","url":"http://169.254.170.2/v2/x","token":"t"}"#, 200, r#"{"AccessKeyId":"C","SecretAccessKey":"S","Token":"U"}"#)?
+    assert container[0].headers.get("authorization") == .Some("t") && container[1].headers.get("x-amz-security-token") == .Some("U")
+}
+
+test "a bearer token goes to the region that the environment names" {
+    let (sent, _) = asked("token", 200, "")?
+    assert sent[0].url.starts_with("https://bedrock-runtime.us-east-1.amazonaws.com/") && sent[0].headers.get("authorization") == .Some("Bearer token")
+}

@@ -31,6 +31,7 @@ Each provider has its own key. Models are named `<provider>/<id>`; the ids that 
 | `mistral` | `MISTRAL_API_KEY` | `mistral-*` |
 | `azure` | `AZURE_OPENAI_API_KEY` | |
 | `google-vertex` | `GOOGLE_CLOUD_API_KEY`, or a `gcloud` sign-in | |
+| `amazon-bedrock` | `AWS_BEARER_TOKEN_BEDROCK`, or AWS credentials | |
 
 Azure also needs `AZURE_OPENAI_BASE_URL`, such as `https://<resource>.openai.azure.com`, or
 `AZURE_OPENAI_RESOURCE_NAME`. `AZURE_OPENAI_DEPLOYMENT_NAME_MAP=<id>=<deployment>,...` is for deployments that
@@ -39,6 +40,10 @@ are not named after their model, and `AZURE_OPENAI_API_VERSION` replaces the API
 Without a key, `google-vertex` uses what `gcloud auth application-default login` saved, or the file that
 `GOOGLE_APPLICATION_CREDENTIALS` names, and needs `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION`. Service
 account files do not work.
+
+Without a token, `amazon-bedrock` signs with the access keys of `AWS_PROFILE`, of the environment or of the
+default profile, or with the credentials of an EKS or ECS role. The region is `AWS_REGION`, then
+`AWS_DEFAULT_REGION`, then the profile's, then `us-east-1`.
 
 Keys can also be in a file, and other models added: see [Models and keys](#models-and-keys).
 
