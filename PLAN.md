@@ -59,7 +59,8 @@ milestone is done when every documented item in its pages has a test or is liste
 12. **Prompts, JSON and RPC modes.** Prompt templates, `@file`, system prompt files, `--mode json`,
     the remaining RPC commands.
 13. **MCP.** Servers over stdio and HTTP, `mcp.json`, exposure, OAuth, `pi_blood mcp`.
-14. **Extensions, packages and codemode.** Needs the decision below.
+14. **Extensions, packages and codemode.** All three are in Blood where Pi has TypeScript and JavaScript: packages from git and
+    local paths, and `codemode` scripts that are compiled when they run.
 
 ### Left out of milestone 8
 
@@ -112,10 +113,9 @@ milestone is done when every documented item in its pages has a test or is liste
   but have nothing to color yet: exported pages keep their own style.
 - **Markdown.** Formulas and mermaid diagrams stay as they were written.
   Languages without rules of their own have the one color of a code block.
-- **Sessions.** `/resume` lists the sessions of every directory together, those of this one without a path, instead of
-  switching between the two with a key. Deleting one removes the file; there is no `trash`.
-- **Settings.** `/settings` has only settings that something here reads. The others of Pi are for features that are
-  not there, such as mermaid diagrams, cache warming and packages.
+- **Settings.** `/settings` has only settings that something here reads. Missing are `showHardwareCursor`, `outputPad`, `terminal.clearOnShrink`,
+  `transport`, `sessionShareDestination`, `cacheWarming`, `markdown.mermaid`, `collapseChangelog`, `warnings`, `notices` and
+  `fullscreenCopyOnSelect`. A change during a turn counts from its end on.
 - **Images.** None in regular mode, where the view does not know its place on the screen. None inside tmux, screen or Zellij, unless forced: they do not pass them on. iTerm2 cannot show part of an
   image, so one that is partly scrolled off is blank. Only the first frame of an animation is sent to Kitty.
 
@@ -138,14 +138,21 @@ milestone is done when every documented item in its pages has a test or is liste
 - **Client ID Metadata Documents.** Pi identifies itself with a document on pi.dev. That document is Pi's and
   names Pi; we have not published one, so we register instead.
 - **`/mcp` over RPC and `--mode json`.** Pi's documents name no record for what it prints there.
-- **What codemode adds:** `codemode` scripts, `api()`, `describeNamespace()` and the raw `CallToolResult`. There is no
-  codemode, so `codemode` tools are found with `tool_search`.
 - **Servers from extensions, tool annotations for permission extensions, and replacing the MCP support by an
   extension.** They wait for extensions.
 - **Prompts, sampling and elicitation.** Pi's MCP page describes no use of server prompts, and Pi refuses the
   other two as well.
 - **`2026-07-28` extensions and servers started elsewhere (`PipeTransport`).** Pi's package has them for other
   programs; `pi` itself does not use them with `mcp.json`.
+
+### Left out of milestone 14
+
+- **Packages.** npm sources and the npm dependencies of a git package: there is no JavaScript here, and Blood has no central
+  registry, so packages come from git and local paths. TypeScript extensions are listed as not loadable. `pi config` in a project
+  that is not trusted yet does not ask; `-a` shows the project's part. Git's own output is not passed on. Packages for one
+  run with `-e git:…` are not fetched.
+- **Codemode.** Scripts are Blood, so those that Pi's documents show do not run. They start slower, as they are compiled, and
+  none run without the `blood` toolchain.
 
 ## Verified on 2026-12-24 with Blood 0.0.22
 
@@ -166,6 +173,4 @@ milestone is done when every documented item in its pages has a test or is liste
 
 ## Open decisions
 
-- **Extensions, packages and codemode.** All three run TypeScript or JavaScript, which Blood cannot.
-  Either a Node or Bun helper process runs them, which keeps Pi's extensions working, or we leave them out.
 - **Subscription sign-in.** It needs an OAuth client registered with each provider. Pi's are its own.

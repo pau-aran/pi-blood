@@ -1,38 +1,7 @@
-/// `/settings`: common settings and their values, to choose from. Everything else is for the file.
+/// `/settings`: the settings that the dialog shows, and how a choice is saved.
 namespace pi_blood.coding_agent.interactive
 
-/// A setting with its key, where a dot leads into an object. The first of `choices` is what counts without it.
-priv struct CommonSetting { priv key: str, priv meaning: str, priv choices: Vec<str> }
-
-priv fn common_settings() -> Vec<CommonSetting> {
-    let modes: Vec<str> = ["one-at-a-time", "all"]
-    let on: Vec<str> = ["true", "false"]
-    let off: Vec<str> = ["false", "true"]
-    [
-        // The themes that there are come later.
-        CommonSetting { key: "theme", meaning: "Colors", choices: [] },
-        CommonSetting { key: "defaultThinkingLevel", meaning: "Thinking in new sessions", choices: ["medium", "off", "minimal", "low", "high", "xhigh", "max"] },
-        CommonSetting { key: "hideThinkingBlock", meaning: "Hide thinking", choices: off.clone() },
-        CommonSetting { key: "steeringMode", meaning: "Queued prompts for a running turn", choices: modes.clone() },
-        CommonSetting { key: "followUpMode", meaning: "Queued prompts for after a turn", choices: modes.clone() },
-        CommonSetting { key: "doubleEscapeAction", meaning: "Escape twice in an empty editor", choices: ["tree", "fork", "none"] },
-        CommonSetting { key: "treeFilterMode", meaning: "What /tree shows at first", choices: [name.clone() for (_, _, name) in TREE_FILTERS] },
-        CommonSetting { key: "branchSummary.skipPrompt", meaning: "Leave a branch without asking for a summary", choices: off.clone() },
-        CommonSetting { key: "autocompleteMaxVisible", meaning: "Rows of the completion menu", choices: ["5", "3", "10", "15", "20"] },
-        CommonSetting { key: "terminal.showImages", meaning: "Show images where the terminal can", choices: on.clone() },
-        CommonSetting { key: "terminal.imageWidthCells", meaning: "Columns of an image", choices: ["60", "40", "80", "100", "120"] },
-        CommonSetting { key: "markdown.showLinkUrls", meaning: "Show the address of a link that the terminal opens", choices: off.clone() },
-        CommonSetting { key: "tuiMode", meaning: "Screen of the terminal; regular keeps its history and selection", choices: ["fullscreen", "regular"] },
-        CommonSetting { key: "fullscreenExitOutput", meaning: "What a full screen leaves behind", choices: ["transcript", "resume-hint"] },
-        CommonSetting { key: "fullscreenScrollbar", meaning: "When a full screen shows its scrollbar", choices: ["auto", "always", "hidden"] },
-        CommonSetting { key: "fullscreenWheelScrollLines", meaning: "Rows that a step of the mouse wheel moves", choices: ["auto", "1", "3", "5", "10"] },
-        CommonSetting { key: "compaction.enabled", meaning: "Compact a context that is nearly full", choices: on.clone() },
-        CommonSetting { key: "retry.enabled", meaning: "Try again after a passing failure", choices: on.clone() },
-        CommonSetting { key: "defaultProjectTrust", meaning: "Projects that nothing is decided for", choices: ["ask", "always", "never"] },
-    ]
-}
-
-/// The value at `key` as text; empty when there is none.
+/// The value at `key`, where a dot leads into an object, as text; empty when there is none.
 priv fn setting_at(settings: pi_blood.coding_agent.settings.Settings, key: str) -> str {
     let at = settings.values.clone()
     for name in key.split(".") {
@@ -43,46 +12,147 @@ priv fn setting_at(settings: pi_blood.coding_agent.settings.Settings, key: str) 
     at.as_str() ?? std.json.encode(at)
 }
 
-/// `/settings` lists the settings, `/settings <key>` its values, and `/settings <key> <value>` sets it.
-/// Returns what to tell the user; nothing when a dialog opens.
+/// A setting whose values are shown as they are saved. The first counts without it.
+priv fn plain_setting(settings: pi_blood.coding_agent.settings.Settings, key: str, label: str, meaning: str, choices: Vec<str>, usual: str = "") -> SettingRow {
+    let now = setting_at(settings, key)
+    let value = if !now.is_empty() { now } else if usual.is_empty() { choices[0].clone() } else { usual.clone() }
+    SettingRow { key: key.clone(), label: label.clone(), meaning: meaning.clone(), value, choices: [(choice.clone(), choice.clone()) for choice in choices] }
+}
+
+/// In Pi's order, without those of features that are not here.
+priv fn setting_rows(c: pi_blood.coding_agent.conversation.Conversation, theme: str) -> Vec<SettingRow> needs { std.sys.Fs, std.sys.Process } {
+    let v = c.settings.clone()
+    let on: Vec<str> = ["true", "false"]
+    let modes: Vec<str> = ["one-at-a-time", "all"]
+    [
+        SettingRow { value: "${c.auto_compact}", ..plain_setting(v, "compaction.enabled", "Auto-compact", "Compact the context by itself when it is nearly full", on) },
+        plain_setting(v, "terminal.showImages", "Show images", "Show images in the transcript", on),
+        plain_setting(v, "terminal.imageWidthCells", "Image width", "How many columns wide images are at most", ["60", "80", "120"]),
+        plain_setting(v, "images.autoResize", "Auto-resize images", "Make images smaller than 2000x2000 before a model gets them", on),
+        plain_setting(v, "images.blockImages", "Block images", "Keep all images from the models", on, "false"),
+        plain_setting(v, "enableSkillCommands", "Skill commands", "Offer skills as /skill:name commands", on),
+        plain_setting(v, "editorPaddingX", "Editor padding", "Free columns on either side of the editor (0-3)", ["0", "1", "2", "3"]),
+        plain_setting(v, "autocompleteMaxVisible", "Autocomplete max items", "How many rows the completion menu has at most (3-20)", ["3", "5", "7", "10", "15", "20"], "5"),
+        plain_setting(v, "terminal.showTerminalProgress", "Terminal progress", "Tell the terminal that something goes on (OSC 9;4), for its tab bar", on, "false"),
+        plain_setting(v, "steeringMode", "Steering mode", "What Enter queues during a turn: 'one-at-a-time' waits for a reply after each prompt, 'all' hands them over together.", modes),
+        plain_setting(v, "followUpMode", "Follow-up mode", "What Alt+Enter queues for the end of a turn: 'one-at-a-time' waits for a reply after each prompt, 'all' hands them over together.", modes),
+        SettingRow {
+            key: IDLE_KEY, label: "HTTP idle timeout", meaning: "How long a provider may be silent before a request counts as failed. Local models can need more than five minutes.",
+            value: idle_text(v), choices: [(name.clone(), "$ms") for (name, ms) in IDLE_TIMES],
+        },
+        plain_setting(v, "hideThinkingBlock", "Hide thinking", "Leave the thinking out of replies", on, "false"),
+        plain_setting(v, "markdown.showLinkUrls", "Show link URLs", "Show the address of a link even where the terminal can open it", on, "false"),
+        plain_setting(v, "quietStartup", "Quiet startup", "Leave out the header at the start (header: leave out only the list of resources)", ["true", "header", "false"], "false"),
+        SettingRow {
+            key: "defaultProjectTrust", label: "Default project trust", meaning: "What to do with a project that no decision is saved for",
+            value: trust_label(v.default_project_trust), choices: [(trust_label(name), name.clone()) for name in ["ask", "always", "never"]],
+        },
+        plain_setting(v, "doubleEscapeAction", "Double-escape action", "What Escape does twice in an empty editor", ["tree", "fork", "none"]),
+        plain_setting(v, "treeFilterMode", "Tree filter mode", "Which entries /tree shows at first", [name.clone() for (_, _, name) in TREE_FILTERS]),
+        SettingRow {
+            key: THINKING_KEY, label: "Default thinking level per model", meaning: "Let single models think more or less than the others. ${key_title(preferences_now(c).keys, "app.thinking.cycle")} changes the level of a session.",
+            value: overrides_text(own_levels(v).len()), page: .Models,
+        },
+        plain_setting(v, "tuiMode", "TUI mode", "Whether the view has a screen of its own; regular keeps the history and selection of the terminal", ["regular", "fullscreen"], "fullscreen"),
+        plain_setting(v, "fullscreenExitOutput", "Fullscreen exit output", "What a full screen leaves behind: the transcript, or how to resume the session", ["transcript", "resume-hint"]),
+        plain_setting(v, "fullscreenScrollbar", "Fullscreen scrollbar", "When fullscreen mode shows its scrollbar", ["auto", "always", "hidden"]),
+        plain_setting(v, "fullscreenWheelScrollLines", "Fullscreen wheel scrolling", "How many lines a step of the mouse wheel scrolls; 'auto' is more for a fast wheel", ["auto", "1", "2", "3", "5", "10"]),
+        SettingRow { key: "theme", label: "Theme", meaning: "The colors", value: theme.clone(), page: .Theme },
+    ]
+}
+
+priv const IDLE_KEY: str = "httpIdleTimeoutMs"
+priv const IDLE_TIMES: [(str, u64); 5] = [("30 sec", 30000), ("1 min", 60000), ("2 min", 120000), ("5 min", 300000), ("disabled", 0)]
+
+priv fn idle_text(settings: pi_blood.coding_agent.settings.Settings) -> str {
+    let text = setting_at(settings, IDLE_KEY)
+    if text == "disabled" { return "disabled" }
+    let ms = (try std.num.parse_u64(text)).ok() ?? 300000
+    for (name, known) in IDLE_TIMES { if known == ms { return name.clone() } }
+    "${ms.to_f64() / 1000.0} sec"
+}
+
+priv fn trust_label(policy: str) -> str { match policy { "always" => "Always trust", "never" => "Never trust", _ => "Ask" } }
+
+/// `provider/id` of the models that have a thinking level of their own, with the level.
+priv fn own_levels(settings: pi_blood.coding_agent.settings.Settings) -> Vec<(str, str)> {
+    let own: Vec<(str, str)> = []
+    if settings.values.get_view(THINKING_KEY) is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() { if values[i].as_str() is .Some(level) { own.push((keys[i].clone(), level)) } }
+    }
+    own
+}
+
+/// `/settings` lists the settings, and the list sends `/settings <key> <value>`. Returns what to tell the user.
 priv fn run_settings_command(mut c: pi_blood.coding_agent.conversation.Conversation, argument: str, reporter: Reporter) -> str
-    needs { std.sys.Fs, std.sys.Process, terminal.TermWakeSys }
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, terminal.TermWakeSys }
     fails { pi_blood.coding_agent.conversation.ConversationError, std.sys.IoError }
 {
-    let known = common_settings()
     if argument.is_empty() {
-        let items = [pi_blood.tui.PickerItem { text: p.meaning.clone(), detail: "${value_of(c, p)} · ${p.key}" } for p in known]
-        send_update(reporter, .Open(new_dialog(.Settings, pi_blood.tui.new_picker("Settings", items), [p.key.clone() for p in known])))
+        send_update(reporter, .Open(settings_dialog(settings_view(c))))
         return ""
     }
     let end = argument.find(" ") ?? argument.len()
     let key = argument[..end].clone()
-    let .Some(at) = known.find_index({ p => p.key == key }) else { fail refusal("/settings does not know \"$key\"; the settings file may") }
-    let p = known[at].clone()
-    if key == "theme" { p.choices = [theme.name.clone() for theme in preferences_now(c).themes.all] }
     let value = argument[end..].trim()
-    if value.is_empty() {
-        let now = value_of(c, p)
-        let items = [pi_blood.tui.PickerItem { text: choice.clone(), current: choice == now } for choice in p.choices]
-        send_update(reporter, .Open(Dialog { leave: .Run("/settings"), ..new_dialog(.Setting, pi_blood.tui.new_picker(p.meaning, items), ["$key $choice" for choice in p.choices]) }))
-        return ""
+    if key == THINKING_KEY {
+        save_level(mut c, value)?
+    } else {
+        save_default(c, key, value)?
+        c.reload_settings()?
     }
-    if !p.choices.contains(value) { fail refusal("$key can be ${std.text.join(p.choices, ", ")}") }
-    save_default(c, key, value)?
-    c.reload_settings()?
-    let now = preferences_now(c)
-    // They have been shown before.
-    now.warnings = []
-    now.chose_theme = key == "theme"
-    now.chose_mode = key == "tuiMode"
-    send_update(reporter, .Preferences(now))
-    if value_of(c, p) != value { return "Saved, but the project's settings go before it" }
-    "$key is now $value"
+    send_update(reporter, .Preferences(Preferences { is_change: true, chose_theme: key == "theme", chose_mode: key == "tuiMode", warnings: [], ..preferences_now(c) }))
+    if key == IDLE_KEY { "HTTP idle timeout: ${idle_text(c.settings)}" } else { "" }
 }
 
-priv fn value_of(c: pi_blood.coding_agent.conversation.Conversation, p: CommonSetting) -> str {
-    let value = setting_at(c.settings, p.key)
-    if !value.is_empty() { value } else if p.key == "theme" { "system" } else { p.choices[0].clone() }
+priv fn settings_view(c: pi_blood.coding_agent.conversation.Conversation) -> SettingsView needs { std.sys.Fs, std.sys.Process } {
+    let themes = [theme.name.clone() for theme in preferences_now(c).themes.all]
+    let theme = if c.settings.theme.is_empty() { "system" } else { c.settings.theme.clone() }
+    let own = own_levels(c.settings)
+    let now = "${c.model().provider}/${c.model().id}"
+    let usual = "${c.settings.provider ?? ""}/${c.settings.model ?? ""}"
+    let models: Vec<ThinkingModel> = []
+    for m in sorted_models([listed(model, now, usual) for model in c.available_models()]) {
+        let id = "${m.provider}/${m.id}"
+        let level = if own.find_index({ entry => entry.0 == id }) is .Some(at) { own[at].1.clone() } else { "" }
+        models.push(ThinkingModel { name: id.clone(), label: "${m.id} [${m.provider}]", levels: levels_named(c, id), own: level })
+    }
+    let names = theme.split("/")
+    let single = if names.len() == 1 && themes.contains(theme) { theme.clone() } else { "system" }
+    let (light, dark) = if names.len() == 2 { (names[0].clone(), names[1].clone()) } else { (single.clone(), single) }
+    SettingsView { rows: setting_rows(c, theme), models, usual_level: c.settings.thinking.clone(), themes, theme, light, dark }
+}
+
+/// The names of the thinking levels of the model `provider/id`.
+priv fn levels_named(c: pi_blood.coding_agent.conversation.Conversation, name: str) -> Vec<str> {
+    for model in c.available_models() {
+        if "${model.provider}/${model.id}" == name && !model.efforts.is_empty() { return [effort.level.name() for effort in model.efforts] }
+    }
+    ["off"]
+}
+
+/// `name` is `provider/id` of a model, with the level it is to have, or alone if it is to have none of its own.
+priv fn save_level(mut c: pi_blood.coding_agent.conversation.Conversation, text: str)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { pi_blood.coding_agent.conversation.ConversationError, std.sys.IoError }
+{
+    let end = text.find(" ") ?? text.len()
+    let name = text[..end].clone()
+    let level = text[end..].trim()
+    let path = std.path.join(c.store().agent_dir, "settings.json")
+    let saved = pi_blood.coding_agent.settings.read_object(path) catch {
+        pi_blood.coding_agent.settings.InvalidSetting { message } => fail refusal(message),
+    }
+    let levels = std.json.object()
+    if saved.get_view(THINKING_KEY) is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() { if keys[i] != name { levels.push(keys[i].clone(), values[i].clone()) } }
+    }
+    if !level.is_empty() { levels.push(name, .Str(level.clone())) }
+    save_value(c, THINKING_KEY, levels.finish())?
+    c.reload_settings()?
+    if name != "${c.model().provider}/${c.model().id}" || c.thinking_levels().is_empty() { return }
+    let wanted = pi_blood.ai.message.thinking_level(if level.is_empty() { c.settings.thinking.clone() } else { level })
+    if wanted is .Some(known) { c.set_thinking(known)? }
 }
 
 priv fn preferences_now(c: pi_blood.coding_agent.conversation.Conversation) -> Preferences needs { std.sys.Fs, std.sys.Process } {

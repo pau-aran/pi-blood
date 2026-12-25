@@ -2,7 +2,7 @@ namespace pi_blood.coding_agent.interactive
 
 /// Runs `/settings` with each of `arguments`, and returns the answers, and what the view was told.
 priv fn set_all(mut c: pi_blood.coding_agent.conversation.Conversation, arguments: Vec<str>) -> (Vec<str>, Vec<Update>)
-    needs { std.sys.Fs, std.sys.Process, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys }
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys }
 {
     let wake = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wake)
@@ -22,31 +22,117 @@ priv fn set_all(mut c: pi_blood.coding_agent.conversation.Conversation, argument
     (answers, sent)
 }
 
-test "/settings writes a value and uses it at once" {
+test "a setting is saved and used at once" {
     provide { std.sys.Host, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
         let dir = std.r#test.TempDir.with_prefix("settings")?
         defer std.r#test.TempDir.close_quiet(move dir)
         std.sys.write_text(dir.join("settings.json")?, r#"{"compaction":{"reserveTokens":9},"other":1}"#)?
         let c = pi_blood.coding_agent.conversation.start_with(dir.path(), dir.path())?
-        let steps: Vec<str> = ["theme light", "compaction.enabled false", "autocompleteMaxVisible 10", "doubleEscapeAction fork", "theme none", "nonsense 1", "theme"]
+        let steps: Vec<str> = ["theme light", "compaction.enabled false", "autocompleteMaxVisible 10", "doubleEscapeAction fork", "editorPaddingX 2", "fullscreenWheelScrollLines 5", "httpIdleTimeoutMs 60000"]
         let (answers, sent) = set_all(mut c, steps)
-        assert answers == ["theme is now light", "compaction.enabled is now false", "autocompleteMaxVisible is now 10", "doubleEscapeAction is now fork", "theme can be system, dark, light", "/settings does not know \"nonsense\"; the settings file may", ""]
+        assert answers == ["", "", "", "", "", "", "HTTP idle timeout: 1 min"]
         let saved = pi_blood.coding_agent.settings.read_object(dir.join("settings.json")?)?
-        assert std.json.encode(saved) == r#"{"compaction":{"reserveTokens":9,"enabled":false},"other":1,"theme":"light","autocompleteMaxVisible":10,"doubleEscapeAction":"fork"}"#
+        assert std.json.encode(saved) == r#"{"compaction":{"reserveTokens":9,"enabled":false},"other":1,"theme":"light","autocompleteMaxVisible":10,"doubleEscapeAction":"fork","editorPaddingX":2,"fullscreenWheelScrollLines":5,"httpIdleTimeoutMs":60000}"#
         let screen = open_screen(60, 20)
         for update in move sent { apply_update(mut screen.state, update) }
         assert screen.state.theme.name == "light" && screen.state.double_escape == "/fork" && screen.state.visible_choices == 10
-        redraw(mut screen)
-        assert screen.app.contains("Colors\n") && screen.app.contains("→ light")
-        assert !c.auto_compact
+        assert screen.state.scrolling.wheel_rows == 5 && screen.state.transcript.is_empty()
+        let _ = send_keys(mut screen, "hi")
+        assert screen.app.contains("\n  hi\n")
+        assert !c.auto_compact && c.settings.retry.provider_timeout_ms == 60000
     }
 }
 
-test "/settings goes from the list to the values and back" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
-        let screens = run_keys([], ["/settings\r", "queued running\r", "\u{1b}[27u"], "/")?
-        assert screens[0].contains("→ Colors")
-        assert screens[1].contains("Queued prompts for a running turn") && screens[1].contains("→ one-at-a-time")
-        assert screens[2].contains("→ Colors")
+test "a model can have a thinking level of its own" {
+    provide { std.sys.Host, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let dir = std.r#test.TempDir.with_prefix("settings")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = pi_blood.coding_agent.conversation.start_with(dir.path(), dir.path())?
+        let name = "${c.model().provider}/${c.model().id}"
+        let (_, _) = set_all(mut c, ["modelThinkingLevels other/model-1.5 low", "modelThinkingLevels $name high"])
+        assert own_levels(c.settings) == [("other/model-1.5", "low"), (name.clone(), "high")]
+        assert c.thinking() == .High
+        let (_, _) = set_all(mut c, ["modelThinkingLevels $name"])
+        assert own_levels(c.settings) == [("other/model-1.5", "low")] && c.thinking() == .Medium
     }
+}
+
+/// The dialog of `/settings` on a screen.
+priv fn settings_screen() -> Screen {
+    let screen = open_screen(100, 30)
+    let levels: Vec<str> = ["off", "low", "high"]
+    let view = SettingsView {
+        rows: [
+            SettingRow { key: "terminal.showImages", label: "Show images", meaning: "Pictures", value: "true", choices: [("true", "true"), ("false", "false")] },
+            SettingRow { key: "httpIdleTimeoutMs", label: "HTTP idle timeout", meaning: "How long to wait", value: "5 min", choices: [("30 sec", "30000"), ("5 min", "300000")] },
+            SettingRow { key: THINKING_KEY, label: "Model thinking", meaning: "Single models", value: "none", page: .Models },
+            SettingRow { key: "theme", label: "Theme", meaning: "The colors", value: "dark", page: .Theme },
+        ],
+        models: [ThinkingModel { name: "a/one", label: "one [a]", levels: levels.clone(), own: "" }, ThinkingModel { name: "a/two", label: "two [a]", levels, own: "low" }],
+        usual_level: "medium", themes: ["system", "dark", "light"], theme: "dark", light: "dark", dark: "dark",
+    }
+    screen.state.themes.setting = "dark"
+    apply_update(mut screen.state, .Open(settings_dialog(view)))
+    redraw(mut screen)
+    screen
+}
+
+test "Enter and Space go through the values in place" {
+    let screen = settings_screen()
+    // Without a protocol for images there is nothing to choose about them.
+    assert !screen.app.contains("Show images")
+    assert screen.app.contains("\n→ HTTP idle timeout  5 min\n  Model thinking     none\n  Theme              dark\n\n  How long to wait\n\n  Type to search · enter/space to change · escape/ctrl+c to cancel\n")
+    assert send_keys(mut screen, "\r") == [.Submit("/settings httpIdleTimeoutMs 30000")]
+    assert screen.app.contains("→ HTTP idle timeout  30 sec\n")
+    // While that is saved the next one waits, and takes the place of the one before.
+    assert send_keys(mut screen, "  \r").is_empty()
+    assert screen.state.after_turn == ["/settings httpIdleTimeoutMs 300000"]
+    let _ = send_keys(mut screen, "the me")
+    assert screen.app.contains("> the me") && screen.app.contains("→ Theme              dark\n") && !screen.app.contains("HTTP")
+    let _ = send_keys(mut screen, "zz")
+    assert screen.app.contains("  No setting matches\n")
+    let _ = send_keys(mut screen, "\u{1b}[27u")
+    assert screen.state.dialog.is_none()
+}
+
+test "a theme is shown while it is selected and saved when it is chosen" {
+    let screen = settings_screen()
+    let _ = send_keys(mut screen, "theme\r")
+    assert screen.app.contains("\n    system")
+    assert screen.app.contains("\n    automatic") && screen.app.contains("\n→ ✓ dark\n    light\n")
+    let _ = send_keys(mut screen, "\u{1b}[B")
+    assert screen.state.theme.name == "light"
+    let _ = send_keys(mut screen, "\u{1b}[27u")
+    assert screen.state.theme.name == "dark" && screen.app.contains("→ Theme              dark\n")
+    // Automatic mode has a theme for each background.
+    let _ = send_keys(mut screen, "\r\u{1b}[A\r")
+    assert screen.app.contains("\nAutomatic Theme\n") && screen.app.contains("→ Light theme  dark\n  Dark theme   dark\n  Apply        save and go back\n")
+    let _ = send_keys(mut screen, "\r\u{1b}[B\r")
+    assert screen.app.contains("→ Light theme  light\n")
+    assert send_keys(mut screen, "\u{1b}[B\u{1b}[B\r") == [.Submit("/settings theme light/dark")]
+    assert screen.app.contains("→ Theme              light/dark\n") && screen.state.theme.name == "dark"
+}
+
+test "the level of a model is chosen in two steps" {
+    let screen = settings_screen()
+    let _ = send_keys(mut screen, "\u{1b}[B\r")
+    assert screen.app.contains("\n→ one [a]\n  two [a]") && screen.app.contains("Type to filter · enter to select")
+    let _ = send_keys(mut screen, "two\r")
+    assert screen.app.contains("Thinking Level for two [a]") && screen.app.contains("→ ✓ low") && screen.app.contains("(clear override)")
+    assert send_keys(mut screen, "\u{1b}[B\r") == [.Submit("/settings modelThinkingLevels a/two high")]
+    assert screen.app.contains("→ one [a]\n")
+    let _ = send_keys(mut screen, "\u{1b}[27u")
+    assert screen.app.contains("→ Model thinking     1 configured\n")
+}
+
+test "the terminal is told again and again that something goes on" {
+    let s = new_view_state("/", "model")
+    s.activity = .Working
+    assert progress_signal(mut s) == ""
+    s.progress.is_on = true
+    assert progress_signal(mut s) == "\u{1b}]9;4;3\u{7}" && progress_signal(mut s) == ""
+    s.now_ns = 1_000_000_000
+    assert progress_signal(mut s) == "\u{1b}]9;4;3\u{7}"
+    s.activity = .None
+    assert progress_signal(mut s) == "\u{1b}]9;4;0\u{7}" && progress_signal(mut s) == ""
 }

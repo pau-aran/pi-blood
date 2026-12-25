@@ -147,7 +147,8 @@ the action off. Mistakes in the file are reported at startup and by `/reload`.
 Typing `/` lists the commands, and `@` searches the files of the directory, without those that `.gitignore`
 names. Up, Down and Tab or Enter choose, and Escape closes the list. Enter also sends a command that it completes,
 and the arguments of `/model` and `/thinking` are completed too. The `@` goes when a file is chosen, and a path with
-spaces gets quotes. What starts with `/` but is no command is sent as a prompt. `autocompleteMaxVisible` in the settings is
+spaces gets quotes. What starts with `/` but is no command is sent as a prompt,
+and so is a command with an argument that it does not take. `autocompleteMaxVisible` in the settings is
 its height, from 3 to 20.
 
 A line that starts with `/` is a command:
@@ -157,11 +158,11 @@ A line that starts with `/` is a command:
 | `/model [provider/model]` | Switch to a model, or choose from those that have a key. Tab goes between all of them and the scoped ones |
 | `/thinking [level]` | Set how much the model thinks, or choose from the levels it has |
 | `/new` | Start a new session, cancelling the turn |
-| `/resume [id]` | Continue another session, or choose from the saved ones |
+| `/resume` | Continue another session. Tab switches between those of this directory and all; typing searches what was said, with `"phrases"` and `re:patterns`. Ctrl+S orders, Ctrl+N shows only named ones, Ctrl+R renames and Ctrl+D deletes, with the `trash` command if there is one |
 | `/tree` | Go back to an earlier point of the session, on any of its branches |
 | `/fork` | Start a new session from an earlier prompt |
 | `/scoped-models` | Choose and order the models that Ctrl-P goes through, at once for this session; Ctrl-S saves them as `enabledModels` |
-| `/settings [key] [value]` | Change common settings, such as the theme, in the settings file of the agent directory |
+| `/settings` | Change settings in the settings file of the agent directory. Enter goes through the values, and typing searches |
 | `/name [name]` | Name the session, or show its name |
 | `/session` | Show the session's file, id, messages, tokens and cost |
 | `/clone` | Go on in a copy of the session |
@@ -302,9 +303,11 @@ describes the file.
 `add` and `remove` take `-l` for the project's file. `list` connects to every enabled server and exits
 with 1 if one does not work or an entry is invalid; `--json` is for programs.
 
-The model sees tools with `"exposure": "direct"` at once and finds all others with `tool_search`,
-because there is no codemode here. `--exclude-tools` and entries of `--tools` that start with `mcp__` choose among
-MCP tools too. A `--tools` list without such entries has to name `tool_search` for the model to find them. What a server logs goes to
+The model sees tools with `"exposure": "direct"` at once. The tools of other servers are for `codemode`, a tool that runs
+scripts the model writes; a server that needs it turns it on. Pi's scripts are JavaScript and ours are Blood, so this needs the
+`blood` toolchain, and without it the model finds those tools with `tool_search`. [docs/codemode.md](docs/codemode.md)
+describes the scripts and the `codemode` settings. `--exclude-tools` and entries of `--tools` that start with `mcp__` choose among
+MCP tools too. A `--tools` list without such entries has to name `codemode` or `tool_search` for the model to reach them. What a server logs goes to
 `~/.pi/agent/mcp.log`. A session that goes on in another directory gets the servers of that project in place of the
 earlier ones.
 
