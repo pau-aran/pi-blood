@@ -2,34 +2,31 @@
 /// models the key may use.
 namespace pi_blood.coding_agent.interactive
 
-/// `notices.cacheWarming`: whether to show what the cache costs.
-priv fn tells_warming(settings: pi_blood.coding_agent.settings.Settings) -> bool { has_notice(settings, "cacheWarming") }
-
-/// What the request of a `usage` entry cost.
-priv fn cost_of(entry: std.json.Value) -> f64 {
-    if entry.get_view("usage") is .Some(usage) { pi_blood.coding_agent.message_json.usage_from(usage).cost.total } else { 0.0 }
-}
-
 priv const WARMED: str = "Cache warmed: $$"
 
-/// One line for all requests in a row.
-priv fn show_warmed(mut s: ViewState, cost: f64) {
-    let before = 0.0
+/// One line for all requests in a row that have the same note.
+priv fn show_warmed(mut s: ViewState, warming: pi_blood.coding_agent.session.Warming) {
+    if warming.last is .Some(request) { s.notices.last = .Some(request.clone()) }
+    if !s.notices.cache_warming { return }
+    let note = if warming.note.is_empty() { "" } else { " (${one_line(warming.note)})" }
+    let cost = warming.cost
     if s.transcript.len() > 0 {
         let last = s.transcript[s.transcript.len() - 1].text.clone()
-        if last.starts_with(WARMED) {
-            before = std.num.parse_f64(last[WARMED.len()..]) ?? 0.0
+        if last.starts_with(WARMED) && last.ends_with(note) && (try std.num.parse_f64(last[WARMED.len()..last.len() - note.len()])) is .Ok(before) {
+            cost += before
             s.transcript.truncate(s.transcript.len() - 1)
         }
     }
-    s.transcript.push(Entry { kind: .Notice, text: "$WARMED${millionths(before + cost)}" })
+    s.transcript.push(Entry { kind: .Notice, text: "$WARMED${millionths(cost)}$note" })
 }
 
-priv fn tell_warmed(shared: std.sync.Mutex<pi_blood.coding_agent.conversation.Conversation>, entry: std.json.Value, reporter: Reporter) needs { terminal.TermWakeSys } {
-    shared.with { c =>
-        if tells_warming(c.settings) { send_update(reporter, .Warmed { cost: cost_of(entry) }) }
-        show_status(c, reporter)
-    }
+priv fn tell_warmed(entry: std.json.Value, reporter: Reporter) needs { terminal.TermWakeSys } {
+    if pi_blood.coding_agent.session.warming_of(entry) is .Some(warming) { send_update(reporter, .Warmed(warming)) }
+}
+
+priv fn tell_kept(shared: std.sync.Mutex<pi_blood.coding_agent.conversation.Conversation>, entry: std.json.Value, reporter: Reporter) needs { terminal.TermWakeSys } {
+    tell_warmed(entry, reporter)
+    shared.with { c => show_status(c, reporter) }
 }
 
 /// With six decimals at most and three at least.
@@ -52,7 +49,7 @@ priv fn keeping_up(shared: std.sync.Mutex<pi_blood.coding_agent.conversation.Con
             let reporter = Reporter { updates: updates.sink(), waker }
             defer close_reporter(move reporter)
             pi_blood.coding_agent.conversation.stay_warm(shared) { entry =>
-                tell_warmed(shared, entry, reporter)
+                tell_kept(shared, entry, reporter)
             }
         }
         defer std.tasks.Task.cancel(move warmer)

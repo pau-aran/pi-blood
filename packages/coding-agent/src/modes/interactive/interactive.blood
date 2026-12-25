@@ -18,7 +18,7 @@ priv enum Update {
     Answer { text: str },
     Warning { text: str },
     /// A request that was only for the provider's cache, and what it cost.
-    Warmed { cost: f64 },
+    Warmed(pi_blood.coding_agent.session.Warming),
     /// Anything else that a command leaves in the transcript.
     Show { kind: EntryKind, text: str },
     /// Time has passed, which something on screen shows.
@@ -110,6 +110,8 @@ priv struct Entry {
     priv rows: Vec<Vec<pi_blood.tui.StyledText>> = [],
     /// The width `rows` was wrapped at; 0 when `rows` is out of date.
     priv wrapped_at: u64 = 0,
+    /// The free columns on either side of `rows`.
+    priv pad: u64 = 1,
     priv pictures: Vec<Picture> = [],
     /// How long the tool ran, in milliseconds.
     priv took: Option<u64> = .None,
@@ -220,6 +222,13 @@ priv struct ViewState {
     priv shows_addresses: bool = false,
     /// The setting `markdown.codeBlockIndent`.
     priv code_indent: str = "  ",
+    /// The setting `outputPad`.
+    priv output_pad: u64 = 1,
+    /// The setting `terminal.clearOnShrink`, and the most rows there have been since the screen was cleared.
+    priv clears_on_shrink: bool = false,
+    priv most_rows: u64 = 0,
+    /// Whether regular mode is to clear the terminal and print everything again.
+    priv starts_again: bool = false,
     /// The addresses of files that the conversation links to, by the name it uses.
     priv linked_files: Map<str, str> = Map.new(),
     /// The links in the frame that was drawn last, and those on the screen.
@@ -290,7 +299,7 @@ priv fn apply_update(mut s: ViewState, move update: Update) {
         .Compacted { shown, extras } => show_compacted(mut s, shown, extras),
         .ShellDone(run) => finish_shell(mut s, run),
         .Warning(text) => show_warning(mut s, text),
-        .Warmed { cost } => show_warmed(mut s, cost),
+        .Warmed(warming) => show_warmed(mut s, warming),
         .Show { kind, text } => s.transcript.push(Entry { kind, text }),
         .Tick => (),
         .Began(activity) => begin(mut s, activity),
@@ -360,6 +369,7 @@ priv fn apply_update(mut s: ViewState, move update: Update) {
             s.transcript = []
             s.selection = Selection {}
             s.notices.last = .None
+            s.notices.dropped = .None
             s.aside = []
             s.streaming = .None
             s.said = .None
@@ -383,7 +393,10 @@ priv fn apply_event(mut s: ViewState, event: pi_blood.ai.message.Event) {
     match event {
         .TextDelta(text) => append_text(mut s, .Assistant, text),
         .ThinkingDelta(text) => append_text(mut s, .Thinking, text),
-        .AssistantEnd(message) => finish_assistant(mut s, message),
+        .AssistantEnd(message) => {
+            note_drops(mut s, message)
+            finish_assistant(mut s, message)
+        },
         // A script's own row says what it calls.
         .ToolStart(call) => if call.parent.is_none() { start_tool(mut s, call) },
         .ToolUpdate { call, partial } => update_tool(mut s, call.id, partial),
@@ -712,7 +725,7 @@ priv fn draw_screen(mut s: ViewState, mut v: tui.View<Update>) {
         return
     }
     let Lower { editor, beside, aside_rows, waiting, menu, panel, above, under, footer, below } = arrange(mut s, v.width().to_u64(), if s.regular { s.screen_rows } else { height })
-    if s.pictures.screen_cols != width || s.pictures.screen_rows != height {
+    if !s.regular && (s.pictures.screen_cols != width || s.pictures.screen_rows != height) {
         s.pictures.screen_cols = width
         s.pictures.screen_rows = height
         s.pictures.on_screen = []
@@ -787,9 +800,11 @@ priv fn wrap_entries(
         if entry.kind == .Shell && entry.runs { entry.wrapped_at = 0 }
         if entry.wrapped_at != width {
             read_draft(mut entry)
-            entry.rows = entry_rows(entry, width, theme, display)
-            make_room(mut entry, width, pictures, cell)
+            entry.pad = if entry.kind is .Warning | .Notice | .Facts | .Hotkeys | .Begun { 1 } else { display.pad }
+            let inside = width + 2 - 2 * entry.pad
+            entry.rows = entry_rows(entry, inside, theme, display)
             if is_panel(entry.kind) { entry.rows.push([]) }
+            make_room(mut entry, width + 2, pictures, cell)
             entry.wrapped_at = width
         }
         total += entry.rows.len() + 1
@@ -843,7 +858,7 @@ priv fn note_places(mut s: ViewState, top: u64, page: u64) {
     for entry in s.transcript {
         want_pictures(mut wanted, entry, at, top, page, s.pictures.settings.protocol)
         for i in 0..entry.rows.len() {
-            if at + i >= top && at + i < top + page { pi_blood.tui.note_links(mut links, entry.rows[i], at + i - top, 1) }
+            if at + i >= top && at + i < top + page { pi_blood.tui.note_links(mut links, entry.rows[i], at + i - top, entry.pad) }
         }
         at += entry.rows.len() + 1
     }
@@ -877,7 +892,7 @@ priv fn draw_row(entry: Entry, i: u64, theme: pi_blood.coding_agent.theme.Theme,
     let color = if is_gap || is_picture_row(entry, i) { tui.Color {} } else { theme.color(background_role(entry.kind)) }
     v.rich(tui.TextOptions { width: .Fill, height: .fixed(1), background: color }) { mut v =>
         if !is_gap {
-            if entry.kind != .Shell && entry.kind != .Hotkeys { v.span(" ", tui.Style { background: color }) }
+            if entry.kind != .Shell && entry.kind != .Hotkeys { v.span(" ".repeat(entry.pad), tui.Style { background: color }) }
             for part in entry.rows[i] { v.span(part.text, tui.Style { background: color, ..part.style }) }
         }
     }

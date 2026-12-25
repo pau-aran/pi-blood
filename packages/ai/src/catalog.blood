@@ -63,17 +63,24 @@ priv fn provider_of(row: (str, str, str, str, str)) -> Provider {
 
 /// Every model in the catalog, by provider.
 pub fn known_models() -> Vec<Model> {
-    let flags = [std.json.Value.parse(text) ?? .Null for text in FLAG_SETS]
     let models: Vec<Model> = []
-    for (provider, lines) in MODEL_LINES { read_models(mut models, provider, lines, flags) }
+    let sets = known_sets()
+    for (provider, lines) in MODEL_LINES { read_models(mut models, provider, lines, sets) }
     models
+}
+
+/// What the lines of the models refer to by number.
+priv struct Sets { flags: Vec<std.json.Value>, facts: Vec<std.json.Value> }
+
+priv fn known_sets() -> Sets {
+    Sets { flags: [std.json.Value.parse(text) ?? .Null for text in FLAG_SETS], facts: [std.json.Value.parse(text) ?? .Null for text in FACT_SETS] }
 }
 
 /// The models of one provider, in the order of the catalog.
 priv fn models_of(provider: str) -> Vec<Model> {
     let models: Vec<Model> = []
     for (known, lines) in MODEL_LINES {
-        if known == provider { read_models(mut models, provider, lines, [std.json.Value.parse(text) ?? .Null for text in FLAG_SETS]) }
+        if known == provider { read_models(mut models, provider, lines, known_sets()) }
     }
     models
 }
@@ -94,7 +101,7 @@ pub fn provider_model(provider: str, id: str) -> Option<Model> {
 }
 
 /// Adds the models that `lines` describes; `catalog_data.blood` says how.
-priv fn read_models(mut models: Vec<Model>, provider: str, lines: str, flags: Vec<std.json.Value>) {
+priv fn read_models(mut models: Vec<Model>, provider: str, lines: str, sets: Sets) {
     let place = Model { provider: provider.clone(), id: "", api: "", base_url: "" }
     for line in lines.split("\n") {
         if line.starts_with(">") {
@@ -109,9 +116,8 @@ priv fn read_models(mut models: Vec<Model>, provider: str, lines: str, flags: Ve
             continue
         }
         let fields = line.split("|")
-        fields.reserve(9)
-        while fields.len() < 9 { fields.push("") }
         let set = std.num.parse_u64(fields[8]) ?? 0
+        let facts = sets.facts[(std.num.parse_u64(fields[9]) ?? 1) - 1].clone()
         models.push(Model {
             id: fields[0].clone(),
             name: if fields[1].is_empty() { fields[0].clone() } else { fields[1].clone() },
@@ -121,16 +127,20 @@ priv fn read_models(mut models: Vec<Model>, provider: str, lines: str, flags: Ve
             rate_tiers: [read_tier(tier) for tier in fields[5].split("/") if !tier.is_empty()],
             images: fields[6] == "i",
             efforts: read_efforts(fields[7], place.api),
-            cache_life: cache_life(provider, fields[0]),
-            compat: if set > 0 { flags[set - 1].clone() } else { .Null },
+            cache_life: cache_life(facts),
+            compat: if set > 0 { sets.flags[set - 1].clone() } else { .Null },
+            facts,
             ..place.clone()
         })
     }
 }
 
-/// Anthropic says how long it keeps a prompt. Others only might.
-priv fn cache_life(provider: str, id: str) -> CacheLife {
-    if provider == "anthropic" || (provider == "github-copilot" && id.starts_with("claude")) { CacheLife { short: 300, long: 3600 } } else { CacheLife {} }
+/// For how many seconds the provider keeps a prompt, where that is known.
+priv fn cache_life(facts: std.json.Value) -> CacheLife {
+    let .Some(life) = facts.get_view("promptCache") else { return CacheLife {} }
+    let short = if life.get_view("short") is .Some(n) { n.as_f64() ?? 0.0 } else { 0.0 }
+    let long = if life.get_view("long") is .Some(n) { n.as_f64() ?? 0.0 } else { 0.0 }
+    CacheLife { short: short.to_u64(), long: long.to_u64() }
 }
 
 priv fn read_rates(text: str) -> Rates {

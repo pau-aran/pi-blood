@@ -140,7 +140,9 @@ Escape closes the search. The mouse selects text, also in the editor and below i
 copied. With `fullscreenCopyOnSelect` `false` Ctrl-X copies it instead. A click opens a link.
 
 With `"notices": {"cacheMisses": true}` the conversation says when much of a prompt that the cache should have is billed
-again, and with `"compactionCosts": true` what the summaries of compactions and branches cost.
+again, with `"cacheWarming": true` what it costs to keep prompts there, with `"compactionCosts": true` what the summaries
+of compactions and branches cost, and with `"reasoningDrops": true` when Anthropic or OpenAI leaves out thinking of earlier
+replies. `/session` adds up what was billed again.
 
 Below the editor are the directory, the git branch and the session's name, then the tokens sent (`↑`), received (`↓`),
 read from the cache (`R`) and written to it (`W`), the share of the last request that the cache had (`CH`), the cost, with `(sub)` if a subscription pays, and
@@ -226,14 +228,15 @@ without rules has one color. The editor is
 between two rules in the color of the thinking level. It breaks long lines between words and takes up to three tenths
 of the screen; the rules then say how many rows are above and below. A click puts the cursor in the text. A backslash
 before Enter also makes a new line, for terminals that do not tell Shift-Enter from Enter. `editorPaddingX` (0 to 3)
-is the margin beside the text, and `showHardwareCursor` or `PI_HARDWARE_CURSOR=1` shows the terminal's own cursor in
+is the margin beside the text, `outputPad` (0 or 1) the one beside messages and tool output, and `showHardwareCursor` or `PI_HARDWARE_CURSOR=1` shows the terminal's own cursor in
 place of a block. While the model works, waits to retry or compacts, a sign
 turns on the upper rule beside what goes on.
 
 With `tuiMode` set to `regular`, or `--tui-mode regular`, the view stays on the terminal's main screen: it takes only the
 rows it needs, and what no longer fits goes into the terminal's own history, so that its scrolling, search and
-selection work. Images are not shown there. The history is written again when the terminal changes its size, or
-something in it changes, as with the key for full tool output. The usual full screen writes the conversation to the
+selection work. It begins below what the terminal shows already. The history is written again when the terminal changes its size, or
+something in it changes, as with the key for full tool output, or after Ctrl-Z. `terminal.clearOnShrink`, or
+`PI_CLEAR_ON_SHRINK=1`, does so too whenever the view gets shorter. The usual full screen writes the conversation to the
 main screen when it ends, unless `fullscreenExitOutput` is `"resume-hint"`. Both end with the command that goes on
 with the session.
 
@@ -553,7 +556,8 @@ those to `openai`, `openrouter`, `meta` and `github-copilot` can be renewed too.
 That model is `ollama/qwen2.5-coder:7b`. The fields are those of
 [Pi's reference](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models-configuration.md), also for the image and decision models
 that [scripts](docs/codemode.md#models) call;
-[PLAN.md](PLAN.md) lists what is left out. Keys and headers are written as in `auth.json`, but their commands run for every request.
+[PLAN.md](PLAN.md) lists what is left out. As in Pi, one wrong value makes the whole file unused, and a provider with a model that
+cannot work, such as one without an `api`, is left out; a warning says why. Keys and headers are written as in `auth.json`, but their commands run for every request.
 
 Programs that `pi_blood` starts see `AI_AGENT=pi` and `PI_CODING_AGENT=true`. Commands of the model's `bash` tool also see
 `PI_SESSION_ID`, `PI_SESSION_FILE` if the session is saved, `PI_PROVIDER`, `PI_MODEL` and `PI_REASONING_LEVEL`.

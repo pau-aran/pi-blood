@@ -1,0 +1,77 @@
+/// Which requests of a session were billed for what the provider's cache should have had.
+namespace pi_blood.coding_agent.session
+
+/// Fewer tokens than this are the rest behind the last mark of the cache.
+const MISS_LEAST: u64 = 1024
+
+/// A request, whose prompt the cache should have from then on. `model` is `provider/model-id`; `cached` is whether
+/// the provider has shown any sign of a cache.
+pub struct LastRequest { pub tokens: u64, pub model: str, pub at_ms: u64, pub cached: bool }
+
+/// Tokens that were billed again, what that cost beyond reading them from the cache, and what came before.
+@derive(Copy)
+pub struct Miss { pub tokens: u64, pub cost: f64, pub idle_ms: u64, pub is_other_model: bool }
+
+/// Puts the request for `message` in the place of the last. `read_price` is what a token from the cache costs, for
+/// when the reply does not show it.
+pub fn follow(mut last: Option<LastRequest>, message: pi_blood.ai.message.Assistant, read_price: f64) -> Option<Miss> {
+    let usage = message.usage
+    let tokens = usage.input + usage.cache_read + usage.cache_write
+    if tokens == 0 { return .None }
+    let model = "${message.provider}/${message.response_model.clone() ?? message.model}"
+    let was_cached = if last is .Some(before) { before.cached } else { false }
+    let cached = was_cached || usage.cache_read + usage.cache_write > 0
+    let old = std.mem.replace(mut last, .Some(LastRequest { tokens, model: model.clone(), at_ms: message.timestamp, cached }))
+    let .Some(before) = old else { return .None }
+    // Without any sign of a cache there is nothing to miss.
+    if !cached { return .None }
+    let missed = std.num.min(before.tokens, tokens).saturating_sub(usage.cache_read)
+    if missed <= MISS_LEAST { return .None }
+    let paid = usage.input + usage.cache_write
+    let price = if paid > 0 { (usage.cost.input + usage.cost.cache_write) / paid.to_f64() } else { 0.0 }
+    let from_cache = if usage.cache_read > 0 { usage.cost.cache_read / usage.cache_read.to_f64() } else { read_price }
+    .Some(Miss {
+        tokens: missed, cost: missed.to_f64() * std.num.max(price - from_cache, 0.0),
+        idle_ms: message.timestamp.saturating_sub(before.at_ms), is_other_model: model != before.model,
+    })
+}
+
+/// A request that only kept the prompt in the cache. `note` is what the entry says of it.
+pub struct Warming { pub cost: f64, pub note: str = "", pub last: Option<LastRequest> = .None }
+
+/// `.None` if `entry` is something else.
+pub fn warming_of(entry: std.json.Value) -> Option<Warming> {
+    if text_at(entry, "type") != .Some("usage") || text_at(entry, "kind") != .Some("cache_warm") { return .None }
+    let usage = pi_blood.coding_agent.message_json.usage_from(entry.get_view("usage")?)
+    let tokens = usage.input + usage.cache_read + usage.cache_write
+    let model = "${text_at(entry, "provider") ?? ""}/${text_at(entry, "model") ?? ""}"
+    let at_ms = std.num.max(millis(text_at(entry, "timestamp") ?? "") ?? 0, 0).to_u64()
+    let last: Option<LastRequest> = if tokens > 0 { Option.Some(LastRequest { tokens, model, at_ms, cached: true }) } else { .None }
+    .Some(Warming { cost: usage.cost.total, note: text_at(entry, "note") ?? "", last })
+}
+
+/// All misses of a session, on whatever branch.
+@derive(Copy)
+pub struct Waste { pub tokens: u64 = 0, pub cost: f64 = 0.0, pub misses: u64 = 0 }
+
+/// `read_price` tells what a token from the cache of a provider's model costs.
+@inline
+pub fn Session.cache_waste(s: Session, read_price: (str, str) -> f64) -> Waste {
+    let total = Waste {}
+    let last: Option<LastRequest> = .None
+    for entry in s.entries {
+        // A summary stands for what was there before.
+        if entry.kind is "compaction" | "branch_summary" { last = .None }
+        if warming_of(entry.value) is .Some(warming) && warming.last is .Some(request) { last = .Some(request.clone()) }
+        if entry.kind != "message" { continue }
+        let .Some(message) = entry.value.get_view("message") else { continue }
+        if text_at(message, "role") != .Some("assistant") { continue }
+        let .Some(.Assistant(reply)) = pi_blood.coding_agent.message_json.from_value(message) ?? .None else { continue }
+        if follow(mut last, reply, read_price(reply.provider, reply.model)) is .Some(miss) {
+            total.tokens += miss.tokens
+            total.cost += miss.cost
+            total.misses += 1
+        }
+    }
+    total
+}

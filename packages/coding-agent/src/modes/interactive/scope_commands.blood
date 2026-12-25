@@ -3,49 +3,51 @@ namespace pi_blood.coding_agent.interactive
 
 /// In front of the names, one to a line: only for this session.
 priv const FOR_NOW: str = "--set"
+/// In place of the names when no model is chosen, where nothing stands for all of them.
+priv const NONE_CHOSEN: str = "-"
 priv const SCOPE_ROWS: u64 = 8
 
-/// `level` is the thinking level that comes with the model, or empty.
+/// Without a `provider` it is a pattern of the settings that no model matches, in `id`.
 @derive(Eq)
-priv struct ScopedModel { priv provider: str, priv id: str, priv title: str, priv level: str = "" }
+priv struct ScopedModel { priv provider: str, priv id: str, priv title: str }
 
 priv struct ModelScope {
     priv models: Vec<ScopedModel> = [],
-    /// The names of those that are on, in order. `.None` when nothing limits them.
+    /// The names of those that are on, in order, and patterns that match none. `.None` when nothing limits them.
     priv enabled: Option<Vec<str>> = .None,
     priv unsaved: bool = false,
 }
 
-priv fn ScopedModel.name(m: ScopedModel) -> str { "${m.provider}/${m.id}" }
+priv fn ScopedModel.is_missing(m: ScopedModel) -> bool { m.provider.is_empty() }
+
+priv fn ScopedModel.name(m: ScopedModel) -> str { if m.is_missing() { m.id.clone() } else { "${m.provider}/${m.id}" } }
 
 priv fn model_scope(c: pi_blood.coding_agent.conversation.Conversation) -> ModelScope {
-    let scoped = c.scoped_models()
-    let models: Vec<ScopedModel> = []
-    for model in c.available_models() {
-        let level = ""
-        for choice in scoped {
-            if choice.model.provider == model.provider && choice.model.id == model.id && choice.thinking is .Some(own) { level = own.name() }
-        }
-        models.push(ScopedModel { provider: model.provider.clone(), id: model.id.clone(), title: if model.name.is_empty() { model.id.clone() } else { model.name.clone() }, level })
-    }
-    ModelScope { models, enabled: if c.has_scope() { .Some(["${choice.model.provider}/${choice.model.id}" for choice in scoped]) } else { .None } }
+    let models = [ScopedModel { provider: model.provider.clone(), id: model.id.clone(), title: model.label() } for model in c.available_models()]
+    if c.has_scope() { return ModelScope { models, enabled: .Some([choice.model.key() for choice in c.scoped_models()]) } }
+    let patterns = c.settings.enabled_models()
+    if patterns.is_empty() { return ModelScope { models } }
+    let missing: Vec<str> = []
+    let names = [choice.model.key() for choice in c.registry.scope_with(patterns, mut missing)]
+    names.append_cloned(missing)
+    ModelScope { models, enabled: .Some(names) }
 }
 
 priv fn ModelScope.is_on(scope: ModelScope, name: str) -> bool {
     if scope.enabled is .Some(names) { names.contains(name) } else { true }
 }
 
-/// The places of the models: those that are on in their own order, then the others in the usual one.
-priv fn ModelScope.order(scope: ModelScope) -> Vec<u64> {
-    let .Some(names) = scope.enabled else { return [i for i in 0..scope.models.len()] }
-    let order: Vec<u64> = []
+priv fn ModelScope.has(scope: ModelScope, name: str) -> bool { scope.models.any { m => m.name() == name } }
+
+/// What the list shows: what is on in its own order, then the other models in the usual one.
+priv fn ModelScope.rows(scope: ModelScope) -> Vec<ScopedModel> {
+    let .Some(names) = scope.enabled else { return scope.models.clone() }
+    let rows: Vec<ScopedModel> = []
     for name in names {
-        if scope.models.find_index({ m => m.name() == name }) is .Some(i) { order.push(i) }
+        rows.push(if scope.models.find_index({ m => m.name() == name }) is .Some(i) { scope.models[i].clone() } else { ScopedModel { provider: "", id: name.clone(), title: "" } })
     }
-    for i in 0..scope.models.len() {
-        if !names.contains(scope.models[i].name()) { order.push(i) }
-    }
-    order
+    for m in scope.models { if !names.contains(m.name()) { rows.push(m.clone()) } }
+    rows
 }
 
 /// Switches the models `names` on or off.
@@ -58,26 +60,23 @@ priv fn ModelScope.switch(mut scope: ModelScope, names: Vec<str>, on: bool) {
         now.retain { name => !names.contains(name) }
     }
     // With every model on there is no order to keep.
-    scope.enabled = if now.len() == scope.models.len() && on { .None } else { .Some(now) }
+    let is_all = on && now.len() == scope.models.len() && now.all({ name => scope.has(name) })
+    scope.enabled = if is_all { .None } else { .Some(now) }
 }
 
 priv fn refresh_scope(mut d: Dialog) {
-    let shown = [d.scope.models[i].clone() for i in d.scope.order()]
+    let shown = d.scope.rows()
     d.values = [m.name() for m in shown]
     let selected = d.picker.position()
-    d.picker.replace([pi_blood.tui.PickerItem { text: m.id.clone(), search: "${m.id} ${m.provider} ${m.name()} ${m.provider} ${m.id} ${m.title}" } for m in shown])
+    d.picker.replace([pi_blood.tui.PickerItem { text: m.id.clone(), search: if m.is_missing() { m.id.clone() } else { "${m.id} ${m.provider} ${m.name()} ${m.provider} ${m.id} ${m.title}" } } for m in shown])
     let matches = d.picker.matches()
     if selected < matches.len() { d.picker.select(matches[selected]) }
 }
 
-/// The models that are on with their levels, one to a line. Nothing stands for every model.
+/// The models that are on, one to a line. Nothing stands for every model. As in Pi, levels are left out.
 priv fn scope_names(scope: ModelScope) -> str {
     let .Some(names) = scope.enabled else { return "" }
-    let lines: Vec<str> = []
-    for m in [scope.models[i].clone() for i in scope.order()] {
-        if names.contains(m.name()) { lines.push(if m.level.is_empty() { m.name() } else { "${m.name()}:${m.level}" }) }
-    }
-    std.text.join(lines, "\n")
+    if names.is_empty() { NONE_CHOSEN } else { std.text.join(names, "\n") }
 }
 
 /// Returns whether `event` is a key for the list of models. A change counts at once, but only for the
@@ -88,7 +87,7 @@ priv fn scope_key(mut s: ViewState, mut d: Dialog, event: terminal.Event, mut re
         request = run_quietly(mut s, "/scoped-models", "$SAVE ${scope_names(d.scope)}")
         return true
     }
-    let all = [m.name() for m in d.scope.models]
+    let all = [m.name() for m in d.scope.rows()]
     for (action, on) in [("app.models.enableAll", true), ("app.models.clearAll", false)] {
         if is_key(s.keys, action, event) {
             d.scope.switch(if d.picker.query.is_empty() { all } else { [d.values[i].clone() for i in d.picker.matches()] }, on)
@@ -110,6 +109,7 @@ priv fn scope_key(mut s: ViewState, mut d: Dialog, event: terminal.Event, mut re
     if toggles {
         d.scope.switch([name.clone()], !d.scope.is_on(name))
     } else {
+        if !d.scope.has(name) { return true }
         let provider = name[..name.find("/") ?? name.len()].clone()
         let names = [m.name() for m in d.scope.models if m.provider == provider]
         let on = names.any({ other => !d.scope.is_on(other) })
@@ -145,24 +145,41 @@ priv fn scope_panel(mut p: Page, d: Dialog) {
     p.blank()
     p.input(d.picker.query)
     p.blank()
-    let shown = [d.scope.models[i].clone() for i in d.scope.order()]
+    let shown = d.scope.rows()
     let matches = d.picker.matches()
     let (start, end) = d.picker.window()
     for at in start..end {
         let m = shown[matches[at]]
-        p.wrapped(model_row(p, at == d.picker.position(), d.scope.is_on(m.name()), m.id, m.title, m.provider))
+        let is_selected = at == d.picker.position()
+        p.wrapped(if m.is_missing() { missing_row(p, is_selected, m.id) } else { model_row(p, is_selected, d.scope.is_on(m.name()), m.id, m.title, m.provider) })
     }
     p.count(d.picker)
-    about_model(mut p, if d.picker.selected() is .Some(i) { .Some(shown[i].title.clone()) } else { .None })
+    if d.picker.selected() is .Some(i) && shown[i].is_missing() {
+        p.blank()
+        p.text("  No model matches this", "muted")
+    } else {
+        about_model(mut p, if d.picker.selected() is .Some(i) { .Some(shown[i].title.clone()) } else { .None })
+    }
     p.blank()
     p.text("  The list of models is up to date.", "success")
     let keys = p.hint([("tui.select.confirm", "toggle"), ("app.models.enableAll", "all"), ("app.models.clearAll", "clear"), ("app.models.toggleProvider", "provider")])
     let order = "${key_title(p.keys, "app.models.reorderUp")}/${key_title(p.keys, "app.models.reorderDown")} reorder"
-    let count = if d.scope.enabled is .Some(names) { "${names.len()}/${shown.len()} enabled" } else { "all enabled" }
+    let missing = shown.filter({ m => m.is_missing() }).len()
+    let count = if d.scope.enabled is .Some(names) { "${names.len() - missing}/${d.scope.models.len()} enabled${if missing > 0 { " · $missing unavailable" } else { "" }}" } else { "all enabled" }
     let foot: Vec<pi_blood.tui.StyledText> = [part("  $keys · $order · ${p.hint([("app.models.save", "save")])} · $count", p.theme.style("dim"))]
     if d.scope.unsaved { foot.push(part(" (unsaved)", p.theme.style("warning"))) }
     p.wrapped(foot)
     p.rule()
+}
+
+/// A pattern that no model matches.
+priv fn missing_row(p: Page, is_selected: bool, pattern: str) -> Vec<pi_blood.tui.StyledText> {
+    let accent = p.theme.style("accent")
+    [
+        part(if is_selected { "→ " } else { "  " }, accent), part("  ", accent),
+        part(pi_blood.tui.one_line(pattern), tui.Style { strike: true, ..if is_selected { accent } else { tui.Style {} } }),
+        part(" [unavailable]", p.theme.style("muted")),
+    ]
 }
 
 /// Returns what to tell the user; nothing when a dialog opens.
@@ -180,16 +197,17 @@ priv fn run_scope_command(mut c: pi_blood.coding_agent.conversation.Conversation
         send_update(reporter, .Open(d))
         return ""
     }
-    let patterns = [name.trim() for name in names.split("\n") if !name.trim().is_empty()]
+    let patterns: Vec<str> = if names.trim() == NONE_CHOSEN { [] } else { [name.trim() for name in names.split("\n") if !name.trim().is_empty()] }
     if to_save.is_some() {
         let list: Vec<std.json.Value> = [.Str(pattern.clone()) for pattern in patterns]
         // Every model is what the settings mean without the key.
-        let names = [model.key() for model in c.available_models()]
-        let is_all = patterns.len() == names.len() && patterns.all({ pattern => names.contains(pattern) })
-        save_value(c, "enabledModels", if patterns.is_empty() || is_all { .Null } else { .List { items: list.items } })?
+        save_value(c, "enabledModels", if names.trim().is_empty() { .Null } else { .List { items: list.items } })?
         c.reload_settings()?
     }
-    c.set_scope(patterns)
+    // Switching off every model that is there limits nothing, and neither does having all of them on.
+    let known = [model.key() for model in c.available_models()]
+    let is_choice = patterns.any({ pattern => known.contains(pattern) }) && known.any({ name => !patterns.contains(name) })
+    c.set_scope(if is_choice { patterns } else { [] })
     if to_save.is_none() { return "" }
     "Saved the choice of models to the settings"
 }

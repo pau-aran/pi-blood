@@ -20,7 +20,7 @@ test "/scoped-models limits and orders what the model keys go through" {
 priv fn scope_screen(enabled: Option<Vec<str>>) -> Screen {
     let screen = open_screen(100, 30)
     let models: Vec<ScopedModel> = [
-        ScopedModel { provider: "a", id: "one", title: "One" }, ScopedModel { provider: "a", id: "two", title: "The Second", level: "high" },
+        ScopedModel { provider: "a", id: "one", title: "One" }, ScopedModel { provider: "a", id: "two", title: "The Second" },
         ScopedModel { provider: "b", id: "one", title: "" },
     ]
     let d = Dialog { scope: ModelScope { models, enabled: enabled.clone() }, ..new_dialog(.Scope, pi_blood.tui.new_picker("", []), []) }
@@ -32,20 +32,20 @@ priv fn scope_screen(enabled: Option<Vec<str>>) -> Screen {
 
 test "models are switched by provider or by match, moved and saved" {
     let screen = scope_screen(.Some([]))
-    assert send_keys(mut screen, "\u{10}") == [Request.Submit("/scoped-models --set a/one\na/two:high")]
+    assert send_keys(mut screen, "\u{10}") == [Request.Submit("/scoped-models --set a/one\na/two")]
     assert screen.app.contains("→ ✓ one [a]\n  ✓ two (The Second) [a]\n    one [b]\n\n  Model Name: One")
     // What happens while the last change is on its way takes the place of what waits.
-    assert send_keys(mut screen, "\u{1b}[1;3B") == [] && screen.state.after_turn == ["/scoped-models --set a/two:high\na/one"]
+    assert send_keys(mut screen, "\u{1b}[1;3B") == [] && screen.state.after_turn == ["/scoped-models --set a/two\na/one"]
     assert screen.app.contains("  ✓ two (The Second) [a]\n→ ✓ one [a]")
     assert screen.app.contains("Alt+Up/Alt+Down reorder · Ctrl+S save") && screen.app.contains("2/3 enabled (unsaved)")
-    assert send_keys(mut screen, "\u{13}") == [] && screen.state.after_turn == ["/scoped-models --save a/two:high\na/one"]
+    assert send_keys(mut screen, "\u{13}") == [] && screen.state.after_turn == ["/scoped-models --save a/two\na/one"]
     assert !screen.app.contains("(unsaved)") && screen.state.dialog.is_some()
 }
 
 test "without a limit switching one off leaves the others on, and nothing can be moved" {
     let screen = scope_screen(.None)
     assert send_keys(mut screen, "\u{1b}[1;3B") == [] && screen.app.contains("· all enabled")
-    assert send_keys(mut screen, "\r") == [Request.Submit("/scoped-models --set a/two:high\nb/one")]
+    assert send_keys(mut screen, "\r") == [Request.Submit("/scoped-models --set a/two\nb/one")]
     assert screen.app.contains("→ ✓ two (The Second) [a]\n  ✓ one [b]\n    one [a]")
     let _ = send_keys(mut screen, "\u{1}")
     assert screen.app.contains("· all enabled (unsaved)")
@@ -69,15 +69,42 @@ test "saving the models writes the setting" {
         defer std.sync.Channel.release(move updates)
         let reporter = Reporter { updates: updates.sink(), waker: wake.waker() }
         defer close_reporter(move reporter)
-        assert run_scope_command(mut c, "--save anthropic/claude-sonnet-5-6:low", reporter)? .starts_with("Saved")
-        assert c.settings.enabled_models() == ["anthropic/claude-sonnet-5-6:low"]
+        assert run_scope_command(mut c, "--save anthropic/claude-sonnet-5-6", reporter)? .starts_with("Saved")
+        assert c.settings.enabled_models() == ["anthropic/claude-sonnet-5-6"]
         let scope = model_scope(c)
-        assert scope.enabled == .Some(["anthropic/claude-sonnet-5-6"]) && scope_names(scope) == "anthropic/claude-sonnet-5-6:low"
+        assert scope.enabled == .Some(["anthropic/claude-sonnet-5-6"]) && scope_names(scope) == "anthropic/claude-sonnet-5-6"
         // A default that is out of scope comes into it.
         for _ in 0..2 { let _ = run_model_command(mut c, "--save anthropic/claude-haiku-5-5", reporter)? }
-        assert c.settings.enabled_models() == ["anthropic/claude-sonnet-5-6:low", "anthropic/claude-haiku-5-5"] && c.scoped_models().len() == 2
-        let _ = run_scope_command(mut c, "--save ${std.text.join([model.key() for model in c.available_models()], "\n")}", reporter)?
+        assert c.settings.enabled_models() == ["anthropic/claude-sonnet-5-6", "anthropic/claude-haiku-5-5"] && c.scoped_models().len() == 2
+        let _ = run_scope_command(mut c, "--save", reporter)?
         assert !std.sys.Fs.read_text(dir.join("settings.json")?)?.contains("enabledModels")
+        // Nothing chosen is not the same as everything, though both let the keys go through all.
+        let _ = run_scope_command(mut c, "--save -", reporter)?
+        assert std.sys.Fs.read_text(dir.join("settings.json")?)?.contains("\"enabledModels\": []") && !c.has_scope() && model_scope(c).enabled.is_none()
         assert run_scope_command(mut c, "--set", reporter)? == "" && !c.has_scope()
+    }
+}
+
+test "patterns that match nothing are listed as unavailable, and stay when others are chosen" {
+    let screen = scope_screen(.Some(["gone/z", "nope*"]))
+    assert screen.app.contains("→   gone/z [unavailable]\n    nope* [unavailable]\n    one [a]")
+    assert screen.app.contains("No model matches this") && screen.app.contains("0/3 enabled · 2 unavailable")
+    // There is no provider to switch.
+    assert send_keys(mut screen, "\u{10}") == []
+    assert send_keys(mut screen, "\u{1b}[B\u{1b}[B\r") == [Request.Submit("/scoped-models --set gone/z\nnope*\na/one")]
+    assert screen.app.contains("→ ✓ one [a]") && screen.app.contains("1/3 enabled · 2 unavailable (unsaved)")
+    assert send_keys(mut screen, "\u{18}\u{13}") == []
+    assert screen.state.after_turn == ["/scoped-models --save -"]
+}
+
+test "the settings say which patterns are listed, unless something limits the models" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("scope")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.write_text(dir.join("settings.json")?, r#"{"enabledModels":["gone/z","nope*","gone/z"]}"#)?
+        let c = pi_blood.coding_agent.conversation.start_with(dir.path(), dir.path())?
+        assert model_scope(c).enabled == .Some(["gone/z", "nope*"])
+        c.set_scope(["gone/z", "anthropic/claude-sonnet-5-6"])
+        assert model_scope(c).enabled == .Some(["anthropic/claude-sonnet-5-6"])
     }
 }

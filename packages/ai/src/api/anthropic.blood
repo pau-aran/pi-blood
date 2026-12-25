@@ -9,6 +9,8 @@ priv struct Decoder {
     priv bills: bool = false,
     priv open: Vec<(u64, u64)> = [],
     priv started: bool = false,
+    /// What Anthropic last said it left out or changed.
+    priv changes: Option<std.json.Value> = .None,
     priv done: bool = false,
 }
 
@@ -33,6 +35,7 @@ priv fn Decoder.apply(mut d: Decoder, event: http.SseEvent) fails { std.json.Bad
         "message_start" => {
             d.started = true
             let message = data.field("message")?
+            d.note_changes(message)?
             d.b.reply.identify(message.opt_str("id")?, message.opt_str("model")?)
             d.b.reply.usage.cache_write_1h = .Some(0)
             read_usage(mut d.b.reply.usage, message.field("usage")?)?
@@ -48,14 +51,27 @@ priv fn Decoder.apply(mut d: Decoder, event: http.SseEvent) fails { std.json.Bad
                 d.open = d.open.filter { pair => pair.0 != index }
             }
         },
-        "message_delta" => d.apply_stop(data)?,
-        "message_stop" => d.done = true,
+        "message_delta" => {
+            d.note_changes(data)?
+            d.apply_stop(data)?
+        },
+        "message_stop" => {
+            d.done = true
+            if d.changes is .Some(changes) && d.b.reply.stop != .Error { pi_blood.ai.diagnostics.note(mut d.b.reply, "anthropic_input_transformations", changes) }
+        },
         "error" => {
             let failure = pi_blood.ai.provider.reported_error(d.provider, data)?
             d.fail_reply(failure.stop, failure.error, failure.retryable)
         },
         _ => {},
     }
+}
+
+/// Thinking that the model did not get, because it is another's or what came before it has changed.
+/// https://platform.claude.com/docs/en/build-with-claude/extended-thinking
+priv fn Decoder.note_changes(mut d: Decoder, data: std.json.Cursor) fails { std.json.Bad } {
+    let .Some(list) = data.opt_field("input_transformations")? else { return }
+    d.changes = pi_blood.ai.diagnostics.transformations(list, ["type", "path", "reason"], { _ => true })?
 }
 
 priv fn Decoder.place(d: Decoder, index: u64) -> Option<u64> {
@@ -173,7 +189,7 @@ pub fn stream(
         if d.started && !d.done { d.fail_reply(.Error, "the reply ended before it was complete", true) }
     } catch {
         std.json.Bad { .. } => d.fail_reply(.Error, "a tool's parameters are not valid JSON"),
-        pi_blood.ai.provider.Failure { stop, error, retryable, refusal } => {
+        pi_blood.ai.provider.Failure { stop, error, retryable, refusal, .. } => {
             d.fail_reply(stop, error, retryable)
             d.b.reply.refusal = refusal
         },
