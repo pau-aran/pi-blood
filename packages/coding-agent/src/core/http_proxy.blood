@@ -1,0 +1,201 @@
+/// Requests through a proxy, which `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` name, or the setting
+/// `httpProxy`. As in Pi, plain HTTP goes through a tunnel (`CONNECT`) too.
+///
+/// The HTTP client looks a name up and then connects to an address. `ProxiedNames` answers with an address
+/// of its own making, by which `Tunnels` finds the name again to give it to the proxy.
+namespace pi_blood.coding_agent.http_proxy
+
+/// `login` is ready for the header, or empty.
+@derive(Eq)
+priv struct Proxy { priv host: str, priv port: u16, priv login: str }
+
+/// A host that needs no proxy. `port` 0 stands for all of them.
+priv struct Exempt { priv host: str, priv port: u16, priv only_below: bool }
+
+pub struct Routes { priv plain: Option<Proxy> = .None, priv secure: Option<Proxy> = .None, priv exempt: Vec<Exempt> = [] }
+
+/// `setting` counts for the variables that are not set.
+pub fn routes_of(env: std.sys.EnvMap, setting: str) -> Routes fails { pi_blood.coding_agent.settings.InvalidSetting } {
+    let plain = proxy_at(env.get("http_proxy") ?? env.get("HTTP_PROXY") ?? setting.trim())?
+    let secure = proxy_at(env.get("https_proxy") ?? env.get("HTTPS_PROXY") ?? setting.trim())?
+    let exempt: Vec<Exempt> = []
+    for entry in (env.get("no_proxy") ?? env.get("NO_PROXY") ?? "").replace(",", " ").split_whitespace() { exempt.push(exempt_of(entry)) }
+    Routes { secure: if secure.is_some() { secure } else { plain.clone() }, plain, exempt }
+}
+
+priv fn proxy_at(text: str) -> Option<Proxy> fails { pi_blood.coding_agent.settings.InvalidSetting } {
+    if text.is_empty() { return .None }
+    let url = std.url.parse(text) catch { std.Malformed { .. } => fail not_usable(text) }
+    if url.scheme != "http" || url.host.is_empty() { fail not_usable(text) }
+    let login = ""
+    if !url.userinfo.is_empty() {
+        let (user, password) = ("", "")
+        std.url.decode_component(url.username(), mut user) catch { std.Malformed { .. } => fail not_usable(text) }
+        std.url.decode_component(url.password(), mut password) catch { std.Malformed { .. } => fail not_usable(text) }
+        login = std.enc.base64_str(std.bytes.of_str("$user:$password").view_of(), .Standard)
+    }
+    .Some(Proxy { host: url.host.clone(), port: url.port ?? 80, login })
+}
+
+/// Does not repeat the address, which may have a password in it.
+priv fn not_usable(text: str) -> pi_blood.coding_agent.settings.InvalidSetting {
+    let about = if text.starts_with("https:") || text.starts_with("socks") { "only proxies that start with http:// can be used" } else { "expected http://host:port" }
+    pi_blood.coding_agent.settings.InvalidSetting { message: "HTTP_PROXY, HTTPS_PROXY or httpProxy: $about" }
+}
+
+priv fn exempt_of(entry: str) -> Exempt {
+    let (host, port) = (entry.clone(), 0u16)
+    if entry.starts_with("[") {
+        let end = entry.find("]") ?? entry.len()
+        host = entry[1..end].clone()
+        port = port_in(entry[std.num.min(end + 2, entry.len())..])
+    } else if entry.split(":").len() == 2 {
+        let at = entry.find(":") ?? 0
+        let found = port_in(entry[at + 1..])
+        if found != 0 {
+            host = entry[..at].clone()
+            port = found
+        }
+    }
+    let only_below = entry.starts_with("*") && host != "*"
+    let bare = (try std.text.strip_prefix((try std.text.strip_prefix(host, "*")).ok().filter({ rest => rest.starts_with(".") }) ?? host, ".")).ok() ?? host
+    Exempt { host: host_name(bare), port, only_below }
+}
+
+priv fn port_in(text: str) -> u16 { (try std.num.parse_u16(text)).ok() ?? 0 }
+
+/// In lower case, and without brackets and the dot of a full name.
+priv fn host_name(host: str) -> str {
+    let name = std.text.ascii_lower_str(host)
+    if name.starts_with("[") && name.ends_with("]") { name = name[1..name.len() - 1].clone() }
+    if name.len() > 1 && name.ends_with(".") { name[..name.len() - 1].clone() } else { name }
+}
+
+pub fn Routes.is_empty(r: Routes) -> bool { r.plain.is_none() && r.secure.is_none() }
+
+/// The proxy for connections to `host`. If nobody said whether they use TLS, only port 80 and this machine
+/// are taken for plain HTTP.
+fn Routes.proxy_for(r: Routes, host: str, port: u16, said_plain: Option<bool> = .None) -> Option<Proxy> {
+    let name = host_name(host)
+    if r.exempt.any({ rule => rule.covers(name, port) }) { return .None }
+    let is_plain = said_plain ?? port == 80 || name == "localhost" || name == "::1" || name.starts_with("127.")
+    if is_plain { r.plain.clone() } else { r.secure.clone() }
+}
+
+priv fn Exempt.covers(e: Exempt, name: str, port: u16) -> bool {
+    if e.port != 0 && e.port != port { return false }
+    e.host == "*" || !e.only_below && name == e.host || name.ends_with(".${e.host}")
+}
+
+/// The names behind the addresses that were made up.
+pub struct Names {
+    priv found: Vec<str>,
+    /// Whether the last request to `host:port` was plain HTTP, which the connection does not tell.
+    priv plain: Map<str, bool>,
+}
+
+pub fn no_names() -> Names { Names { found: [], plain: Map.new() } }
+
+priv fn note(mut names: Names, request: http.ClientRequest) {
+    let url = std.url.parse(request.url) ?? return
+    let is_plain = url.scheme == "http"
+    names.plain.insert("${host_name(url.host)}:${url.port ?? if is_plain { 80 } else { 443 }}", is_plain)
+}
+
+/// `http.Client`, with a note of which requests are plain HTTP for `Tunnels`.
+pub layer Noted(names: std.sync.Shared<std.sync.Mutex<Names>>): http.Client needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        std.sync.Shared.with_mutex(names) { known => note(mut known, req) }
+        http.Client.open(req)?
+    }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        std.sync.Shared.with_mutex(names) { known => for req in reqs { note(mut known, req) } }
+        http.Client.execute_all(reqs, max_in_flight)
+    }
+    ..
+}
+
+/// `11.0.0.0`: public, so that no check for private addresses gets in the way, and never connected to.
+priv const FIRST_ADDRESS: u32 = 0x0b00_0000
+priv const MOST_NAMES: u64 = 0xff_ffff
+
+priv fn address_of(mut names: Names, host: str) -> str {
+    let at = names.found.find_index({ name => name == host }) ?? names.found.len()
+    if at == names.found.len() { names.found.push(host.clone()) }
+    std.sys.Ipv4Addr.from_bits(FIRST_ADDRESS + std.num.min(at, MOST_NAMES).to_u32()).text()
+}
+
+priv fn name_at(names: Names, address: std.sys.SocketAddr) -> Option<(str, u16)> {
+    let .V4 { ip, port } = address else { return .None }
+    if ip.bits() < FIRST_ADDRESS { return .None }
+    let at = (ip.bits() - FIRST_ADDRESS).to_u64()
+    if at < names.found.len() { .Some((names.found[at].clone(), port)) } else { .None }
+}
+
+pub layer ProxiedNames(routes: Routes, names: std.sync.Shared<std.sync.Mutex<Names>>): http.HostLookup needs { http.HostLookup } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        if routes.is_empty() { return http.HostLookup.resolve(host)? }
+        [std.sync.Shared.with_mutex(names) { known => address_of(mut known, host) }]
+    }
+}
+
+pub layer Tunnels(routes: Routes, names: std.sync.Shared<std.sync.Mutex<Names>>): std.sys.Net
+    needs { std.sys.Net, std.sys.Clock, std.sys.Dns }
+{
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        if routes.is_empty() { return std.sys.Net.connect_start(addr)? }
+        let .Some((host, port)) = std.sync.Shared.with_mutex(names) { known => name_at(known, addr) } else { return std.sys.Net.connect_start(addr)? }
+        let said_plain: Option<bool> = std.sync.Shared.with_mutex(names) { known => known.plain.lookup("${host_name(host)}:$port") }
+        let .Some(proxy) = routes.proxy_for(host, port, said_plain) else { return std.sys.Net.connect_start(first_address(host, port)?)? }
+        std.os.TcpConnectStart.Connected { fd: tunnel(proxy, host, port)? }
+    }
+    ..
+}
+
+/// Asks the system, not `ProxiedNames`.
+priv fn first_address(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys.Dns } fails { std.sys.IoError } {
+    if (try std.sys.Ipv4Addr.parse(host)) is .Ok(ip) { return std.sys.SocketAddr.v4(ip, port) }
+    let found = std.sys.Dns.resolve(host_name(host)) catch { _ => fail trouble(.NotFound, host) }
+    for text in found {
+        if (try std.sys.Ipv4Addr.parse(text)) is .Ok(ip) { return std.sys.SocketAddr.v4(ip, port) }
+    }
+    fail trouble(.NotFound, host)
+}
+
+priv fn trouble(kind: std.sys.IoKind, about: str) -> std.sys.IoError { std.sys.IoError { kind, path: about.clone() } }
+
+/// For the proxy to be there and to answer.
+priv const PATIENCE_NS: u64 = 10_000_000_000
+priv const LONGEST_ANSWER: u64 = 16_384
+
+/// A connection to `host` through `proxy`, in which nothing of the host has been read.
+fn tunnel(proxy: Proxy, host: str, port: u16) -> std.os.Fd from {} needs { std.sys.Net, std.sys.Clock, std.sys.Dns } fails { std.sys.IoError } {
+    let place = "proxy ${proxy.host}:${proxy.port}"
+    let fd = std.sys.Net.connect(first_address(proxy.host, proxy.port)?, .Some(std.os.Timespec { sec: 10, nsec: 0 })) catch {
+        std.sys.IoError { kind, .. } => fail trouble(kind, place),
+    }
+    errdefer std.sys.Net.close_quiet(move fd)
+    let target = if host.contains(":") && !host.starts_with("[") { "[$host]:$port" } else { "$host:$port" }
+    let login = if proxy.login.is_empty() { "" } else { "Proxy-Authorization: Basic ${proxy.login}\r\n" }
+    std.sys.Net.send(fd, std.bytes.of_str("CONNECT $target HTTP/1.1\r\nHost: $target\r\n$login\r\n").view_of())?
+    std.sys.Net.set_nonblocking(fd, true)?
+    let said = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + PATIENCE_NS
+    // Byte by byte, because what follows belongs to the host.
+    while !said.view_of().ends_with(b"\r\n\r\n") {
+        if said.len() > LONGEST_ANSWER { fail trouble(.Invalid, place) }
+        let count = std.sys.Net.recv_upto(fd, mut said, 1) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                if std.sys.Clock.now() > deadline { fail trouble(.TimedOut, place) }
+                std.sys.Clock.sleep(std.time.millis(2))
+                continue
+            },
+            _ => ?,
+        }
+        if count == 0 { fail trouble(.UnexpectedEof, place) }
+    }
+    let answer = std.text.from_utf8_lossy(said.view_of())
+    let status = answer.split(" ")
+    if status.len() < 2 || !status[1].starts_with("2") { fail trouble(.Denied, "$place answered ${answer.lines()[0]}") }
+    fd
+}

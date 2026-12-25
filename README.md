@@ -93,10 +93,6 @@ are optional.
 
 What a cloud lends is used until five minutes before it ends, and then asked for again.
 
-Requests go through the proxy that `HTTP_PROXY`, `HTTPS_PROXY` or `NO_PROXY` say, also written in small letters, which come
-first. `"httpProxy": "http://proxy:3128"` in `~/.pi/agent/settings.json` is for both when there is no variable, and commands
-see it as the variables. A proxy has to be asked over HTTP, not over TLS or SOCKS; a user and a password can be in its address.
-
 Keys can also be in a file, and other models added: see [Models and keys](#models-and-keys).
 
 Blood's TLS is unaudited, so use a separate key with a low spending limit.
@@ -423,6 +419,9 @@ An exported page holds the whole session, with its other branches folded. Read i
 
 Prompts are cached at the provider. `PI_CACHE_RETENTION=long` keeps Anthropic's for an hour instead of five
 minutes, at a higher price.
+
+`HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` count, in either case of letters, and `httpProxy` in the settings of the
+agent directory stands in for the first two, also for the commands that run. The proxy has to be an `http://` one that allows tunnels (`CONNECT`).
 
 ## Models and keys
 
