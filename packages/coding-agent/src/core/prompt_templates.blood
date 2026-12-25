@@ -74,19 +74,21 @@ priv fn add_template(path: str, origin: pi_blood.coding_agent.resources.Origin, 
             return
         }
     }
-    let text = try { std.sys.Fs.read_text(path)? } catch {
-        std.sys.IoError { .. } => {
-            report(mut found, .Prompt, path, "cannot be read", "cannot read prompt template $path")
-            return
-        },
-        std.Malformed { .. } => {
-            report(mut found, .Prompt, path, "not UTF-8", "prompt template $path is not UTF-8")
-            return
-        },
+    let .Ok(file) = try std.sys.Fs.read(path) else {
+        report(mut found, .Prompt, path, "cannot be read", "cannot read prompt template $path")
+        return
     }
-    let template = parse_template(name, path, text)
-    template.origin = origin.clone()
-    found.templates.push(template)
+    let front = pi_blood.coding_agent.frontmatter.read(std.text.from_utf8_lossy(file))
+    if front.problem is .Some(why) {
+        report(mut found, .Prompt, path, why, "skipped $path: $why")
+        return
+    }
+    let description = front.text("description")
+    if description.is_empty() { description = first_line(front.body) }
+    let hint = front.text("argument-hint")
+    found.templates.push(PromptTemplate {
+        name, description, argument_hint: if hint.is_empty() { .None } else { .Some(hint) }, content: front.body.clone(), path: path.clone(), origin: origin.clone(),
+    })
 }
 
 priv fn template_name(path: str) -> str {
@@ -94,28 +96,18 @@ priv fn template_name(path: str) -> str {
     if file.ends_with(".md") { file[0..file.len() - 3].clone() } else { file }
 }
 
-priv fn parse_template(name: str, path: str, text: str) -> PromptTemplate {
-    let (description, argument_hint, content) = match pi_blood.coding_agent.skills.split_frontmatter(text) {
-        .Some((front, body)) => {
-            let desc = pi_blood.coding_agent.skills.frontmatter_field(front, "description")
-            let raw_hint = pi_blood.coding_agent.skills.frontmatter_field(front, "argument-hint")
-            let hint: Option<str> = if raw_hint.is_empty() { .None } else { .Some(raw_hint) }
-            (desc, hint, body)
-        },
-        .None => {
-            let body = if text.starts_with("\u{FEFF}") { text["\u{FEFF}".len()..text.len()].clone() } else { text.clone() }
-            let hint: Option<str> = .None
-            ("", hint, body)
-        },
-    }
-    if description.is_empty() { description = first_non_empty_line(content) }
-    PromptTemplate { name: name.clone(), description, argument_hint, content, path: path.clone() }
-}
-
-priv fn first_non_empty_line(text: str) -> str {
-    for line in text.lines() {
-        let trimmed = line.trim()
-        if !trimmed.is_empty() { return trimmed }
+/// The first line of `text` that is not empty, cut as Pi cuts it: after 60 units of UTF-16.
+priv fn first_line(text: str) -> str {
+    for line in text.split("\n") {
+        if line.trim().is_empty() { continue }
+        let kept = ""
+        let units: u64 = 0
+        for c in line.chars() {
+            units += if c > 0xFFFF { 2 } else { 1 }
+            if units > 60 { return "$kept..." }
+            kept.push_char(c)
+        }
+        return kept
     }
     ""
 }

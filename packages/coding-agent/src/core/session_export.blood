@@ -29,38 +29,163 @@ priv fn refuse_own_file(s: Session, path: str) needs { std.sys.Fs } fails { std.
     }
 }
 
-const STYLE: str = """
-    :root { color-scheme: light dark; --line: #8885; --soft: #8881; --accent: #2a7f62; }
-    body { font: 16px/1.5 system-ui, sans-serif; max-width: 54rem; margin: 2rem auto; padding: 0 1rem; }
-    header { border-bottom: 1px solid var(--line); margin-bottom: 1.5rem; }
-    article, .branch { border-left: 3px solid var(--line); margin: 1rem 0; padding: .25rem 1rem; }
-    article.user { border-color: var(--accent); background: var(--soft); }
-    article.failed { border-color: #c0392b; }
-    h2 { font-size: .8rem; margin: .25rem 0; opacity: .7; }
-    pre { font: .85rem/1.45 ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
-    pre.text { font: inherit; margin: .5rem 0; }
-    summary { cursor: pointer; }
-    img { max-width: 100%; }
-    .label { background: var(--accent); color: #fff; border-radius: .25rem; padding: 0 .4rem; }
-    """
-
-/// The current branch, then every branch that leaves it, folded. Everything from the session is
-/// escaped, and the page may run no script and load nothing.
+/// The current branch, then every branch that leaves it, folded, and beside them the list of all
+/// entries. Everything from the session is escaped, the page loads nothing, and only its own script
+/// runs, by its hash.
 priv fn html(s: Session) -> str {
-    let (main, sides) = branches_html(s)
+    let tree = s.tree()
+    let (main, sides) = branches_html(s, tree)
     let title = escape(s.name() ?? "Session ${s.id}")
-    let policy = "default-src 'none'; style-src 'unsafe-inline'; img-src data:"
+    let hash = std.enc.base64_str(std.crypto.sha256(SCRIPT), .Standard)
+    let policy = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; script-src 'sha256-$hash'"
     let out = "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n"
     out.push("<meta http-equiv=\"Content-Security-Policy\" content=\"$policy\">\n")
     out.push("<meta name=\"viewport\" content=\"width=device-width\">\n<title>$title</title>\n<style>\n$STYLE\n</style>\n</head>\n<body>\n")
-    out.push("<header><h1>$title</h1><p>${escape(s.cwd)}<br>${escape(s.id)}</p></header>\n<main>\n$main</main>\n")
+    out.push(outline_html(s, tree))
+    out.push("<main>\n<header><h1>$title</h1>\n$KEYS${facts_html(s)}</header>\n$main")
     if !sides.is_empty() { out.push("<section><h2>Other branches</h2>\n$sides</section>\n") }
-    out.push("</body>\n</html>\n")
+    out.push("</main>\n<script id=\"session-data\" type=\"application/json\">${std.enc.base64_str(data_json(s), .Standard)}</script>\n")
+    out.push("<script>$SCRIPT</script>\n</body>\n</html>\n")
     out
 }
 
-priv fn branches_html(s: Session) -> (str, str) {
-    let tree = s.tree()
+priv const KEYS: str = """
+    <p class="controls" hidden>
+    <button id="thinking" aria-pressed="true" title="Key T">Thinking</button>
+    <button id="tool" aria-pressed="false" title="Key O">Tool output</button>
+    <button id="concealed" aria-pressed="false" title="Key H">Hidden messages</button>
+    <button id="download">Download JSONL</button></p>
+
+    """
+
+/// The session as it is on disk, in the form that Pi's pages have it.
+priv fn data_json(s: Session) -> str {
+    let out = "{\"header\":${s.header_line().trim()},\"entries\":["
+    for i in 0..s.entries.len() {
+        if i > 0 { out.push(",") }
+        out.push(s.entries[i].value.encode())
+    }
+    out.push("],\"leafId\":${id_value(s.leaf).encode()}}")
+    out
+}
+
+/// What the whole session adds up to, all branches together.
+priv fn facts_html(s: Session) -> str {
+    let (users, replies, results, calls) = (0u64, 0u64, 0u64, 0u64)
+    let models: Vec<str> = []
+    for entry in s.entries {
+        let .Some(m) = entry.value.get_view("message") else { continue }
+        match field_text(m, "role") {
+            "user" => users += 1,
+            "toolResult" => results += 1,
+            "assistant" => {
+                replies += 1
+                let model = "${field_text(m, "provider")}/${field_text(m, "model")}"
+                if !models.contains(model) { models.push(model) }
+                if m.get_view("content") is .Some(content) {
+                    for i in 0..content.len() { if content.at_view(i) is .Some(block) && field_text(block, "type") == "toolCall" { calls += 1 } }
+                }
+            },
+            _ => {},
+        }
+    }
+    let u = s.usage()
+    let facts = [
+        ("Session", s.id.clone()), ("Directory", s.cwd.clone()), ("Started", s.started.clone()), ("Models", std.text.join(models, ", ")),
+        ("Messages", "$users from the user, $replies replies, $results tool results"), ("Tool calls", "$calls"),
+        ("Tokens", "${u.input} in, ${u.output} out, ${u.cache_read} read from cache, ${u.cache_write} written to cache"),
+        ("Cost", "$$${pi_blood.coding_agent.message_json.dollars_value(u.cost.total).encode()}"),
+    ]
+    let out = "<dl>"
+    for (name, value) in facts { if !value.is_empty() { out.push("<dt>$name</dt><dd>${escape(value)}</dd>") } }
+    out.push("</dl>")
+    out
+}
+
+/// The list of all entries, in the order of the tree and further in after each fork.
+priv fn outline_html(s: Session, tree: Tree) -> str {
+    let out = "<nav>\n<div class=\"controls\" hidden><input id=\"search\" type=\"search\" placeholder=\"Search\" aria-label=\"Search\">\n"
+    for (filter, name) in [("default", "Default"), ("no-tools", "No tools"), ("user-only", "User"), ("labeled-only", "Labeled"), ("all", "All")] {
+        out.push("<button data-filter=\"$filter\">$name</button>\n")
+    }
+    out.push("<span id=\"count\"></span></div>\n<ul>\n")
+    let current: Set<u64> = Set.new()
+    for i in branch(s.entries, s.leaf) { let _ = current.insert(i) }
+    let todo: Vec<(u64, u64)> = [(i, 0) for i in tree.roots]
+    todo.reverse()
+    while (try todo.pop()).ok() is .Some((i, depth)) {
+        let entry = s.entries[i]
+        let node = tree.nodes[i]
+        let (class, _, body) = parts_html(entry)
+        let kind = if class == "failed" { if entry_role(entry) == "toolResult" { "tool" } else { "assistant" } } else if body.is_empty() { "setting" } else { class }
+        if entry.kind is "model_change" | "thinking_level_change" { kind = "setting" }
+        let line = escape(outline_text(entry))
+        let mark = if node.label is .Some(found) { " <span class=\"label\">${escape(found.text)}</span>" } else { "" }
+        out.push("<li class=\"$kind${if current.contains(i) { "" } else { " off" }}\"")
+        if depth > 0 { out.push(" style=\"--depth:${std.num.min(depth, 12)}\"") }
+        if !mark.is_empty() { out.push(" data-label") }
+        if kind is "setting" | "concealed" { out.push(" hidden") }
+        if body.is_empty() { out.push(">$line$mark</li>\n") } else {
+            let id = "entry-${escape(entry.id)}"
+            out.push(" data-entry=\"$id\"><a href=\"#$id\">$line</a>$mark</li>\n")
+        }
+        let children = node.children.clone()
+        children.reverse()
+        for child in children { todo.push((child, if children.len() > 1 { depth + 1 } else { depth })) }
+    }
+    out.push("</ul>\n</nav>\n")
+    out
+}
+
+priv fn entry_role(entry: Entry) -> str {
+    if entry.value.get_view("message") is .Some(m) { field_text(m, "role") } else { "" }
+}
+
+/// One line about an entry, for the list.
+priv fn outline_text(entry: Entry) -> str {
+    let v = entry.value
+    let (name, text) = match entry.kind {
+        "message" => {
+            let m = v.get_view("message") ?? v
+            match entry_role(entry) {
+                "user" => ("User", block_text(m)),
+                "assistant" => ("Reply", "${block_text(m)}${field_text(m, "errorMessage")}"),
+                "toolResult" => ("Result", field_text(m, "toolName")),
+                "bashExecution" => ("Command", field_text(m, "command")),
+                "system" => ("System", ""),
+                other => (other.clone(), field_text(m, "customType")),
+            }
+        },
+        "model_change" => ("Model", "${field_text(v, "provider")}/${field_text(v, "modelId")}"),
+        "thinking_level_change" => ("Thinking level", field_text(v, "thinkingLevel")),
+        "compaction" => ("Compaction", field_text(v, "summary")),
+        "branch_summary" => ("Branch summary", field_text(v, "summary")),
+        "label" => ("Label", field_text(v, "label")),
+        "session_info" => ("Name", field_text(v, "name")),
+        other => (other.clone(), field_text(v, "customType")),
+    }
+    let line = std.text.join(std.text.split_whitespace(text), " ")
+    let end = std.text.floor_char_boundary(line, 120)
+    if line.is_empty() { name.clone() } else { "$name: ${line[..end]}" }
+}
+
+/// The text of a message and the names of the tools it calls.
+priv fn block_text(m: std.json.Value) -> str {
+    let .Some(content) = m.get_view("content") else { return "" }
+    if content.as_str() is .Some(text) { return text }
+    let out = ""
+    for i in 0..content.len() {
+        let .Some(block) = content.at_view(i) else { continue }
+        match field_text(block, "type") {
+            "text" => out.push("${field_text(block, "text")} "),
+            "toolCall" => out.push("[${field_text(block, "name")}] "),
+            _ => {},
+        }
+    }
+    out
+}
+
+priv fn branches_html(s: Session, tree: Tree) -> (str, str) {
     let current: Set<u64> = Set.new()
     for i in branch(s.entries, s.leaf) { let _ = current.insert(i) }
     // Side branches collect in the entry they start with; `starts` says which that is.
@@ -95,19 +220,35 @@ priv fn origin_html(entry: Entry) -> str {
 
 /// Empty for an entry that is only bookkeeping.
 priv fn entry_html(entry: Entry, label: Option<Label>) -> str {
+    let (class, title, body) = parts_html(entry)
+    if body.is_empty() { return "" }
+    let mark = if label is .Some(found) { " <span class=\"label\">${escape(found.text)}</span>" } else { "" }
+    let at = field_text(entry.value, "timestamp")
+    let when = if at.is_empty() { "" } else { " <time>${escape(at)}</time>" }
+    let id = "entry-${escape(entry.id)}"
+    "<article class=\"$class\" id=\"$id\"${if class == "concealed" { " hidden" } else { "" }}><h2><a href=\"#$id\">${escape(title)}</a>$when$mark</h2>\n$body</article>\n"
+}
+
+/// The class, title and body of an entry.
+priv fn parts_html(entry: Entry) -> (str, str, str) {
     let v = entry.value
-    let (class, title, body) = match entry.kind {
+    match entry.kind {
         "message" => message_html(v.get_view("message") ?? v),
-        "compaction" => ("note", "Compaction", text_html(field_text(v, "summary"))),
-        "branch_summary" => ("note", "Summary of another branch", text_html(field_text(v, "summary"))),
-        "custom_message" => ("note", field_text(v, "customType"), if is_shown(v) { content_html(v) } else { "" }),
+        "compaction" => {
+            let system = if v.get_view("systemMessage") is .Some(m) { folded("Prompt", system_html(m), "tool") } else { "" }
+            ("note", "Compaction", "${marked(field_text(v, "summary"))}$system")
+        },
+        "branch_summary" => ("note", "Summary of another branch", marked(field_text(v, "summary"))),
+        "custom_message" => (custom_class(v), field_text(v, "customType"), content_html(v)),
         "model_change" => ("note", "Model", text_html("${field_text(v, "provider")}/${field_text(v, "modelId")}")),
         "thinking_level_change" => ("note", "Thinking level", text_html(field_text(v, "thinkingLevel"))),
         _ => ("", "", ""),
     }
-    if body.is_empty() { return "" }
-    let mark = if label is .Some(found) { " <span class=\"label\">${escape(found.text)}</span>" } else { "" }
-    "<article class=\"$class\" id=\"entry-${escape(entry.id)}\"><h2>${escape(title)}$mark</h2>\n$body</article>\n"
+}
+
+/// A message that an extension keeps out of the terminal is there, but only shows when asked for.
+priv fn custom_class(v: std.json.Value) -> str {
+    if v.get_view("display").and_then({ move shown => shown.as_bool() }) ?? false { "note" } else { "concealed" }
 }
 
 /// The class, title and body of a message.
@@ -119,52 +260,80 @@ priv fn message_html(m: std.json.Value) -> (str, str, str) {
             (if error.is_empty() { "assistant" } else { "failed" }, field_text(m, "model"), "${content_html(m)}${text_html(error)}")
         },
         "toolResult" => {
+            let diff = if m.get_view("details") is .Some(details) { field_text(details, "diff") } else { "" }
+            let shown = if diff.is_empty() { "" } else { "<pre>${pi_blood.tui.code_html(diff, "diff")}</pre>\n" }
             let failed = m.get_view("isError").and_then({ move flag => flag.as_bool() }) ?? false
-            (if failed { "failed" } else { "tool" }, "Result", folded(field_text(m, "toolName"), content_html(m)))
+            (if failed { "failed" } else { "tool" }, "Result", folded(field_text(m, "toolName"), "${plain_content_html(m)}$shown", "tool"))
         },
         "bashExecution" => ("tool", "Command", "${code_html("$$ ${field_text(m, "command")}")}${code_html(field_text(m, "output"))}"),
-        "system" => ("note", "System", folded("Prompt", system_html(m))),
-        "custom" => ("note", field_text(m, "customType"), if is_shown(m) { content_html(m) } else { "" }),
+        "system" => ("note", "System", folded("Prompt", system_html(m), "tool")),
+        "custom" => (custom_class(m), field_text(m, "customType"), content_html(m)),
         _ => ("", "", ""),
     }
 }
 
-priv fn is_shown(v: std.json.Value) -> bool {
-    v.get_view("display").and_then({ move shown => shown.as_bool() }) ?? false
-}
-
 priv fn system_html(m: std.json.Value) -> str {
     let out = content_html(m)
-    if m.get_view("sections") is .Some(sections) && sections is .Object { values, .. } {
-        for i in 0..values.len() { out.push(text_html(values[i].as_str() ?? "")) }
+    if m.get_view("sections") is .Some(sections) && sections is .Object { keys, values } {
+        for i in 0..values.len() { out.push(text_html(values[i].as_str() ?? "The section ${keys[i]} is gone.")) }
+    }
+    if m.get_view("toolsAdded") is .Some(tools) {
+        for i in 0..tools.len() {
+            if tools.at_view(i) is .Some(tool) {
+                let takes = if tool.get_view("parameters") is .Some(parameters) { json_html(parameters) } else { "" }
+                out.push(folded("Tool ${field_text(tool, "name")}", "${text_html(field_text(tool, "description"))}$takes", ""))
+            }
+        }
+    }
+    if m.get_view("toolsRemoved") is .Some(tools) {
+        for i in 0..tools.len() { if tools.at_view(i) is .Some(tool) { out.push(text_html("The tool ${field_text(tool, "name")} is gone.")) } }
     }
     out
 }
 
 /// The `content` of a message: text, or a list of blocks.
-priv fn content_html(m: std.json.Value) -> str {
+priv fn content_html(m: std.json.Value) -> str { blocks_html(m, marked) }
+
+/// The same for what a tool said, which is no Markdown.
+priv fn plain_content_html(m: std.json.Value) -> str { blocks_html(m, code_text_html) }
+
+priv fn blocks_html(m: std.json.Value, written: fn(str) -> str) -> str {
     let .Some(content) = m.get_view("content") else { return "" }
-    if content.as_str() is .Some(text) { return text_html(text) }
+    if content.as_str() is .Some(text) { return written(text) }
     let out = ""
     for i in 0..content.len() {
-        if content.at_view(i) is .Some(block) { out.push(block_html(block)) }
+        let .Some(block) = content.at_view(i) else { continue }
+        out.push(match field_text(block, "type") {
+            "text" => written(field_text(block, "text")),
+            "thinking" => folded("Thinking", text_html(field_text(block, "thinking")), "thinking"),
+            "toolCall" => call_html(block),
+            "image" => image_html(field_text(block, "mimeType"), field_text(block, "data")),
+            _ => "",
+        })
     }
     out
 }
 
-priv fn block_html(block: std.json.Value) -> str {
-    match field_text(block, "type") {
-        "text" => text_html(field_text(block, "text")),
-        "thinking" => folded("Thinking", text_html(field_text(block, "thinking"))),
-        "toolCall" => call_html(block),
-        "image" => image_html(field_text(block, "mimeType"), field_text(block, "data")),
-        _ => "",
-    }
+/// A command as it was typed; the arguments of any other tool as JSON.
+priv fn call_html(call: std.json.Value) -> str {
+    let name = field_text(call, "name")
+    let .Some(arguments) = call.get_view("arguments") else { return code_html(name) }
+    let command = field_text(arguments, "command")
+    if name == "bash" && !command.is_empty() { return "<pre>$$ ${pi_blood.tui.code_html(command, "bash")}</pre>\n" }
+    "${code_html(name)}${json_html(arguments)}"
 }
 
-priv fn call_html(call: std.json.Value) -> str {
-    let arguments = if call.get_view("arguments") is .Some(value) { value.encode() } else { "{}" }
-    code_html("${field_text(call, "name")} ${std.json.format_pretty(arguments) ?? arguments}")
+priv fn json_html(value: std.json.Value) -> str {
+    let text = value.encode()
+    "<pre>${pi_blood.tui.code_html(std.json.format_pretty(text) ?? text, "json")}</pre>\n"
+}
+
+/// Markdown, and what a skill put in front of it folded.
+priv fn marked(text: str) -> str {
+    if pi_blood.coding_agent.skills.skill_block(text) is .Some(block) {
+        return "${folded("Skill ${block.name}", pi_blood.tui.markdown_html(block.content), "tool")}${pi_blood.tui.markdown_html(block.message)}"
+    }
+    pi_blood.tui.markdown_html(text)
 }
 
 /// Only formats that cannot hold a script.
@@ -175,8 +344,10 @@ priv fn image_html(kind: str, data: str) -> str {
     }
 }
 
-priv fn folded(title: str, body: str) -> str {
-    if body.is_empty() { "" } else { "<details><summary>${escape(title)}</summary>\n$body</details>\n" }
+/// `kind` is what a key of the page folds: `thinking`, which starts open, or `tool`.
+priv fn folded(title: str, body: str, kind: str) -> str {
+    if body.is_empty() { return "" }
+    "<details class=\"$kind\"${if kind == "thinking" { " open" } else { "" }}><summary>${escape(title)}</summary>\n$body</details>\n"
 }
 
 priv fn text_html(text: str) -> str {
@@ -185,9 +356,9 @@ priv fn text_html(text: str) -> str {
 
 priv fn code_html(text: str) -> str { "<pre>${escape(text)}</pre>\n" }
 
-priv fn escape(text: str) -> str {
-    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
-}
+priv fn code_text_html(text: str) -> str { if text.is_empty() { "" } else { code_html(text) } }
+
+priv fn escape(text: str) -> str { pi_blood.tui.escape_html(text) }
 
 priv fn field_text(v: std.json.Value, name: str) -> str {
     text_at(v, name) ?? ""
