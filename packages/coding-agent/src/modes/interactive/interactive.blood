@@ -24,7 +24,7 @@ priv enum Update {
 
 /// What a key press asks the caller to do.
 @derive(Eq, Show)
-priv enum Request { None, Submit { prompt: str }, Queue { text: str, delivery: Delivery }, Dequeue, Copy { text: str }, Cancel, Exit }
+priv enum Request { None, Submit { prompt: str }, Queue { text: str, delivery: Delivery }, Dequeue, ListFiles { listing: Listing }, Copy { text: str }, Cancel, Exit }
 
 @derive(Copy, Eq)
 priv enum EntryKind { User, Thinking, Assistant, ToolRunning, ToolOk, ToolFailed, Error, Notice }
@@ -41,6 +41,8 @@ priv struct Entry {
 
 priv struct ViewState {
     priv cwd: str,
+    /// `cwd` as the system knows it.
+    priv dir: str,
     priv model: str,
     priv editor: tui.TextInputState,
     priv memory: pi_blood.tui.EditMemory,
@@ -55,6 +57,8 @@ priv struct ViewState {
     /// What skills add to `builtin_commands`.
     priv commands: Vec<CommandInfo> = [],
     priv queued: Vec<Queued> = [],
+    priv completion: Completion = Completion {},
+    priv visible_choices: u64 = 5,
     /// Commands and prompts to run when the turn has ended.
     priv after_turn: Vec<str> = [],
     priv last_reply: str = "",
@@ -70,7 +74,7 @@ priv fn new_view_state(cwd: str, model: str) -> ViewState {
     let themes = pi_blood.coding_agent.theme.built_in()
     ViewState {
         theme: themes.current(), themes,
-        cwd: pi_blood.tui.printable(cwd), model: pi_blood.tui.printable(model), editor: tui.TextInputState.multiline(),
+        cwd: pi_blood.tui.printable(cwd), dir: cwd.clone(), model: pi_blood.tui.printable(model), editor: tui.TextInputState.multiline(),
         memory: pi_blood.tui.new_edit_memory(), keys: default_keybindings(),
     }
 }
@@ -129,6 +133,7 @@ priv fn apply_update(mut s: ViewState, move update: Update) {
         .Model(id) => s.model = pi_blood.tui.printable(id),
         .Session { cwd, model, commands, messages } => {
             s.cwd = pi_blood.tui.printable(cwd)
+            s.dir = cwd
             s.model = pi_blood.tui.printable(model)
             s.commands = commands
             s.transcript = []
@@ -205,13 +210,22 @@ priv fn tool_title(call: pi_blood.ai.message.ToolCall) -> str {
 /// `input` holds the bytes a paste event points into.
 priv fn handle_input(mut s: ViewState, event: terminal.Event, input: [u8]) -> Request {
     match event {
-        .Key { code, mods, kind, .. } if kind != terminal.KEY_RELEASE && !is_modifier_key(code) =>
-            press_key(mut s, event, tui.KeyEvent { code, mods, kind }),
+        .Key { code, mods, kind, .. } if kind != terminal.KEY_RELEASE && !is_modifier_key(code) => {
+            let before = (s.editor.text(), s.editor.caret())
+            let key = tui.KeyEvent { code, mods, kind }
+            let request = press_key(mut s, event, key)
+            if before == (s.editor.text(), s.editor.caret()) || request is .ListFiles(_) { return request }
+            if request != .None {
+                s.completion = Completion {}
+                return request
+            }
+            if is_text(key) || is_deletion(edit_for(s.keys, event)) { follow_typing(mut s) } else { refresh_completion(mut s) }
+        },
         .Paste(span) => {
             let start = span.off.to_u64()
             let text = std.text.from_utf8_lossy(input[start..start + span.len.to_u64()])
             let _ = s.editor.paste(text.replace("\r\n", "\n").replace("\r", "\n"))
-            .None
+            refresh_completion(mut s)
         },
         .Background { light, .. } => {
             s.themes.light = light
@@ -227,6 +241,10 @@ priv fn handle_input(mut s: ViewState, event: terminal.Event, input: [u8]) -> Re
 /// Kitty's keyboard protocol reports Shift, Ctrl and the other modifiers as keys of their own.
 priv fn is_modifier_key(code: u32) -> bool { code >= 57441 && code <= 57454 }
 
+priv fn is_deletion(command: Option<pi_blood.tui.Edit>) -> bool {
+    command is .Some(.DeleteCharBackward | .DeleteCharForward | .DeleteWordBackward | .DeleteWordForward | .DeleteToLineStart | .DeleteToLineEnd)
+}
+
 priv fn press_key(mut s: ViewState, event: terminal.Event, key: tui.KeyEvent) -> Request {
     let exit_armed = std.mem.replace(mut s.exit_armed, false)
     if s.memory.is_jumping() {
@@ -234,6 +252,7 @@ priv fn press_key(mut s: ViewState, event: terminal.Event, key: tui.KeyEvent) ->
         s.memory.finish_jump(mut s.editor, if typed { .Some(key.code) } else { .None })
         if typed { return .None }
     }
+    if completion_key(mut s, event) is .Some(request) { return request }
     if is_key(s.keys, "app.clear", event) {
         if exit_armed { return .Exit }
         s.exit_armed = true
@@ -344,7 +363,8 @@ priv fn draw_screen(mut s: ViewState, mut v: tui.View<Update>) {
     let editor_rows = std.num.clamp(s.editor.line_count(), 1, MAX_EDITOR_ROWS)
     let width = std.num.max(v.width().to_u64(), 3) - 2
     let waiting = queue_rows(s, width)
-    s.page = v.height().to_u64().saturating_sub(editor_rows + 3 + waiting.len())
+    let menu = completion_rows(s, width)
+    s.page = v.height().to_u64().saturating_sub(editor_rows + 3 + waiting.len() + menu.len())
     s.editor.sync_scroll(width.to_u16(), editor_rows.to_u16())
     let total = wrap_transcript(mut s, width)
     s.last_top = total.saturating_sub(s.page)
@@ -359,6 +379,7 @@ priv fn draw_screen(mut s: ViewState, mut v: tui.View<Update>) {
             mut v, "editor", mut s.editor, "Ask for a change, or ask a question",
             tui.TextInputOptions { border: .Rounded, border_color: editor_border(s), height: .fixed(editor_rows.to_u16() + 2) },
         )
+        draw_rows(menu, mut v)
         tui.kit.status_bar(mut v, "footer", s.cwd, footer_status(s))
     }
 }
