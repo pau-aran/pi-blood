@@ -119,12 +119,11 @@ pub fn Servers.login(servers: Servers, name: str, show: str -> (), pasted: () ->
     let config = servers.list[i].config.clone()
     let .Http { url, auth: .OAuth(_), .. } = config.transport else { fail sign_in_failure(why_no_sign_in(config)) }
     // A refusal also says what to ask for.
-    connect_now(servers.list[i], servers.place)
-    let is_known = read_credentials(servers.place.agent_dir, credentials_key(name, url))?.is_some()
-    if is_known && state_of(servers.list[i]) is .Connected { return false }
+    let works = connect_now(servers.list[i], servers.place)
+    if works && read_credentials(servers.place.agent_dir, credentials_key(name, url))?.is_some() { return false }
     let challenge = servers.list[i].status.with { status => status.challenge.clone() }
     sign_in(config, servers.place, challenge, show, pasted)?
-    connect_now(servers.list[i], servers.place)
+    let _ = connect_now(servers.list[i], servers.place)
     true
 }
 
@@ -188,24 +187,23 @@ priv fn follow(server: Server, place: Place) -> bool needs { http.Client, std.sy
 
 priv fn connect_first(server: Server, place: Place) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     if !server.config.enabled { return }
-    connect_now(server, place)
+    if connect_now(server, place) { return }
     let state = state_of(server)
-    if !(state is .Connected) {
-        let hint = if state is .NeedsSignIn { ". Use /mcp login ${server.config.name} or pi_blood mcp login ${server.config.name}" } else { "" }
-        server.status.with { mut status => status.problems.push("MCP server \"${server.config.name}\": ${state.describe()}$hint") }
-    }
+    let hint = if state is .NeedsSignIn { ". Use /mcp login ${server.config.name} or pi_blood mcp login ${server.config.name}" } else { "" }
+    server.status.with { mut status => status.problems.push("MCP server \"${server.config.name}\": ${state.describe()}$hint") }
 }
 
-/// Connects the server, in place of an earlier connection. Its state says how that went.
-priv fn connect_now(server: Server, place: Place) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+/// Connects the server, in place of an earlier connection. Its state says why that did not work.
+priv fn connect_now(server: Server, place: Place) -> bool needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     let cancel = std.tasks.CancelSource.new()
     defer cancel.close()
-    let _ = try {
+    let outcome = try {
         server.client.with { mut client =>
             empty(mut client)
             connect_locked(server, mut client, place, cancel)?
         }
     }
+    outcome.is_ok()
 }
 
 pub fn State.describe(state: State) -> str {
@@ -371,7 +369,7 @@ priv fn refresh(server: Server, place: Place, cancel: std.tasks.CancelSource)
     needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
 {
     let state = state_of(server)
-    if state is .NeedsSignIn && has_new_token(server, place) { connect_now(server, place) }
+    if state is .NeedsSignIn && has_new_token(server, place) { let _ = connect_now(server, place) }
     if !(state is .Connected) { return }
     server.client.with { mut client =>
         if client.is_empty() { return }
