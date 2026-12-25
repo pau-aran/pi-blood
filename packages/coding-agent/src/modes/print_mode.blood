@@ -1,9 +1,12 @@
 /// `pi_blood -p`: one turn, with the reply on stdout and everything else on stderr.
 namespace pi_blood.coding_agent.print_mode
 
+/// How long `/mcp` waits for servers that are still connecting.
+priv const MCP_WAIT_MS: u64 = 60_000
+
 /// Returns the exit status: 0 only when every prompt finishes cleanly and is written out. Ctrl-C,
 /// SIGTERM and SIGHUP abort the run, so call this before starting any task.
-pub fn run(mut conversation: pi_blood.coding_agent.conversation.Conversation, prompts: [str]) -> u8
+pub fn run(mut conversation: pi_blood.coding_agent.conversation.Conversation, prompts: [pi_blood.coding_agent.conversation.Input]) -> u8
     needs {
         http.Client, pi_blood.coding_agent.mcp.Mcp, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals,
         std.sys.Stdio, std.tasks.Tasks,
@@ -17,8 +20,12 @@ pub fn run(mut conversation: pi_blood.coding_agent.conversation.Conversation, pr
     let ok = pi_blood.coding_agent.bash_tool.cancel_on_interrupt(cancel, true) {
         provide { InterruptibleOutput(cancel) } {
             for prompt in prompts {
-                let pending: Vec<str> = [prompt.clone()]
-                let stop = conversation.run(cancel, { => std.mem.take(mut pending) }) { progress =>
+                if pi_blood.coding_agent.mcp.read_command(prompt.text) is .Some(argument) {
+                    if !run_mcp_command(argument, cancel) { break false }
+                    continue
+                }
+                let pending: Vec<pi_blood.coding_agent.conversation.Input> = [prompt.clone()]
+                let stop = conversation.run_inputs(cancel, { => std.mem.take(mut pending) }) { progress =>
                     if progress is .Agent(event) { show(event, cancel) }
                     if progress.compaction_notice() is .Some(notice) { std.sys.Stdio.eprintln(notice) }
                 }?
@@ -29,6 +36,20 @@ pub fn run(mut conversation: pi_blood.coding_agent.conversation.Conversation, pr
         }
     }?
     if ok { 0 } else { 1 }
+}
+
+/// `/mcp` is for us and not for the model. Returns whether it worked.
+priv fn run_mcp_command(argument: str, cancel: std.tasks.CancelSource) -> bool needs { pi_blood.coding_agent.mcp.Mcp, std.sys.Process, std.sys.Stdio } {
+    let shown = pi_blood.coding_agent.mcp.run_command(
+        argument, { url => std.sys.Stdio.eprintln(pi_blood.coding_agent.mcp.invite(url, false)) }, { => "" }, MCP_WAIT_MS, cancel,
+    ) catch {
+        pi_blood.coding_agent.mcp.Refused { message } => {
+            std.sys.Stdio.eprintln(message)
+            return false
+        },
+    }
+    print("$shown\n", cancel)
+    !cancel.is_cancelled()
 }
 
 /// Poll before each pipe-sized write. A larger write can block even on a writable

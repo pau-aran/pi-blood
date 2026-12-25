@@ -8,9 +8,9 @@ namespace pi_blood.coding_agent.rpc
 pub enum Behavior { Steer, FollowUp }
 
 pub enum Command {
-    Prompt { message: str, behavior: Option<Behavior> },
-    Steer { message: str },
-    FollowUp { message: str },
+    Prompt { input: pi_blood.coding_agent.conversation.Input, behavior: Option<Behavior> },
+    Steer { input: pi_blood.coding_agent.conversation.Input },
+    FollowUp { input: pi_blood.coding_agent.conversation.Input },
     Abort,
     ClearQueue,
     /// `parent` is the session file to record as the origin of the new one.
@@ -20,6 +20,7 @@ pub enum Command {
     Clone,
     GetState,
     GetMessages,
+    GetCommands,
     SetModel { provider: str, model_id: str },
     CycleModel,
     GetAvailableModels,
@@ -105,9 +106,9 @@ priv fn response(id: Option<std.json.Value>, command: Option<str>, outcome: Resu
 priv fn command_from(name: str, v: std.json.Value) -> Command fails { BadCommand } {
     if bare_command(name) is .Some(command) { return command }
     match name {
-        "prompt" => .Prompt { message: message_of(v)?, behavior: behavior_of(v)? },
-        "steer" => .Steer { message: message_of(v)? },
-        "follow_up" => .FollowUp { message: message_of(v)? },
+        "prompt" => .Prompt { input: input_of(v)?, behavior: behavior_of(v)? },
+        "steer" => .Steer { input: input_of(v)? },
+        "follow_up" => .FollowUp { input: input_of(v)? },
         "set_model" => {
             let provider = required(v, "provider")?
             if provider.contains("/") { fail BadCommand { error: "Invalid provider: $provider" } }
@@ -147,6 +148,7 @@ priv fn bare_command(name: str) -> Option<Command> {
         "get_fork_messages" => .Some(.GetForkMessages),
         "get_tree" => .Some(.GetTree),
         "get_state" => .Some(.GetState),
+        "get_commands" => .Some(.GetCommands),
         "get_messages" => .Some(.GetMessages),
         "get_last_assistant_text" => .Some(.GetLastAssistantText),
         "get_session_stats" => .Some(.GetSessionStats),
@@ -155,15 +157,26 @@ priv fn bare_command(name: str) -> Option<Command> {
     }
 }
 
-/// `message.Message` holds text only, so a prompt with images is refused rather than cut. So is a
-/// blank one: Anthropic rejects every request whose history has one.
-priv fn message_of(v: std.json.Value) -> str fails { BadCommand } {
-    if v.get_view("images") is .Some(images) && images.len() > 0 {
-        fail BadCommand { error: "Images are not supported" }
+/// A blank message is refused: Anthropic rejects every request whose history has one.
+priv fn input_of(v: std.json.Value) -> pi_blood.coding_agent.conversation.Input fails { BadCommand } {
+    let images = images_of(v)?
+    let text = required(v, "message")?
+    if text.trim().is_empty() && images.is_empty() { fail BadCommand { error: "The message is empty" } }
+    pi_blood.coding_agent.conversation.Input { text, images }
+}
+
+priv fn images_of(v: std.json.Value) -> Vec<pi_blood.ai.message.Part> fails { BadCommand } {
+    let .Some(items) = v.get_view("images") else { return [] }
+    if items.is_null() { return [] }
+    let images: Vec<pi_blood.ai.message.Part> = []
+    for i in 0..items.len() {
+        let item = items.at(i) ?? .Null
+        let .Some(data) = opt_str(item, "data") else { fail BadCommand { error: "Invalid image ${i + 1}: Missing field: data" } }
+        let .Some(mime_type) = opt_str(item, "mimeType") else { fail BadCommand { error: "Invalid image ${i + 1}: Missing field: mimeType" } }
+        if !mime_type.starts_with("image/") { fail BadCommand { error: "Invalid image ${i + 1}: $mime_type is not an image type" } }
+        images.push(.Image { data, mime_type })
     }
-    let message = required(v, "message")?
-    if message.trim().is_empty() { fail BadCommand { error: "The message is empty" } }
-    message
+    images
 }
 
 priv fn behavior_of(v: std.json.Value) -> Option<Behavior> fails { BadCommand } {
@@ -217,6 +230,8 @@ pub struct State {
     priv thinking: pi_blood.ai.message.ThinkingLevel,
     /// The models that have a key.
     priv available: Vec<pi_blood.ai.provider.Model>,
+    /// The answer to `get_commands`.
+    priv commands: std.json.Value,
     priv session: SessionInfo,
     priv messages: Vec<pi_blood.ai.message.Message>,
     /// A prompt was accepted and `agent_settled` has not been written.
@@ -236,9 +251,9 @@ pub struct State {
     /// What the open run has added.
     priv run_messages: Vec<pi_blood.ai.message.Message>,
     /// What the next turn starts with.
-    priv prompts: Vec<str>,
-    priv steering: Vec<str>,
-    priv follow_up: Vec<str>,
+    priv prompts: Vec<pi_blood.coding_agent.conversation.Input>,
+    priv steering: Vec<pi_blood.coding_agent.conversation.Input>,
+    priv follow_up: Vec<pi_blood.coding_agent.conversation.Input>,
     priv all_steering: bool,
     priv all_follow_up: bool,
     /// `prompts` came out of a queue, which the client has not been told.
@@ -259,6 +274,7 @@ pub fn State.new(move model: pi_blood.ai.provider.Model, move session: SessionIn
         thinking: if model.effort(.Medium) is .Some(effort) { effort.level } else { .Off },
         model,
         available: [],
+        commands: object([("commands", strings([]))]),
         session,
         messages,
         running: false,
@@ -290,6 +306,7 @@ pub fn state_of(c: pi_blood.coding_agent.conversation.Conversation) -> State {
     let state = State.new(c.model().to_owned(), session, [message.clone() for message in c.messages()])
     state.thinking = c.thinking()
     state.available = c.available_models()
+    state.commands = commands_value(c)
     state.auto_compaction = c.auto_compact
     state.all_steering = c.settings.steering_mode == "all"
     state.all_follow_up = c.settings.follow_up_mode == "all"
@@ -318,9 +335,9 @@ pub fn State.session_file(s: State) -> Option<str> {
 pub fn State.handle(mut s: State, r: Request) -> Step {
     if query(s, r.command) is .Some(data) { return answered(r.ok(.Some(data))) }
     match r.command {
-        .Prompt { message, behavior } => prompt(mut s, r, message, behavior),
-        .Steer { message } => queue(mut s, r, message, .Steer),
-        .FollowUp { message } => queue(mut s, r, message, .FollowUp),
+        .Prompt { input, behavior } => prompt(mut s, r, input, behavior),
+        .Steer { input } => queue(mut s, r, input, .Steer),
+        .FollowUp { input } => queue(mut s, r, input, .FollowUp),
         .Abort => abort(mut s, r),
         .ClearQueue => clear_queue(mut s, r),
         .SetQueueMode { queue, all } => {
@@ -349,6 +366,7 @@ priv fn query(s: State, command: Command) -> Option<std.json.Value> {
         .GetState => .Some(state_data(s)),
         .GetAvailableModels => .Some(object([("models", .List { items: [model_value(model) for model in s.available].items })])),
         .GetAvailableThinkingLevels => .Some(object([("levels", strings(level_names(s.model)))])),
+        .GetCommands => .Some(s.commands.clone()),
         .GetMessages => .Some(object([("messages", messages_value(all_messages(s)))])),
         .GetLastAssistantText => .Some(object([("text", last_assistant_text(s.messages.view_of()))])),
         .GetSessionStats => .Some(stats_data(s)),
@@ -385,7 +403,7 @@ priv fn abort(mut s: State, r: Request) -> Step {
 
 priv fn clear_queue(mut s: State, r: Request) -> Step {
     let had_some = pending_count(s) > 0
-    let data = object([("steering", strings(s.steering.view_of())), ("followUp", strings(s.follow_up.view_of()))])
+    let data = object([("steering", texts_of(s.steering)), ("followUp", texts_of(s.follow_up))])
     s.steering = []
     s.follow_up = []
     let records: Vec<str> = if had_some { [queue_update(s)] } else { [] }
@@ -399,24 +417,24 @@ priv fn compact(mut s: State, r: Request) -> Step {
     execute([compaction_start("manual")])
 }
 
-priv fn prompt(mut s: State, r: Request, message: str, behavior: Option<Behavior>) -> Step {
+priv fn prompt(mut s: State, r: Request, input: pi_blood.coding_agent.conversation.Input, behavior: Option<Behavior>) -> Step {
     if !s.running {
         if s.is_compacting() { return answered(r.failed("Cannot prompt: a compaction is running")) }
         s.running = true
-        s.prompts = [message.clone()]
+        s.prompts = [input.clone()]
         return execute([r.ok(.Some(disposition("started")))])
     }
     let .Some(queued_as) = behavior else {
         return answered(r.failed("The agent is running: set streamingBehavior to \"steer\" or \"followUp\""))
     }
-    queue(mut s, r, message, queued_as)
+    queue(mut s, r, input, queued_as)
 }
 
 /// A message queued while the agent is idle waits for the next prompt's run.
-priv fn queue(mut s: State, r: Request, message: str, behavior: Behavior) -> Step {
+priv fn queue(mut s: State, r: Request, input: pi_blood.coding_agent.conversation.Input, behavior: Behavior) -> Step {
     match behavior {
-        .Steer => s.steering.push(message.clone()),
-        .FollowUp => s.follow_up.push(message.clone()),
+        .Steer => s.steering.push(input.clone()),
+        .FollowUp => s.follow_up.push(input.clone()),
     }
     Step { records: [queue_update(s), r.ok(.Some(disposition("queued")))], execute: false }
 }
@@ -426,16 +444,16 @@ priv fn disposition(name: str) -> std.json.Value {
 }
 
 priv fn queue_update(s: State) -> str {
-    record("queue_update", [("steering", strings(s.steering.view_of())), ("followUp", strings(s.follow_up.view_of()))])
+    record("queue_update", [("steering", texts_of(s.steering)), ("followUp", texts_of(s.follow_up))])
 }
 
-/// `texts` are the user messages for the next model request.
-pub struct Turn { pub records: Vec<str>, pub texts: Vec<str> }
+/// `inputs` are the user messages for the next model request.
+pub struct Turn { pub records: Vec<str>, pub inputs: Vec<pi_blood.coding_agent.conversation.Input> }
 
 /// Starts a prompt without an RPC `response` record (for `--mode json`).
-pub fn State.start_prompt(mut s: State, message: str) {
+pub fn State.start_prompt(mut s: State, input: pi_blood.coding_agent.conversation.Input) {
     s.running = true
-    s.prompts = [message.clone()]
+    s.prompts = [input.clone()]
 }
 
 /// For the `incoming` of `Conversation.run`. Delivers the prompt, then what is to steer.
@@ -444,7 +462,7 @@ pub fn State.begin_turn(mut s: State, now: u64) -> Turn {
     s.now = now
     s.retry_waits = false
     let records: Vec<str> = []
-    let texts = std.mem.take(mut s.prompts)
+    let inputs = std.mem.take(mut s.prompts)
     if !s.open {
         s.open = true
         records.push(record("agent_start", []))
@@ -452,11 +470,11 @@ pub fn State.begin_turn(mut s: State, now: u64) -> Turn {
     s.turn_open = true
     records.push(record("turn_start", []))
     if !s.steering.is_empty() {
-        texts.append_move(take_some(mut s.steering, s.all_steering))
+        inputs.append_move(take_some(mut s.steering, s.all_steering))
         s.took_queued = true
     }
     if std.mem.replace(mut s.took_queued, false) { records.push(queue_update(s)) }
-    Turn { records, texts }
+    Turn { records, inputs }
 }
 
 /// The records for one report of `Conversation.run`. `aborted` is whether the run was cancelled.
@@ -695,10 +713,16 @@ priv fn finish_synthetic(mut s: State, mut out: Vec<str>, reply: pi_blood.ai.mes
     out.push(turn_end_record(move value, []))
 }
 
-/// Takes the first of `texts`, or all of them.
-priv fn take_some(mut texts: Vec<str>, all: bool) -> Vec<str> {
-    if all || texts.is_empty() { return std.mem.take(mut texts) }
-    [texts.remove(0) ?? ""]
+/// Takes the first of `inputs`, or all of them.
+priv fn take_some(mut inputs: Vec<pi_blood.coding_agent.conversation.Input>, all: bool) -> Vec<pi_blood.coding_agent.conversation.Input> {
+    if all { return std.mem.take(mut inputs) }
+    let .Ok(first) = try inputs.remove(0) else { return [] }
+    [first]
+}
+
+priv fn texts_of(inputs: Vec<pi_blood.coding_agent.conversation.Input>) -> std.json.Value {
+    let texts = [input.text.clone() for input in inputs]
+    strings(texts.view_of())
 }
 
 /// Call when `Conversation.run` returns. Queued messages continue the run, or start a new one after

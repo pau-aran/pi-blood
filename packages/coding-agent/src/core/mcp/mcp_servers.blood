@@ -58,10 +58,12 @@ priv struct Switch {
     changes: Atomic<u64>,
     /// Whether `connect_all` is using the servers.
     is_attended: Atomic<bool>,
+    /// Whether the user knows that some tools are out of reach.
+    has_warned: Atomic<bool>,
 }
 
 /// Where a session works, and the environment, which tasks cannot read themselves.
-priv struct Place { session_dir: str, agent_dir: str, temp_dir: str, env: std.sys.EnvMap, auto_enable_search: bool }
+priv struct Place { session_dir: str, agent_dir: str, temp_dir: str, env: std.sys.EnvMap, auto_enable_search: bool, trusted: bool }
 
 /// The most servers there can be, unless the session starts with more.
 priv const MAX_SERVERS: u64 = 64
@@ -72,11 +74,14 @@ pub fn Servers.len(servers: Servers) -> u64 { servers.switch.with { s => s.count
 
 pub fn Servers.place(servers: Servers) -> Place { servers.place.with_mutex { place => place.clone() } }
 
+/// Returns true the first time.
+pub fn Servers.warn_once(servers: Servers) -> bool { !servers.switch.with { s => s.has_warned.swap(true, .AcqRel) } }
+
 priv fn Servers.changes(servers: Servers) -> u64 { servers.switch.with { s => s.changes.load(.SeqCst) } }
 
 priv fn unused_config() -> ServerConfig {
     ServerConfig {
-        name: "", source: "", from_project: false, transport: .Stdio { command: "", args: [], env: [], cwd: "" }, enabled: false,
+        name: "", source: "", saved_in: "", from_project: false, transport: .Stdio { command: "", args: [], env: [], cwd: "" }, enabled: false,
         exposure: .Hidden, tool_exposure: [], description: "", timeout_ms: 0, stateless: false,
     }
 }
@@ -94,19 +99,25 @@ pub fn open_servers(config: Config, session_dir: str, agent_dir: str) -> Servers
     let place = Place {
         session_dir: session_dir.clone(), agent_dir: agent_dir.clone(),
         temp_dir: std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp", env: std.sys.Env.snapshot(), auto_enable_search: config.auto_enable_search,
+        trusted: config.trusted,
     }
     Servers {
         list, place: Shared.new_mutex(place), selection: config.selection.clone(), is_off: config.is_off,
         problems: Shared.new_mutex([]),
-        switch: Shared.new(Switch { count: Atomic.new(config.servers.len()), changes: Atomic.new(0), is_attended: Atomic.new(false) }),
+        switch: Shared.new(Switch { count: Atomic.new(config.servers.len()), changes: Atomic.new(0), is_attended: Atomic.new(false), has_warned: Atomic.new(false) }),
     }
 }
 
 /// Moves to the directory `session_dir`, whose servers replace those of the last one. They all
 /// start again, because servers know where they work. `connect_all` connects them.
 pub fn Servers.enter(servers: Servers, session_dir: str, trusted: bool) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    if servers.place().session_dir != session_dir { servers.reload(session_dir, trusted) }
+}
+
+/// The same, even if the session is in `session_dir` already.
+pub fn Servers.reload(servers: Servers, session_dir: str, trusted: bool) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    if servers.is_off { return }
     let place = servers.place()
-    if servers.is_off || place.session_dir == session_dir { return }
     let config = load_config(place.agent_dir, session_dir, trusted)
     config.select_tools(servers.selection)
     if config.servers.len() > servers.list.len() {
@@ -124,6 +135,7 @@ pub fn Servers.enter(servers: Servers, session_dir: str, trusted: bool) needs { 
     servers.place.with_mutex { mut place =>
         place.session_dir = session_dir.clone()
         place.auto_enable_search = config.auto_enable_search
+        place.trusted = config.trusted
     }
     servers.problems.with_mutex { mut problems => problems.append_cloned(config.errors) }
     servers.switch.with { s => s.count.store(config.servers.len(), .Release) }
@@ -198,7 +210,7 @@ pub fn close(move servers: Servers) needs { http.Client, std.sys.Process, std.ta
     }
 }
 
-priv fn Servers.index_of(servers: Servers, name: str) -> u64 fails { pi_blood.mcp.SignInError } {
+pub fn Servers.index_of(servers: Servers, name: str) -> u64 fails { pi_blood.mcp.SignInError } {
     for i in 0..servers.len() {
         if config_of(servers.list[i]).name == name { return i }
     }

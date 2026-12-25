@@ -64,6 +64,7 @@ test "a line that is not JSON gets a parse response" {
 
 test "an unsupported command is refused by name" {
     assert refusal(r#"{"id":"x","type":"dance"}"#) == "{\"id\":\"x\",\"type\":\"response\",\"command\":\"dance\",\"success\":false,\"error\":\"Unknown command: dance\"}\n"
+    assert refusal(r#"{"type":"extension_ui_response","id":"u","cancelled":true}"#).contains(r#""success":false,"error":"Unknown command: extension_ui_response""#)
     assert refusal("[1]") == "{\"type\":\"response\",\"success\":false,\"error\":\"Unknown command: undefined\"}\n"
 }
 
@@ -72,7 +73,8 @@ test "bad arguments are refused under the command's name" {
     assert refusal(r#"{"type":"prompt","message":""}"#).contains("The message is empty")
     assert refusal(r#"{"type":"steer","message":" \n"}"#).contains("The message is empty")
     assert refusal(r#"{"type":"prompt","message":"m","streamingBehavior":"later"}"#).contains("Invalid streamingBehavior")
-    assert refusal(r#"{"type":"steer","message":"m","images":[{"type":"image"}]}"#).contains("Images are not supported")
+    assert refusal(r#"{"type":"steer","message":"m","images":[{"type":"image"}]}"#).contains("Invalid image 1: Missing field: data")
+    assert refusal(r#"{"type":"steer","message":"m","images":[{"type":"image","data":"AAAA","mimeType":"text/plain"}]}"#).contains("text/plain is not an image type")
     assert refusal(r#"{"type":"set_steering_mode","mode":"some"}"#).contains("Invalid mode: some")
     assert refusal(r#"{"type":"set_auto_retry","enabled":"yes"}"#).contains("Missing field: enabled")
     assert refusal(r#"{"type":"set_thinking_level","level":"huge"}"#).contains("Invalid thinking level: huge")
@@ -82,9 +84,9 @@ test "bad arguments are refused under the command's name" {
 
 test "Unicode line separators stay inside one record" {
     let request = decoded("{\"type\":\"steer\",\"message\":\"a\u{2028}b\u{2029}c\\nd\"}")?
-    let .Steer { message } = request.command else { fail Rejected { record: "not a steer" } }
-    assert message == "a\u{2028}b\u{2029}c\nd"
-    let record = request.failed(message)
+    let .Steer { input } = request.command else { fail Rejected { record: "not a steer" } }
+    assert input.text == "a\u{2028}b\u{2029}c\nd"
+    let record = request.failed(input.text)
     assert record.lines().len() == 1
 }
 
@@ -98,9 +100,9 @@ priv fn test_model(id: str) -> pi_blood.ai.provider.Model {
 
 /// Starts a turn and reports its messages back, as `Conversation.run` does.
 priv fn start_turn(mut s: State, now: u64) -> Vec<str> {
-    let Turn { records, texts } = s.begin_turn(now)
-    for text in texts {
-        for line in s.progress(.User(pi_blood.ai.message.user_message(text, now)), false) { records.push(line.clone()) }
+    let Turn { records, inputs } = s.begin_turn(now)
+    for input in inputs {
+        for line in s.progress(.User(pi_blood.ai.message.user_message(input.text, now)), false) { records.push(line.clone()) }
     }
     records
 }
@@ -256,10 +258,10 @@ test "the queue modes choose between one message and all of them" {
         let _ = send(mut s, "{\"type\":\"steer\",\"message\":\"$text\"}")
         let _ = send(mut s, "{\"type\":\"follow_up\",\"message\":\"$text later\"}")
     }
-    assert s.begin_turn(1).texts == ["go", "one", "two"]
+    assert said(s.begin_turn(1)) == ["go", "one", "two"]
     let _ = event(mut s, reply([], .Stop))
     assert s.after_run(.Stop).execute
-    assert s.begin_turn(2).texts == ["one later", "two later"]
+    assert said(s.begin_turn(2)) == ["one later", "two later"]
 }
 
 test "an abort before any reply still ends the open turn" {
@@ -460,7 +462,7 @@ test "bash output during a run waits to be saved after it, without records of it
     bash_ended(mut s, "early")
     assert !shape(finish_call(mut s)).contains("turn_end")
     assert shape(finish_call(mut s)).ends_with("turn_end")
-    assert s.begin_turn(2).texts.is_empty()
+    assert s.begin_turn(2).inputs.is_empty()
     let _ = event(mut s, reply([], .Stop))
     assert !s.after_run(.Stop).records[0].contains("early")
     assert s.messages.len() == 5
@@ -602,4 +604,40 @@ test "retries of a summary name what it is for" {
     assert s.progress(.SummaryRetry(.Wait(wait)), false) == ["{\"type\":\"summarization_retry_scheduled\",\"attempt\":1,\"maxAttempts\":3,\"delayMs\":2000,\"errorMessage\":\"terminated\"}\n"]
     assert s.progress(.SummaryRetry(.Start), false) == ["{\"type\":\"summarization_retry_attempt_start\",\"source\":\"compaction\",\"reason\":\"manual\"}\n"]
     assert s.progress(.SummaryRetry(.Finished), false) == ["{\"type\":\"summarization_retry_finished\"}\n"]
+}
+
+fn said(turn: Turn) -> Vec<str> { [input.text.clone() for input in turn.inputs] }
+
+test "a resource says how it was found and whose it is" {
+    let places = Places { cwd: "/repo/app", home: "/home/me", agent_dir: "/home/me/.pi/agent" }
+    let given: Vec<str> = ["/extra", "/one/file.md"]
+    for (path, source, scope) in [
+        ("/extra/a.md", "cli", "temporary"),
+        ("/one/file.md", "cli", "temporary"),
+        ("/home/me/.pi/agent/prompts/a.md", "auto", "user"),
+        ("/home/me/.agents/skills/a/SKILL.md", "auto", "user"),
+        ("/repo/app/.pi/prompts/a.md", "auto", "project"),
+        ("/repo/.agents/skills/a/SKILL.md", "auto", "project"),
+        ("/repo/app/prompts/a.md", "local", "project"),
+        ("/extras/a.md", "local", "user"),
+    ] {
+        assert source_of(places, path, given) == (source.clone(), scope.clone())
+    }
+}
+
+test "get_commands lists the prompt templates and the skills" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/.pi/agent/prompts")?
+            std.sys.Fs.make_dir_all("/.pi/agent/skills/tidy")?
+            std.sys.Fs.make_dir_all("/w")?
+            std.sys.write_text("/.pi/agent/prompts/fix.md", "---\ndescription: Fix it\n---\nFix $1")?
+            std.sys.write_text("/.pi/agent/skills/tidy/SKILL.md", "---\nname: tidy\ndescription: Tidy up\n---\nTidy.")?
+            let s = state_of(pi_blood.coding_agent.conversation.start_test("/w")?)
+            let from = r#""source":"auto","scope":"user","origin":"top-level"}}"#
+            let answer = send(mut s, r#"{"type":"get_commands"}"#).records[0]
+            assert answer.contains("[{\"name\":\"fix\",\"description\":\"Fix it\",\"source\":\"prompt\",\"sourceInfo\":{\"path\":\"/.pi/agent/prompts/fix.md\",$from")
+            assert answer.contains("{\"name\":\"skill:tidy\",\"description\":\"Tidy up\",\"source\":\"skill\",\"sourceInfo\":{\"path\":\"/.pi/agent/skills/tidy/SKILL.md\",$from")
+        }
+    }
 }

@@ -1,0 +1,52 @@
+namespace pi_blood.coding_agent.interactive
+
+/// Runs `/settings` with each of `arguments`, and returns the answers, and what the view was told.
+priv fn set_all(mut c: pi_blood.coding_agent.conversation.Conversation, arguments: Vec<str>) -> (Vec<str>, Vec<Update>)
+    needs { std.sys.Fs, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys }
+{
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let updates = std.sync.Channel.new<Update>(64)
+    defer std.sync.Channel.release(move updates)
+    let reporter = Reporter { updates: updates.sink(), waker: wake.waker() }
+    defer close_reporter(move reporter)
+    let answers: Vec<str> = []
+    for argument in arguments {
+        answers.push(run_settings_command(mut c, argument, reporter) catch {
+            pi_blood.coding_agent.conversation.ConversationError { message } => message.clone(),
+            std.sys.IoError { path, .. } => path.clone(),
+        })
+    }
+    let sent: Vec<Update> = []
+    while updates.try_recv() is .Ok(update) { sent.push(update) }
+    (answers, sent)
+}
+
+test "/settings writes a value and uses it at once" {
+    provide { std.sys.Host, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let dir = std.r#test.TempDir.with_prefix("settings")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.write_text(dir.join("settings.json")?, r#"{"compaction":{"reserveTokens":9},"other":1}"#)?
+        let c = pi_blood.coding_agent.conversation.start_with(dir.path(), dir.path())?
+        let steps: Vec<str> = ["theme light", "compaction.enabled false", "autocompleteMaxVisible 10", "doubleEscapeAction fork", "theme none", "nonsense 1", "theme"]
+        let (answers, sent) = set_all(mut c, steps)
+        assert answers == ["theme is now light", "compaction.enabled is now false", "autocompleteMaxVisible is now 10", "doubleEscapeAction is now fork", "theme can be system, dark, light", "/settings does not know \"nonsense\"; the settings file may", ""]
+        let saved = pi_blood.coding_agent.settings.read_object(dir.join("settings.json")?)?
+        assert std.json.encode(saved) == r#"{"other":1,"theme":"light","compaction":{"reserveTokens":9,"enabled":false},"autocompleteMaxVisible":10,"doubleEscapeAction":"fork"}"#
+        let screen = open_screen(60, 20)
+        for update in move sent { apply_update(mut screen.state, update) }
+        assert screen.state.theme.name == "light" && screen.state.double_escape == "/fork" && screen.state.visible_choices == 10
+        redraw(mut screen)
+        assert screen.app.contains(" Colors ") && screen.app.contains("▸ light ✓")
+        assert !c.auto_compact
+    }
+}
+
+test "/settings goes from the list to the values and back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let screens = run_keys([], ["/settings\r", "queued running\r", "\u{1b}[27u"], "/")?
+        assert screens[0].contains("▸ Colors  system · theme")
+        assert screens[1].contains("Queued prompts for a running turn") && screens[1].contains("▸ one-at-a-time ✓")
+        assert screens[2].contains("▸ Colors")
+    }
+}

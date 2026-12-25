@@ -1,0 +1,78 @@
+/// Gives the terminal to other programs for a while: to the user's editor for the prompt, and to the
+/// shell that started this one.
+namespace pi_blood.coding_agent.interactive
+
+priv const EDITOR_POLL_NS: u64 = 100_000_000
+
+/// Why the prompt stays as it was.
+priv struct NotEdited { reason: str }
+
+/// The command that edits a prompt: a program and arguments with spaces between them.
+priv fn editor_command(configured: str) -> str needs { std.sys.Env } {
+    if !configured.trim().is_empty() { return configured.trim() }
+    std.sys.Env.var_non_empty("VISUAL") ?? std.sys.Env.var_non_empty("EDITOR") ?? "nano"
+}
+
+priv fn external_editor(settings: pi_blood.coding_agent.settings.Settings) -> str {
+    let .Some(value) = settings.values.get_view("externalEditor") else { return "" }
+    value.as_str() ?? ""
+}
+
+/// `text` after the user has edited it with `command` in `cwd`. Nothing else may use the terminal
+/// meanwhile. Cancelling `exit` ends the editor.
+priv fn edit_outside(command: str, text: str, cwd: str, exit: std.tasks.CancelSource) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { NotEdited, std.sys.IoError }
+{
+    let dir = std.r#test.TempDir.with_prefix("pi-editor")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let file = std.path.join(dir.path(), "prompt.md")
+    std.sys.write_text(file, text)?
+    let words = [word.clone() for word in command.split(" ") if !word.is_empty()]
+    let program = std.sys.command(words[0])
+    for word in words.slice(1, words.len()) { std.sys.arg(mut program, word) }
+    std.sys.arg(mut program, file)
+    std.sys.in_dir(mut program, cwd)
+    let child = std.sys.spawn_io(program, std.sys.SpawnOptions {
+        stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+    }) catch {
+        std.sys.IoError { kind, .. } => fail NotEdited { reason: "Cannot start the editor \"$command\": ${kind.message()}" },
+    }
+    let ended: Option<std.sys.Exit> = .None
+    while ended.is_none() && !exit.is_cancelled() { ended = child.wait_within(EDITOR_POLL_NS) ?? .Some(.Unknown) }
+    if ended.is_none() {
+        std.sys.IoChild.abort(move child)
+        fail NotEdited { reason: "The editor was stopped" }
+    }
+    let _ = std.sys.IoChild.wait(move child)?
+    match ended {
+        .Some(.Code(0)) => {},
+        .Some(.Code(code)) => fail NotEdited { reason: "The editor exited with code $code, so the prompt is unchanged" },
+        _ => fail NotEdited { reason: "The editor was killed, so the prompt is unchanged" },
+    }
+    let edited = std.sys.Fs.read_text(file) catch {
+        std.Malformed { .. } => fail NotEdited { reason: "The edited prompt is not UTF-8 text" },
+        _ => ?,
+    }
+    let plain = edited.replace("\r\n", "\n")
+    let from = (try std.text.strip_prefix(plain, "\u{FEFF}")).ok() ?? plain
+    if from.ends_with("\n") { from[..from.len() - 1].clone() } else { from }
+}
+
+/// Edits what is in the editor outside. The terminal must not be in use.
+priv fn edit_prompt(mut s: ViewState, exit: std.tasks.CancelSource) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let command = editor_command(s.external_editor)
+    std.sys.Stdio.write_out("Editing the prompt with $command; pi_blood goes on when that exits.\n") ?? ()
+    try {
+        let edited = edit_outside(command, prompt_text(s), s.dir, exit)?
+        clear_editor(mut s)
+        s.editor.set_text(edited)
+    } catch {
+        NotEdited { reason } => s.transcript.push(Entry { kind: .Error, text: reason }),
+        std.sys.IoError { kind, path } => s.transcript.push(Entry { kind: .Error, text: "$path: ${kind.message()}" }),
+    }
+}
+
+/// Stops this program and what shares its process group, as Ctrl-Z does elsewhere, until the shell
+/// continues them. `terminal` puts the screen back before it stops, and takes it again afterwards.
+priv fn suspend() needs { std.sys.ProcSys } { let _ = std.sys.ProcSys.kill(0, std.os.SIGTSTP) }

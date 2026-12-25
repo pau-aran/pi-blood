@@ -54,6 +54,8 @@ pub struct StartOptions {
     pub thinking: Option<pi_blood.ai.message.ThinkingLevel> = .None,
     /// Patterns in place of the setting `enabledModels`.
     pub models: Option<Vec<str>> = .None,
+    /// Tools that stay enabled whatever the settings now say.
+    pub kept_tools: Vec<str> = [],
 }
 
 /// Where a conversation is kept. `New` holds the directory for the session file. `Copy` continues a
@@ -148,6 +150,7 @@ pub fn start(
     let names = pi_blood.coding_agent.tool_selection.resolve(options.tools, builtin_tool_names(), settings.default_tools) catch {
         pi_blood.coding_agent.tool_selection.BadSelection { message } => fail ConversationError { message },
     }
+    for name in options.kept_tools { if !names.contains(name) { names.push(name.clone()) } }
     let old: (Option<str>, Option<pi_blood.ai.message.ThinkingLevel>) = match storage {
         .Resume(session) => (session.model(), session.thinking()),
         .Copy { session, .. } => (session.model(), session.thinking()),
@@ -167,6 +170,7 @@ pub fn start(
     kept.provider = .None
     kept.api_key = .None
     kept.thinking = .None
+    kept.kept_tools = []
     kept.skill_paths = [pi_blood.coding_agent.settings.resolve_path(home(), cwd, path) for path in options.skill_paths]
     kept.prompt_template_paths = [pi_blood.coding_agent.settings.resolve_path(home(), cwd, path) for path in options.prompt_template_paths]
     let pi_blood.coding_agent.context.Context { files, warnings } = if options.no_context_files {
@@ -286,6 +290,22 @@ pub fn Conversation.cwd(c: Conversation) -> str {
     c.cwd.clone()
 }
 
+/// What the user says, with the images that go along.
+pub struct Input { pub text: str, pub images: Vec<pi_blood.ai.message.Part> = [] }
+
+/// `run_inputs` for messages that are only text.
+pub fn Conversation.run(
+    mut c: Conversation,
+    cancel: std.tasks.CancelSource,
+    incoming: () -> Vec<str>,
+    report: Progress -> (),
+) -> pi_blood.ai.message.StopReason
+    needs { http.Client, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    fails { ConversationError }
+{
+    c.run_inputs(cancel, { => [Input { text: text.clone() } for text in incoming()] }, report)?
+}
+
 /// Runs until the model stops calling tools, and returns why it stopped. `cancel` ends it early,
 /// mid-reply, mid-tool or mid-summary. A failed request is reported by the `error` of the last
 /// `AssistantEnd`.
@@ -297,10 +317,10 @@ pub fn Conversation.cwd(c: Conversation) -> str {
 /// Each message is saved before it is reported. One that cannot be saved ends the run by
 /// cancelling `cancel`, and is dropped along with what follows it.
 /// It can run in a `fork`; the system `Env` cannot, so tools get the copy that `start` took.
-pub fn Conversation.run(
+pub fn Conversation.run_inputs(
     mut c: Conversation,
     cancel: std.tasks.CancelSource,
-    incoming: () -> Vec<str>,
+    incoming: () -> Vec<Input>,
     report: Progress -> (),
 ) -> pi_blood.ai.message.StopReason
     needs { http.Client, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
@@ -315,8 +335,8 @@ pub fn Conversation.run(
         // The prompt still joins the conversation; what is to steer the run stays with the caller.
         if asked && cancel.is_cancelled() { return .Aborted }
         asked = true
-        for text in incoming() {
-            let message = c.add_user_message(text)?
+        for input in incoming() {
+            let message = c.add_user_message(input)?
             report(.User(message))
         }
         // `switch_session` may have changed the directory since the last run.
@@ -361,16 +381,21 @@ priv fn Conversation.last_error(c: Conversation) -> Option<str> {
     .Some(reply.error.clone() ?? "cancelled")
 }
 
-priv fn Conversation.add_user_message(mut c: Conversation, prompt: str) -> pi_blood.ai.message.Message
+priv fn Conversation.add_user_message(mut c: Conversation, input: Input) -> pi_blood.ai.message.Message
     needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
     fails { ConversationError }
 {
-    let text = pi_blood.coding_agent.skills.expand_skill(prompt, c.skills) catch {
+    let text = pi_blood.coding_agent.skills.expand_skill(input.text, c.skills) catch {
         std.sys.IoError { path, .. } => fail ConversationError { message: "Cannot read the skill $path" },
         std.Malformed { .. } => fail ConversationError { message: "The skill is not UTF-8 text" },
     }
-    if text == prompt { text = pi_blood.coding_agent.prompt_templates.expand(prompt, c.templates) }
-    let message = pi_blood.ai.message.user_message(text, now_ms())
+    if text == input.text { text = pi_blood.coding_agent.prompt_templates.expand(input.text, c.templates) }
+    // Providers refuse a text part that is blank.
+    let content: Vec<pi_blood.ai.message.Part> = if text.trim().is_empty() && !input.images.is_empty() { [] } else { [.Text(text)] }
+    for image in input.images { content.push(image.clone()) }
+    pi_blood.coding_agent.images.fit_parts(mut content, c.image_rules().resize)
+    content.append_move(pi_blood.coding_agent.pasted_images.attached(input.text, c.image_rules().resize))
+    let message = pi_blood.ai.message.Message.User { content, timestamp: now_ms() }
     save(mut c.session, .Message(message.clone()))?
     c.messages.push(message.clone())
     message

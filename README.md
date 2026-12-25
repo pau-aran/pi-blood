@@ -31,6 +31,20 @@ Each provider has its own key. Models are named `<provider>/<id>`; the ids that 
 | `mistral` | `MISTRAL_API_KEY` | `mistral-*` |
 | `azure` | `AZURE_OPENAI_API_KEY` | |
 | `google-vertex` | `GOOGLE_CLOUD_API_KEY`, or a `gcloud` sign-in | |
+| `amazon-bedrock` | `AWS_BEARER_TOKEN_BEDROCK`, or AWS credentials | |
+
+These also take any id that they have, as in `openrouter/<vendor>/<model>`. What their models can do and cost is not
+built in; [`models.json`](#models-and-keys) can say it.
+
+| Provider | Key | Provider | Key |
+|---|---|---|---|
+| `openrouter` | `OPENROUTER_API_KEY` | `fireworks` | `FIREWORKS_API_KEY` |
+| `vercel-ai-gateway` | `AI_GATEWAY_API_KEY` | `huggingface` | `HF_TOKEN` |
+| `deepseek` | `DEEPSEEK_API_KEY` | `nvidia` | `NVIDIA_API_KEY` |
+| `xai` | `XAI_API_KEY` | `baseten` | `BASETEN_API_KEY` |
+| `groq` | `GROQ_API_KEY` | `moonshotai` | `MOONSHOT_API_KEY` |
+| `cerebras` | `CEREBRAS_API_KEY` | `zai` | `ZAI_API_KEY` |
+| `together` | `TOGETHER_API_KEY` | `zai-coding-cn` | `ZAI_CODING_CN_API_KEY` |
 
 Azure also needs `AZURE_OPENAI_BASE_URL`, such as `https://<resource>.openai.azure.com`, or
 `AZURE_OPENAI_RESOURCE_NAME`. `AZURE_OPENAI_DEPLOYMENT_NAME_MAP=<id>=<deployment>,...` is for deployments that
@@ -39,6 +53,10 @@ are not named after their model, and `AZURE_OPENAI_API_VERSION` replaces the API
 Without a key, `google-vertex` uses what `gcloud auth application-default login` saved, or the file that
 `GOOGLE_APPLICATION_CREDENTIALS` names, and needs `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION`. Service
 account files do not work.
+
+Without a token, `amazon-bedrock` signs with the access keys of `AWS_PROFILE`, of the environment or of the
+default profile, or with the credentials of an EKS or ECS role. The region is `AWS_REGION`, then
+`AWS_DEFAULT_REGION`, then the profile's, then `us-east-1`.
 
 Keys can also be in a file, and other models added: see [Models and keys](#models-and-keys).
 
@@ -68,12 +86,20 @@ In a terminal, `pi_blood` opens the interactive view and asks the prompt, if the
 | Ctrl-X | Copy the last reply |
 | Ctrl-L | Choose a model; Ctrl-P and Ctrl-Shift-P go to the next and the previous one |
 | Shift-Tab | Next thinking level, which the color of the editor's border shows |
+| Ctrl-O | Show tool output in full, or cut to its last lines |
+| Ctrl-T | Show or hide thinking, also in later sessions (`hideThinkingBlock` in the settings) |
+| Ctrl-G | Edit the prompt in the `externalEditor` of the settings, `$VISUAL`, `$EDITOR` or `nano` |
+| Ctrl-V | Paste an image or text. An image shows as the path of a file, and is sent with the prompt while that is in it; needs `wl-paste`, `xclip`, `xsel` or `pbpaste` |
+| Ctrl-Z | Suspend; `fg` in the shell goes on. The turn stops meanwhile, but not the commands it runs |
 | Page Up, Page Down, mouse wheel | Scroll; Ctrl-Home and Ctrl-End go to the ends, Ctrl-Up and Ctrl-Down to a prompt |
+
+A paste of more than 10 lines or 1000 characters shows as a marker such as `[paste #1 +50 lines]`; the prompt gets
+the whole text.
 
 The keys, their action names and `keybindings.json` in the agent directory follow
 [Pi's keybindings](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/keybindings.md),
 with the editor's word, delete, yank and undo keys. A value replaces the default, and an empty list turns
-the action off. Mistakes in the file are reported at startup.
+the action off. Mistakes in the file are reported at startup and by `/reload`.
 
 Typing `/` lists the commands, and `@` searches the files of the directory, without those that `.gitignore`
 names. Up, Down and Tab or Enter choose, and Escape closes the list. `autocompleteMaxVisible` in the settings is
@@ -89,6 +115,7 @@ A line that starts with `/` is a command:
 | `/resume [id]` | Continue another session, or choose from the saved ones |
 | `/tree` | Go back to an earlier point of the session, on any of its branches |
 | `/fork` | Start a new session from an earlier prompt |
+| `/settings [key] [value]` | Change common settings, such as the theme, in the settings file of the agent directory |
 | `/name [name]` | Name the session, or show its name |
 | `/session` | Show the session's file, id, messages, tokens and cost |
 | `/clone` | Go on in a copy of the session |
@@ -96,6 +123,8 @@ A line that starts with `/` is a command:
 | `/import <path>` | Copy a session file to where sessions are kept and continue it |
 | `/export [path]` | Write the session as HTML, or as JSONL when the path ends in `.jsonl` |
 | `/copy` | Copy the last reply |
+| `/reload` | Read settings, `keybindings.json`, `models.json`, themes, skills, prompt templates, context files and MCP servers again |
+| `/mcp [server]` | Show the MCP servers and change how they are used |
 | `/trust` | Decide whether to trust the project from the next run on |
 | `/hotkeys` | Show the keyboard shortcuts |
 | `/quit` | Exit |
@@ -116,7 +145,7 @@ The view uses the terminal's own colors. `--use-theme` or the `theme` setting pi
 theme of yours; `light/dark` follows the terminal's background. Themes are files in
 [Pi's format](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/themes.md), read
 from `themes/` in the agent directory, `.pi/themes/` in a trusted project and the `themes` setting. One
-that cannot be used is reported at startup.
+that cannot be used is reported at startup and by `/reload`.
 
 With `-p`, the reply streams to stdout; tool calls and errors go to stderr. Ctrl-C aborts the turn
 and kills the running command. In both modes SIGTERM, SIGHUP and closing the terminal do that too,
@@ -126,7 +155,8 @@ goes in front of the prompt.
 When the model asks for several tools at once, they run at the same time. Only `edit` and `write` calls for the same
 file, and calls to the same MCP server, wait for each other. The model gets the results in the order it asked.
 
-Several prompts run one after the other. `@path` puts a text file in front of the first one, and `--` ends the options:
+Several prompts run one after the other. `@path` puts a text file, or with `-p` and `--mode json` an image,
+in front of the first one, and `--` ends the options:
 
 ```sh
 ./pi_blood -p @notes.txt "Summarize this" "Now list the open questions"
@@ -152,10 +182,11 @@ and answers any other with an error:
 - `get_state`, `get_messages`, `get_last_assistant_text`, `get_session_stats`
 - `new_session`, `switch_session`, `fork`, `clone`, `set_session_name`
 - `get_fork_messages`, `get_entries`, `get_tree`, `export_html`
+- `get_commands`, for the prompt templates and skills
 - `bash`, `abort_bash`
 
-An `abort` lets queued messages go on; send `clear_queue` first to keep them back. A prompt with images is
-refused. During a run, a new model, thinking level or session name and the two `set_auto` commands take effect
+An `abort` lets queued messages go on; send `clear_queue` first to keep them back. Messages can have
+`images`. During a run, a new model, thinking level or session name and the two `set_auto` commands take effect
 when it ends, and so do queries for entries when the session is not saved. Closing stdin, or SIGTERM, cancels
 what is running, kills its processes and exits. A second signal exits at once.
 
@@ -168,7 +199,8 @@ directories replaces the default system prompt, and `APPEND_SYSTEM.md` adds to i
 `/skill:name` loads that skill unless `enableSkillCommands` is false. Pi Blood reads `settings.json`
 from the agent directory, then `.pi/settings.json` in trusted projects. Nested settings merge;
 skill paths are combined and resolved relative to their settings file. Model defaults, compaction,
-session storage, shell path and command prefix take effect at startup. Invalid JSON is reported.
+session storage, shell path and command prefix take effect at startup, and with `/reload` all but the model does.
+Invalid JSON is reported.
 
 Project trust uses the nearest saved directory decision in the agent directory's `trust.json`, then
 `defaultProjectTrust` (`ask`, `always` or `never`). `ask` skips protected resources outside interactive
@@ -203,7 +235,13 @@ The model sees tools with `"exposure": "direct"` at once and finds all others wi
 because there is no codemode here. `--exclude-tools` and entries of `--tools` that start with `mcp__` choose among
 MCP tools too. A `--tools` list without such entries has to name `tool_search` for the model to find them. What a server logs goes to
 `~/.pi/agent/mcp.log`. A session that goes on in another directory gets the servers of that project in place of the
-earlier ones. Not supported yet: `/mcp`.
+earlier ones.
+
+`/mcp` lists the servers of a session, those that need you first; choose one to see its tools, reconnect it, sign in or
+out, change its exposure, or enable and disable it. Each choice is also a command, such as `/mcp login sentry`,
+`/mcp expose docs direct` or `/mcp disable docs --project`, and is saved in the file that defines the server.
+With `--project` it goes to the project's `.pi/mcp.json`, and later choices for that server too.
+`pi_blood -p /mcp` prints the list.
 
 A server over HTTP that wants a sign-in needs nothing in `mcp.json`. `login` opens its page in the browser and
 waits for the answer on this machine; if the browser runs elsewhere, paste the address it ends at. Tokens are
@@ -284,6 +322,11 @@ models that take a number.
 A key is written as itself, as `$NAME` or `${NAME}` for a variable, or as `!command` for what a command prints
 within ten seconds; `$$` and `$!` stand for `$` and `!`. The command runs once. An `env` object next to `key` holds
 variables that count for this provider only. Sign-ins that Pi saved there are left alone but not used.
+
+`pi_blood auth login <provider>` asks for a key and saves it there, readable only by you, and `pi_blood auth logout <provider>`
+removes it. `pi_blood auth check --provider <provider>` prints `ready`, `not_ready` or `invalid` and exits with 0, 1 or 2;
+with `--json` it prints JSON. `pi_blood auth print-api-key --provider <provider>` prints the key. Both take `--model` too.
+Instead of a key, Anthropic also takes a bearer token in `ANTHROPIC_AUTH_TOKEN`.
 
 `models.json` in the same directory adds servers that speak a known API, and changes built-in providers:
 

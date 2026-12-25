@@ -63,16 +63,25 @@ milestone is done when every documented item in its pages has a test or is liste
 
 ### Left out of milestone 8
 
-- `auth.json`: OAuth credentials are passed over until the decision on subscription sign-in.
-- `models.json`: image and decision models and their overrides, which only `codemode` can call; `oauth`; `inputLimits`, as
-  images are not resized; `promptCache`, as caches are not kept warm; and `cost.imageOutput`.
+- `auth.json`: OAuth credentials are passed over until the decision on subscription sign-in. With them go
+  `auth print-bearer-token`, `--no-browser`, `ANTHROPIC_OAUTH_TOKEN`, Anthropic's workload identity federation and Radius.
+- `models.json`: image and decision models and their overrides, which only `codemode` can call; `oauth`; `inputLimits`;
+  `promptCache`, as caches are not kept warm; and `cost.imageOutput`.
+- Providers without a module of their own: Ant Ling, GitHub Copilot, Moonshot China, OpenCode, TypeSafe, Kimi, Meta, MiniMax, Qwen
+  and Xiaomi. `models.json` can add those that speak a known API. OpenRouter's list of the models that a key may use is not fetched.
 - Models: `rank` and `label`, which only extensions set, and catalog updates from pi.dev (`pi update --models`): the
   list of built-in models is part of the program, and other ids of a provider work without being on it.
 - Environment: `PI_OFFLINE`, `PI_SKIP_VERSION_CHECK`, `PI_SELF_UPDATE_COMMAND`, `PI_PACKAGE_DIR` and `PI_RADIUS_GATEWAY` are
-  about services and packages that are not here. The clipboard and `trash` programs do not get the markers.
+  about services and packages that are not here. `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` and the setting
+  `httpProxy` do nothing, as Blood's HTTP client has no proxy support. The clipboard and `trash` programs do not get the markers.
+- The llama.cpp router with its `/llama` command, whose models `models.json` can name one by one, and `/scoped-models`, for which
+  there are `--models` and `enabledModels`.
 - Virtual models, `refreshModels` and custom streaming, which extensions register.
 - Vertex AI with a service account, workload identity or the metadata server. A service account signs with
   RSA, and Blood has no RSA signing. An API key and a `gcloud` sign-in work.
+- Bedrock with AWS profiles that sign in with SSO, a role or a process, and with the metadata server of EC2. Each
+  is a sign-in flow of its own, and `aws configure export-credentials` turns the first three into keys.
+- Strict tool schemas at any provider. No built-in tool needs them, and `ToolSpec` cannot ask for them.
 
 ### Left out of milestone 9
 
@@ -88,10 +97,11 @@ milestone is done when every documented item in its pages has a test or is liste
 
 - **Commands.** `/share` and `/bug` upload to Pi's own services or a GitHub account. `/login` and `/logout`:
   subscription sign-in is an open decision. `/changelog` and `/llama`: Pi's release notes, and a provider that is
-  out of scope. `/reload`: settings, skills and context files are read when a session starts. `/debug` writes a
+  out of scope. `/debug` writes a
   file for Pi's developers. `!` commands typed during a turn wait for its end, where Pi runs them beside it.
 - **Keys.** The Windows and WSL defaults: Windows is out of scope, and WSL is not told apart. The actions
-  `tui.input.copy` and `tui.altScreen.search*`: the view has no selection or search of its own.
+  `tui.input.copy` and `tui.altScreen.search*`: the view has no selection or search of its own. Ctrl-V pastes no
+  images or files on macOS, which has no command for them, and takes only the formats that models do.
 - **Themes.** `system` uses the terminal's 16 colors by their numbers, as Pi does for a terminal that
   answers no queries, instead of building colors from the palette. A changed theme file is not noticed while
   running. `mdCodeBlockBorder`, `syntax*`, `toolDiff*`, `scrollbar*`, `searchMatch*` and `export.*` are checked
@@ -101,6 +111,15 @@ milestone is done when every documented item in its pages has a test or is liste
 
 - **Client ID Metadata Documents.** Pi identifies itself with a document on pi.dev. That document is Pi's and
   names Pi; we have not published one, so we register instead.
+- **`/mcp` over RPC and `--mode json`.** Pi's documents name no record for what it prints there.
+- **What codemode adds:** `codemode` scripts, `api()`, `describeNamespace()` and the raw `CallToolResult`. There is no
+  codemode, so `codemode` tools are found with `tool_search`.
+- **Servers from extensions, tool annotations for permission extensions, and replacing the MCP support by an
+  extension.** They wait for extensions.
+- **Prompts, sampling and elicitation.** Pi's MCP page describes no use of server prompts, and Pi refuses the
+  other two as well.
+- **`2026-07-28` extensions and servers started elsewhere (`PipeTransport`).** Pi's package has them for other
+  programs; `pi` itself does not use them with `mcp.json`.
 
 ## Verified on 2026-12-24 with Blood 0.0.22
 

@@ -10,8 +10,16 @@ pub shareable service Mcp {
     fn offer(messages: [pi_blood.ai.message.Message], cancel: std.tasks.CancelSource) -> Offer;
     /// The session goes on in the directory `cwd`, with the servers of that project if it is `trusted`.
     fn enter(cwd: str, trusted: bool);
+    /// The same, but the servers are read and started again even if the directory is the same.
+    fn reload(cwd: str, trusted: bool);
     /// `.None` if the tool is not one of ours.
     fn call(call: pi_blood.ai.message.ToolCall, cancel: std.tasks.CancelSource) -> Option<pi_blood.ai.message.ToolResult>;
+    /// All servers and how they are doing, once they are connected or `wait_ms` have passed.
+    fn reports(wait_ms: u64, cancel: std.tasks.CancelSource) -> Vec<Report>;
+    /// Does what the user wants with the server `name` and says how that went.
+    fn change(name: str, change: Change) -> str fails { Refused };
+    /// Signs in to the server `name` and says how that went. `show` and `pasted` are those of `sign_in`.
+    fn login(name: str, show: str -> (), pasted: () -> str, cancel: std.tasks.CancelSource) -> str fails { Refused };
     /// Ends all connections before the program exits without unwinding.
     fn stop();
 }
@@ -20,17 +28,28 @@ pub shareable service Mcp {
 pub layer Mcp.None: Mcp {
     fn offer(messages: [pi_blood.ai.message.Message], cancel: std.tasks.CancelSource) -> Offer { Offer { tools: [], section: "", problems: [] } }
     fn enter(cwd: str, trusted: bool) {}
+    fn reload(cwd: str, trusted: bool) {}
     fn call(call: pi_blood.ai.message.ToolCall, cancel: std.tasks.CancelSource) -> Option<pi_blood.ai.message.ToolResult> { .None }
+    fn reports(wait_ms: u64, cancel: std.tasks.CancelSource) -> Vec<Report> { [] }
+    fn change(name: str, change: Change) -> str fails { Refused } { fail unknown_server(name) }
+    fn login(name: str, show: str -> (), pasted: () -> str, cancel: std.tasks.CancelSource) -> str fails { Refused } { fail unknown_server(name) }
     fn stop() {}
 }
 
 /// `servers` are being connected by a task that runs `connect_all`.
 pub layer Mcp.Connected(servers: Servers): Mcp
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks }
 {
     fn offer(messages: [pi_blood.ai.message.Message], cancel: std.tasks.CancelSource) -> Offer { make_offer(servers, messages, cancel) }
     fn enter(cwd: str, trusted: bool) { servers.enter(cwd, trusted) }
+    fn reload(cwd: str, trusted: bool) { servers.reload(cwd, trusted) }
     fn call(call: pi_blood.ai.message.ToolCall, cancel: std.tasks.CancelSource) -> Option<pi_blood.ai.message.ToolResult> { answer_call(servers, call, cancel) }
+    fn reports(wait_ms: u64, cancel: std.tasks.CancelSource) -> Vec<Report> {
+        wait_for(servers, { _ => true }, wait_ms, cancel)
+        servers.reports()
+    }
+    fn change(name: str, change: Change) -> str fails { Refused } { servers.change(name, change)? }
+    fn login(name: str, show: str -> (), pasted: () -> str, cancel: std.tasks.CancelSource) -> str fails { Refused } { servers.guided_login(name, show, pasted, cancel)? }
     fn stop() { servers.stop() }
 }
 
@@ -68,7 +87,21 @@ priv fn make_offer(servers: Servers, messages: [pi_blood.ai.message.Message], ca
     }
     let problems = servers.problems.with_mutex { mut problems => std.mem.take(mut problems) }
     for i in 0..servers.len() { problems.append_move(servers.list[i].status.with { mut status => std.mem.take(mut status.problems) }) }
+    let lost = if needs_search(servers) { [] } else { with_lost_tools(servers) }
+    if !lost.is_empty() && servers.warn_once() {
+        problems.push("The model cannot call all tools of ${std.text.join(lost, ", ")}, because tool_search is off. Give them the exposure \"direct\" in mcp.json, or allow tool_search")
+    }
     Offer { tools, section: prompt_section(servers), problems }
+}
+
+/// The servers with tools that only a search could find.
+priv fn with_lost_tools(servers: Servers) -> Vec<str> {
+    let names: Vec<str> = []
+    for i in 0..servers.len() {
+        let tools = servers.list[i].status.with { status => status.tools.clone() }
+        if tools.find_index({ tool => tool.exposure is .Codemode | .Deferred }).is_some() { names.push(config_of(servers.list[i]).name.clone()) }
+    }
+    names
 }
 
 /// All tools that the model may call, declared or not, with the resource tools at the end.
