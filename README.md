@@ -138,7 +138,8 @@ Images in prompts and tool results are shown in Kitty, Ghostty, iTerm2 and WezTe
 `terminal.showImages` and `terminal.imageWidthCells` say whether and how wide.
 
 Where the terminal is known to open links (OSC 8), a click on a link, or on the path of a tool, opens it, and the
-address is not written out unless `markdown.showLinkUrls` is on. `terminal.hyperlinks` (`true`, `false`, `"auto"`) goes
+address is not written out unless `markdown.showLinkUrls` is on. `markdown.codeBlockIndent` is what the
+lines of code blocks start with, two spaces if not set. `terminal.hyperlinks` (`true`, `false`, `"auto"`) goes
 before `PI_HYPERLINKS` (`1`, `0`, `auto`), and that before what is found out. `terminal.trueColor` and `PI_TRUE_COLOR` do
 the same for 24-bit colors; without them the view uses 256.
 
