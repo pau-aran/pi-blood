@@ -1,0 +1,157 @@
+/// What `/session`, `/hotkeys` and `/new` leave in the conversation.
+namespace pi_blood.coding_agent.interactive
+
+/// A line is empty, a heading, or a label, a value and a remark with tabs in between.
+priv fn describe_session(c: pi_blood.coding_agent.conversation.Conversation) -> str {
+    let session = c.history()
+    let n = session.counts()
+    let u = session.usage()
+    let lines: Vec<str> = ["Session", ""]
+    if session.name() is .Some(name) { lines.push("Name:\t$name") }
+    lines.append_cloned(["File:\t${session.file() ?? "not saved"}", "ID:\t${session.id}", ""])
+    lines.append_cloned(["Messages", "Total:\t${n.messages}", "User:\t${n.users}", "Assistant:\t${n.replies}", "Tools:\t${n.calls} calls, ${n.results} results", ""])
+    let asked = u.input + u.cache_read + u.cache_write
+    lines.append_cloned(["Tokens", "Input:\t${grouped(asked)}"])
+    if u.cache_read > 0 || u.cache_write > 0 {
+        let share = (u.cache_read.to_f64() / asked.to_f64() * 1000.0 + 0.5).to_u64()
+        lines.push("  Cached:\t${grouped(u.cache_read)}\t(${share / 10}.${share % 10}%)")
+        let written = if u.cache_write > 0 { "\t(${grouped(u.cache_write)} written to the cache)" } else { "" }
+        lines.push("  Not cached:\t${grouped(u.input + u.cache_write)}$written")
+    }
+    lines.append_cloned(["Output:\t${grouped(u.output)}", "Total:\t${grouped(u.total_tokens())}"])
+    if u.cost.total <= 0.0 { return std.text.join(lines, "\n") }
+    lines.append_cloned(["", "Cost", "Total:\t${dollars(u.cost.total)}"])
+    let models = session.usage_by_model()
+    // One model has all of it, which is worth a line only if it is not the one in use.
+    if models.len() > 1 || models.any({ one => one.model != "${c.model().provider}/${c.model().id}" }) {
+        for one in models {
+            let name = if one.model.is_empty() { "Tools and summaries" } else { one.model.clone() }
+            lines.push("  $name:\t${dollars(one.usage.cost.total)}\t(${short_count(one.usage.total_tokens())} tokens)")
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+/// The digits in groups of three.
+priv fn grouped(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+/// `amount` with three decimals.
+priv fn dollars(amount: f64) -> str {
+    let units = (amount * 1000.0 + 0.5).to_u64()
+    let decimals = "000${units % 1000}"
+    "$$${units / 1000}.${decimals[decimals.len() - 3..]}"
+}
+
+priv fn fact_rows(text: str, width: u64, theme: pi_blood.coding_agent.theme.Theme) -> Vec<Vec<pi_blood.tui.StyledText>> {
+    let rows: Vec<Vec<pi_blood.tui.StyledText>> = []
+    let dim = theme.style("dim")
+    for line in text.split("\n") {
+        let cells = [pi_blood.tui.printable(cell) for cell in line.split("\t")]
+        if line.is_empty() {
+            rows.push([])
+        } else if cells.len() == 1 {
+            rows.push([part(line, tui.Style { bold: true })])
+        } else {
+            let parts: Vec<pi_blood.tui.StyledText> = [part("${cells[0]} ", dim), part(cells[1], tui.Style {})]
+            if cells.len() > 2 { parts.push(part(" ${cells[2]}", dim)) }
+            rows.append_move(pi_blood.tui.wrap_parts(parts, width))
+        }
+    }
+    rows
+}
+
+/// What `/hotkeys` lists: the actions of each row, and what they do.
+priv fn hotkey_table() -> Vec<(str, Vec<(Vec<str>, str)>)> {
+    [
+        ("Navigation", [
+            (["tui.editor.cursorUp", "tui.editor.cursorDown", "tui.editor.cursorLeft", "tui.editor.cursorRight"], "Move the cursor, or go through earlier prompts"),
+            (["tui.editor.cursorWordLeft", "tui.editor.cursorWordRight"], "Move by a word"),
+            (["tui.editor.cursorLineStart"], "Go to the start of the line"),
+            (["tui.editor.cursorLineEnd"], "Go to the end of the line"),
+            (["tui.editor.jumpForward"], "Go forward to a character"),
+            (["tui.editor.jumpBackward"], "Go back to a character"),
+            (["tui.editor.pageUp", "tui.editor.pageDown"], "Move by a page"),
+            (["tui.altScreen.pageUp", "tui.altScreen.pageDown"], "Scroll the conversation by a page"),
+            (["tui.altScreen.previousPrompt", "tui.altScreen.nextPrompt"], "Scroll to a prompt"),
+            (["tui.altScreen.top", "tui.altScreen.bottom"], "Scroll to the start or the end"),
+        ]),
+        ("Editing", [
+            (["tui.input.submit"], "Send the prompt"),
+            (["tui.input.newLine"], "Start a new line"),
+            (["tui.editor.deleteWordBackward"], "Delete the word before the cursor"),
+            (["tui.editor.deleteWordForward"], "Delete the word after the cursor"),
+            (["tui.editor.deleteToLineStart"], "Delete to the start of the line"),
+            (["tui.editor.deleteToLineEnd"], "Delete to the end of the line"),
+            (["tui.editor.yank"], "Insert what was deleted last"),
+            (["tui.editor.yankPop"], "Then replace it with what was deleted before"),
+            (["tui.editor.undo"], "Undo"),
+        ]),
+        ("Other", [
+            (["tui.input.tab"], "Complete a path, or take the choice of the menu"),
+            (["tui.select.cancel"], "Close the menu"),
+            (["app.interrupt"], "Stop the turn or the command"),
+            (["app.clear"], "Clear the editor, and twice to leave"),
+            (["app.exit"], "Leave when the editor is empty"),
+            (["app.suspend"], "Suspend the program"),
+            (["app.thinking.cycle"], "Change how much the model thinks"),
+            (["app.model.cycleForward", "app.model.cycleBackward"], "Go through the models"),
+            (["app.model.select"], "Choose a model"),
+            (["app.tools.expand"], "Show the output of tools in full or not"),
+            (["app.thinking.toggle"], "Show the thinking or not"),
+            (["app.editor.external"], "Write the prompt in another editor"),
+            (["app.message.copy"], "Copy the last reply"),
+            (["app.message.followUp"], "Send the prompt after the turn"),
+            (["app.message.dequeue"], "Take the waiting prompts back"),
+            (["app.clipboard.pasteImage"], "Paste an image, files or text"),
+        ]),
+    ]
+}
+
+/// The tables of `/hotkeys` as Markdown. An action without a key is left out.
+priv fn hotkeys(keys: Keybindings) -> str {
+    let tables: Vec<str> = []
+    for (title, rows) in hotkey_table() {
+        let lines: Vec<str> = ["**$title**", "", "| Key | Action |", "|---|---|"]
+        for (actions, meaning) in rows {
+            let names = ["`${key_title(keys, action).replace("|", "\\|")}`" for action in actions if !key_hint(keys, action).is_empty()]
+            if !names.is_empty() { lines.push("| ${std.text.join(names, " / ")} | $meaning |") }
+        }
+        if title == "Other" {
+            for (sign, meaning) in [("/", "Commands"), ("!", "Run a shell command"), ("!!", "Run one that the model does not see")] { lines.push("| `$sign` | $meaning |") }
+        }
+        tables.push(std.text.join(lines, "\n"))
+    }
+    std.text.join(tables, "\n\n")
+}
+
+/// The rows of `/hotkeys` from the first column to the last, for text that is `width` wide.
+priv fn hotkey_rows(text: str, width: u64, theme: pi_blood.coding_agent.theme.Theme) -> Vec<Vec<pi_blood.tui.StyledText>> {
+    let rule = part("─".repeat(width + 2), theme.style("border"))
+    let rows: Vec<Vec<pi_blood.tui.StyledText>> = [[rule.clone()], [part(" Keyboard shortcuts", tui.Style { bold: true, ..theme.style("accent") })], [], []]
+    let r = pi_blood.tui.new_rows(width)
+    pi_blood.tui.push_markdown(mut r, text, theme.markdown())
+    for row in r.rows {
+        let moved: Vec<pi_blood.tui.StyledText> = [part(" ", tui.Style {})]
+        moved.append_cloned(row)
+        rows.push(move moved)
+    }
+    rows.append_move([[], [rule]])
+    rows
+}
+
+/// In place of the editor while the settings and files are read again.
+priv fn reload_panel(mut p: Page) {
+    p.rule()
+    p.blank()
+    p.text("Reading the settings, keys, skills, prompts, themes and context files again...", "muted", 1)
+    p.blank()
+    p.rule()
+}
