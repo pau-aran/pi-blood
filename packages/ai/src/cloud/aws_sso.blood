@@ -1,0 +1,114 @@
+/// Keys for people who have signed in with `aws sso login`.
+namespace pi_blood.ai.aws
+
+const SIGN_IN_AGAIN: str = "run aws sso login with the profile"
+const RENEW_BEFORE_MS: u64 = 300_000
+
+priv fn sso_keys(name: str, own: Settings) -> Lent
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+    fails { pi_blood.ai.provider.SetupError }
+{
+    // The names of sessions came later. Without one, the profile has it all and the token is not renewed.
+    let session = own.text("sso_session")
+    let shared = if session is .Some(chosen) { sso_session(chosen) } else { own }
+    let (start, there) = (shared.text("sso_start_url"), shared.text("sso_region"))
+    let (account, role) = (own.text("sso_account_id"), own.text("sso_role_name"))
+    for (value, setting) in [(start.clone(), "sso_start_url"), (there.clone(), "sso_region"), (account.clone(), "sso_account_id"), (role.clone(), "sso_role_name")] {
+        if value.is_none() { fail pi_blood.ai.cloud.problem("the AWS profile $name has no $setting") }
+    }
+    let place = there ?? ""
+    let file = "${std.sys.Env.var_non_empty("HOME") ?? ""}/.aws/sso/cache/${sha1_hex(session ?? start ?? "")}.json"
+    let token = sso_token(file, name, place, session.is_some())?
+    let url = "https://portal.sso.$place.${domain(place)}/federation/credentials?role_name=${encoded(role ?? "")}&account_id=${encoded(account ?? "")}"
+    let what = "AWS gave no keys for the profile $name"
+    let answer = pi_blood.ai.cloud.ask("AWS", pi_blood.ai.cloud.Question { url, headers: [("x-amz-sso_bearer_token", token)] })?
+    if answer.status == 401 { fail pi_blood.ai.cloud.problem("$what: ${pi_blood.ai.cloud.reason_of(answer)}; $SIGN_IN_AGAIN") }
+    let found = pi_blood.ai.cloud.good(answer, what)?.get("roleCredentials") ?? .Null
+    let keys = Keys {
+        id: pi_blood.ai.cloud.text_at(found, "accessKeyId"), secret: pi_blood.ai.cloud.text_at(found, "secretAccessKey"), token: pi_blood.ai.cloud.text_at(found, "sessionToken"),
+    }
+    if keys.id.is_empty() || keys.secret.is_empty() { fail pi_blood.ai.cloud.problem("$what: the answer has none") }
+    let end = (found.get("expiration") ?? .Null).as_f64()
+    Lent { keys, expires_ms: if end is .Some(ms) && ms > 0.0 { .Some(ms.to_u64()) } else { .None } }
+}
+
+/// The token in `file`. One that is about to end is renewed, and saved for AWS's own tools too.
+priv fn sso_token(file: str, name: str, place: str, can_renew: bool) -> str
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { pi_blood.ai.provider.SetupError }
+{
+    let text = std.sys.Fs.read_text(file) catch { _ => fail pi_blood.ai.cloud.problem("the AWS profile $name has no sign-in; $SIGN_IN_AGAIN") }
+    let saved = std.json.Value.parse(text) ?? .Null
+    let token = pi_blood.ai.cloud.text_at(saved, "accessToken")
+    let end = pi_blood.ai.cloud.time_ms(pi_blood.ai.cloud.text_at(saved, "expiresAt")) ?? 0
+    let now = pi_blood.ai.cloud.now_ms()
+    if !token.is_empty() && end > now + RENEW_BEFORE_MS { return token }
+    let is_good = !token.is_empty() && end > now
+    let fields: Vec<(str, str)> = [("grantType", "refresh_token")]
+    for field in ["clientId", "clientSecret", "refreshToken"] { fields.push((field.clone(), pi_blood.ai.cloud.text_at(saved, field))) }
+    if can_renew && fields.all({ field => !field.1.is_empty() }) {
+        let body = std.json.object()
+        for (field, value) in fields { body.push(field, .Str(value.clone())) }
+        let url = "https://oidc.$place.${domain(place)}/token"
+        let answer = try pi_blood.ai.cloud.ask("AWS", pi_blood.ai.cloud.Question { url, method: .Post, headers: [("content-type", "application/json")], body: body.finish().encode() })
+        if answer is .Ok(reply) && reply.status == 200 {
+            let new = pi_blood.ai.cloud.text_at(reply.data, "accessToken")
+            if !new.is_empty() {
+                save_sso_token(file, saved, new, pi_blood.ai.cloud.lasts_until(reply.data, "expiresIn") ?? now, pi_blood.ai.cloud.text_at(reply.data, "refreshToken"))
+                return new
+            }
+        }
+    }
+    if is_good { token } else { fail pi_blood.ai.cloud.problem("the sign-in of the AWS profile $name has expired; $SIGN_IN_AGAIN") }
+}
+
+/// If it cannot be saved, the token is good for this once all the same.
+priv fn save_sso_token(file: str, saved: std.json.Value, token: str, end_ms: u64, refresh: str) needs { std.sys.Fs } {
+    let out = std.json.object()
+    let until = std.time.format_rfc3339(std.time.Timestamp { ns: (end_ms / 1000 * 1_000_000_000).to_i64() })
+    if saved is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let value = match keys[i] {
+                "accessToken" => std.json.Value.Str(token.clone()),
+                "expiresAt" => std.json.Value.Str(until.clone()),
+                "refreshToken" if !refresh.is_empty() => std.json.Value.Str(refresh.clone()),
+                _ => values[i].clone(),
+            }
+            out.push(keys[i].clone(), value)
+        }
+    }
+    std.sys.write_text(file, out.finish().encode()) ?? ()
+}
+
+/// AWS names the files after SHA-1, which Blood's std does not have. Nothing here relies on its strength.
+priv fn sha1_hex(text: str) -> str {
+    let data = std.bytes.of_str(text)
+    let bits = data.len() * 8
+    data.push(0x80)
+    while data.len() % 64 != 56 { data.push(0) }
+    for i in 0..8u64 { data.push(((bits >> (56 - 8 * i)) & 0xff).to_u8()) }
+    let h: [u32; 5] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0]
+    let at: u64 = 0
+    while at < data.len() {
+        let w: [u32; 80] = [0; 80]
+        for i in 0..16u64 { for j in 0..4u64 { w[i] = (w[i] << 8) | data[at + 4 * i + j].to_u32() } }
+        for i in 16..80u64 { w[i] = turned(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1) }
+        let (a, b, c, d, e) = (h[0], h[1], h[2], h[3], h[4])
+        for i in 0..80u64 {
+            let (mix, constant) = if i < 20 { ((b & c) | ((b ^ 0xffffffff) & d), 0x5a827999u32) } else if i < 40 { (b ^ c ^ d, 0x6ed9eba1u32) } else if i < 60 { ((b & c) | (b & d) | (c & d), 0x8f1bbcdcu32) } else { (b ^ c ^ d, 0xca62c1d6u32) }
+            let next = turned(a, 5).wrapping_add(mix).wrapping_add(e).wrapping_add(constant).wrapping_add(w[i])
+            e = d
+            d = c
+            c = turned(b, 30)
+            b = a
+            a = next
+        }
+        for (i, part) in [(0u64, a), (1, b), (2, c), (3, d), (4, e)] { h[i] = h[i].wrapping_add(part) }
+        at += 64
+    }
+    let out = ""
+    for part in h { for shift in [24u32, 16, 8, 0] { out.push(std.enc.hex_str([((part >> shift) & 0xff).to_u8()])) } }
+    out
+}
+
+priv fn turned(x: u32, by: u32) -> u32 { (x << by) | (x >> (32 - by)) }

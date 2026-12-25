@@ -1,0 +1,209 @@
+/// Keys that AWS lends to roles, to machines and to people who have signed in.
+namespace pi_blood.ai.aws
+
+/// Keys and when they end.
+pub struct Lent { pub keys: Keys, pub expires_ms: Option<u64> = .None }
+
+const PROCESS_LIMIT_NS: u64 = 60_000_000_000
+const RELATIVE_HOST: str = "http://169.254.170.2"
+const METADATA_HOST: str = "http://169.254.169.254"
+const LOCAL_LIMIT_MS: u64 = 2_000
+
+/// Follows a recipe of `credential`.
+pub fn lease(recipe: std.json.Value) -> pi_blood.ai.cloud.Lease
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    fails { pi_blood.ai.provider.SetupError }
+{
+    let named = pi_blood.ai.cloud.text_at(recipe, "region")
+    let place = if named.is_empty() { USUAL_REGION } else { named.clone() }
+    let lent = match pi_blood.ai.cloud.text_at(recipe, "recipe") {
+        "aws-profile" => profile_keys(pi_blood.ai.cloud.text_at(recipe, "name"), place, [])?,
+        "aws-web-identity" => {
+            let role = std.sys.Env.var_non_empty("AWS_ROLE_ARN") ?? ""
+            web_identity(std.sys.Env.var_non_empty("AWS_WEB_IDENTITY_TOKEN_FILE") ?? "", role, std.sys.Env.var_non_empty("AWS_ROLE_SESSION_NAME"), place)?
+        },
+        "aws-container" => container_keys()?,
+        "aws-metadata" => machine_keys()?,
+        name => fail pi_blood.ai.cloud.problem("There is no way to sign in called $name"),
+    }
+    pi_blood.ai.cloud.Lease { key: credential_text(lent.keys, named), expires_ms: lent.expires_ms }
+}
+
+/// The keys that a profile leads to. `before` has the profiles that led here.
+priv fn profile_keys(name: str, place: str, before: Vec<str>) -> Lent
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    fails { pi_blood.ai.provider.SetupError }
+{
+    let own = profile(name)
+    if !before.is_empty() {
+        if own.way() != .Keys && own.has("aws_access_key_id") && own.has("aws_secret_access_key") { return Lent { keys: own.keys() } }
+        // A profile that others build on can be no more than a source.
+        if !own.has("role_arn") && own.text("credential_source") is .Some(source) { return source_keys(source, name)? }
+    }
+    match own.way() {
+        .Role => role_keys(name, own, place, before)?,
+        .Keys => Lent { keys: own.keys() },
+        .WebIdentity => web_identity(own.text("web_identity_token_file") ?? "", own.text("role_arn") ?? "", own.text("role_session_name"), own.text("region") ?? place)?,
+        .Process => process_keys(name, own.text("credential_process") ?? "")?,
+        .Sso => sso_keys(name, own)?,
+        .Login => fail pi_blood.ai.cloud.problem("the AWS profile $name signs in with aws login, which is not supported; aws sso login and access keys are"),
+        .Unknown => fail pi_blood.ai.cloud.problem("the AWS profile $name does not say how to sign in"),
+    }
+}
+
+/// The keys of the role that a profile names, asked for with those of another profile or of the machine.
+priv fn role_keys(name: str, own: Settings, place: str, before: Vec<str>) -> Lent
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    fails { pi_blood.ai.provider.SetupError }
+{
+    if own.has("mfa_serial") { fail pi_blood.ai.cloud.problem("the AWS profile $name needs a code from a device, which cannot be asked for") }
+    let there = own.text("region") ?? place
+    let source = if own.text("source_profile") is .Some(other) {
+        if before.any({ earlier => earlier == other }) { fail pi_blood.ai.cloud.problem("the AWS profiles ${std.text.join(before, ", ")} name each other as their source") }
+        let path = before.clone()
+        path.push(other.clone())
+        profile_keys(other, there, path)?
+    } else { source_keys(own.text("credential_source") ?? "", name)? }
+    let fields: Vec<(str, str)> = [
+        ("Action", "AssumeRole"), ("Version", "2011-06-15"), ("RoleArn", own.text("role_arn") ?? ""),
+        ("RoleSessionName", own.text("role_session_name") ?? "pi-blood-${pi_blood.ai.cloud.now_ms()}"), ("DurationSeconds", own.text("duration_seconds") ?? "3600"),
+    ]
+    if own.text("external_id") is .Some(id) { fields.push(("ExternalId", id)) }
+    let question = pi_blood.ai.cloud.form(sts_url(there), fields)
+    question.headers.append_move(sign(source.keys, there, "sts", question.url, question.body, std.sys.Clock.wall()))
+    sts_keys(pi_blood.ai.cloud.ask("AWS", question)?, own.text("role_arn") ?? "")?
+}
+
+priv fn sts_url(place: str) -> str { "https://sts.$place.${domain(place)}/" }
+
+priv fn source_keys(source: str, name: str) -> Lent needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { pi_blood.ai.provider.SetupError } {
+    match source {
+        "Environment" => {
+            let .Some(keys) = environment_keys() else { fail pi_blood.ai.cloud.problem("the AWS profile $name takes its keys from the environment, which has none") }
+            Lent { keys }
+        },
+        "Ec2InstanceMetadata" => machine_keys()?,
+        "EcsContainer" => container_keys()?,
+        _ => fail pi_blood.ai.cloud.problem("the AWS profile $name has the credential_source $source; it can be Environment, Ec2InstanceMetadata or EcsContainer"),
+    }
+}
+
+/// The keys of `role` for whoever has the token in `file`, which is read every time as it is replaced.
+priv fn web_identity(file: str, role: str, session: Option<str>, place: str) -> Lent
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { pi_blood.ai.provider.SetupError }
+{
+    let identity = pi_blood.ai.cloud.read(file, "the AWS settings name")?.trim().clone()
+    let fields: Vec<(str, str)> = [
+        ("Action", "AssumeRoleWithWebIdentity"), ("Version", "2011-06-15"), ("RoleArn", role.clone()),
+        ("RoleSessionName", session.clone() ?? "pi-blood-${pi_blood.ai.cloud.now_ms()}"), ("WebIdentityToken", identity),
+    ]
+    sts_keys(pi_blood.ai.cloud.ask("AWS", pi_blood.ai.cloud.form(sts_url(place), fields))?, role)?
+}
+
+priv fn sts_keys(answer: pi_blood.ai.cloud.Answer, role: str) -> Lent fails { pi_blood.ai.provider.SetupError } {
+    if answer.status != 200 {
+        let reason = element(answer.text, "Message")
+        fail pi_blood.ai.cloud.problem("AWS gave no keys for the role $role: ${if reason.is_empty() { "HTTP ${answer.status}" } else { reason }}")
+    }
+    let keys = Keys { id: element(answer.text, "AccessKeyId"), secret: element(answer.text, "SecretAccessKey"), token: element(answer.text, "SessionToken") }
+    if keys.id.is_empty() || keys.secret.is_empty() { fail pi_blood.ai.cloud.problem("AWS gave no keys for the role $role: the answer has none") }
+    Lent { keys, expires_ms: pi_blood.ai.cloud.time_ms(element(answer.text, "Expiration")) }
+}
+
+/// The text of the first XML element with this name.
+priv fn element(xml: str, name: str) -> str {
+    let .Ok(from) = try xml.find("<$name>") else { return "" }
+    let rest = xml[from + name.len() + 2..].clone()
+    let .Ok(end) = try rest.find("</$name>") else { return "" }
+    rest[..end].clone()
+}
+
+/// What the program of a profile prints:
+/// https://docs.aws.amazon.com/sdkref/latest/guide/feature-process-credentials.html
+priv fn process_keys(name: str, script: str) -> Lent needs { std.sys.Clock, std.sys.Process } fails { pi_blood.ai.provider.SetupError } {
+    let what = "the credential_process of the AWS profile $name"
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    cmd.timeout_ns = PROCESS_LIMIT_NS
+    let done = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { .. } => fail pi_blood.ai.cloud.problem("$what failed"),
+        std.sys.IoError { kind, .. } => fail pi_blood.ai.cloud.problem("$what did not run: ${kind.message()}"),
+    }
+    let data = std.json.Value.parse(done.stdout.trim()) ?? .Null
+    if (data.get("Version") ?? .Null).as_f64() != .Some(1.0) { fail pi_blood.ai.cloud.problem("$what did not print credentials of version 1") }
+    json_keys(data, "SessionToken", what)?
+}
+
+/// Keys as JSON has them, which must not have ended.
+priv fn json_keys(data: std.json.Value, token: str, what: str) -> Lent needs { std.sys.Clock } fails { pi_blood.ai.provider.SetupError } {
+    let keys = Keys {
+        id: pi_blood.ai.cloud.text_at(data, "AccessKeyId"), secret: pi_blood.ai.cloud.text_at(data, "SecretAccessKey"), token: pi_blood.ai.cloud.text_at(data, token),
+    }
+    if keys.id.is_empty() || keys.secret.is_empty() { fail pi_blood.ai.cloud.problem("$what gave no keys") }
+    let expires_ms = pi_blood.ai.cloud.time_ms(pi_blood.ai.cloud.text_at(data, "Expiration"))
+    if expires_ms is .Some(end) && end < pi_blood.ai.cloud.now_ms() { fail pi_blood.ai.cloud.problem("$what gave keys that have expired") }
+    Lent { keys, expires_ms }
+}
+
+/// What the service next to a container has for it, on ECS and EKS.
+priv fn container_keys() -> Lent needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { pi_blood.ai.provider.SetupError } {
+    let url = if std.sys.Env.var_non_empty("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI") is .Some(path) {
+        "$RELATIVE_HOST$path"
+    } else {
+        std.sys.Env.var_non_empty("AWS_CONTAINER_CREDENTIALS_FULL_URI") ?? ""
+    }
+    if !is_near(url) { fail pi_blood.ai.cloud.problem("AWS_CONTAINER_CREDENTIALS_FULL_URI has to be https, or this machine, or the container service of AWS") }
+    let token = if std.sys.Env.var_non_empty("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE") is .Some(file) {
+        pi_blood.ai.cloud.read(file, "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE names")?.trim().clone()
+    } else {
+        std.sys.Env.var_non_empty("AWS_CONTAINER_AUTHORIZATION_TOKEN") ?? ""
+    }
+    let headers: Vec<(str, str)> = if token.is_empty() { [] } else { [("authorization", token)] }
+    let what = "AWS's container service"
+    let answer = pi_blood.ai.cloud.ask(what, pi_blood.ai.cloud.Question { url, headers, limit_ms: LOCAL_LIMIT_MS })?
+    json_keys(pi_blood.ai.cloud.good(answer, "$what gave no keys")?, "Token", what)?
+}
+
+/// Whether an address of a container's service is one that AWS's tools trust.
+priv fn is_near(url: str) -> bool {
+    let place = std.url.parse(url) ?? return false
+    if place.scheme == "https" { return true }
+    place.scheme == "http" && (place.host is "localhost" | "[::1]" | "169.254.170.2" | "169.254.170.23" | "[fd00:ec2::23]" || is_loopback(place.host))
+}
+
+priv fn is_loopback(host: str) -> bool {
+    let parts = host.split(".")
+    parts.len() == 4 && parts[0] == "127" && parts.all { part => (try std.num.parse_u64(part)).ok() is .Some(n) && n < 256 }
+}
+
+/// What a machine on EC2 has for its role.
+priv fn machine_keys() -> Lent needs { http.Client, std.sys.Clock, std.sys.Env, std.tasks.Tasks } fails { pi_blood.ai.provider.SetupError } {
+    if std.sys.Env.var_non_empty("AWS_EC2_METADATA_DISABLED") is .Some(off) && off != "false" { fail pi_blood.ai.cloud.problem("AWS_EC2_METADATA_DISABLED turns off the metadata service of EC2") }
+    let host = std.sys.Env.var_non_empty("AWS_EC2_METADATA_SERVICE_ENDPOINT") ?? METADATA_HOST
+    if host.ends_with("/") { host = host[..host.len() - 1].clone() }
+    metadata_keys("$host/latest/meta-data/iam/security-credentials/", metadata_session("$host/latest/api/token")?)?
+}
+
+/// The header that lets one ask the metadata service. Old services have none.
+pub fn metadata_session(url: str) -> Vec<(str, str)> needs { http.Client, std.tasks.Tasks } fails { pi_blood.ai.provider.SetupError } {
+    let headers: Vec<(str, str)> = [("x-aws-ec2-metadata-token-ttl-seconds", "21600")]
+    let answer = pi_blood.ai.cloud.ask("the metadata service of EC2", pi_blood.ai.cloud.Question { url: url.clone(), method: .Put, headers, limit_ms: LOCAL_LIMIT_MS })?
+    match answer.status {
+        200 => [("x-aws-ec2-metadata-token", answer.text)],
+        403 | 404 | 405 => [],
+        status => fail pi_blood.ai.cloud.problem("The metadata service of EC2 refused with HTTP $status"),
+    }
+}
+
+/// The keys of the role that the metadata service lists at `url`.
+pub fn metadata_keys(url: str, session: Vec<(str, str)>) -> Lent needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { pi_blood.ai.provider.SetupError } {
+    let what = "the metadata service of EC2"
+    let base = if url.ends_with("/") { url.clone() } else { "$url/" }
+    let list = pi_blood.ai.cloud.ask(what, pi_blood.ai.cloud.Question { url: base.clone(), headers: session.clone(), limit_ms: LOCAL_LIMIT_MS })?
+    let role = list.text.trim().clone()
+    if list.status != 200 || role.is_empty() { fail pi_blood.ai.cloud.problem("This machine has no role on EC2 (HTTP ${list.status})") }
+    let answer = pi_blood.ai.cloud.ask(what, pi_blood.ai.cloud.Question { url: "$base$role", headers: session.clone(), limit_ms: LOCAL_LIMIT_MS })?
+    json_keys(pi_blood.ai.cloud.good(answer, "$what gave no keys")?, "Token", what)?
+}

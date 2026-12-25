@@ -1,0 +1,63 @@
+/// The lock on `auth.json`, the same as Pi's: the directory `auth.json.lock`, whose time its owner keeps
+/// up to date. A token that is good only once must not be used by two programs.
+namespace pi_blood.coding_agent.registry
+
+/// Longest wait for another program.
+const AUTH_LOCK_WAIT_MS: u64 = 30_000
+/// A lock whose owner has not been heard of for this long is nobody's.
+const AUTH_LOCK_STALE_MS: u64 = 30_000
+const AUTH_LOCK_TOUCH_MS: i64 = 4_000
+
+/// Runs `body` while no other program changes the file, which exists by then.
+@inline
+priv fn with_auth_lock<R>(agent_dir: str, body: () -> R fails E) -> R
+    needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError, E }
+{
+    let lock = take_auth_lock(agent_dir)?
+    defer std.sys.Fs.remove_tree(lock) ?? ()
+    scope {
+        let owner = fork { keep_lock(lock)? }
+        defer std.tasks.Task.cancel(move owner)
+        body()?
+    }
+}
+
+priv fn take_auth_lock(agent_dir: str) -> str needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let path = std.path.join(agent_dir, "auth.json")
+    if !std.sys.Fs.exists(path)? {
+        std.sys.Fs.make_dir_all(agent_dir)?
+        write_auth(path, std.json.object().finish())?
+    }
+    let lock = "${std.sys.Fs.resolve(path)?}.lock"
+    let end = std.sys.Clock.now() + AUTH_LOCK_WAIT_MS * 1_000_000
+    let wait: i64 = 10
+    while !make_lock(lock)? {
+        if std.sys.Clock.now() > end { fail std.sys.IoError { kind: .TimedOut, path: lock } }
+        std.tasks.sleep(std.time.millis(wait)) catch { std.tasks.Cancelled {} => fail std.sys.IoError { kind: .TimedOut, path: lock } }
+        wait = std.num.min(wait * 2, 500)
+    }
+    lock
+}
+
+/// Whether the lock is ours now. One that is stale is taken away for the next attempt.
+priv fn make_lock(lock: str) -> bool needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        std.sys.Fs.create_dir_mode(lock, 0o755)?
+        true
+    } catch {
+        std.sys.IoError { kind: .Exists, .. } => {
+            let found: Option<std.sys.Stat> = try std.sys.Fs.stat(lock)
+            if found is .Some(stat) && std.sys.Clock.wall().ns - stat.modified.ns > (AUTH_LOCK_STALE_MS * 1_000_000).to_i64() { std.sys.Fs.remove_tree(lock) ?? () }
+            false
+        },
+        _ => ?,
+    }
+}
+
+priv fn keep_lock(lock: str) needs { std.sys.Fs, std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    while true {
+        std.tasks.sleep(std.time.millis(AUTH_LOCK_TOUCH_MS))?
+        std.sys.Fs.set_times(lock, .Now, .Now) ?? ()
+    }
+}
