@@ -1,0 +1,75 @@
+namespace pi_blood.coding_agent.http_proxy
+
+priv fn way(pairs: Vec<(str, str)>, setting: str, host: str, port: u16) -> str fails { std.Malformed } {
+    let env = std.sys.EnvMap.from(pairs)?
+    let routes = routes_of(env, setting) catch {
+        pi_blood.coding_agent.settings.InvalidSetting { message } => return message,
+    }
+    if routes.proxy_for(host, port) is .Some(proxy) { "${proxy.host}:${proxy.port} ${proxy.login}" } else { "direct" }
+}
+
+test "the variables choose the proxy, and the setting stands in for them" {
+    assert way([], "", "a.com", 443)? == "direct"
+    assert way([], " http://p:8 ", "a.com", 443)? == "p:8 "
+    assert way([("HTTPS_PROXY", "http://s:1"), ("https_proxy", "http://low:2")], "http://p:8", "a.com", 443)? == "low:2 "
+    assert way([("HTTPS_PROXY", "http://s:1")], "http://p:8", "a.com", 80)? == "p:8 "
+    assert way([("HTTP_PROXY", "http://h")], "", "a.com", 443)? == "h:80 "
+    assert way([("HTTPS_PROXY", "http://s:1")], "", "localhost", 9000)? == "direct"
+    assert way([("HTTPS_PROXY", "http://me:a%3Ab@s:1")], "", "a.com", 443)? == "s:1 bWU6YTpi"
+    assert way([("HTTPS_PROXY", "https://secret@s:1")], "", "a.com", 443)? == "HTTP_PROXY, HTTPS_PROXY or httpProxy: only proxies that start with http:// can be used"
+}
+
+test "NO_PROXY names hosts, domains and ports" {
+    let cases: [(str, str, u16, bool); 15] = [
+        ("a.com", "a.com", 443, true), ("a.com", "x.a.com", 443, true), ("a.com", "ba.com", 443, false),
+        (".a.com", "a.com", 443, true), ("*.a.com", "a.com", 443, false), ("*.a.com", "x.a.com", 443, true),
+        ("b.com, a.com:8080", "a.com", 8080, true), ("a.com:8080", "a.com", 443, false), ("x *", "a.com", 443, true),
+        ("*:80", "a.com", 443, false), ("A.com", "a.COM.", 443, true), ("::1", "[::1]", 443, true),
+        ("[::1]:443", "[::1]", 443, true), ("[::1]:80", "[::1]", 443, false), ("", "a.com", 443, false),
+    ]
+    for (rules, host, port, is_direct) in cases {
+        let found = way([("NO_PROXY", rules.clone())], "http://p:8", host, port)?
+        assert "$rules $host $port $found" == "$rules $host $port ${if is_direct { "direct" } else { "p:8 " }}"
+    }
+}
+
+/// Takes one connection, says `answer` and returns what it was asked.
+priv fn play_proxy(listener: std.os.Fd, answer: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let asked = std.bytes.Bytes.new()
+    while !asked.view_of().ends_with(b"\r\n\r\n") { if std.sys.Net.recv(fd, mut asked)? == 0 { break } }
+    std.sys.Net.send(fd, std.bytes.of_str(answer).view_of())?
+    std.text.from_utf8_lossy(asked.view_of())
+}
+
+priv fn through(answer: str) -> (str, str) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, http.HostLookup } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let proxy = fork { try play_proxy(listener, answer) }
+        let result = try {
+            let fd = tunnel(Proxy { host: "127.0.0.1", port, login: "eA==" }, "model.example", 443)?
+            defer std.sys.Net.close_quiet(move fd)
+            std.sys.Net.set_nonblocking(fd, false)?
+            let rest = std.bytes.Bytes.new()
+            while std.sys.Net.recv(fd, mut rest)? != 0 {}
+            std.text.from_utf8_lossy(rest.view_of())
+        } catch { std.sys.IoError { path, .. } => path.replace("$port", "PORT") }
+        let asked = std.tasks.Task.join_ok(move proxy)
+        (asked.ok() ?? "", result)
+    }
+}
+
+test "a tunnel leaves what the host says to its reader" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        let (asked, rest) = through("HTTP/1.1 200 Connection established\r\nVia: x\r\n\r\nfirst bytes")?
+        assert asked == "CONNECT model.example:443 HTTP/1.1\r\nHost: model.example:443\r\nProxy-Authorization: Basic eA==\r\n\r\n"
+        assert rest == "first bytes"
+        let (_, refused) = through("HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")?
+        assert refused == "proxy 127.0.0.1:PORT answered HTTP/1.1 407 Proxy Authentication Required"
+        let (_, closed) = through("nonsense")?
+        assert closed == "proxy 127.0.0.1:PORT"
+    }
+}

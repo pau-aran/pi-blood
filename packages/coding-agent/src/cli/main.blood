@@ -81,21 +81,35 @@ pub fn main() -> u8 {
     // An MCP server may run on this machine without TLS. Only the user names such an address.
     let network = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
     provide {
-        std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(network), pi_blood.coding_agent.interactive.Terminal,
+        std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, pi_blood.coding_agent.interactive.Terminal,
     } {
         let said = everywhere(std.os.args()) catch { Refused { reason } => return complain(reason) }
         let words = said.words.clone()
         let cwd = std.sys.Fs.resolve(".") catch { std.sys.IoError { kind, path } => return complain("$path: ${kind.message()}") }
         provide { std.sys.Env.Fixed(environment_of(said, pi_blood.coding_agent.child_env.marked(std.sys.Env.snapshot()), cwd)) } {
-            if !words.is_empty() && words[0] == "mcp" { return run_mcp(words.slice(1, words.len())) }
-            if !words.is_empty() && words[0] == "auth" {
-                return pi_blood.coding_agent.auth_commands.run(words.slice(1, words.len()), pi_blood.coding_agent.conversation.agent_dir())
-            }
-            try { run(parse_args(words)?) } catch {
-                usage => answer_usage(move usage),
+            let routes = proxy_routes() catch { pi_blood.coding_agent.settings.InvalidSetting { message } => return complain(message) }
+            let names = std.sync.Shared.new_mutex(pi_blood.coding_agent.http_proxy.no_names())
+            defer std.sync.Shared.release_mutex(move names)
+            provide {
+                pi_blood.coding_agent.http_proxy.Tunnels(routes, names), pi_blood.coding_agent.http_proxy.ProxiedNames(routes, names), http.Client.Reactor(network),
+            } {
+                if !words.is_empty() && words[0] == "mcp" { return run_mcp(words.slice(1, words.len())) }
+                if !words.is_empty() && words[0] == "auth" {
+                    return pi_blood.coding_agent.auth_commands.run(words.slice(1, words.len()), pi_blood.coding_agent.conversation.agent_dir())
+                }
+                try { run(parse_args(words)?) } catch {
+                    usage => answer_usage(move usage),
+                }
             }
         }
     }
+}
+
+/// From the environment and the settings of the agent directory. A file that cannot be read is told of later.
+priv fn proxy_routes() -> pi_blood.coding_agent.http_proxy.Routes needs { std.sys.Env, std.sys.Fs } fails { pi_blood.coding_agent.settings.InvalidSetting } {
+    let settings = pi_blood.coding_agent.settings.read_object(std.path.join(pi_blood.coding_agent.conversation.agent_dir(), "settings.json")) ?? .Null
+    let named = if settings.get_view("httpProxy") is .Some(value) { value.as_str() ?? "" } else { "" }
+    pi_blood.coding_agent.http_proxy.routes_of(std.sys.Env.snapshot(), named)?
 }
 
 priv fn parse_args(words: Vec<str>) -> Args fails { cli.Usage } {
