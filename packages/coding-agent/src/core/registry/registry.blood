@@ -16,6 +16,8 @@ pub struct Registry {
     priv written: std.json.Value,
     /// What the commands in `auth.json` printed, by provider. They run once.
     priv printed: Map<str, str>,
+    /// The providers that have only virtual models, and need no key.
+    priv keyless: Vec<str>,
     /// What providers found in place of a key, or why it is of no use.
     priv sign_ins: Vec<(str, Result<str, pi_blood.ai.provider.SetupError>)>,
 }
@@ -26,7 +28,7 @@ pub fn load(agent_dir: str, env: std.sys.EnvMap) -> Registry needs { std.sys.Fs 
     let stored = read_file(agent_dir, "auth.json", mut warnings)
     let config = member(read_file(agent_dir, "models.json", mut warnings), "providers")
     let models = all_models(config, mut warnings)
-    let r = Registry { warnings, models, given: .None, env: env.clone(), stored, written: config.clone(), config, printed: Map.new(), sign_ins: [] }
+    let r = Registry { warnings, models, given: .None, env: env.clone(), stored, written: config.clone(), config, printed: Map.new(), keyless: [], sign_ins: [] }
     for provider in pi_blood.ai.provider.providers() {
         let found = provide { std.sys.Env.Fixed(r.env_of(provider.id)) } { try pi_blood.ai.provider.saved_sign_in(provider.id) }
         match found {
@@ -44,8 +46,9 @@ pub fn Registry.reload(mut r: Registry, agent_dir: str) needs { std.sys.Fs } {
 }
 
 /// Adds the providers of extensions, each with an entry as `models.json` has it, or changes those that are there.
-/// One that lists models has no others. Any that were added before are forgotten.
-pub fn Registry.extend(mut r: Registry, providers: Vec<(str, std.json.Value)>) {
+/// One that lists models has no others. A model in `virtual_models` hides a real one of its name. Any that were
+/// added before are forgotten.
+pub fn Registry.extend(mut r: Registry, providers: Vec<(str, std.json.Value)>, virtual_models: Vec<pi_blood.ai.provider.Model>) {
     r.config = r.written.clone()
     for (name, entry) in providers {
         let merged = member(r.config, name)
@@ -63,6 +66,12 @@ pub fn Registry.extend(mut r: Registry, providers: Vec<(str, std.json.Value)>) {
         let ids = [pi_blood.coding_agent.extensions.text_in(model, "id") for model in own]
         r.models.retain { model => model.provider != name || ids.contains(model.id) }
     }
+    r.keyless = []
+    for model in virtual_models { if !r.knows(model.provider) && !r.keyless.contains(model.provider) { r.keyless.push(model.provider.clone()) } }
+    for model in virtual_models {
+        r.models.retain { other => other.provider != model.provider || other.id != model.id }
+        r.models.push(model.clone())
+    }
 }
 
 priv fn read_file(agent_dir: str, name: str, mut warnings: Vec<str>) -> std.json.Value needs { std.sys.Fs } {
@@ -73,6 +82,9 @@ priv fn read_file(agent_dir: str, name: str, mut warnings: Vec<str>) -> std.json
         },
     }
 }
+
+/// Whether there is a model `name`, given as `provider/id`.
+pub fn Registry.offers(r: Registry, name: str) -> bool { r.models.any { model => model.key() == name } || (try r.model(name)).is_ok() }
 
 /// The model named `provider/id` or `id` exactly. Built-in providers also take ids that are not listed.
 pub fn Registry.model(r: Registry, name: str) -> pi_blood.ai.provider.Model fails { pi_blood.ai.provider.SetupError } {

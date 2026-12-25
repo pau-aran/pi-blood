@@ -28,10 +28,11 @@ fn Conversation.make_room(mut c: Conversation, ended: bool, mut recovered: bool,
     if !c.auto_compact { return false }
     let .Some(reply) = c.last_reply() else { return false }
     if ended && reply.stop is .Aborted || c.session.is_reply_compacted() { return false }
-    let is_ours = reply.provider == c.model.provider && reply.model == c.model.id
+    let model = c.real_model()
+    let is_ours = reply.provider == model.provider && reply.model == model.id
     // What a reply counts says nothing of a context that was edited since.
     let is_full = overflowed(c, reply) && (reply.stop is .Error || !c.session.is_edited())
-    let is_cut = reply.stop is .Length && reply.usage.output < c.model.max_output
+    let is_cut = reply.stop is .Length && reply.usage.output < model.max_output
     if is_ours && (is_full || is_cut) {
         if reply.stop is .Stop { let _ = c.auto_compact(.Overflow, false, cancel, report); return false }
         if recovered {
@@ -49,13 +50,14 @@ fn Conversation.make_room(mut c: Conversation, ended: bool, mut recovered: bool,
     false
 }
 
-/// Whether there is little room left before the next request of a run.
+/// Whether there is little room left before the next request of a run. Where a virtual model sends that is not known yet.
 fn Conversation.is_nearly_full(c: Conversation) -> bool fails { ConversationError } {
-    c.auto_compact && c.is_past(c.context_tokens()?)
+    c.auto_compact && !c.model.is_virtual() && c.is_past(c.context_tokens()?)
 }
 
 fn Conversation.is_past(c: Conversation, tokens: u64) -> bool {
-    c.model.context_window > 0 && pi_blood.coding_agent.compaction.should_compact(tokens, c.model.context_window, c.budget.reserve)
+    let window = c.real_model().context_window
+    window > 0 && pi_blood.coding_agent.compaction.should_compact(tokens, window, c.budget.reserve)
 }
 
 fn Conversation.context_tokens(c: Conversation) -> u64 fails { ConversationError } {
@@ -73,7 +75,7 @@ fn Conversation.last_reply(c: Conversation) -> Option<pi_blood.ai.message.Assist
 
 /// Whether `reply` failed because the context was too long.
 fn overflowed(c: Conversation, reply: pi_blood.ai.message.Assistant) -> bool {
-    pi_blood.ai.failure.is_too_long(reply, c.model.context_window)
+    pi_blood.ai.failure.is_too_long(reply, c.real_model().context_window)
 }
 
 /// Whether the last reply failed like that.
@@ -204,8 +206,9 @@ fn summarise(c: Conversation, request: pi_blood.ai.message.Message, extra: str, 
     let .User { content, timestamp } = request else { fail ConversationError { message: "There is nothing to summarise" } }
     let question = pi_blood.ai.message.user_message("${pi_blood.ai.message.text_of(content)}$extra", timestamp)
     let retries: u64 = 0
+    let to = c.direct_target([question.clone()], cancel)
     let reply = loop {
-        let reply = ask(c, pi_blood.coding_agent.compaction.SYSTEM_PROMPT, [question.clone()], [], c.session.id, .No, cancel) { _ => () }
+        let reply = ask(c, to, pi_blood.coding_agent.compaction.SYSTEM_PROMPT, [question.clone()], [], c.session.id, .No, cancel) { _ => () }
         let again = pi_blood.ai.retry.wait_to_retry(c.retry_settings(), reply, retries, cancel) { wait => report(.SummaryRetry(.Wait(wait.clone()))) }
         if !again { break reply }
         retries += 1

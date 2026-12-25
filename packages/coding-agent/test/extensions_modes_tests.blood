@@ -63,3 +63,29 @@ test "in RPC mode an extension adds to the session, changes prompts and starts a
         }
     }
 }
+
+test "a virtual model sends each request to another one, whose extension brings the reply" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !pi_blood.coding_agent.extensions.can_build() { return }
+        provide { std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let records = serve_with(["provider.blood"], [], [
+                ("", r#"{"id":"0","type":"set_model","provider":"router","modelId":"auto"}"#),
+                (r#""id":"0""#, r#"{"id":"1","type":"set_thinking_level","level":"high"}"#),
+                (r#""id":"1""#, r#"{"id":"2","type":"prompt","message":"hello there"}"#),
+                ("agent_settled", r#"{"id":"3","type":"set_thinking_level","level":"low"}"#),
+                (r#""id":"3""#, r#"{"id":"4","type":"prompt","message":"hush now"}"#),
+                (r#""delta":"now ""#, r#"{"id":"5","type":"get_state"}"#),
+                (r#""id":"5""#, r#"{"id":"6","type":"set_model","provider":"router","modelId":"nothing"}"#),
+            ], "/")?
+            assert answer(records, "0").contains(r#""api":"pi-virtual","provider":"router""#)
+            let replies = [record.clone() for record in records if record.starts_with(r#"{"type":"message_end","message":{"role":"assistant""#)]
+            assert replies.len() == 2 && replies[0].contains(r#""text":"HELLO THERE ""#) && replies[0].contains(r#""provider":"parrot","model":"loud-bird""#)
+            assert replies[1].contains(r#""text":"hush now ""#) && replies[1].contains(r#""model":"bird""#) && replies[1].contains(r#""stopReason":"stop""#)
+            // The router remembers on the branch how often it was asked.
+            let kept = [record.clone() for record in records if record.contains("pi.virtual-model-state")]
+            assert kept[0].contains(r#""state":{"routed":1}"#) && kept[1].contains(r#""state":{"routed":2}"#)
+            assert answer(records, "5").contains(r#""id":"auto""#) && answer(records, "6").contains(r#""success":false"#)
+            assert http.ClientStubCtrl.request_count() == 0
+        }
+    }
+}

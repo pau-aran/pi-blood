@@ -211,7 +211,7 @@ pub fn start(
     fails { pi_blood.ai.provider.SetupError, ConversationError }
 {
     let notes: Vec<str> = []
-    registry.extend(options.additions.providers)
+    registry.extend(options.additions.providers, [item.1.clone() for item in options.additions.virtual_models])
     let scope = registry.scope(options.models.clone() ?? settings.enabled_models(), mut notes)
     let kept = options.clone()
     kept.model = model_name.clone()
@@ -402,6 +402,9 @@ priv fn Conversation.run_turns(
     let run = Run {}
     // Not before a retry, which goes out as it is.
     let check = true
+    // What the next request replaces, if it is a retry.
+    let retries = false
+    let failed: Option<pi_blood.ai.message.Assistant> = .None
     // The number of the last retry, whether it has been asked for or is waited for.
     let attempt: u64 = 0
     loop {
@@ -430,11 +433,16 @@ priv fn Conversation.run_turns(
         let offer = pi_blood.coding_agent.mcp.Mcp.offer(c.messages.view_of(), c.session.told().tool_names(), cancel)
         for problem in offer.problems { report(.Problem(problem.clone())) }
         c.tell_system(.Some(offer.clone()), report)?
-        let stop = c.run_round(offer, cancel) { event => report(.Agent(event.clone())) }?
+        let reason = if retries { "retry" } else if drafts.any({ draft => draft is .User(_) }) { "user" } else { "continuation" }
+        let to = c.next_target(reason, failed, cancel, report)?
+        retries = false
+        failed = .None
+        let stop = c.run_round(offer, to, cancel) { event => report(.Agent(event.clone())) }?
         let goes_on = c.end_turn(mut run, stop, cancel, report)? && !(stop is .Error | .Aborted)
         if stop is .Error {
             let before = attempt
             let failure = c.last_error()
+            failed = c.last_reply()
             let again = c.wait_to_retry(attempt, cancel, { wait =>
                 attempt = wait.attempt
                 c.end_agent(mut run, true, cancel)
@@ -442,7 +450,7 @@ priv fn Conversation.run_turns(
             })
             // A failed reply that was waited for is out of the way, whatever comes next.
             if attempt > before { c.omit_attempt(report)? }
-            if again { check = false; continue }
+            if again { check = false; retries = true; continue }
             if attempt > 0 { report(.RetryEnd { attempt, error: failure }) }
         } else if attempt > 0 {
             report(.RetryEnd { attempt, error: if stop is .Aborted { c.last_error() } else { .None } })
@@ -452,7 +460,10 @@ priv fn Conversation.run_turns(
         if !(stop is .Error | .Length) { recovered = false }
         let ends = !goes_on && !c.has_drafts(stop, cancel)
         if ends { c.end_agent(mut run, stop is .Error && !recovered && c.is_too_long(), cancel) }
-        if !c.make_room(true, mut recovered, cancel, report)? && ends { return stop }
+        failed = c.last_reply()
+        retries = c.make_room(true, mut recovered, cancel, report)?
+        if !retries { failed = .None }
+        if !retries && ends { return stop }
     }
 }
 
@@ -509,6 +520,7 @@ priv fn now_ms() -> u64 needs { std.sys.Clock } {
 priv fn Conversation.run_round(
     mut c: Conversation,
     offer: pi_blood.coding_agent.mcp.Offer,
+    to: Result<Target, str>,
     cancel: std.tasks.CancelSource,
     on_event: pi_blood.ai.message.Event -> (),
 ) -> pi_blood.ai.message.StopReason
@@ -523,7 +535,7 @@ priv fn Conversation.run_round(
     let changes: Vec<(u64, pi_blood.ai.message.Message)> = []
     let system = c.forced_text(offer) ?? c.system_text(offer)
     let session_id = c.session.id.clone()
-    let cache: pi_blood.ai.provider.CacheUse = if c.registry.env_of(c.model.provider).get("PI_CACHE_RETENTION") == .Some("long") { .Long } else { .Short }
+    let cache: pi_blood.ai.provider.CacheUse = if c.registry.env_of(if to is .Ok(target) { target.model.provider.clone() } else { c.model.provider.clone() }).get("PI_CACHE_RETENTION") == .Some("long") { .Long } else { .Short }
     let messages = std.mem.take(mut c.messages)
     let session = std.mem.take(mut c.session)
     let saved = messages.len()
@@ -539,7 +551,7 @@ priv fn Conversation.run_round(
                     asked = true
                     let available = c.tools.clone()
                     available.append_cloned(offer.tools)
-                    asked_openly(c, system, shown.clone() ?? history.clone(), available, session_id, cache, cancel, emit)
+                    asked_openly(c, to, system, shown.clone() ?? history.clone(), available, session_id, cache, cancel, emit)
                 }
             },
             { call => order_of(call, c.cwd, c.tools.view_of(), offer.tools.view_of()) },
@@ -688,6 +700,7 @@ priv fn Conversation.image_rules(c: Conversation) -> pi_blood.coding_agent.image
 /// Blood does not let a task borrow the token of the scope that runs it.
 priv fn ask(
     c: Conversation,
+    to: Result<Target, str>,
     system: str,
     messages: Vec<pi_blood.ai.message.Message>,
     tools: Vec<pi_blood.ai.message.ToolSpec>,
@@ -696,12 +709,8 @@ priv fn ask(
     cancel: std.tasks.CancelSource,
     emit: pi_blood.ai.message.Event -> (),
 ) -> pi_blood.ai.message.Assistant needs { http.Client, pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
-    let ready = c.registry.ready(c.model) catch {
-        pi_blood.ai.provider.SetupError { message } => {
-            let blank = pi_blood.ai.provider.Request { model: c.model.clone(), api_key: "", messages: [] }
-            return pi_blood.ai.message.Assistant { error: .Some(message), retryable: false, ..pi_blood.ai.provider.new_reply(blank) }
-        },
-    }
+    let target = match to { .Ok(target) => target.clone(), .Err(message) => return unasked(c.model, message) }
+    let ready = c.registry.ready(target.model) catch { pi_blood.ai.provider.SetupError { message } => return unasked(target.model, message) }
     scope {
         let request = std.tasks.scope_token()
         scope {
@@ -710,15 +719,22 @@ priv fn ask(
             let model = pi_blood.ai.provider.Model { images: c.image_rules().visible, ..ready.model.clone() }
             let question = pi_blood.ai.provider.Request {
                 model, api_key: ready.api_key.clone(), system: system.clone(), messages: messages.clone(), tools: tools.clone(),
-                thinking: c.thinking, budgets: c.settings.thinking_budgets,
+                thinking: target.thinking, budgets: c.settings.thinking_budgets,
                 timeout_ms: c.settings.retry.provider_timeout_ms,
                 cache, session_id: session_id.clone(),
             }
+            if streamer_of(c.options.additions, target.model.provider) is .Some(at) { return stream_from(at, question, cancel, emit) }
             let retry = c.settings.retry
             let again = pi_blood.ai.retry.ProviderSettings { max_retries: retry.provider_max_retries, max_delay_ms: retry.provider_max_retry_delay_ms }
             overheard(again, question, cancel, emit)
         }
     }
+}
+
+/// The reply to a request that could not be sent.
+priv fn unasked(model: pi_blood.ai.provider.Model, message: str) -> pi_blood.ai.message.Assistant needs { std.sys.Clock } {
+    let blank = pi_blood.ai.provider.Request { model: model.clone(), api_key: "", messages: [] }
+    pi_blood.ai.message.Assistant { error: .Some(message.clone()), retryable: false, ..pi_blood.ai.provider.new_reply(blank) }
 }
 
 priv fn forward_cancel(cancel: std.tasks.CancelSource, request: std.tasks.CancelToken) needs { std.tasks.Tasks } fails { std.tasks.Cancelled } {
