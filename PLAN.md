@@ -95,6 +95,10 @@ milestone is done when every documented item in its pages has a test or is liste
   here has the whole conversation, which the model reads the same way. `supportsMessageThreads` does nothing.
 - The diagnostics that Pi saves with a reply when it dropped strict schemas or Anthropic dropped thinking.
 
+- What Pi moves once from its oldest versions: `oauth.json` and `apiKeys` in `settings.json` to `auth.json`, sessions
+  beside the settings, and `commands` directories. Pi 1.11 does that itself when it starts, and pi_blood reads the result.
+- Environment of the terminal: `PI_TUI_ESC_TIMEOUT`, `PI_PROGRAM_STATUS` and `OSC7577_TOKEN`, which is only kept from other programs.
+
 ### Left out of milestone 9
 
 - **`powershell`.** It is for Windows.
@@ -116,7 +120,8 @@ milestone is done when every documented item in its pages has a test or is liste
   images or files on macOS, which has no command for them, and takes only the formats that models do.
 - **Themes.** `system` uses the terminal's 16 colors by their numbers, as Pi does for a terminal that
   answers no queries, instead of building colors from the palette. `scrollbar*`, `searchMatch*` and `export.*` are checked
-  but have nothing to color yet: exported pages keep their own style.
+  but have nothing to color yet: exported pages keep their own style. Those pages show a tool's result after its call and not in it, and have
+  neither Pi's layout for each tool nor what an extension draws for its own.
 - **Markdown.** Formulas and mermaid diagrams stay as they were written.
   Languages without rules of their own have the one color of a code block.
 - **Settings.** `/settings` has only settings that something here reads. Missing are `outputPad`, `terminal.clearOnShrink`,
