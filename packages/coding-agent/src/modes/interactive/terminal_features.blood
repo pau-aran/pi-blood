@@ -1,0 +1,99 @@
+/// What the terminal can do, as Pi finds it out: its colors and whether it opens links.
+namespace pi_blood.coding_agent.interactive
+
+priv const TMUX_WAIT_NS: u64 = 250_000_000
+
+/// `.None` where neither the settings nor the environment say it.
+@derive(Copy, Eq)
+priv struct Features { priv links: bool = false, priv true_color: Option<bool> = .None }
+
+/// The settings `terminal.hyperlinks` and `terminal.trueColor` go before `PI_HYPERLINKS` and
+/// `PI_TRUE_COLOR`, and those before what the terminal is known for.
+priv fn features_of(settings: pi_blood.coding_agent.settings.Settings) -> Features needs { std.sys.Env, std.sys.Process } {
+    let links = chosen(setting_at(settings, "terminal.hyperlinks"), std.sys.Env.var("PI_HYPERLINKS"))
+    let color = chosen(setting_at(settings, "terminal.trueColor"), std.sys.Env.var("PI_TRUE_COLOR"))
+    let known = known_features({ name => std.sys.Env.var(name) ?? "" })
+    Features {
+        links: links ?? (if known.asks_tmux { tmux_passes_links() } else { known.links }),
+        true_color: if color.is_some() { color } else if known.true_color { .Some(true) } else { .None },
+    }
+}
+
+priv fn chosen(setting: str, variable: Option<str>) -> Option<bool> {
+    if setting == "true" { return .Some(true) }
+    if setting == "false" { return .Some(false) }
+    match variable ?? "" { "1" => .Some(true), "0" => .Some(false), _ => .None }
+}
+
+@derive(Copy, Eq)
+priv struct Known { priv links: bool = false, priv true_color: bool = false, priv asks_tmux: bool = false }
+
+/// What is known of the terminal that the variables name. An unknown one may hide the address of a
+/// link without opening it, so it gets none.
+priv fn known_features(variable: |str| -> str) -> Known {
+    let term = std.text.ascii_lower_str(variable("TERM"))
+    let program = std.text.ascii_lower_str(variable("TERM_PROGRAM"))
+    let color = std.text.ascii_lower_str(variable("COLORTERM"))
+    let says_color = color == "truecolor" || color == "24bit" || term.ends_with("-direct")
+    if !variable("TMUX").is_empty() || term.starts_with("tmux") { return Known { true_color: says_color, asks_tmux: true } }
+    if term.starts_with("screen") { return Known { true_color: term.ends_with("-direct") } }
+    if program == "herdr" { return Known { links: true, true_color: says_color } }
+    let programs: Vec<str> = ["rex", "kitty", "ghostty", "wezterm", "warpterminal", "iterm.app", "alacritty", "vscode", "zed"]
+    let is_known = programs.contains(program) || term.contains("ghostty") || term.starts_with("alacritty")
+        || (program == "orca" && variable("ORCA_IMAGE_PROTOCOL") == "kitty")
+    for name in [
+        "KITTY_WINDOW_ID", "GHOSTTY_RESOURCES_DIR", "WEZTERM_PANE", "WARP_SESSION_ID", "WARP_TERMINAL_SESSION_UUID", "ITERM_SESSION_ID", "WT_SESSION",
+        "ALACRITTY_WINDOW_ID",
+    ] { is_known = is_known || !variable(name).is_empty() }
+    if is_known { return Known { links: true, true_color: true } }
+    Known { true_color: says_color || std.text.ascii_lower_str(variable("TERMINAL_EMULATOR")) == "jetbrains-jediterm" }
+}
+
+/// Whether the terminal around tmux gets the links.
+priv fn tmux_passes_links() -> bool needs { std.sys.Process } {
+    let answer = std.text.from_utf8_lossy(output_of(["tmux", "display-message", "-p", "#{client_termfeatures}"], TMUX_WAIT_NS))
+    for feature in answer.split(",") { if feature.trim() == "hyperlinks" { return true } }
+    false
+}
+
+/// Has `caps` say what `f` does, also after the terminal has told more about itself.
+priv fn follow_features(mut caps: terminal.Caps, f: Features) {
+    caps.osc8 = f.links
+    caps.force_hyperlink = .Some(f.links)
+    if caps.color == .Mono { return }
+    caps.force_truecolor = f.true_color == .Some(true)
+    // Without this a terminal that reports true color would get it all the same.
+    caps.in_screen = caps.in_screen || f.true_color == .Some(false)
+    caps.color = if caps.force_truecolor { .Truecolor } else { .C256 }
+}
+
+priv fn has_features(caps: terminal.Caps, f: Features) -> bool {
+    caps.osc8 == f.links && (caps.color == .Mono || (caps.force_truecolor == (f.true_color == .Some(true)) && (f.true_color != .Some(false) || caps.color == .C256)))
+}
+
+/// Finds the files that the conversation links to, so that drawing it need not ask for them.
+priv fn find_linked_files(mut s: ViewState) needs { std.sys.Fs } {
+    for entry in s.transcript {
+        if entry.wrapped_at != 0 || !(entry.kind is .User | .Skill | .Assistant | .Thinking) || !entry.text.contains("]") { continue }
+        for target in pi_blood.tui.linked_files(entry.text) {
+            if s.linked_files.get_view(target).is_some() { continue }
+            let path = std.path.join(s.dir, without_line(target))
+            if std.sys.Fs.exists(path) ?? false { let _ = s.linked_files.insert(target.clone(), pi_blood.tui.file_url(path)) }
+        }
+    }
+}
+
+/// `target` without the line that an agent names after a file, as in `a.ts:12` and `a.ts#L12`.
+priv fn without_line(target: str) -> str {
+    let halves = target.split("#L")
+    if halves.len() == 2 && !halves[0].is_empty() && is_digits(halves[1].replace("-L", "").replace("-", "")) { return halves[0].clone() }
+    let kept = target.clone()
+    for _ in 0..2 {
+        let parts = kept.split(":")
+        if parts.len() < 2 || !is_digits(parts[parts.len() - 1]) { break }
+        kept = std.text.join(parts.slice(0, parts.len() - 1), ":")
+    }
+    kept
+}
+
+priv fn is_digits(text: str) -> bool { !text.is_empty() && std.bytes.of_str(text).all({ byte => byte >= '0' && byte <= '9' }) }

@@ -37,10 +37,10 @@ test "credentials are found where AWS's tools look, in their order" {
     assert found([home.clone()], true)? == r#"{"region":"eu-west-1","id":"D","secret":"DS","token":""}"#
     assert found([home.clone(), id.clone(), secret.clone(), ("AWS_REGION", "ap-south-1")], true)? == r#"{"region":"ap-south-1","id":"E","secret":"ES","token":""}"#
     assert found([home.clone(), id.clone(), secret.clone(), ("AWS_PROFILE", "work")], true)? == r#"{"region":"us-east-2","id":"W","secret":"W/S=","token":"WT"}"#
-    assert found([home.clone(), ("AWS_PROFILE", "sso")], true)? == r#"{"recipe":"aws-profile","region":"us-east-1","name":"sso"}"#
+    assert found([home.clone(), ("AWS_PROFILE", "sso")], true)? == r#"{"recipe":"aws-profile","region":"","name":"sso"}"#
     assert found([id, secret, ("AWS_SESSION_TOKEN", "T"), ("AWS_DEFAULT_REGION", "x")], false)? == r#"{"region":"x","id":"E","secret":"ES","token":"T"}"#
-    assert found([("AWS_WEB_IDENTITY_TOKEN_FILE", "/token"), ("AWS_ROLE_ARN", "arn:r")], false)? == r#"{"recipe":"aws-web-identity","region":"us-east-1"}"#
-    assert found([("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "/v2/x")], false)? == r#"{"recipe":"aws-container","region":"us-east-1"}"#
+    assert found([("AWS_WEB_IDENTITY_TOKEN_FILE", "/token"), ("AWS_ROLE_ARN", "arn:r")], false)? == r#"{"recipe":"aws-web-identity","region":""}"#
+    assert found([("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "/v2/x")], false)? == r#"{"recipe":"aws-container","region":""}"#
 }
 
 /// Asks Bedrock with `key`.
@@ -57,6 +57,33 @@ test "a request is signed with the keys, at their region" {
     assert sent.url == "https://bedrock-runtime.us-west-2.amazonaws.com/model/global.anthropic.claude-opus-5/converse-stream"
     assert sent.headers.get("x-amz-security-token") == .Some("T=")
     assert (sent.headers.get("authorization") ?? "").starts_with("AWS4-HMAC-SHA256 Credential=A/19700101/us-west-2/bedrock/")
+}
+
+priv fn keys_text(place: str) -> str { "{\"region\":\"$place\",\"id\":\"A\",\"secret\":\"S\"}" }
+
+test "a profile's region goes over the user's, and the address of a model over the usual one" {
+    let model = pi_blood.ai.provider.select_model("amazon-bedrock/global.anthropic.claude-opus-5")?
+    for (id, url, place, want) in [
+        ("arn:aws:bedrock:eu-west-3:1:application-inference-profile/x", "", "us-west-2", "eu-west-3 eu-west-3"),
+        ("m", "", "us-west-2", "us-west-2 us-west-2"),
+        ("m", "https://bedrock-runtime.eu-central-1.amazonaws.com", "", "eu-central-1 eu-central-1"),
+        ("m", "https://own.example", "", "- us-east-1"),
+        ("m", "https://own.example", "us-west-2", "- us-west-2"),
+    ] {
+        let start = if url.is_empty() { model.base_url.clone() } else { url.clone() }
+        provide { std.sys.Clock.Fixed, std.sys.Env.Fixed(std.sys.EnvMap.from([("X", "")])?), http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let there = pi_blood.ai.provider.configured(pi_blood.ai.provider.Model { id: id.clone(), base_url: start, ..model.clone() }, keys_text(place))?
+            let served = host_region(there.base_url)
+            let _ = pi_blood.ai.provider.stream(pi_blood.ai.provider.Request { model: there, api_key: keys_text(place), messages: [] }) { _ => () }
+            let signed = http.ClientStubCtrl.requests()[0].headers.get("authorization") ?? ""
+            let parts = [part.clone() for part in signed.split("/")]
+            assert "${if served.is_empty() { "-" } else { served }} ${parts[2]}" == want
+        }
+    }
+}
+
+test "a proxy that signs by itself gets a signature of any keys" {
+    assert found([("AWS_BEDROCK_SKIP_AUTH", "1"), ("AWS_REGION", "x")], false)? == r#"{"region":"x","id":"dummy-access-key","secret":"dummy-secret-key","token":""}"#
 }
 
 test "a bearer token goes to the region that the environment names" {
