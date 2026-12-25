@@ -63,6 +63,7 @@ In a terminal, `pi_blood` opens the interactive view and asks the prompt, if the
 | Ctrl-X | Copy the last reply |
 | Ctrl-L | Choose a model; Ctrl-P and Ctrl-Shift-P go to the next and the previous one |
 | Shift-Tab | Next thinking level, which the color of the editor's border shows |
+| Ctrl-T, Ctrl-O | Hide or show the thinking; show tool output in full or its last lines |
 | Page Up, Page Down, mouse wheel | Scroll; Ctrl-Home and Ctrl-End go to the ends, Ctrl-Up and Ctrl-Down to a prompt |
 
 The keys, their action names and `keybindings.json` in the agent directory follow
