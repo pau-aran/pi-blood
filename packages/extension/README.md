@@ -29,7 +29,8 @@ pub fn main() {
 
 Blood closures cannot be stored, so there is one handler instead of one per tool, command and event.
 It gets everything as an `Event` and answers with a `Reply`. What it has to remember are variables of
-`main`. `examples/extensions` in the repository has one example for each part of the API.
+`main`. The environment and other services that are not shared with tasks are out of reach inside `run`:
+read them in `main` before it. `examples/extensions` in the repository has one example for each part of the API.
 
 ## Where extensions are
 
@@ -119,6 +120,10 @@ method; look there for the `params`.
 - `add_autocomplete_provider` completes words that start with a text. It cannot replace the completion of commands and paths.
 - An extension handles one event at a time, so a tool cannot call a tool of its own extension, and `Pi.exec` and dialogs keep its other events waiting.
 - Partial results of a tool are shown as text, also if the extension draws the result.
+- `context` in `turn_end` and `agent_before_settle` has `contextMessages`, `llmMessages` and `canContinue`, but neither `contextEntries` nor
+  `pendingMessages`, and is not built again from what an earlier handler proposes.
+- `systemPromptOptions` in `before_agent_start` has no `sections`, `hiddenTools`, `promptGuidelines` or `toolGuidelines`.
+- `before_provider_headers` gets all headers, those with the key as well.
 - `prepareLoadout` and `directCallError` are not asked for. Only the built-in `codemode` changes how tools are declared.
 - The hooks of requests, such as `before_provider_request`, do not see providers that an extension streams itself.
 - `cache_warming_decision` never comes, as caches are not kept warm.

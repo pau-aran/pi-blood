@@ -229,7 +229,8 @@ priv fn first_fields(draft: Draft) -> Option<Vec<(str, std.json.Value)>> needs {
     match draft {
         .User(.User { content, .. }) => {
             let images = [part.clone() for part in content if !(part is .Text(_))]
-            let fields: Vec<(str, std.json.Value)> = [("messageType", .Str("user")), ("prompt", .Str(pi_blood.ai.message.text_of(content))), ("images", pi_blood.coding_agent.message_json.parts_value(images.view_of()))]
+            let fields: Vec<(str, std.json.Value)> = [("messageType", .Str("user")), ("prompt", .Str(pi_blood.ai.message.text_of(content)))]
+            if !images.is_empty() { fields.push(("images", pi_blood.coding_agent.message_json.parts_value(images.view_of()))) }
             .Some(fields)
         },
         .Own(message) => .Some([("messageType", .Str("custom")), ("message", own_message(message, now_ms()))]),
@@ -255,7 +256,7 @@ fn Conversation.prompt_options(c: Conversation) -> std.json.Value {
     let skills = [pi_blood.coding_agent.extensions.object([("name", .Str(skill.name.clone())), ("description", .Str(skill.description.clone())), ("filePath", .Str(skill.path.clone()))]) for skill in c.prompt.skills]
     let fields: Vec<(str, std.json.Value)> = [
         ("selectedTools", pi_blood.coding_agent.extensions.texts([tool.name.clone() for tool in c.tools])), ("toolSnippets", pi_blood.coding_agent.extensions.object(snippets)),
-        ("cwd", .Str(c.cwd.clone())), ("contextFiles", pi_blood.coding_agent.extensions.list(files)), ("skills", pi_blood.coding_agent.extensions.list(skills)),
+        ("cwd", .Str(c.cwd.clone())), ("model", pi_blood.coding_agent.extensions.object([("provider", .Str(c.model.provider.clone())), ("id", .Str(c.model.id.clone())), ("name", .Str(c.model.name.clone()))])), ("contextFiles", pi_blood.coding_agent.extensions.list(files)), ("skills", pi_blood.coding_agent.extensions.list(skills)),
     ]
     if c.prompt.custom is .Some(text) { fields.push(("customPrompt", .Str(text.clone()))) }
     if c.prompt.append is .Some(text) { fields.push(("appendSystemPrompt", .Str(text.clone()))) }
@@ -407,6 +408,7 @@ priv fn result_value(result: pi_blood.ai.message.ToolResult) -> std.json.Value {
     let whole = pi_blood.coding_agent.message_json.to_value(.ToolResult(result.clone()))
     let fields: Vec<(str, std.json.Value)> = [("content", pi_blood.coding_agent.extensions.value_in(whole, "content"))]
     if whole.get_view("details").is_some() { fields.push(("details", pi_blood.coding_agent.extensions.value_in(whole, "details"))) }
+    if result.structured is .Some(structured) { fields.push(("structuredContent", structured.clone())) }
     pi_blood.coding_agent.extensions.object(fields)
 }
 
@@ -448,7 +450,7 @@ priv fn asked_openly(
             if step is .Open(reply) {
                 started = true
                 pi_blood.coding_agent.extensions.tell(
-                    pi_blood.coding_agent.extensions.event("message_start", [("message", pi_blood.coding_agent.message_json.to_value(.Assistant(reply.clone())))]), cancel)
+                    pi_blood.coding_agent.extensions.event("message_start", [("message", pi_blood.coding_agent.extensions.with_field(pi_blood.coding_agent.message_json.to_value(.Assistant(pi_blood.ai.message.Assistant { stop: .Stop, error: .None, ..reply.clone() })), "stopReason", .Str("pending")))]), cancel)
             } else if wants_steps { pi_blood.coding_agent.extensions.Extensions.post(pi_blood.coding_agent.extensions.event("message_update", [("assistantMessageEvent", step_value(step))])) }
         }
         emit(event)
@@ -467,7 +469,7 @@ priv fn whole_context(system: str, messages: Vec<pi_blood.ai.message.Message>, t
     needs { pi_blood.coding_agent.extensions.Extensions }
 {
     let named = [pi_blood.coding_agent.extensions.object([("name", .Str(tool.name.clone())), ("description", .Str(tool.description.clone())), ("parameters", std.json.Value.parse(tool.parameters) ?? .Null)]) for tool in tools]
-    let all: Vec<std.json.Value> = [pi_blood.coding_agent.extensions.object([("role", .Str("system")), ("content", .Str(system.clone())), ("tools", pi_blood.coding_agent.extensions.list(named))])]
+    let all: Vec<std.json.Value> = [pi_blood.coding_agent.extensions.object([("role", .Str("system")), ("content", .Str(system.clone())), ("toolsAdded", pi_blood.coding_agent.extensions.list(named))])]
     for message in messages { all.push(pi_blood.coding_agent.message_json.to_value(message)) }
     let event = pi_blood.coding_agent.extensions.consult(pi_blood.coding_agent.extensions.event("context_with_system", [("messages", pi_blood.coding_agent.extensions.list(all))]), cancel) { answer, mut event =>
         pi_blood.coding_agent.extensions.take_fields(answer, ["messages"], mut event)
@@ -475,7 +477,7 @@ priv fn whole_context(system: str, messages: Vec<pi_blood.ai.message.Message>, t
     }
     let left = pi_blood.coding_agent.extensions.items_in(event, "messages")
     if left.is_empty() || pi_blood.coding_agent.extensions.text_in(left[0], "role") != "system" { return .None }
-    let kept = [pi_blood.coding_agent.extensions.text_in(tool, "name") for tool in pi_blood.coding_agent.extensions.items_in(left[0], "tools")]
+    let kept = [pi_blood.coding_agent.extensions.text_in(tool, "name") for tool in pi_blood.coding_agent.extensions.items_in(left[0], "toolsAdded")]
     let rest: Vec<pi_blood.ai.message.Message> = []
     for value in left[1..] { if (pi_blood.coding_agent.message_json.from_value(value) ?? .None) is .Some(message) { rest.push(message.clone()) } }
     .Some((pi_blood.coding_agent.extensions.text_in(left[0], "content"), rest, [tool.clone() for tool in tools if kept.contains(tool.name)]))
@@ -520,9 +522,37 @@ fn Conversation.end_turn(mut c: Conversation, mut run: Run, stop: pi_blood.ai.me
     let fields: Vec<(str, std.json.Value)> = [
         ("turnIndex", std.json.Value.from_u64(index)), ("message", pi_blood.coding_agent.message_json.to_value(c.messages[at - 1])),
         ("toolResults", pi_blood.coding_agent.extensions.list(results)), ("messageEntryId", if at <= id_of.len() { .Str(id_of[at - 1].clone()) } else { .Null }),
-        ("toolResultEntryIds", pi_blood.coding_agent.extensions.texts(if at <= id_of.len() { id_of[at..].to_vec() } else { [] })), ("outcome", .Str(outcome)),
+        ("toolResultEntryIds", pi_blood.coding_agent.extensions.texts(if at <= id_of.len() { id_of[at..].to_vec() } else { [] })), ("outcome", .Str(outcome)), ("context", c.boundary_context()),
     ]
     c.settle_boundary(pi_blood.coding_agent.extensions.event("turn_end", fields), cancel, report)?
+}
+
+/// The messages from the one numbered `from` on as the session has them, with the system messages between them.
+/// The messages of extensions come as those made them, or if `for_model` as the model sees them.
+priv fn Conversation.message_values(c: Conversation, from: u64, for_model: bool) -> Vec<std.json.Value> {
+    let others = c.session.other_messages() ?? []
+    let all: Vec<std.json.Value> = []
+    let next: u64 = 0
+    for at in from..c.messages.len() + 1 {
+        let own: Option<std.json.Value> = .None
+        while next < others.len() && others[next].at <= at {
+            let other = others[next].clone()
+            next += 1
+            if other.at < from { continue }
+            if other.in_context { own = .Some(other.value) } else if !for_model || pi_blood.coding_agent.extensions.text_in(other.value, "role") == "system" { all.push(other.value) }
+        }
+        if at < c.messages.len() { all.push(if own is .Some(value) && !for_model { value.clone() } else { pi_blood.coding_agent.message_json.to_value(c.messages[at]) }) }
+    }
+    all
+}
+
+/// What the next request would hold, for a handler that decides whether to make one.
+priv fn Conversation.boundary_context(c: Conversation) -> std.json.Value {
+    let n = c.messages.len()
+    pi_blood.coding_agent.extensions.object([
+        ("contextMessages", pi_blood.coding_agent.extensions.list(c.message_values(0, false))), ("llmMessages", pi_blood.coding_agent.extensions.list(c.message_values(0, true))),
+        ("canContinue", .Bool(n > 0 && !(c.messages[n - 1] is .Assistant(_)))),
+    ])
 }
 
 /// Sends `event`, whose handlers may add entries to the session and ask the model to go on. Returns whether they do.
@@ -566,7 +596,7 @@ fn Conversation.end_agent(c: Conversation, mut run: Run, will_retry: bool, cance
     run.open = false
     if pi_blood.coding_agent.extensions.Extensions.listeners("agent_end").is_empty() { return }
     let from = std.num.min(run.from, c.messages.len())
-    let messages = [pi_blood.coding_agent.message_json.to_value(message) for message in c.messages[from..]]
+    let messages = c.message_values(from, false)
     // The handlers hear of a run that was cancelled as well.
     pi_blood.coding_agent.extensions.announce(pi_blood.coding_agent.extensions.event("agent_end", [("messages", pi_blood.coding_agent.extensions.list(messages)), ("willRetry", .Bool(will_retry))]))
 }
@@ -582,7 +612,9 @@ pub fn Conversation.settle(mut c: Conversation, stop: pi_blood.ai.message.StopRe
     let last = stop
     loop {
         c.share()
-        let event = pi_blood.coding_agent.extensions.event("agent_before_settle")
+        let outcome = match last { .Error => "error", .Aborted => "aborted", _ => "completed" }
+        let context = if pi_blood.coding_agent.extensions.Extensions.listeners("agent_before_settle").is_empty() { std.json.Value.Null } else { c.boundary_context() }
+        let event = pi_blood.coding_agent.extensions.event("agent_before_settle", [("outcome", .Str(outcome)), ("context", context)])
         let goes_on = c.settle_boundary(event, cancel, report)? && !(last is .Error | .Aborted)
         if goes_on || c.has_drafts(last, cancel) {
             report(.GoesOn)
