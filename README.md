@@ -30,16 +30,7 @@ Each provider has its own key. Models are named `<provider>/<id>`; the ids that 
 | `google` | `GEMINI_API_KEY` | `gemini-*` |
 | `mistral` | `MISTRAL_API_KEY` | `mistral-*` |
 
-A key can also be in `auth.json` in the agent directory
-(`~/.pi/agent`), which goes before the environment:
-
-```json
-{ "anthropic": { "type": "api_key", "key": "!pass show anthropic" } }
-```
-
-`key` is the key itself, `$NAME` or `${NAME}` for a variable, or `!command` for what a command prints; `$$` and
-`$!` stand for `$` and `!`. A command runs once, for at most ten seconds. An `env` object next to `key` holds variables that count
-for this provider only. Sign-ins that Pi saved there are left alone but not used.
+Keys can also be in a file, and other models added: see [Models and keys](#models-and-keys).
 
 Blood's TLS is unaudited, so use a separate key with a low spending limit.
 
@@ -50,7 +41,9 @@ In a terminal, `pi_blood` opens the interactive view and asks the prompt, if the
 
 | Key | Action |
 |---|---|
-| Enter | Send the prompt; while a turn runs, it stays in the editor |
+| Enter | Send the prompt. While a turn runs, the model gets it before its next reply |
+| Alt-Enter | The same, but while a turn runs the prompt waits until the model has finished |
+| Alt-Up | Put prompts that are still waiting back in the editor; cancelling does that too |
 | Shift-Enter, Ctrl-J | New line |
 | Up, Down | Move, and past the first or last line go through the prompts sent before |
 | Escape | Cancel the turn and kill the running command |
@@ -82,7 +75,8 @@ A line that starts with `/` is a command:
 | `/quit` | Exit |
 | `/skill:name [text]`, `/template [text]` | Send the skill's or the prompt template's text |
 
-The other commands wait for a running turn to end. Copying uses `pbcopy`, `wl-copy`, `xclip` or `xsel`. Over SSH,
+The other commands wait for a running turn to end. A line that starts with `!` is a shell command, whose output the
+model gets to see; with `!!` it does not. Copying uses `pbcopy`, `wl-copy`, `xclip` or `xsel`. Over SSH,
 with `PI_CLIPBOARD_OSC52=1` and where those are missing, it also asks the terminal, by OSC 52.
 
 The view uses the terminal's own colors. `--use-theme` or the `theme` setting picks `dark`, `light` or a
@@ -200,6 +194,38 @@ An exported page holds the whole session, with its other branches folded. Read i
 
 Prompts are cached at the provider. `PI_CACHE_RETENTION=long` keeps Anthropic's for an hour instead of five
 minutes, at a higher price.
+
+## Models and keys
+
+`auth.json` in the agent directory, `~/.pi/agent`, holds keys that go before those in the environment:
+
+```json
+{ "anthropic": { "type": "api_key", "key": "!pass show anthropic" } }
+```
+
+A key is written as itself, as `$NAME` or `${NAME}` for a variable, or as `!command` for what a command prints
+within ten seconds; `$$` and `$!` stand for `$` and `!`. The command runs once. An `env` object next to `key` holds
+variables that count for this provider only. Sign-ins that Pi saved there are left alone but not used.
+
+`models.json` in the same directory adds servers that speak a known API, and changes built-in providers:
+
+```json
+{
+  "providers": {
+    "ollama": {
+      "baseUrl": "http://localhost:11434/v1",
+      "api": "openai-completions",
+      "apiKey": "ollama",
+      "models": [{ "id": "qwen2.5-coder:7b", "contextWindow": 32768 }]
+    },
+    "anthropic": { "baseUrl": "https://proxy.example.com" }
+  }
+}
+```
+
+That model is `ollama/qwen2.5-coder:7b`. The fields are those of
+[Pi's reference](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models-configuration.md) for chat models;
+[PLAN.md](PLAN.md) lists what is left out. Keys and headers are written as in `auth.json`, but their commands run for every request.
 
 ## Develop
 
