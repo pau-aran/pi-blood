@@ -111,10 +111,9 @@ milestone is done when every documented item in its pages has a test or is liste
   the conversation, where Pi also takes the editor and the footer. Words of Chinese and
   Japanese are not told apart by a dictionary: the keys for words take a run of such characters as one. Ctrl-V pastes no
   images or files on macOS, which has no command for them, and takes only the formats that models do.
-  Without Kitty's keyboard protocol Ctrl-J submits, because Blood's terminal input does not tell its byte from Enter.
-- **Themes.** `system` uses the terminal's 16 colors by their numbers, as Pi does for a terminal that
-  answers no queries, instead of building colors from the palette. `export.*` are checked
-  but have nothing to color yet: exported pages keep their own style. Those pages show a tool's result after its call and not in it, and have
+- **Themes.** `system` takes the terminal's 16 colors by their numbers, and mixes panels, borders and faint text from
+  the colors that the terminal tells; the shares are our own, not Pi's. `export.*` is checked
+  but has nothing to color yet: exported pages keep their own style. Those pages show a tool's result after its call and not in it, and have
   neither Pi's layout for each tool nor what an extension draws for its own.
 - **Markdown.** Formulas and mermaid diagrams stay as they were written.
   Languages without rules of their own have the one color of a code block.
