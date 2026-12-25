@@ -1,0 +1,140 @@
+/// Finds tools by words: Okapi BM25 over names, descriptions and parameters.
+namespace pi_blood.coding_agent.codemode
+
+/// A word in the name counts for more than any number of the same word in the text.
+priv const NAME_WEIGHT: f64 = 3.0
+/// All tools of a space share its words, so those tell little.
+priv const SPACE_WEIGHT: f64 = 0.5
+
+priv const COMMON_WORDS: [str; 23] = [
+    "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "in", "is", "it", "of", "on", "or", "that", "the", "this", "to", "with", "", "s",
+]
+
+priv struct Document { name: Vec<str>, own_name: Vec<str>, text: Vec<str>, space: Vec<str> }
+
+/// The `limit` tools of `c` that fit `query` best, the best one first. With `within`, only those of these spaces.
+///
+/// A tool that has more of the query's words goes before one with fewer, and one whose whole name is the query goes
+/// before all others.
+pub fn Catalog.search(c: Catalog, query: str, limit: u64, within: Option<Vec<Space>> = .None) -> Vec<Callable> {
+    let tools = [tool.clone() for tool in c.tools if is_within(tool, within)]
+    let documents = [c.document_of(tool, within.is_none()) for tool in tools]
+    let wanted: Vec<str> = []
+    for word in words(query) { if !wanted.contains(word) { wanted.push(word.clone()) } }
+    if wanted.is_empty() || tools.is_empty() { return [] }
+    let total: u64 = 0
+    for document in documents { total += document.text.len() }
+    let average = if total == 0 { 1.0 } else { total.to_f64() / documents.len().to_f64() }
+    let rarity: Vec<f64> = []
+    let all_words = 0.0
+    for word in wanted {
+        let holders = [document.text.len() for document in documents if document.name.contains(word) || document.text.contains(word) || document.space.contains(word)].len().to_f64()
+        let rare = (1.0 + (documents.len().to_f64() - holders + 0.5) / (holders + 0.5)).ln()
+        rarity.push(rare)
+        all_words += rare
+    }
+    let ranked: Vec<Rank> = []
+    for i in 0..documents.len() {
+        let rank = rank_of(documents[i], wanted, rarity, average)
+        if rank.score == 0.0 { continue }
+        if documents[i].own_name.all({ word => wanted.contains(word) }) && !documents[i].own_name.is_empty() { rank.score += all_words }
+        rank.at = i
+        rank.is_exact = is_name(query, tools[i].name)
+        ranked.push(rank)
+    }
+    ranked.sort_by { a, b => a.compare(b) }
+    ranked.truncate(limit)
+    [tools[rank.at].clone() for rank in ranked]
+}
+
+@derive(Copy)
+priv struct Rank { at: u64 = 0, score: f64 = 0.0, covered: u64 = 0, is_exact: bool = false }
+
+/// The better one goes first, and the order of the tools decides between equals.
+priv fn Rank.compare(a: Rank, b: Rank) -> std.Ordering {
+    if a.is_exact != b.is_exact { return if a.is_exact { .Less } else { .Greater } }
+    if a.covered != b.covered { return b.covered.cmp(a.covered) }
+    if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { a.at.cmp(b.at) }
+}
+
+priv fn rank_of(document: Document, wanted: Vec<str>, rarity: Vec<f64>, average: f64) -> Rank {
+    let rank = Rank {}
+    let norm = 1.2 * (0.25 + 0.75 * document.text.len().to_f64() / average)
+    for i in 0..wanted.len() {
+        let count = [word.len() for word in document.text if word == wanted[i]].len().to_f64()
+        let weight = count * 2.2 / (count + norm)
+        if document.name.contains(wanted[i]) { weight += NAME_WEIGHT }
+        if document.space.contains(wanted[i]) { weight += SPACE_WEIGHT }
+        if weight > 0.0 { rank.covered += 1 }
+        rank.score += rarity[i] * weight
+    }
+    rank
+}
+
+priv fn is_within(tool: Callable, within: Option<Vec<Space>>) -> bool {
+    let .Some(spaces) = within else { return true }
+    spaces.any({ space => tool.is_in(space) })
+}
+
+priv fn Catalog.document_of(c: Catalog, tool: Callable, with_space: bool) -> Document {
+    let about = ""
+    for space in c.spaces { if with_space && tool.is_in(space) { about = "${space.name} ${space.description} ${space.instructions}" } }
+    let texts: Vec<str> = [tool.description.clone()]
+    schema_texts(tool.input, tool.input, mut texts, 0)
+    let parts = tool.name.split("__")
+    Document { name: words(tool.name), own_name: words(parts[parts.len() - 1]), text: words(std.text.join(texts, " ")), space: words(about) }
+}
+
+/// The names and descriptions of parameters.
+priv fn schema_texts(schema: std.json.Value, root: std.json.Value, mut out: Vec<str>, depth: u64) {
+    if depth > 6 || out.len() > 2000 { return }
+    if schema.get_view("$$ref") is .Some(target) && follow(root, target.as_str() ?? "") is .Some(found) { schema_texts(found, root, mut out, depth + 1) }
+    out.push(pi_blood.mcp.text_field(schema, "description"))
+    for (name, property) in properties_of(schema) {
+        out.push(name.clone())
+        schema_texts(property, root, mut out, depth + 1)
+    }
+    if schema.get_view("items") is .Some(items) { schema_texts(items.to_owned(), root, mut out, depth + 1) }
+    for key in ["anyOf", "oneOf", "allOf"] {
+        if schema.get_view(key) is .Some(.List(items)) {
+            for i in 0..items.len() { schema_texts(items[i], root, mut out, depth + 1) }
+        }
+    }
+}
+
+/// Whether `query` is the name of a tool, or what is behind a `__` in it.
+priv fn is_name(query: str, name: str) -> bool {
+    let wanted = std.text.ascii_lower_str(identifier(query.trim()))
+    let whole = std.text.ascii_lower_str(identifier(name))
+    whole == wanted || whole.ends_with("__$wanted")
+}
+
+/// The words of `text` in lower case and the singular, without very common ones. A capital inside a word starts a new one.
+priv fn words(text: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let word = ""
+    let before: std.text.Char = '\0'
+    let chars = [c for c in text.chars()]
+    for i in 0..chars.len() {
+        let c = chars[i]
+        let is_upper = c >= 'A' && c <= 'Z'
+        let is_word = is_upper || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c >= 128
+        let was_lower = before >= 'a' && before <= 'z' || before >= '0' && before <= '9'
+        let was_upper = before >= 'A' && before <= 'Z'
+        let ends_capitals = was_upper && i + 1 < chars.len() && chars[i + 1] >= 'a' && chars[i + 1] <= 'z'
+        if (!is_word || is_upper && (was_lower || ends_capitals)) && !word.is_empty() { found.push(singular(std.mem.take(mut word))) }
+        if is_word { std.text.push_scalar(mut word, if is_upper { c + 32 } else { c }) }
+        before = c
+    }
+    if !word.is_empty() { found.push(singular(word)) }
+    [word.clone() for word in found if !COMMON_WORDS.to_vec().contains(word)]
+}
+
+priv fn singular(word: str) -> str {
+    let n = word.len()
+    if n > 4 && word.ends_with("ies") { return "${word[..n - 3]}y" }
+    if n > 4 {
+        for end in ["ches", "shes", "sses", "xes", "zes"] { if word.ends_with(end) { return word[..n - 2].clone() } }
+    }
+    if n > 3 && word.ends_with("s") && !word.ends_with("ss") { word[..n - 1].clone() } else { word.clone() }
+}

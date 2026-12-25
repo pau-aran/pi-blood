@@ -1,0 +1,180 @@
+/// What the model gets back from a script.
+namespace pi_blood.coding_agent.codemode
+
+priv const DEFAULT_TOKENS: u64 = 10_000
+priv const TOKEN_CHARS: u64 = 4
+/// A script that shows more than this has made a mistake.
+priv const MAX_CHARS: u64 = 16_777_216
+priv const MAX_ITEMS: u64 = 100_000
+
+/// What a script has shown so far. `lines` is the console, which goes behind all else.
+struct Shown { parts: Vec<pi_blood.ai.message.Part> = [], lines: Vec<str> = [], chars: u64 = 0, items: u64 = 0 }
+
+fn Shown.add_text(mut s: Shown, text: str) {
+    s.count(text.len())
+    s.parts.push(.Text(text.clone()))
+}
+
+fn Shown.add_line(mut s: Shown, text: str) {
+    s.count(text.len())
+    s.lines.push(text.clone())
+}
+
+fn Shown.add_image(mut s: Shown, value: std.json.Value) fails { BadSource } {
+    let image = image_of(value)?
+    if image is .Image { data, .. } { s.count(data.len()) }
+    s.parts.push(image)
+}
+
+fn Shown.count(mut s: Shown, chars: u64) {
+    s.chars += chars
+    s.items += 1
+}
+
+fn Shown.is_too_much(s: Shown) -> bool { s.chars > MAX_CHARS || s.items > MAX_ITEMS }
+
+fn Shown.has_image(s: Shown) -> bool { s.parts.any({ part => part is .Image { .. } }) }
+
+/// An image from a `data:` URL, an object with one, or one with `data` and `mimeType`.
+priv fn image_of(value: std.json.Value) -> pi_blood.ai.message.Part fails { BadSource } {
+    let mistake = BadSource { reason: "image takes an image, as tools.read_image and MCP tools give it, or a `data:` URL with base64" }
+    let url = value.as_str() ?? pi_blood.mcp.text_field(value, "image_url")
+    if url.starts_with("http:") || url.starts_with("https:") { fail BadSource { reason: "image does not load URLs. Get the data with a tool" } }
+    let data = pi_blood.mcp.text_field(value, "data")
+    let named = pi_blood.mcp.text_field(value, "mimeType")
+    if !url.is_empty() {
+        let pair = std.text.split_once(url, ";base64,") catch { std.NotFound { .. } => fail mistake }
+        data = pair.after.clone()
+        named = pair.before.replace("data:", "")
+    }
+    let bytes = std.enc.base64_decode_vec(data, .Standard) catch { std.Malformed { .. } => fail mistake }
+    let mime_type = image_type(bytes) ?? fail BadSource { reason: "This is not a PNG, JPEG, GIF or WebP image${if named.is_empty() { "" } else { ", but $named" }}" }
+    .Image { data, mime_type }
+}
+
+/// The type that the first bytes tell, since names are often wrong.
+priv fn image_type(bytes: [u8]) -> Option<str> {
+    if bytes.len() > 3 && bytes[0] == 0x89 && has_mark(bytes, "PNG", 1) { return .Some("image/png") }
+    if bytes.len() > 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF { return .Some("image/jpeg") }
+    if has_mark(bytes, "GIF8", 0) { return .Some("image/gif") }
+    if has_mark(bytes, "RIFF", 0) && has_mark(bytes, "WEBP", 8) { return .Some("image/webp") }
+    .None
+}
+
+priv fn has_mark(bytes: [u8], mark: str, at: u64) -> bool { bytes.len() >= at + mark.len() && std.text.from_utf8_lossy(bytes[at..at + mark.len()]) == mark }
+
+/// `value` as `text` shows it.
+fn value_text(value: std.json.Value) -> str { value.as_str() ?? value.encode() }
+
+/// The content of the result, after the header. The second one is the file with the whole text, if it was cut.
+/// Without more than one text, a text has no heading. `failure` and `note` go last.
+fn Shown.content(s: Shown, failure: str, note: str, max_tokens: Option<u64>, temp_dir: str) -> (Vec<pi_blood.ai.message.Part>, Option<str>)
+    needs { std.sys.Fs, std.sys.Random }
+{
+    let total = [i for i in 0..s.parts.len() if s.parts[i] is .Text(_)].len()
+    let parts: Vec<pi_blood.ai.message.Part> = []
+    let index: u64 = 0
+    for part in s.parts {
+        if part is .Text(text) && total > 1 {
+            index += 1
+            parts.push(.Text("==> text $index/$total <==\n$text"))
+        } else { parts.push(part.clone()) }
+    }
+    if !s.lines.is_empty() { parts.push(.Text("<console_output>\n${std.text.join(s.lines, "\n")}\n</console_output>")) }
+    if !failure.is_empty() { parts.push(.Text("Script error:\n$failure")) }
+    if !note.is_empty() { parts.push(.Text(note.clone())) }
+    let (kept, file) = shortened(joined(parts), (max_tokens ?? DEFAULT_TOKENS).saturating_mul(TOKEN_CHARS), temp_dir)
+    (joined(with_saved_images(kept, temp_dir)), file)
+}
+
+/// Texts that follow each other as one, each on a line of its own.
+priv fn joined(parts: Vec<pi_blood.ai.message.Part>) -> Vec<pi_blood.ai.message.Part> {
+    let out: Vec<pi_blood.ai.message.Part> = []
+    let texts: Vec<str> = []
+    for part in parts {
+        if part is .Text(text) {
+            let ends = texts.is_empty() || texts[texts.len() - 1].ends_with("\n")
+            texts.push(if ends { text.clone() } else { "\n$text" })
+            continue
+        }
+        if !texts.is_empty() { out.push(.Text(std.text.join(std.mem.take(mut texts), ""))) }
+        out.push(part.clone())
+    }
+    if !texts.is_empty() { out.push(.Text(std.text.join(texts, ""))) }
+    out
+}
+
+/// The start and the end of the texts if they are longer than `budget` characters, with the images behind them.
+priv fn shortened(move parts: Vec<pi_blood.ai.message.Part>, budget: u64, temp_dir: str) -> (Vec<pi_blood.ai.message.Part>, Option<str>)
+    needs { std.sys.Fs, std.sys.Random }
+{
+    let texts: Vec<str> = []
+    for part in parts { if part is .Text(text) { texts.push(text.clone()) } }
+    let whole = std.text.join(texts, "\n")
+    let chars = [c for c in whole.chars()].len()
+    if chars <= budget { return (parts, .None) }
+    let head = whole[..char_place(whole, budget / 2)].clone()
+    let tail = whole[char_place(whole, chars - (budget - budget / 2))..].clone()
+    let gone = (chars - budget + TOKEN_CHARS - 1) / TOKEN_CHARS
+    let saved = save_output(temp_dir, "txt", std.bytes.of_str(whole))
+    let place = match saved {
+        .Some(path) => "[Full output: $path (read with offset/limit)]",
+        .None => "[The full output could not be saved]",
+    }
+    let text = "Warning: truncated output (original token count: ${(chars + TOKEN_CHARS - 1) / TOKEN_CHARS})\nTotal output lines: ${whole.split("\n").len()}\n\n$head…$gone tokens truncated…$tail\n\n$place"
+    let kept: Vec<pi_blood.ai.message.Part> = [.Text(text)]
+    for part in parts { if part is .Image { .. } { kept.push(part.clone()) } }
+    (kept, saved)
+}
+
+/// Where the character number `count` starts.
+priv fn char_place(text: str, count: u64) -> u64 {
+    let at: u64 = 0
+    for _ in 0..count { at += char_size(text, at) }
+    at
+}
+
+/// Before each image, a line with its file: that is how the model can do more with it than look.
+priv fn with_saved_images(parts: Vec<pi_blood.ai.message.Part>, temp_dir: str) -> Vec<pi_blood.ai.message.Part> needs { std.sys.Fs, std.sys.Random } {
+    let labels: Vec<(str, str)> = []
+    let out: Vec<pi_blood.ai.message.Part> = []
+    for part in parts {
+        if part is .Image { data, mime_type } {
+            let label = ""
+            for (known, line) in labels { if known == data { label = line.clone() } }
+            if label.is_empty() {
+                let bytes = std.enc.base64_decode_vec(data, .Standard) ?? []
+                let kind = "$mime_type, ${size_text(bytes.len())}"
+                let extension = if mime_type == "image/jpeg" { "jpg" } else { mime_type.replace("image/", "") }
+                label = match save_output(temp_dir, extension, bytes) {
+                    .Some(path) => "[Image saved to $path ($kind)]",
+                    .None => "[Image ($kind) could not be saved]",
+                }
+                labels.push((data.clone(), label.clone()))
+            }
+            out.push(.Text(label))
+        }
+        out.push(part.clone())
+    }
+    out
+}
+
+/// A new file that only the user can read, or `.None` if it cannot be written.
+priv fn save_output(temp_dir: str, extension: str, bytes: [u8]) -> Option<str> needs { std.sys.Fs, std.sys.Random } {
+    try {
+        let path = std.path.join(temp_dir, "pi-codemode-${std.enc.hex_str(std.sys.Random.bytes(8)?)}.$extension")
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes)?
+        .Some(path)
+    } catch {
+        std.sys.IoError { .. } | std.os.Errno { .. } => .None,
+    }
+}
+
+priv fn size_text(bytes: u64) -> str {
+    if bytes < 1024 { return "${bytes}B" }
+    let (unit, name): (u64, str) = if bytes < 1024 * 1024 { (1024, "KB") } else { (1024 * 1024, "MB") }
+    let tenths = (bytes * 10 + unit / 2) / unit
+    "${tenths / 10}.${tenths % 10}$name"
+}

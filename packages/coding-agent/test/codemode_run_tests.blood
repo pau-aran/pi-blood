@@ -1,0 +1,129 @@
+/// Scripts from their source to their result. These compile, so there are few of them, each with a lot in it.
+namespace pi_blood.coding_agent.codemode
+
+priv fn schema(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+priv fn tools() -> Catalog {
+    Catalog {
+        tools: [
+            Callable { name: "read", description: "Read a file.", input: schema(r#"{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer"}},"required":["path"]}"#) },
+            Callable {
+                name: "bash", description: "Run a command.",
+                input: schema(r#"{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}"#),
+                output: .Some(schema(r#"{"type":"object","properties":{"output":{"type":"string"},"exit_code":{"type":"integer"}},"required":["output"]}"#)),
+            },
+        ],
+        spaces: [],
+    }
+}
+
+priv fn script_call(code: str) -> pi_blood.ai.message.ToolCall {
+    pi_blood.ai.message.ToolCall { id: "c", name: "codemode", arguments: pi_blood.mcp.object([("code", .Str(code.clone()))]) }
+}
+
+/// Runs `code` with a `read` that knows one file and a `bash` that says what it was given. The command `wait` cancels
+/// the script and goes on until it is told to stop.
+priv fn run_script(code: str, kept: std.json.Value, cancel: std.tasks.CancelSource, mut events: Vec<str>) -> pi_blood.ai.message.ToolResult
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+{
+    run(
+        script_call(code), Setting { catalog: tools(), kept: kept.clone(), temp_dir: std.sys.Env.var("TMPDIR") ?? "/tmp" }, cancel,
+        { _names => tools() },
+        { _call => pi_blood.agent.Order.Parallel },
+        { call, stop, _emit => .Some(answer(call, stop)) },
+        { event =>
+            if event is .ToolStart(call) && pi_blood.mcp.text_field(call.arguments, "command") == "wait" { cancel.cancel() }
+            if event is .ToolStart(call) { events.push("start ${call.id} ${call.parent ?? ""} ${call.arguments.encode()}") }
+            if event is .Entry(entry) { events.push(entry.encode()) }
+        },
+    )
+}
+
+priv fn answer(call: pi_blood.ai.message.ToolCall, stop: std.tasks.CancelSource) -> pi_blood.ai.message.ToolResult needs { std.sys.Clock } {
+    if call.name == "bash" {
+        let command = pi_blood.mcp.text_field(call.arguments, "command")
+        for _ in 0..12_000 {
+            if command != "wait" || stop.is_cancelled() { break }
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+        let value = pi_blood.mcp.object([("output", .Str("ran $command")), ("exit_code", std.json.Value.from_u64(3))])
+        return pi_blood.ai.message.ToolResult { structured: .Some(value), ..call.text_result("shown", true, 0) }
+    }
+    let path = pi_blood.mcp.text_field(call.arguments, "path")
+    if path == "a.txt" { call.text_result("one\ntwo\n", false, 0) } else { call.text_result("no file $path", true, 0) }
+}
+
+priv fn output(result: pi_blood.ai.message.ToolResult) -> str {
+    let lines = pi_blood.ai.message.text_of(result.content).split("\n")
+    let _ = lines.remove(1) ?? ""
+    std.text.join(lines, "\n")
+}
+
+test "a script calls tools, shows what it wants and keeps values" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let events: Vec<str> = []
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let result = run_script(r#"let r = tools.bash(command: "x")?
+text(r)
+let _ = tools.read(path: "a.txt", limit: .Some(1))?
+text("second")
+log("note")
+let both = std.tasks.par_map(["a.txt", "b.txt"]) { path => try tools.read(path: path.clone()) }
+for one in both { text(if one is .Ok(found) { found.lines().len() } else { 0u64 }) }
+if load("old") is .Some(old) { text(old) }
+let list: Vec<i64> = [1, 2]
+store("k", list)?
+forget("old")
+text(double(4))
+return
+
+fn double(n: i64) -> i64 { n * 2 }"#, pi_blood.mcp.object([("old", .Bool(true))]), cancel, mut events)
+        assert output(result) == "Script completed\nOutput:\n\n==> text 1/6 <==\n{\"output\":\"ran x\",\"exit_code\":3}\n==> text 2/6 <==\nsecond\n==> text 3/6 <==\n2\n==> text 4/6 <==\n0\n==> text 5/6 <==\ntrue\n==> text 6/6 <==\n8\n<console_output>\nnote\n</console_output>"
+        assert !result.is_error
+        assert events.len() == 5
+        assert events[0] == "start c/1 c {\"command\":\"x\"}"
+        assert events[4] == "{\"type\":\"custom\",\"customType\":\"codemode-store\",\"data\":{\"set\":{\"k\":[1,2]},\"delete\":[\"old\"]}}"
+    }
+}
+
+test "a script that fails says why, and keeps what it has shown but nothing else" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let events: Vec<str> = []
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let result = run_script("text(\"before\")\nstore(\"k\", 1i64)?\nlet _ = tools.read(path: \"a.txt\")?\nlet _ = tools.read(path: \"nope\")?", .Null, cancel, mut events)
+        assert result.is_error
+        assert output(result) == "Script failed\nOutput:\n\nbefore\nScript error:\nno file nope\n\nTool calls made before the failure (they are not undone): read (ok), read (error)"
+        assert events.len() == 2
+        let late = run_script("// @options: {\"timeout_ms\": 4000}\nlet n: i64 = 0\nwhile n < 1 { std.tasks.sleep(std.time.millis(20)) ?? () }", .Null, cancel, mut events)
+        assert output(late) == "Script failed\nOutput:\n\nScript error:\nScript timed out: Execution timed out after 4000 ms\n\nNo tool calls were made."
+    }
+}
+
+test "a script cannot reach the machine, and the compiler's words fit its lines" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let events: Vec<str> = []
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let result = run_script("text(1)\nprovide { std.sys.Host } { text(std.sys.Fs.read_text(\"/etc/passwd\")?) }", .Null, cancel, mut events)
+        assert result.is_error
+        let words = output(result)
+        assert words.starts_with("Script failed\nOutput:\n\nScript error:\nThe script does not compile:\n")
+        assert words.contains("script:2:")
+        let first = output(run_script("text(tools.read(path: 1i64, limit: .Some(2))?)", .Null, cancel, mut events))
+        assert first.contains("script:1:23") && first.contains("\n1 | text(tools.read(path: 1i64")
+        assert !words.contains("fails { codemode.Failed")
+        assert !words.contains("root:")
+    }
+}
+
+test "calls that are still running stop with their script" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let events: Vec<str> = []
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let result = run_script("text(\"before\")\nlet _ = tools.bash(command: \"wait\")?", .Null, cancel, mut events)
+        assert output(result) == "Script failed\nOutput:\n\nbefore\nScript error:\nScript aborted: Execution aborted\n\nTool calls made before the failure (they are not undone): bash (cancelled)"
+    }
+}

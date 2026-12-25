@@ -1,0 +1,99 @@
+/// The tools that a script can call.
+namespace pi_blood.coding_agent.codemode
+
+@derive(Copy, Eq)
+pub enum Exposure {
+    /// The model is told about it, and scripts can call it too.
+    Direct,
+    /// Only scripts can call it. The system prompt names it.
+    Codemode,
+    /// The same, but the system prompt has only its namespace.
+    Deferred,
+}
+
+/// `output` is the schema of what a script gets; without one it gets the text of the result.
+pub struct Callable {
+    pub name: str,
+    /// With what else there is to know about its use.
+    pub description: str,
+    pub input: std.json.Value,
+    pub output: Option<std.json.Value> = .None,
+    /// The name of a `Space`.
+    pub space: Option<str> = .None,
+    pub exposure: Exposure = .Direct,
+}
+
+/// Tools that belong together, such as those of an MCP server. While `is_pending`, there may be more to come.
+pub struct Space {
+    pub name: str,
+    pub description: str = "",
+    pub instructions: str = "",
+    /// Another name that it goes by.
+    pub alias: str = "",
+    pub is_pending: bool = false,
+}
+
+pub struct Catalog { pub tools: Vec<Callable>, pub spaces: Vec<Space> }
+
+fn Catalog.tools_of(c: Catalog, space: Space) -> Vec<Callable> { [tool.clone() for tool in c.tools if tool.is_in(space)] }
+
+fn Callable.is_in(t: Callable, space: Space) -> bool { if t.space is .Some(name) { name == space.name } else { false } }
+
+fn Catalog.is_connecting(c: Catalog, space: Space) -> bool { space.is_pending && c.tools_of(space).is_empty() }
+
+/// The name of a tool in a script: letters, digits and `_`, with `_` for anything else.
+pub fn identifier(name: str) -> str {
+    let out = ""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        // The bytes after the first one of a character.
+        if b >= 0x80 && b < 0xC0 { continue }
+        let fits = b == '_' || std.text.is_ascii_alnum(b) && !(i == 0 && b >= '0' && b <= '9')
+        out.push(if fits { name[i..i + 1] } else { "_" })
+    }
+    if out.is_empty() { "_" } else { out }
+}
+
+/// `name` in lower case without punctuation, since models spell names in many ways.
+priv fn bare(name: str) -> str {
+    let out = ""
+    for i in 0..name.len() { if std.text.is_ascii_alnum(name.byte(i)) { out.push(name[i..i + 1]) } }
+    std.text.ascii_lower_str(out)
+}
+
+/// The tool that a script means by `name`: the one of that name, or else the only one that differs in case and punctuation.
+pub fn Catalog.named(c: Catalog, name: str) -> Option<Callable> {
+    for tool in c.tools { if tool.name == name || identifier(tool.name) == name { return .Some(tool.clone()) } }
+    let close = [tool.clone() for tool in c.tools if bare(tool.name) == bare(name)]
+    if close.len() == 1 { .Some(close[0].clone()) } else { .None }
+}
+
+/// A name without its case, `mcp__` in front, or the way in which it joins a space and a tool: `GitHub.get_me` is `github__get_me`.
+priv fn loose(name: str) -> str {
+    let plain = std.text.ascii_lower_str(identifier(name.trim().replace(".", "__").replace("/", "__")))
+    if plain.starts_with("mcp__") { plain[5..].clone() } else { plain }
+}
+
+pub fn Catalog.spaces_named(c: Catalog, name: str) -> Vec<Space> {
+    [space.clone() for space in c.spaces if loose(space.name) == loose(name) || !space.alias.is_empty() && loose(space.alias) == loose(name)]
+}
+
+/// The spaces still connecting that `name` is in, or is the name of.
+pub fn Catalog.awaited(c: Catalog, name: str) -> Vec<str> {
+    let wanted = loose(name)
+    [space.name.clone() for space in c.spaces if c.is_connecting(space) && (wanted == loose(space.name) || wanted.starts_with("${loose(space.name)}__") || bare(name).starts_with(bare(space.name)))]
+}
+
+/// The most tools that a name without its space can stand for.
+priv const MAX_NAMESAKES: u64 = 5
+
+fn Catalog.tools_named(c: Catalog, name: str) -> Vec<Callable> {
+    let wanted = loose(name)
+    let whole = [tool.clone() for tool in c.tools if loose(tool.name) == wanted]
+    if !whole.is_empty() { return whole }
+    let inside = [tool.clone() for tool in c.tools if tool.space.is_some() && "${loose(tool.space.clone() ?? "")}__${loose(tool.name)}" == wanted]
+    if !inside.is_empty() { return inside }
+    let ends = [tool.clone() for tool in c.tools if loose(tool.name).ends_with("__$wanted")]
+    ends.truncate(MAX_NAMESAKES)
+    ends
+}
