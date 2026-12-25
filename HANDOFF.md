@@ -60,8 +60,10 @@ Not yet compared with the real Pi, so assume differences:
 ## Known differences in the interactive view
 
 - **Footer.** Pi adds a billing label for subscriptions, which are out of scope.
-- **Code.** Our highlighter is one small scanner for every language (keywords, strings, numbers,
-  comments, defined names). Pi highlights per language and also colors parameters and types.
+- **Code.** `highlight_*.blood` colors the common languages as Pi does, apart from rare constructs.
+  Ruby, PHP, C#, Kotlin, Swift, Lua and makefiles are only close, and other languages have one color.
+- **Markdown.** Control characters are dropped, where Pi passes them to the terminal. Links are never
+  terminal hyperlinks (OSC 8), which Pi uses where it knows the terminal has them.
 - **Tools.** The path of a tool is in the theme's `accent`, which is red here and purple in Pi's
   theme. `Took` is shown for `bash` only; check which other tools Pi shows it for. A successful
   `edit` or `write` has no diff. Our error texts are our own.
@@ -121,13 +123,13 @@ From comparing `pi --help` and Pi's `slash-commands.md` with ours, and the lists
 ## Stale
 
 - The status line and the "Verified" section of `PLAN.md` still describe 2026-12-24 and
-  milestones 1 to 6. "Left out of milestone 11" still says code is not highlighted.
+  milestones 1 to 6.
 
 ## Working notes
 
 - The view is in `packages/coding-agent/src/modes/interactive/`: `chrome.blood` (header, rules,
   footer), `interactive.blood` (transcript, panels), `built_in_themes.blood` (colors).
-  Markdown and code are in `packages/tui/src/styled_rows.blood`.
+  Markdown is in `packages/tui/src/markdown*.blood`, code in `highlight*.blood` beside it.
 - Most interactive tests run with the header hidden (`open_screen` sets `startup = .Quiet`).
 - `conversation.start(model, cwd, storage, settings, options: StartOptions = {})`. Anything that
   reaches `Conversation.run` needs the `pi_blood.coding_agent.mcp.Mcp` service; tests provide
