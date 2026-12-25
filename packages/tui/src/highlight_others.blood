@@ -1,0 +1,127 @@
+/// Reads further languages by their words, quotes and comments alone.
+namespace pi_blood.tui
+
+priv struct Habits {
+    keywords: str,
+    kinds: str,
+    literals: str,
+    /// What starts a comment that ends with its line.
+    comments: Vec<str>,
+    /// What opens and closes a longer one.
+    long_comment: (str, str),
+    /// The words before a name that stands out.
+    namers: str,
+    /// What a variable starts with, if it stands out.
+    sigils: str,
+}
+
+priv const RUBY_WORDS: str = " alias and begin break case class defined do else elsif end ensure for if in include module next not or redo require rescue retry return self super then undef unless until when while yield attr_accessor attr_reader attr_writer def extend raise "
+priv const PHP_WORDS: str = " abstract and as bool boolean break case catch class const continue default do double echo else elseif empty endfor endforeach endif endswitch endwhile enum exit extends final finally float fn for foreach from function global goto if implements include include_once instanceof insteadof int interface isset list match namespace new object or print private protected public require require_once return switch throw trait try use var void while xor yield string iterable callable mixed array static "
+priv const CSHARP_WORDS: str = " abstract alias and as async await base break by case class const continue descending do else equals event explicit extern finally fixed for foreach from get global goto group if implicit in init interface internal into is join let lock namespace new not on operator or orderby out override params partial private protected public readonly record ref remove return sealed select set sizeof stackalloc static struct switch this throw try typeof unchecked unsafe using value var virtual void volatile when where while with yield "
+priv const CSHARP_KINDS: str = " bool byte char decimal delegate double dynamic enum float int long object sbyte short uint ulong ushort string "
+priv const KOTLIN_WORDS: str = " abstract as break by catch class companion const constructor continue crossinline data do dynamic else enum expect external final finally for fun get if import in infix init inline inner interface internal is lateinit noinline object open operator out override package private protected public reified return sealed set super suspend tailrec this throw trait try typealias val var vararg when where while "
+priv const SWIFT_WORDS: str = " as associatedtype async await break case catch class continue convenience default defer deinit do dynamic else enum extension fallthrough fileprivate final for func get guard if import in indirect infix init inout internal is lazy let mutating nonmutating open operator optional override postfix prefix private protocol public repeat required rethrows return self Self set static struct subscript super switch throw throws try typealias unowned var weak where while Any "
+priv const LUA_WORDS: str = " and break do else elseif end for function goto if in local not or repeat return then until while "
+priv const LUA_KINDS: str = " assert module next print require select self type byte char format match find gsub sub rep len insert remove concat sort unpack open read write lines close exit pairs ipairs tostring tonumber setmetatable getmetatable rawget rawset pcall error string table math io os coroutine package yield "
+
+/// Marks `text` if `language` is one of these; false if it is not.
+priv fn read_other(text: str, language: str, mut tokens: Vec<Token>) -> bool {
+    let c_marks = ("/*", "*/")
+    let none = ("", "")
+    let habits = match language {
+        "text" | "txt" | "plaintext" => { return true },
+        "ruby" | "rb" => Habits { keywords: RUBY_WORDS, kinds: " lambda proc ", literals: " true false nil ", comments: ["#"], long_comment: ("=begin", "=end"), namers: " class module def ", sigils: "@$$" },
+        "php" => Habits { keywords: PHP_WORDS, kinds: " self Exception ", literals: " true false null TRUE FALSE NULL ", comments: ["//", "#"], long_comment: c_marks, namers: " class interface trait enum function extends implements namespace use ", sigils: "$$" },
+        "csharp" | "cs" => Habits { keywords: CSHARP_WORDS, kinds: CSHARP_KINDS, literals: " true false null default ", comments: ["//"], long_comment: c_marks, namers: " class interface struct record namespace ", sigils: "" },
+        "kotlin" | "kt" => Habits { keywords: KOTLIN_WORDS, kinds: " Byte Short Char Int Long Boolean Float Double Unit Nothing ", literals: " true false null ", comments: ["//"], long_comment: c_marks, namers: " class interface fun ", sigils: "" },
+        "swift" => Habits { keywords: SWIFT_WORDS, kinds: " print min max map abs String Int Double Float Bool Array Dictionary Set Character Data Date URL Error ", literals: " true false nil ", comments: ["//"], long_comment: c_marks, namers: " class struct enum protocol extension func ", sigils: "$$" },
+        "lua" => Habits { keywords: LUA_WORDS, kinds: LUA_KINDS, literals: " true false nil ", comments: ["--"], long_comment: ("--[[", "]]"), namers: " function ", sigils: "" },
+        "dockerfile" | "docker" => Habits { keywords: "", kinds: "", literals: "", comments: ["#"], long_comment: none, namers: "", sigils: "$$" },
+        "makefile" | "make" | "mk" | "mak" => Habits { keywords: " ifeq ifneq ifdef ifndef else endif include define endef export unexport override private vpath ", kinds: "", literals: "", comments: ["#"], long_comment: none, namers: "", sigils: "$$" },
+        _ => { return false }
+    }
+    read_by(text, mut tokens, 0, text.len(), habits)
+    if language is "dockerfile" | "docker" { read_docker(text, mut tokens) }
+    true
+}
+
+priv fn read_by(text: str, mut tokens: Vec<Token>, from: u64, end: u64, habits: Habits) {
+    let at = from
+    let last_word = ""
+    while at < end {
+        let c = text.byte(at)
+        let next = at + 1
+        let is_comment = false
+        for mark in habits.comments { if has_at(text, at, mark) { is_comment = true } }
+        if !habits.long_comment.0.is_empty() && has_at(text, at, habits.long_comment.0) {
+            next = past(text, at + habits.long_comment.0.len(), end, habits.long_comment.1)
+            paint(mut tokens, at, next, .Comment)
+        } else if is_comment {
+            next = line_end(text, at, end)
+            paint(mut tokens, at, next, .Comment)
+        } else if has_at(text, at, "<?php") || has_at(text, at, "?>") {
+            next = std.num.min(at + (if c == '<' { 5 } else { 2 }), end)
+            paint(mut tokens, at, next, .Meta)
+        } else if c is '"' | '\'' {
+            next = std.num.min(quote_end(text, at, end, if c == '"' { "\"" } else { "'" }), end)
+            paint(mut tokens, at, next, .Quoted)
+            last_word = ""
+        } else if habits.sigils.contains("$$") && c == '$' && byte_at(text, at + 1) is '(' | '{' && at + 1 < end {
+            next = closing_end(text, at + 1, end) ?? end
+            paint(mut tokens, at, next, .Variable)
+        } else if (c == '$' && habits.sigils.contains("$$")) || (c == '@' && habits.sigils.contains("@")) {
+            next = skip_word(text, at + 1, end)
+            paint(mut tokens, at, next, .Variable)
+            if text[at..next] == "$$this" { paint(mut tokens, at, next, .Keyword) }
+        } else if number_end(text, at, end, .Rust) > at {
+            next = number_end(text, at, end, .Rust)
+            if byte_at(text, next) is 'f' | 'F' | 'L' | 'u' | 'm' && next < end { next += 1 }
+            paint(mut tokens, at, next, .Number)
+            next = skip_word(text, next, end)
+        } else if is_word(c) {
+            next = skip_word(text, at, end)
+            let word = text[at..next].clone()
+            if is_listed(habits.namers, last_word) && !is_listed(habits.keywords, word) {
+                paint(mut tokens, at, next, .Function)
+                // A list in brackets right after the name of a function is its parameters.
+                if byte_at(text, next) == '(' && next < end && last_word is "def" | "function" | "fun" | "func" {
+                    let close = closing_end(text, next, end) ?? end
+                    paint(mut tokens, next, close, .Variable)
+                    read_by(text, mut tokens, next + 1, if text.byte(close - 1) == ')' && close > next + 1 { close - 1 } else { close }, habits)
+                    next = close
+                }
+            } else if is_listed(habits.literals, word) {
+                paint(mut tokens, at, next, .Number)
+            } else if is_listed(habits.kinds, word) {
+                paint(mut tokens, at, next, .Kind)
+            } else if is_listed(habits.keywords, word) {
+                paint(mut tokens, at, next, .Keyword)
+            }
+            last_word = word
+        } else if c != ' ' && c != '\\' {
+            last_word = ""
+        }
+        at = next
+    }
+}
+
+/// The word that each line starts with, and the shell commands after it.
+priv fn read_docker(text: str, mut tokens: Vec<Token>) {
+    let words = " FROM ARG ENV WORKDIR COPY ADD RUN EXPOSE CMD ENTRYPOINT LABEL USER VOLUME ONBUILD STOPSIGNAL HEALTHCHECK SHELL MAINTAINER "
+    let at: u64 = 0
+    while at < text.len() {
+        let end = line_end(text, at, text.len())
+        let word_end = skip_word(text, at, end)
+        let word = text[at..word_end].clone()
+        if is_listed(words, word) {
+            paint(mut tokens, at, word_end, .Keyword)
+            if word is "RUN" | "CMD" | "ENTRYPOINT" {
+                // A backslash carries the command on to the next line.
+                while end < text.len() && end > 0 && text.byte(end - 1) == '\\' { end = line_end(text, end + 1, text.len()) }
+                paint(mut tokens, word_end, end, .Plain)
+                read_shell(text, mut tokens, word_end, end)
+            }
+        }
+        at = end + 1
+    }
+}
