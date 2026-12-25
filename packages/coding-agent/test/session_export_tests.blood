@@ -58,7 +58,8 @@ test "nothing from a session is markup" {
         s.leaf = .None
         let _ = s.append_label(evil, .Some(evil.clone()))?
         let page = html(s)
-        assert !page.contains("<script") && !page.contains("'&") && !page.contains("=\"\">&")
+        // The data and the script of the page itself.
+        assert page.split("<script").len() == 3 && page.contains("<script>$SCRIPT</script>") && !page.contains("'&") && !page.contains("=\"\">&")
         assert page.split("&quot;&gt;&lt;script&gt;&#39;&amp;").len() > 30
         assert page.contains("<span class=\"label\">&quot;") && page.contains("<img alt=\"\" src=\"data:image/png;base64,&quot;")
     }
@@ -67,15 +68,44 @@ test "nothing from a session is markup" {
 test "the page shows every kind of entry, and folds other branches" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
         let s = forked()?
-        with_entry(mut s, "custom_message", "{\"customType\":\"x\",\"content\":\"hidden\",\"display\":false}")?
+        with_entry(mut s, "custom_message", "{\"customType\":\"x\",\"content\":\"unseen\",\"display\":false}")?
         with_entry(mut s, "message", "{\"message\":{\"role\":\"toolResult\",\"toolName\":\"read\",\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"no file\"}]}}")?
         with_entry(mut s, "message", "{\"message\":{\"role\":\"assistant\",\"model\":\"m\",\"content\":[{\"type\":\"toolCall\",\"name\":\"read\",\"arguments\":{\"path\":\"a\"}}]}}")?
         let page = html(s)
         let .Some(cut) = (try page.find("Other branches")).ok() else { assert false; return }
         assert page[0..cut].contains(">root<") && page[0..cut].contains(">right<") && !page[0..cut].contains(">left<")
         assert page[cut..].contains(">left<") && page[cut..].contains("After <a href=\"#entry-${s.entries[0].id}\">")
-        assert page.contains("<span class=\"label\">start</span>") && !page.contains("hidden")
-        assert page.contains("<article class=\"failed\"") && page.contains("read {\n  &quot;path&quot;: &quot;a&quot;\n}")
-        assert page.contains("script") == false && page.contains("default-src 'none'")
+        assert page.contains("<span class=\"label\">start</span>")
+        let id = s.entries[s.entries.len() - 3].id.clone()
+        assert page.contains("<article class=\"concealed\" id=\"entry-$id\" hidden>") && page.contains(" hidden data-entry=\"entry-$id\">")
+        assert page.contains("<article class=\"failed\"") && page.contains("<pre>read</pre>\n<pre>{\n  <span class=\"")
+    }
+}
+
+test "the page holds the session itself, and runs only its own script" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let s = forked()?
+        let page = html(s)
+        let .Some(from) = (try page.find("type=\"application/json\">")).ok() else { assert false; return }
+        let encoded = page[from + 24..].clone().split("</script>")[0].clone()
+        let data = std.json.Value.parse(std.text.from_utf8_lossy(std.enc.base64_decode_vec(encoded, .Standard)?))?
+        let .Some(header) = data.get_view("header") else { assert false; return }
+        let .Some(entries) = data.get_view("entries") else { assert false; return }
+        assert "${header.encode()}\n" == s.header_line() && entries.len() == s.entries.len()
+        assert data.get_view("leafId").and_then({ move id => id.as_str() }) == s.leaf
+        assert page.contains("default-src 'none'; style-src 'unsafe-inline'; img-src data:; script-src 'sha256-${std.enc.base64_str(std.crypto.sha256(SCRIPT), .Standard)}'")
+    }
+}
+
+test "the page lists every entry and says what they add up to" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let s = forked()?
+        with_entry(mut s, "model_change", "{\"provider\":\"p\",\"modelId\":\"m\"}")?
+        with_entry(mut s, "message", "{\"message\":{\"role\":\"assistant\",\"provider\":\"p\",\"model\":\"m\",\"content\":[{\"type\":\"text\",\"text\":\"so\\n**it**\"},{\"type\":\"toolCall\",\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}],\"usage\":{\"input\":5,\"output\":7,\"cost\":{\"total\":0.25}}}}")?
+        let page = html(s)
+        assert page.contains(">User: root</a> <span class=\"label\">start</span></li>") && page.contains(">Reply: so **it** [bash]</a></li>")
+        assert page.contains("<li class=\"setting\"") && page.contains("Model: p/m</a></li>") && page.contains("<li class=\"user off\" style=\"--depth:1\"")
+        assert page.contains("<dt>Models</dt><dd>p/m</dd>") && page.contains("<dt>Tool calls</dt><dd>1</dd>") && page.contains("<dd>5 in, 7 out, 0 read") && page.contains("<dd>$$0.25</dd>")
+        assert page.contains("<strong>it</strong>") && page.contains("<pre>$$ ls</pre>")
     }
 }
