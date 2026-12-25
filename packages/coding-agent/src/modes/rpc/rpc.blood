@@ -42,6 +42,8 @@ pub enum Command {
     ExportHtml { output: Option<str> },
     Bash { command: str, exclude: bool },
     AbortBash,
+    /// For an extension, of which there are none.
+    AnswerExtension,
 }
 
 pub struct Request { pub id: Option<std.json.Value>, pub name: str, pub command: Command }
@@ -130,6 +132,7 @@ priv fn command_from(name: str, v: std.json.Value) -> Command fails { BadCommand
         "get_entries" => .GetEntries { since: opt_str(v, "since") },
         "export_html" => .ExportHtml { output: opt_str(v, "outputPath") },
         "bash" => .Bash { command: required(v, "command")?, exclude: opt_bool(v, "excludeFromContext") },
+        "extension_ui_response" => .AnswerExtension,
         _ => fail BadCommand { error: "Unknown command: $name" },
     }
 }
@@ -230,12 +233,19 @@ pub struct State {
     priv thinking: pi_blood.ai.message.ThinkingLevel,
     /// The models that have a key.
     priv available: Vec<pi_blood.ai.provider.Model>,
+    /// The models to cycle through; empty for `available`.
+    priv scope: Vec<pi_blood.coding_agent.registry.Choice>,
+    priv settings: Option<pi_blood.coding_agent.settings.Settings>,
+    /// What the conversation has not taken over yet.
+    priv changes: Vec<pi_blood.coding_agent.conversation.Change>,
     /// The answer to `get_commands`.
     priv commands: std.json.Value,
     priv session: SessionInfo,
     priv messages: Vec<pi_blood.ai.message.Message>,
     /// What `get_messages` shows in place of some of them, or between them.
     priv others: Vec<pi_blood.coding_agent.session.OtherMessage>,
+    /// Every message of the session, whether it is in the context or not.
+    priv tally: pi_blood.coding_agent.conversation.Tally,
     /// What the whole session took so far.
     priv spent: pi_blood.ai.message.Usage,
     /// `messages` starts with a summary.
@@ -246,6 +256,8 @@ pub struct State {
     priv running: bool,
     /// Why a compaction runs, or empty.
     priv compacting: str,
+    /// A `compact` was accepted, for which the run is being cancelled.
+    priv compacts_next: bool,
     priv auto_compaction: bool,
     /// Whether the run waits before it asks the model again, and whether the client ended that wait.
     priv retry_waits: bool,
@@ -291,6 +303,11 @@ pub fn State.new(move model: pi_blood.ai.provider.Model, move session: SessionIn
         system_tokens: 0,
         running: false,
         compacting: "",
+        compacts_next: false,
+        scope: [],
+        settings: .None,
+        changes: [],
+        tally: pi_blood.coding_agent.conversation.Tally {},
         auto_compaction: true,
         retry_waits: false,
         retry_aborted: false,
@@ -319,7 +336,10 @@ pub fn state_of(c: pi_blood.coding_agent.conversation.Conversation) -> State {
     let state = State.new(c.model().to_owned(), session, [message.clone() for message in c.messages()])
     state.thinking = c.thinking()
     state.available = c.available_models()
+    state.scope = c.scoped_models()
+    state.settings = .Some(c.settings.clone())
     state.commands = commands_value(c)
+    state.tally = pi_blood.coding_agent.conversation.tally_of(history)
     state.others = history.other_messages() ?? []
     state.spent = history.usage()
     state.gauge = c.gauge()
@@ -332,12 +352,12 @@ pub fn state_of(c: pi_blood.coding_agent.conversation.Conversation) -> State {
 
 /// Whether a run, a compaction or a `bash` command has yet to end.
 pub fn State.is_busy(s: State) -> bool {
-    s.running || s.is_compacting() || s.bash_count > 0
+    s.is_working() || s.bash_count > 0
 }
 
 /// Whether the conversation is taken by a run or a compaction.
 pub fn State.is_working(s: State) -> bool {
-    s.running || s.is_compacting()
+    s.running || s.compacts_next || s.is_compacting()
 }
 
 priv fn State.is_compacting(s: State) -> bool {
@@ -351,6 +371,7 @@ pub fn State.session_file(s: State) -> Option<str> {
 /// Answers what the state alone can answer, and queues prompts.
 pub fn State.handle(mut s: State, r: Request) -> Step {
     if query(s, r.command) is .Some(data) { return answered(r.ok(.Some(data))) }
+    if change(mut s, r) is .Some(step) { return step }
     match r.command {
         .Prompt { input, behavior } => prompt(mut s, r, input, behavior),
         .Steer { input } => queue(mut s, r, input, .Steer),
@@ -367,12 +388,12 @@ pub fn State.handle(mut s: State, r: Request) -> Step {
             execute([r.ok(.None)])
         },
         .Compact { .. } => compact(mut s, r),
-        .SetSessionName { name } => if name.trim().is_empty() { answered(r.failed("Session name cannot be empty")) } else { execute([]) },
         .Bash { .. } => {
             s.bash_count += 1
             execute([])
         },
         .AbortBash => execute([r.ok(.None)]),
+        .AnswerExtension => Step { records: [], execute: false },
         _ => execute([]),
     }
 }
@@ -385,7 +406,7 @@ priv fn query(s: State, command: Command) -> Option<std.json.Value> {
         .GetAvailableThinkingLevels => .Some(object([("levels", strings(level_names(s.model)))])),
         .GetCommands => .Some(s.commands.clone()),
         .GetMessages => .Some(object([("messages", .List { items: transcript(s).items })])),
-        .GetLastAssistantText => .Some(object([("text", last_assistant_text(s.messages.view_of()))])),
+        .GetLastAssistantText => .Some(last_assistant_text(s.messages.view_of())),
         .GetSessionStats => .Some(stats_data(s)),
         _ => .None,
     }
@@ -408,6 +429,8 @@ priv fn transcript(s: State) -> Vec<std.json.Value> {
         }
         if !shown { all.push(pi_blood.coding_agent.message_json.to_value(s.messages[i])) }
     }
+    // As in Pi, output that ended during a run joins the conversation after it.
+    if s.running { return all }
     for execution in s.pending_bash { all.push(pi_blood.coding_agent.message_json.bash_execution_value(execution)) }
     all
 }
@@ -427,24 +450,35 @@ priv fn abort(mut s: State, r: Request) -> Step {
 }
 
 priv fn clear_queue(mut s: State, r: Request) -> Step {
-    let had_some = pending_count(s) > 0
     let data = object([("steering", texts_of(s.steering)), ("followUp", texts_of(s.follow_up))])
     s.steering = []
     s.follow_up = []
-    let records: Vec<str> = if had_some { [queue_update(s)] } else { [] }
-    records.push(r.ok(.Some(data)))
-    Step { records, execute: false }
+    Step { records: [queue_update(s), r.ok(.Some(data))], execute: false }
 }
 
 priv fn compact(mut s: State, r: Request) -> Step {
-    if s.is_working() { return answered(r.failed("Cannot compact while the agent or a compaction is running")) }
+    if s.compacts_next || s.is_compacting() { return answered(r.failed("A compaction is running")) }
+    if s.running {
+        s.compacts_next = true
+        return execute([])
+    }
     s.compacting = "manual"
     execute([compaction_start("manual")])
 }
 
+/// Whether `compact` waits for the end of the run.
+pub fn State.interrupts_run(s: State) -> bool { s.compacts_next }
+
+/// Begins the compaction that the run was in the way of.
+pub fn State.begin_compaction(mut s: State) -> Vec<str> {
+    s.compacts_next = false
+    s.compacting = "manual"
+    [compaction_start("manual")]
+}
+
 priv fn prompt(mut s: State, r: Request, input: pi_blood.coding_agent.conversation.Input, behavior: Option<Behavior>) -> Step {
     if !s.running {
-        if s.is_compacting() { return answered(r.failed("Cannot prompt: a compaction is running")) }
+        if s.is_working() { return answered(r.failed("Cannot prompt: a compaction is running")) }
         s.running = true
         s.prompts = [input.clone()]
         return execute([r.ok(.Some(disposition("started")))])
@@ -563,6 +597,7 @@ priv fn user(mut s: State, message: pi_blood.ai.message.Message) -> Vec<str> {
 
 priv fn system(mut s: State, message: std.json.Value) -> Vec<str> {
     s.others.push(pi_blood.coding_agent.session.OtherMessage { at: s.messages.len(), value: message.clone(), in_context: false })
+    s.tally.total += 1
     s.run_messages.push(message.clone())
     [record("message_start", [("message", message.clone())]), record("message_end", [("message", message.clone())])]
 }
@@ -577,6 +612,7 @@ priv fn push_whole(mut s: State, mut out: Vec<str>, message: pi_blood.ai.message
 
 priv fn add_message(mut s: State, message: pi_blood.ai.message.Message) {
     s.messages.push(message.clone())
+    s.tally.add(message)
     s.gauge.add(message, s.system_tokens)
     s.run_messages.push(pi_blood.coding_agent.message_json.to_value(message))
 }
@@ -808,40 +844,6 @@ pub fn State.session_changed(mut s: State, r: Request, move fresh: State, text: 
     r.ok(.Some(object(move fields)))
 }
 
-/// Answers the commands for the model and the thinking level, once the server has done what they ask.
-pub fn State.model_changed(mut s: State, r: Request, move model: pi_blood.ai.provider.Model, thinking: pi_blood.ai.message.ThinkingLevel, scoped: bool = false) -> Vec<str> {
-    let before = s.model.key()
-    s.model = model
-    let out: Vec<str> = []
-    if thinking != s.thinking {
-        s.thinking = thinking
-        out.push(record("thinking_level_changed", [("level", .Str(thinking.name()))]))
-    }
-    let data: Option<std.json.Value> = match r.command {
-        .SetModel { .. } => .Some(model_value(s.model)),
-        .CycleModel => .Some(if s.model.key() == before { .Null } else {
-            object([("model", model_value(s.model)), ("thinkingLevel", .Str(thinking.name())), ("isScoped", .Bool(scoped))])
-        }),
-        .CycleThinkingLevel => .Some(if s.model.efforts.is_empty() { .Null } else { object([("level", .Str(thinking.name()))]) }),
-        _ => .None,
-    }
-    out.push(r.ok(data))
-    out
-}
-
-/// Answers `set_auto_compaction`, once the conversation does what `r` asks.
-pub fn State.auto_compaction_set(mut s: State, r: Request, enabled: bool) -> str {
-    s.auto_compaction = enabled
-    r.ok(.None)
-}
-
-/// Answers `set_session_name`, whose name is in `r`.
-pub fn State.session_named(mut s: State, r: Request) -> Vec<str> {
-    let name = if r.command is .SetSessionName { name } { name.clone() } else { "" }
-    s.session.name = .Some(name.clone())
-    [record("session_info_changed", [("name", .Str(name.clone()))]), r.ok(.None)]
-}
-
 priv fn reason_name(reason: pi_blood.coding_agent.conversation.CompactionReason) -> str {
     match reason { .Threshold => "threshold", .Overflow => "overflow" }
 }
@@ -951,6 +953,7 @@ pub fn State.take_pending_bash(mut s: State) -> Vec<pi_blood.coding_agent.messag
 pub fn State.bash_added(mut s: State, executions: Vec<pi_blood.coding_agent.message_json.BashExecution>) {
     for execution in executions {
         let message = execution.to_message()
+        s.tally.total += 1
         s.others.push(pi_blood.coding_agent.session.OtherMessage {
             at: s.messages.len(), value: pi_blood.coding_agent.message_json.bash_execution_value(execution), in_context: message.is_some(),
         })
@@ -997,14 +1000,14 @@ priv fn model_value(m: pi_blood.ai.provider.Model) -> std.json.Value {
     object([
         ("id", .Str(m.id.clone())),
         ("name", .Str(m.label())),
-        ("api", .Str(m.api.clone())),
         ("provider", .Str(m.provider.clone())),
         ("baseUrl", .Str(m.base_url.clone())),
-        ("reasoning", .Bool(!m.efforts.is_empty())),
         ("input", strings(if m.images { ["text", "image"].to_vec() } else { ["text"].to_vec() })),
+        ("cost", rates_value(m.rates)),
+        ("api", .Str(m.api.clone())),
+        ("reasoning", .Bool(!m.efforts.is_empty())),
         ("contextWindow", std.json.Value.from_u64(m.context_window)),
         ("maxTokens", std.json.Value.from_u64(m.max_output)),
-        ("cost", rates_value(m.rates)),
     ])
 }
 
@@ -1017,17 +1020,17 @@ priv fn rates_value(rates: pi_blood.ai.provider.Rates) -> std.json.Value {
     ])
 }
 
-/// The text of the newest reply that has any.
+/// `text` is that of the newest reply that has any.
 priv fn last_assistant_text(messages: [pi_blood.ai.message.Message]) -> std.json.Value {
     let at = messages.len()
     while at > 0 {
         at -= 1
         if messages[at] is .Assistant { message } {
             let text = reply_text(message)
-            if !text.is_empty() { return .Str(text) }
+            if !text.is_empty() { return object([("text", .Str(text))]) }
         }
     }
-    .Null
+    object([])
 }
 
 priv fn reply_text(message: pi_blood.ai.message.Assistant) -> str {
@@ -1039,9 +1042,7 @@ priv fn reply_text(message: pi_blood.ai.message.Assistant) -> str {
 }
 
 priv fn stats_data(s: State) -> std.json.Value {
-    let t = pi_blood.coding_agent.conversation.tally(s.messages)
-    // The model reads these as user messages.
-    for other in s.others { if other.in_context { t.users -= 1 } }
+    let t = s.tally
     let u = s.spent
     let tokens = object([
         ("input", std.json.Value.from_u64(u.input)),
@@ -1057,7 +1058,7 @@ priv fn stats_data(s: State) -> std.json.Value {
     fields.push(("assistantMessages", std.json.Value.from_u64(t.assistants)))
     fields.push(("toolCalls", std.json.Value.from_u64(t.calls)))
     fields.push(("toolResults", std.json.Value.from_u64(t.results)))
-    fields.push(("totalMessages", std.json.Value.from_u64(transcript(s).len())))
+    fields.push(("totalMessages", std.json.Value.from_u64(t.total)))
     fields.push(("tokens", tokens))
     fields.push(("cost", pi_blood.coding_agent.message_json.dollars_value(u.cost.total)))
     if s.model.context_window > 0 { fields.push(("contextUsage", context_usage(s))) }
@@ -1074,7 +1075,7 @@ priv fn context_usage(s: State) -> std.json.Value {
     object([
         ("tokens", std.json.Value.from_u64(tokens)),
         ("contextWindow", window),
-        ("percent", std.json.Value.from_f64(tokens.to_f64() * 100.0 / s.model.context_window.to_f64())),
+        ("percent", pi_blood.coding_agent.message_json.number(tokens.to_f64() * 100.0 / s.model.context_window.to_f64())),
     ])
 }
 

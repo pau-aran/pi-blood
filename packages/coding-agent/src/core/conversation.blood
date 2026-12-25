@@ -311,7 +311,7 @@ pub fn Conversation.run(
     needs { http.Client, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
     fails { ConversationError }
 {
-    c.run_inputs(cancel, { => [Input { text: text.clone() } for text in incoming()] }, { => false }, report)?
+    c.run_inputs(cancel, { => [Input { text: text.clone() } for text in incoming()] }, { => false }, { => [] }, report)?
 }
 
 /// Runs until the model stops calling tools, and returns why it stopped. `cancel` ends it early,
@@ -320,6 +320,7 @@ pub fn Conversation.run(
 /// `incoming` is asked before every model request for the user messages to add, `/skill:name`
 /// expanded: the prompt first, then whatever is to steer the run between tool rounds.
 /// `waiting` is whether the caller has more for the model, for which it then runs this again.
+/// `changes` are taken before each message is saved and before each request.
 /// A context that is nearly full is compacted before a request and after the last one. One that the
 /// provider refuses as too long is compacted and sent again, once. After a failure that may pass, the
 /// model is asked again as the `retry` settings say. A reply that is asked for again leaves the context.
@@ -331,6 +332,7 @@ pub fn Conversation.run_inputs(
     cancel: std.tasks.CancelSource,
     incoming: () -> Vec<Input>,
     waiting: () -> bool,
+    changes: () -> Vec<Change>,
     report: Progress -> (),
 ) -> pi_blood.ai.message.StopReason
     needs { http.Client, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
@@ -344,6 +346,7 @@ pub fn Conversation.run_inputs(
     // The number of the last retry, whether it has been asked for or is waited for.
     let attempt: u64 = 0
     loop {
+        c.take_changes(changes)?
         if !asked {
             let _ = c.make_room(false, mut recovered, cancel, report)?
             recovered = false
@@ -353,6 +356,7 @@ pub fn Conversation.run_inputs(
         if asked && cancel.is_cancelled() { return .Aborted }
         asked = true
         let inputs = incoming()
+        c.take_changes(changes)?
         c.tell_system(.None, report)?
         for input in inputs {
             let message = c.add_user_message(input)?
@@ -363,7 +367,8 @@ pub fn Conversation.run_inputs(
         let offer = pi_blood.coding_agent.mcp.Mcp.offer(c.messages.view_of(), c.session.told().tool_names(), cancel)
         for problem in offer.problems { report(.Problem(problem.clone())) }
         c.tell_system(.Some(offer.clone()), report)?
-        let stop = c.run_round(offer, cancel) { event => report(.Agent(event.clone())) }?
+        let stop = c.run_round(offer, changes, cancel) { event => report(.Agent(event.clone())) }?
+        c.take_changes(changes)?
         if stop is .Error && c.next_wait(attempt) is .Some(wait) {
             attempt = wait.attempt
             report(.RetryWait(wait.clone()))
@@ -448,6 +453,7 @@ priv fn now_ms() -> u64 needs { std.sys.Clock } {
 priv fn Conversation.run_round(
     mut c: Conversation,
     offer: pi_blood.coding_agent.mcp.Offer,
+    changes: () -> Vec<Change>,
     cancel: std.tasks.CancelSource,
     on_event: pi_blood.ai.message.Event -> (),
 ) -> pi_blood.ai.message.StopReason
@@ -462,6 +468,7 @@ priv fn Conversation.run_round(
     let session = std.mem.take(mut c.session)
     let saved = messages.len()
     let failure: Option<ConversationError> = .None
+    let recorded: Vec<Change> = []
     let asked = false
     let replied = false
     let stop = provide { std.sys.Env.Fixed(c.env.clone()) } {
@@ -482,8 +489,12 @@ priv fn Conversation.run_round(
                 let ended = replied && event is .AssistantEnd(_)
                 replied = replied || event is .AssistantEnd(_)
                 if !ended && failure.is_none() && finished_message(event) is .Some(message) {
-                    match try save(mut session, .Message(message)) {
-                        .Ok(_) => { saved += 1 },
+                    let made = changes()
+                    match try save_after(mut session, made.view_of(), message) {
+                        .Ok(_) => {
+                            saved += 1
+                            recorded.append_move(move made)
+                        },
                         .Err(e) => {
                             failure = .Some(e)
                             cancel.cancel()
@@ -497,8 +508,25 @@ priv fn Conversation.run_round(
     messages.truncate(saved)
     c.messages = messages
     c.session = session
+    for change in recorded { c.follow(change) }
     if failure is .Some(e) { fail e }
     stop
+}
+
+/// Records `changes` and then `message`.
+priv fn save_after(mut session: pi_blood.coding_agent.session.Session, changes: [Change], message: pi_blood.ai.message.Message)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { ConversationError }
+{
+    for change in changes { record_change(mut session, change)? }
+    save(mut session, .Message(message.clone()))?
+}
+
+priv fn Conversation.take_changes(mut c: Conversation, changes: () -> Vec<Change>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { ConversationError }
+{
+    for change in changes() { c.change(change)? }
 }
 
 /// What stands in the way of a call, or else what it has to wait for.

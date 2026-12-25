@@ -236,11 +236,14 @@ and answers any other with an error:
 - `new_session`, `switch_session`, `fork`, `clone`, `set_session_name`
 - `get_fork_messages`, `get_entries`, `get_tree`, `export_html`
 - `get_commands`, for the prompt templates and skills
+- `extension_ui_response`, which is passed over because there are no extensions
 - `bash`, `abort_bash`
 
 After an `abort`, queued messages stay queued until the next `prompt`; `clear_queue` removes them. Messages can have
-`images`. During a run, a new model, thinking level or session name and the two `set_auto` commands take effect
-when it ends, and so do queries for entries when the session is not saved. Closing stdin, or SIGTERM, cancels
+`images`. A new model or thinking level goes for the next request, also during a run; `compact` ends the run first. The
+queue modes and the two `set_auto` commands are kept in `settings.json`, as in Pi. Up to eight `bash` commands run
+beside each other, and `abort_bash` ends them all. Only queries for the entries of a session that is not saved wait for the
+end of a run. Closing stdin, or SIGTERM, cancels
 what is running, kills its processes and exits; a second signal
 only kills the processes and exits.
 

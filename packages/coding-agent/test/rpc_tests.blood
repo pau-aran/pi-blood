@@ -64,7 +64,6 @@ test "a line that is not JSON gets a parse response" {
 
 test "an unsupported command is refused by name" {
     assert refusal(r#"{"id":"x","type":"dance"}"#) == "{\"id\":\"x\",\"type\":\"response\",\"command\":\"dance\",\"success\":false,\"error\":\"Unknown command: dance\"}\n"
-    assert refusal(r#"{"type":"extension_ui_response","id":"u","cancelled":true}"#).contains(r#""success":false,"error":"Unknown command: extension_ui_response""#)
     assert refusal("[1]") == "{\"type\":\"response\",\"success\":false,\"error\":\"Unknown command: undefined\"}\n"
 }
 
@@ -318,8 +317,8 @@ test "state, messages and statistics describe the conversation" {
     let s = idle()
     let state = send(mut s, r#"{"type":"get_state"}"#).records[0]
     assert state.contains(r#""isStreaming":false"#) && state.contains(r#""sessionFile":"/s.jsonl","sessionId":"sid""#)
-    assert state.contains(r#""model":{"id":"m","name":"m","api":"anthropic-messages""#)
-    assert send(mut s, r#"{"type":"get_last_assistant_text"}"#).records[0].contains(r#""data":{"text":null}"#)
+    assert state.contains(r#""model":{"id":"m","name":"m","provider":"anthropic","baseUrl":"https://api.anthropic.com","input":["text"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"api":"anthropic-messages","reasoning":false,"contextWindow":1000,"maxTokens":100}"#)
+    assert send(mut s, r#"{"type":"get_last_assistant_text"}"#).records[0].contains("\"success\":true,\"data\":{}}\n")
     let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
     let _ = start_turn(mut s, 1)
     let _ = event(mut s, reply([.Text { text: "hello" }, call_block()], .ToolUse))
@@ -333,13 +332,67 @@ test "state, messages and statistics describe the conversation" {
     assert stats.contains(r#""contextUsage":{"tokens":"#)
 }
 
-test "an empty session name and compaction during a run are refused" {
+test "an empty session name is refused, and an answer for an extension passed over" {
     let s = idle()
     assert send(mut s, r#"{"type":"set_session_name","name":"  "}"#).records[0].contains("Session name cannot be empty")
-    assert send(mut s, r#"{"type":"set_session_name","name":"n"}"#).execute
     assert send(mut s, r#"{"type":"abort"}"#).records[0].contains("\"success\":true")
+    let step = send(mut s, r#"{"type":"extension_ui_response","id":"u","cancelled":true}"#)
+    assert step.records.is_empty() && !step.execute
+}
+
+test "a compaction during a run waits for the end of the run" {
+    let s = idle()
     let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
+    let _ = start_turn(mut s, 1)
+    let step = send(mut s, r#"{"type":"compact"}"#)
+    assert step.records.is_empty() && step.execute && s.interrupts_run()
     assert send(mut s, r#"{"type":"compact"}"#).records[0].contains("\"success\":false")
+    let _ = s.after_run(.Aborted)
+    assert s.is_working() && send(mut s, r#"{"type":"prompt","message":"more"}"#).records[0].contains("\"success\":false")
+    assert s.begin_compaction() == ["{\"type\":\"compaction_start\",\"reason\":\"manual\"}\n"] && !s.interrupts_run()
+}
+
+/// A model that thinks at `levels`.
+priv fn thinker(id: str, levels: Vec<pi_blood.ai.message.ThinkingLevel>) -> pi_blood.ai.provider.Model {
+    pi_blood.ai.provider.Model { efforts: [pi_blood.ai.provider.Effort { level, value: level.name() } for level in levels], ..test_model(id) }
+}
+
+test "the model, level, name and automatic parts change at once, during a run too, which hears of it later" {
+    let s = idle()
+    s.available = [test_model("m"), thinker("t", [.Low, .High])]
+    let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
+    let _ = start_turn(mut s, 1)
+    let step = send(mut s, r#"{"type":"set_model","provider":"anthropic","modelId":"t"}"#)
+    assert !step.execute && shape(step.records) == "thinking_level_changed response" && step.records[1].contains(r#""data":{"id":"t""#)
+    assert send(mut s, r#"{"type":"set_thinking_level","level":"high"}"#).records == [
+        "{\"type\":\"thinking_level_changed\",\"level\":\"high\"}\n", "{\"type\":\"response\",\"command\":\"set_thinking_level\",\"success\":true}\n",
+    ]
+    assert send(mut s, r#"{"type":"cycle_thinking_level"}"#).records[1].contains(r#""data":{"level":"low"}"#)
+    let named = send(mut s, r#"{"type":"set_session_name","name":" work "}"#).records.clone()
+    assert named[0] == "{\"type\":\"session_info_changed\",\"name\":\"work\"}\n" && named[1].contains("\"success\":true")
+    let _ = send(mut s, r#"{"type":"set_auto_compaction","enabled":false}"#)
+    let _ = send(mut s, r#"{"type":"set_auto_retry","enabled":false}"#)
+    let state = send(mut s, r#"{"type":"get_state"}"#).records[0]
+    assert state.contains(r#""id":"t""#) && state.contains(r#""thinkingLevel":"low""#) && state.contains(r#""sessionName":"work","autoCompactionEnabled":false"#)
+    assert send(mut s, r#"{"type":"cycle_model"}"#).records[1].contains(r#""data":{"model":{"id":"m""#)
+    let changes = s.take_changes()
+    assert changes.len() == 9 && changes[0] is .Model { model } && model.id == "t" && changes[4] is .Name { name } && name == "work"
+    assert s.take_changes().is_empty()
+    let _ = s.after_run(.Stop)
+    assert send(mut s, r#"{"type":"set_auto_retry","enabled":true}"#).execute
+    assert send(mut s, r#"{"type":"set_model","provider":"openai","modelId":"t"}"#).records[0].contains("Model not found: openai/t")
+}
+
+test "what is switched is also a setting" {
+    for (line, key, value) in [
+        (r#"{"type":"set_steering_mode","mode":"all"}"#, "steeringMode", r#""all""#),
+        (r#"{"type":"set_follow_up_mode","mode":"one-at-a-time"}"#, "followUpMode", r#""one-at-a-time""#),
+        (r#"{"type":"set_auto_compaction","enabled":false}"#, "compaction.enabled", "false"),
+        (r#"{"type":"set_auto_retry","enabled":true}"#, "retry.enabled", "true"),
+    ] {
+        assert decoded(line)?.command.setting() is .Some((name, kept)) && name == key && kept.encode() == value
+    }
+    assert decoded(r#"{"type":"get_state"}"#)?.command.setting().is_none()
 }
 
 priv fn bash_records(mut s: State, command: str, cancelled: bool) -> Vec<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
@@ -401,10 +454,7 @@ test "the server's part of a command is answered from the new state" {
     let _ = send(mut s, r#"{"type":"prompt","message":"go"}"#)
     let _ = start_turn(mut s, 1)
     let _ = s.after_run(.Aborted)
-    let named = s.session_named(decoded(r#"{"type":"set_session_name","name":"work"}"#)?)
-    assert named[0] == "{\"type\":\"session_info_changed\",\"name\":\"work\"}\n" && named[1].contains("\"success\":true")
-    let other = pi_blood.ai.provider.Model { provider: "openai", id: "n", api: "openai-responses", base_url: "https://api.openai.com/v1", context_window: 5, max_output: 1 }
-    assert s.model_changed(decoded(r#"{"type":"set_model","provider":"openai","modelId":"n"}"#)?, other, .Off)[0].contains(r#""data":{"id":"n","name":"n","api":"openai-responses","provider":"openai","baseUrl":"https://api.openai.com/v1""#)
+    let _ = send(mut s, r#"{"type":"set_session_name","name":"work"}"#)
     assert s.session_changed(decoded(r#"{"type":"new_session"}"#)?, State.new(test_model("m"), SessionInfo { id: "next", file: .None, name: .None }, []), .None).contains(r#""data":{"cancelled":false}"#)
     assert s.messages.is_empty()
     let state = send(mut s, r#"{"type":"get_state"}"#).records[0]
@@ -520,7 +570,7 @@ test "an excluded bash command stays pending for saving, and get_messages says t
     let s = idle()
     let _ = send(mut s, r#"{"type":"bash","command":"ls","excludeFromContext":true}"#)
     bash_ended(mut s, "secret", true)
-    assert send(mut s, r#"{"type":"get_messages"}"#).records[0].contains(r#""output":"secret","exitCode":0,"cancelled":false,"truncated":false,"excludeFromContext":true"#)
+    assert send(mut s, r#"{"type":"get_messages"}"#).records[0].contains(r#""output":"secret","exitCode":0,"cancelled":false,"truncated":false,"timestamp":5,"excludeFromContext":true"#)
     assert send(mut s, r#"{"type":"get_state"}"#).records[0].contains(r#""messageCount":1"#)
     let pending = s.take_pending_bash()
     assert pending.len() == 1 && pending[0].exclude_from_context && pending[0].to_message() is .None
@@ -557,15 +607,15 @@ test "clear_queue returns the queued texts and empties the queue" {
         "{\"type\":\"queue_update\",\"steering\":[],\"followUp\":[]}\n",
         "{\"type\":\"response\",\"command\":\"clear_queue\",\"success\":true,\"data\":{\"steering\":[\"left\"],\"followUp\":[\"then\"]}}\n",
     ]
-    assert send(mut s, r#"{"type":"clear_queue"}"#).records.len() == 1
+    assert send(mut s, r#"{"type":"clear_queue"}"#).records.len() == 2
 }
 
 test "a model that does not think has only the level off, and cycling changes nothing" {
     let s = idle()
     assert send(mut s, r#"{"type":"get_available_thinking_levels"}"#).records[0].contains(r#""data":{"levels":["off"]}"#)
-    let cycled = s.model_changed(decoded(r#"{"type":"cycle_thinking_level"}"#)?, test_model("m"), .Off)
-    assert cycled == ["{\"type\":\"response\",\"command\":\"cycle_thinking_level\",\"success\":true,\"data\":null}\n"]
-    assert s.model_changed(decoded(r#"{"type":"cycle_model"}"#)?, test_model("m"), .Off)[0].contains(r#""data":null"#)
+    s.available = [test_model("m")]
+    assert send(mut s, r#"{"type":"cycle_thinking_level"}"#).records == ["{\"type\":\"response\",\"command\":\"cycle_thinking_level\",\"success\":true,\"data\":null}\n"]
+    assert send(mut s, r#"{"type":"cycle_model"}"#).records[0].contains(r#""data":null"#)
 }
 
 priv fn waits(attempt: u64) -> pi_blood.coding_agent.conversation.Progress {
@@ -619,17 +669,17 @@ fn said(turn: Turn) -> Vec<str> { [input.text.clone() for input in turn.inputs] 
 test "a resource says how it was found and whose it is" {
     let places = Places { cwd: "/repo/app", home: "/home/me", agent_dir: "/home/me/.pi/agent" }
     let given: Vec<str> = ["/extra", "/one/file.md"]
-    for (path, source, scope) in [
-        ("/extra/a.md", "cli", "temporary"),
-        ("/one/file.md", "cli", "temporary"),
-        ("/home/me/.pi/agent/prompts/a.md", "auto", "user"),
-        ("/home/me/.agents/skills/a/SKILL.md", "auto", "user"),
-        ("/repo/app/.pi/prompts/a.md", "auto", "project"),
-        ("/repo/.agents/skills/a/SKILL.md", "auto", "project"),
-        ("/repo/app/prompts/a.md", "local", "project"),
-        ("/extras/a.md", "local", "user"),
+    for (path, source, scope, base) in [
+        ("/extra/a.md", "local", "temporary", "/extra"),
+        ("/one/file.md", "local", "temporary", "/one"),
+        ("/home/me/.pi/agent/prompts/a.md", "auto", "user", "/home/me/.pi/agent"),
+        ("/home/me/.agents/skills/a/SKILL.md", "auto", "user", "/home/me/.agents"),
+        ("/repo/app/.pi/prompts/a.md", "auto", "project", "/repo/app/.pi"),
+        ("/repo/.agents/skills/a/SKILL.md", "auto", "project", "/repo/.agents"),
+        ("/repo/app/prompts/a.md", "local", "project", "/repo/app/.pi"),
+        ("/extras/a.md", "local", "user", "/home/me/.pi/agent"),
     ] {
-        assert source_of(places, path, given) == (source.clone(), scope.clone())
+        assert source_of(places, path, given) == (source.clone(), scope.clone(), base.clone())
     }
 }
 
@@ -642,7 +692,7 @@ test "get_commands lists the prompt templates and the skills" {
             std.sys.write_text("/.pi/agent/prompts/fix.md", "---\ndescription: Fix it\n---\nFix $1")?
             std.sys.write_text("/.pi/agent/skills/tidy/SKILL.md", "---\nname: tidy\ndescription: Tidy up\n---\nTidy.")?
             let s = state_of(pi_blood.coding_agent.conversation.start_test("/w")?)
-            let from = r#""source":"auto","scope":"user","origin":"top-level"}}"#
+            let from = r#""source":"auto","scope":"user","origin":"top-level","baseDir":"/.pi/agent"}}"#
             let answer = send(mut s, r#"{"type":"get_commands"}"#).records[0]
             assert answer.contains("[{\"name\":\"fix\",\"description\":\"Fix it\",\"source\":\"prompt\",\"sourceInfo\":{\"path\":\"/.pi/agent/prompts/fix.md\",$from")
             assert answer.contains("{\"name\":\"skill:tidy\",\"description\":\"Tidy up\",\"source\":\"skill\",\"sourceInfo\":{\"path\":\"/.pi/agent/skills/tidy/SKILL.md\",$from")
@@ -697,7 +747,7 @@ test "get_messages shows summaries and bash output as what they are" {
             assert seen == ["compactionSummary", "user", "branchSummary", "bashExecution", "bashExecution", "user"]
             assert messages.at(0)?.get("summary")? == .Str("Notes") && messages.at(3)?.get("command")? == .Str("hidden=true")
             assert send(mut s, r#"{"type":"get_state"}"#).records[0].contains(r#""messageCount":6"#)
-            assert send(mut s, r#"{"type":"get_session_stats"}"#).records[0].contains(r#""userMessages":2,"#)
+            assert send(mut s, r#"{"type":"get_session_stats"}"#).records[0].contains(r#""userMessages":3,"#)
         }
     }
 }
