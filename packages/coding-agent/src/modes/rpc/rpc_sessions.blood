@@ -1,0 +1,118 @@
+/// The commands that read the session's entries, or move the conversation to another session.
+namespace pi_blood.coding_agent.rpc_server
+
+/// Answers `request` from the reading task if the conversation is not needed for it: queries during a
+/// run, from the session's file, and commands that would only fail after ending the run.
+priv fn answer_early(
+    state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>,
+    conversation: std.sync.Mutex<pi_blood.coding_agent.conversation.Conversation>,
+    place: std.sync.Mutex<Place>,
+    request: pi_blood.coding_agent.rpc.Request,
+) -> Option<str> needs { std.sys.Fs } {
+    if !request.command.changes_session() && !request.command.reads_session() { return .None }
+    let working = state.with { s => s.is_working() }
+    match request.command {
+        .SwitchSession(path) => if working && unreadable(std.path.join(place.with { p => p.cwd.clone() }, path)) is .Some(reason) { return .Some(request.failed(reason)) },
+        .Fork(entry_id) => {
+            let session = if working { file_session(state) } else { conversation.try_with { c => c.history().to_owned() } }
+            if session is .Some(s) && !s.user_messages().any({ message => message.entry_id == entry_id }) {
+                return .Some(request.failed("Not a user message: $entry_id"))
+            }
+        },
+        .GetForkMessages | .GetEntries { .. } | .GetTree | .ExportHtml { .. } => {
+            if working && file_session(state) is .Some(session) { return .Some(session_answer(session, request, session.cwd)) }
+        },
+        _ => {},
+    }
+    .None
+}
+
+/// The session as its file has it, which holds every message that was reported.
+priv fn file_session(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>) -> Option<pi_blood.coding_agent.session.Session> needs { std.sys.Fs } {
+    let path = state.with { s => s.session_file() }?
+    (try pi_blood.coding_agent.session.read(path)).ok()
+}
+
+/// Why `path` cannot be continued as a session.
+priv fn unreadable(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let _ = pi_blood.coding_agent.session.read(path)?
+        .None
+    } catch {
+        std.sys.IoError { kind, path: at } => .Some("$at: ${kind.message()}"),
+        pi_blood.coding_agent.session.BadSession { path: at, reason } => .Some("$at: $reason"),
+    }
+}
+
+/// `cwd` is where a relative path to export to starts.
+priv fn session_answer(session: pi_blood.coding_agent.session.Session, request: pi_blood.coding_agent.rpc.Request, cwd: str) -> str needs { std.sys.Fs } {
+    match request.command {
+        .GetForkMessages => {
+            let items: Vec<std.json.Value> = []
+            for message in session.user_messages() {
+                let o = std.json.object()
+                o.push("entryId", .Str(message.entry_id.clone()))
+                o.push("text", .Str(message.text.clone()))
+                items.push(o.finish())
+            }
+            request.ok(.Some(member("messages", .List { items: items.items })))
+        },
+        .GetEntries(since) => match session.entries_data(since) {
+            .Some(data) => request.ok(.Some(data)),
+            .None => request.failed("Entry not found: ${since ?? ""}"),
+        },
+        .GetTree => request.ok_encoded(session.tree_json()),
+        .ExportHtml(output) => export(session, request, output.clone().map({ move path => std.path.join(cwd, path) }), cwd),
+        _ => request.failed("Unknown command: ${request.name}"),
+    }
+}
+
+priv fn export(session: pi_blood.coding_agent.session.Session, request: pi_blood.coding_agent.rpc.Request, output: Option<str>, cwd: str) -> str needs { std.sys.Fs } {
+    try {
+        request.ok(.Some(member("path", .Str(pi_blood.coding_agent.session.export_html(session, output, cwd)?))))
+    } catch {
+        std.sys.IoError { kind, path } => request.failed("$path: ${kind.message()}"),
+        pi_blood.coding_agent.session.BadSession { path, reason } => request.failed("$path: $reason"),
+    }
+}
+
+priv fn member(name: str, move value: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push(name, value)
+    o.finish()
+}
+
+/// `accept` has cancelled whatever was running. A command that fails leaves the conversation in its session.
+priv fn change_session(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, mut c: pi_blood.coding_agent.conversation.Conversation, request: pi_blood.coding_agent.rpc.Request)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio }
+{
+    // The run before it has ended by now, but a `bash` command runs beside this task.
+    wait_until_idle(state)
+    flush_bash(state, mut c)
+    let outcome: Result<Option<str>, str> = try { .Ok(move_conversation(mut c, request.command)?) } catch {
+        pi_blood.coding_agent.conversation.ConversationError { message } | pi_blood.ai.provider.SetupError { message } => .Err(message),
+    }
+    state.with { mut s =>
+        write([match outcome {
+            .Ok(text) => s.session_changed(request, pi_blood.coding_agent.rpc.state_of(c), text),
+            .Err(reason) => request.failed(reason),
+        }])
+    }
+}
+
+/// Returns the text of the message that a fork took back.
+priv fn move_conversation(mut c: pi_blood.coding_agent.conversation.Conversation, command: pi_blood.coding_agent.rpc.Command) -> Option<str>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio }
+    fails { pi_blood.coding_agent.conversation.ConversationError, pi_blood.ai.provider.SetupError }
+{
+    match command {
+        .NewSession(parent) => c.new_session(parent)?,
+        .SwitchSession(path) => {
+            c.switch_session(std.path.join(c.cwd(), path))?
+            for warning in c.warnings { std.sys.Stdio.eprintln(warning) }
+        },
+        .Fork(entry_id) => return .Some(c.fork(entry_id)?),
+        _ => c.clone_session()?,
+    }
+    .None
+}
