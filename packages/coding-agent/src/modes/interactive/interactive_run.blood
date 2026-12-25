@@ -17,8 +17,8 @@ priv fn close_reporter(move r: Reporter) {
     std.sync.Sink.release(move updates)
 }
 
-/// What drawing on the user's terminal takes.
-pub bundle Terminal = { std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys }
+/// What drawing on the user's terminal and leaving it for a while takes.
+pub bundle Terminal = { std.os.Libc, std.sys.ProcSys, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys }
 
 /// What `run` returns when SIGINT, SIGTERM or SIGHUP ended it. Ctrl-C is a key here, not a signal.
 pub const ENDED_BY_SIGNAL: i32 = -1
@@ -42,23 +42,12 @@ pub fn run(
 {
     let state = new_view_state(cwd, conversation.model().id)
     show_history(mut state, conversation.messages())
-    show_warnings(mut state, conversation.warnings)
-    state.commands = resource_commands(conversation)
-    state.visible_choices = visible_choices(conversation.settings)
     state.thinking = conversation.thinking()
     state.exit_on_close = pick_session
-    state.double_escape = double_escape(conversation)
-    let _ = state.editor.paste(prompt)
-    let agent = pi_blood.coding_agent.conversation.agent_dir()
-    let file_warnings: Vec<str> = []
-    state.keys = load_keybindings(agent, mut file_warnings)
-    let places = pi_blood.coding_agent.theme.Places {
-        agent: agent.clone(), project: if conversation.settings.trusted { .Some(cwd.clone()) } else { .None }, configured: conversation.settings.themes.clone(),
-    }
-    state.themes = pi_blood.coding_agent.theme.load_themes(places, theme.clone() ?? conversation.settings.theme.clone(), mut file_warnings)
+    state.fixed_theme = theme.clone() ?? ""
     state.themes.light = pi_blood.coding_agent.theme.background_is_light(std.sys.Env.var("COLORFGBG") ?? "") ?? false
-    apply_theme(mut state)
-    show_warnings(mut state, file_warnings)
+    apply_preferences(mut state, load_preferences(conversation))
+    let _ = state.editor.paste(prompt)
     let pending_trust = std.sync.Mutex.new(false)
     let queue = std.sync.Mutex.new(Queue {})
     let shared = std.sync.Mutex.new(move conversation)
@@ -71,7 +60,7 @@ pub fn run(
             prompts, latest_cancel, updates, wake =>
                 let first = if pick_session { run_or_wait(mut state, "/resume") } else { submit_prompt(mut state) }
                 if respond(mut state, first, queue, prompts, latest_cancel) is .Quit { 0 } else {
-                    show_view(mut state, queue, prompts, latest_cancel, updates, wake)
+                    show_view(mut state, exit, queue, prompts, latest_cancel, updates, wake)
                 }
         }
     }
@@ -157,36 +146,48 @@ priv fn with_worker(
     status
 }
 
+/// Shows the view until the user exits, with breaks for an editor of theirs.
 priv fn show_view(
     mut state: ViewState,
+    exit: std.tasks.CancelSource,
     queue: std.sync.Mutex<Queue>,
     prompts: std.sync.Channel<str>,
     latest_cancel: std.sync.Mutex<std.tasks.CancelSource>,
     updates: std.sync.Channel<Update>,
     wake: terminal.WakeChannel,
 ) -> i32
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys }
 {
     let config = tui.RunConfig { title: "pi-blood" }
     let caps = terminal.caps_from_env()
-    let runtime = tui.Runtime.new<Update>(80, 24, ui.tokens.Theme.Dark, caps, config)
-    // What lies behind the view has no color of its own, so that the terminal's shows.
-    runtime.set_theme(state.theme.widgets(caps.color))
-    tui.run(
-        mut runtime, mut state, config, wake, updates,
-        { mut s, mut v => draw_view(mut s, mut v) },
-        { mut s, move update =>
-            let exits = update is .Exit
-            apply_update(mut s, move update)
-            if exits { tui.Action.Quit } else { respond(mut s, next_submission(mut s), queue, prompts, latest_cancel) }
-        },
-        { mut s, event, input =>
-            let request = handle_input(mut s, event, input)
-            if request is .Copy(text) { copy_text(text) }
-            if request is .ListFiles(listing) { receive_files(mut s, listing, list_files(listing, pi_blood.coding_agent.conversation.home(), s.dir)) }
-            respond(mut s, request, queue, prompts, latest_cancel)
-        },
-    )
+    loop {
+        let runtime = tui.Runtime.new<Update>(80, 24, ui.tokens.Theme.Dark, caps, config)
+        // What lies behind the view has no color of its own, so that the terminal's shows.
+        runtime.set_theme(state.theme.widgets(caps.color))
+        let leaves = false
+        let status = tui.run(
+            mut runtime, mut state, config, wake, updates,
+            { mut s, mut v => draw_view(mut s, mut v) },
+            { mut s, move update =>
+                let exits = update is .Exit
+                apply_update(mut s, move update)
+                if exits { tui.Action.Quit } else { respond(mut s, next_submission(mut s), queue, prompts, latest_cancel) }
+            },
+            { mut s, event, input =>
+                let request = handle_input(mut s, event, input)
+                if request is .Copy(text) { copy_text(text) }
+                if request is .Save { key, value } { save_toggle(mut s, pi_blood.coding_agent.conversation.agent_dir(), key, value) }
+                if request is .ListFiles(listing) { receive_files(mut s, listing, list_files(listing, pi_blood.coding_agent.conversation.home(), s.dir)) }
+                leaves = request is .EditOutside
+                if request is .PasteClipboard { paste_clip(mut s, read_clipboard(paste_tools())) }
+                if request is .Suspend { suspend() }
+                respond(mut s, request, queue, prompts, latest_cancel)
+            },
+        )
+        if !leaves || status != 0 { return status }
+        edit_prompt(mut state, exit)
+        if exit.is_cancelled() { return 0 }
+    }
 }
 
 priv fn perform(
@@ -195,7 +196,7 @@ priv fn perform(
     latest_cancel: std.sync.Mutex<std.tasks.CancelSource>,
 ) -> tui.Action {
     match request {
-        .Exit => return .Quit,
+        .Exit | .EditOutside => return .Quit,
         .Submit(prompt) => {
             let finished = latest_cancel.with { mut source =>
                 std.mem.replace(mut source, std.tasks.CancelSource.new())
@@ -204,7 +205,7 @@ priv fn perform(
             let _ = prompts.send(prompt.clone())
         },
         .Cancel => latest_cancel.with { source => source.cancel() },
-        .Queue { .. } | .Dequeue | .ListFiles(_) | .Copy(_) | .None => (),
+        .Queue { .. } | .Dequeue | .ListFiles(_) | .Copy(_) | .Save { .. } | .PasteClipboard | .Suspend | .None => (),
     }
     .Redraw
 }

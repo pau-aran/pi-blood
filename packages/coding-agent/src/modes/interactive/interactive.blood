@@ -20,6 +20,8 @@ priv enum Update {
     Edit { text: str },
     /// Something to choose from.
     Open { dialog: Dialog },
+    /// The settings and files of the user have been read again.
+    Preferences { preferences: Preferences },
     /// The conversation goes on in another session, which has these messages.
     Session { cwd: str, model: str, commands: Vec<CommandInfo>, messages: Vec<pi_blood.ai.message.Message> },
     /// A signal asks the program to end.
@@ -28,7 +30,7 @@ priv enum Update {
 
 /// What a key press asks the caller to do.
 @derive(Eq, Show)
-priv enum Request { None, Submit { prompt: str }, Queue { text: str, delivery: Delivery }, Dequeue, ListFiles { listing: Listing }, Copy { text: str }, Cancel, Exit }
+priv enum Request { None, Submit { prompt: str }, Queue { text: str, delivery: Delivery }, Dequeue, ListFiles { listing: Listing }, Copy { text: str }, Save { key: str, value: bool }, PasteClipboard, EditOutside, Suspend, Cancel, Exit }
 
 @derive(Copy, Eq)
 priv enum EntryKind { User, Thinking, Assistant, ToolRunning, ToolOk, ToolFailed, Error, Notice }
@@ -52,11 +54,15 @@ priv struct ViewState {
     priv editor: tui.TextInputState,
     /// What is shown in place of the editor.
     priv dialog: Option<Dialog> = .None,
+    /// The long pastes that have a marker in the editor.
+    priv pastes: Vec<Pasted> = [],
     /// Until a session is chosen, closing a dialog ends the program.
     priv exit_on_close: bool = false,
     priv memory: pi_blood.tui.EditMemory,
     priv keys: Keybindings,
     priv themes: pi_blood.coding_agent.theme.Themes,
+    /// The theme in place of the one in the settings, unless empty.
+    priv fixed_theme: str = "",
     /// The one of `themes` in use.
     priv theme: pi_blood.coding_agent.theme.Theme,
     priv transcript: Vec<Entry> = [],
@@ -71,6 +77,11 @@ priv struct ViewState {
     priv queued: Vec<Queued> = [],
     priv completion: Completion = Completion {},
     priv visible_choices: u64 = 5,
+    /// Tool output in full, and thinking not at all.
+    priv full_output: bool = false,
+    priv hide_thinking: bool = false,
+    /// The setting, or empty.
+    priv external_editor: str = "",
     /// Commands and prompts to run when the turn has ended.
     priv after_turn: Vec<str> = [],
     priv last_reply: str = "",
@@ -94,7 +105,7 @@ priv fn new_view_state(cwd: str, model: str) -> ViewState {
 /// Shows everything in the theme that `themes` has chosen.
 priv fn apply_theme(mut s: ViewState) {
     s.theme = s.themes.current()
-    for entry in mut s.transcript { entry.wrapped_at = 0 }
+    rewrap(mut s)
 }
 
 /// Shows the messages of a resumed session as if they had just arrived.
@@ -146,9 +157,10 @@ priv fn apply_update(mut s: ViewState, move update: Update) {
             s.thinking = thinking
         },
         .Edit(text) => if !text.is_empty() {
-            s.editor.clear()
+            clear_editor(mut s)
             let _ = s.editor.paste(text)
         },
+        .Preferences(preferences) => apply_preferences(mut s, preferences),
         .Open(dialog) => s.dialog = .Some(dialog),
         .Delivered(text) => {
             remove_queued(mut s, text)
@@ -263,7 +275,7 @@ priv fn handle_input(mut s: ViewState, event: terminal.Event, input: [u8]) -> Re
                 s.dialog = .Some(d)
                 return .None
             }
-            let _ = s.editor.paste(text.replace("\r\n", "\n").replace("\r", "\n"))
+            paste_text(mut s, text)
             refresh_completion(mut s)
         },
         .Background { light, .. } => {
@@ -298,7 +310,7 @@ priv fn press_key(mut s: ViewState, event: terminal.Event, key: tui.KeyEvent) ->
         if exit_armed { return .Exit }
         s.exit_armed = true
         if s.editor.is_empty() { return cancel_turn(mut s) }
-        s.editor.clear()
+        clear_editor(mut s)
         return .None
     }
     if is_key(s.keys, "app.exit", event) && s.editor.is_empty() { return .Exit }
@@ -308,12 +320,16 @@ priv fn press_key(mut s: ViewState, event: terminal.Event, key: tui.KeyEvent) ->
         return if escape_armed { run_or_wait(mut s, s.double_escape.clone()) } else { .None }
     }
     if is_key(s.keys, "app.message.copy", event) { return copy_reply(mut s) }
+    if is_key(s.keys, "app.clipboard.pasteImage", event) { return .PasteClipboard }
+    if is_key(s.keys, "app.editor.external", event) { return .EditOutside }
+    if is_key(s.keys, "app.suspend", event) { return .Suspend }
+    if display_key(mut s, event) is .Some(request) { return request }
     if scroll_key(mut s, event) { return .None }
     for (action, command) in COMMAND_KEYS {
         if is_key(s.keys, action, event) { return run_builtin(mut s, command) }
     }
     if edit_for(s.keys, event) is .Some(command) {
-        pi_blood.tui.edit(mut s.editor, mut s.memory, command)
+        edit_prompt_text(mut s, command)
         return .None
     }
     if is_key(s.keys, "tui.input.submit", event) { return submit_prompt(mut s) }
@@ -338,8 +354,9 @@ priv fn is_text(key: tui.KeyEvent) -> bool {
 
 /// `delivery` is for a prompt that a running turn has to be given.
 priv fn submit_prompt(mut s: ViewState, delivery: Delivery = .Steer) -> Request {
-    if read_command(s.editor.text()) is .Some(typed) { return submit_command(mut s, typed, delivery) }
-    if read_shell(s.editor.text()).is_some() {
+    let text = prompt_text(s)
+    if read_command(text) is .Some(typed) { return submit_command(mut s, typed, delivery) }
+    if read_shell(text).is_some() {
         let line = take_line(mut s)
         return run_or_wait(mut s, line)
     }
@@ -348,9 +365,9 @@ priv fn submit_prompt(mut s: ViewState, delivery: Delivery = .Steer) -> Request 
 
 priv fn submit_text(mut s: ViewState, delivery: Delivery) -> Request {
     if s.running { return queue_prompt(mut s, delivery) }
-    let prompt = s.editor.text().trim()
+    let prompt = prompt_text(s).trim()
     if prompt.is_empty() { return .None }
-    s.editor.clear()
+    clear_editor(mut s)
     s.memory.remember(prompt)
     start_prompt(mut s, prompt)
 }
@@ -466,9 +483,10 @@ priv fn editor_border(s: ViewState) -> tui.Color {
 priv fn wrap_transcript(mut s: ViewState, width: u64) -> u64 {
     let total: u64 = 0
     let theme = s.theme.clone()
+    let display = display_of(s)
     for entry in mut s.transcript {
         if entry.wrapped_at != width {
-            entry.rows = entry_rows(entry, width, theme)
+            entry.rows = entry_rows(entry, width, theme, display)
             entry.wrapped_at = width
         }
         total += entry.rows.len() + 1
@@ -476,27 +494,32 @@ priv fn wrap_transcript(mut s: ViewState, width: u64) -> u64 {
     total
 }
 
-priv fn entry_rows(entry: Entry, width: u64, theme: pi_blood.coding_agent.theme.Theme) -> Vec<Vec<pi_blood.tui.StyledText>> {
+priv fn entry_rows(entry: Entry, width: u64, theme: pi_blood.coding_agent.theme.Theme, display: Display) -> Vec<Vec<pi_blood.tui.StyledText>> {
     let r = pi_blood.tui.new_rows(width)
     match entry.kind {
         .User => pi_blood.tui.push_plain(mut r, entry.text, theme.style("userMessageText")),
         .Error => pi_blood.tui.push_plain(mut r, entry.text, theme.style("error")),
         .Notice => pi_blood.tui.push_plain(mut r, entry.text, theme.style("dim")),
+        .Thinking if display.hide_thinking => pi_blood.tui.push_cut(mut r, "Thinking…${in_brackets(display.thinking_key, "shows it")}", theme.style("thinkingText")),
         .Thinking => pi_blood.tui.push_plain(mut r, entry.text, theme.style("thinkingText")),
         .Assistant => pi_blood.tui.push_markdown(mut r, entry.text, theme.markdown()),
+        .ToolRunning | .ToolOk | .ToolFailed if display.full_output => {
+            pi_blood.tui.push_plain(mut r, entry.title, tui.Style { bold: true, ..theme.style("toolTitle") })
+            pi_blood.tui.push_plain(mut r, entry.text, theme.style("toolOutput"))
+        },
         .ToolRunning | .ToolOk | .ToolFailed => {
             push_tool_title(mut r, entry.title, theme.style("toolTitle"))
-            push_tool_result(mut r, entry.text, theme.style("toolOutput"))
+            push_tool_result(mut r, entry.text, theme.style("toolOutput"), display.output_key)
         },
     }
     r.rows
 }
 
 /// Keeps the last rows, where a command reports how it ended. Long lines are cut, not wrapped.
-priv fn push_tool_result(mut r: pi_blood.tui.StyledRows, text: str, style: tui.Style) {
+priv fn push_tool_result(mut r: pi_blood.tui.StyledRows, text: str, style: tui.Style, key: str = "") {
     let lines = pi_blood.tui.printable(text).lines()
     let hidden = lines.len().saturating_sub(TOOL_RESULT_ROWS)
-    if hidden > 0 { pi_blood.tui.push_cut(mut r, "… $hidden earlier lines", style) }
+    if hidden > 0 { pi_blood.tui.push_cut(mut r, "… $hidden earlier lines${in_brackets(key, "shows all")}", style) }
     for i in hidden..lines.len() { pi_blood.tui.push_cut(mut r, lines[i], style) }
 }
 
