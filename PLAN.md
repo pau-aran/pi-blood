@@ -141,8 +141,6 @@ milestone is done when every documented item in its pages has a test or is liste
 
 - **Client ID Metadata Documents.** Pi identifies itself with a document on pi.dev. That document is Pi's and
   names Pi; we have not published one, so we register instead.
-- **Problems of MCP servers in RPC mode.** The notice about them comes with the first prompt. Pi sends it once
-  the servers have been tried after startup.
 - **Replacing the MCP support by an extension.** The one that is built in connects the servers of extensions too.
 - **Prompts, sampling and elicitation.** Pi's MCP page describes no use of server prompts, and Pi refuses the
   other two as well.

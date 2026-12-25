@@ -1,8 +1,12 @@
 /// The menus of `/mcp` and its sign-in, in the arrangement of Pi's.
 namespace pi_blood.coding_agent.interactive
 
+/// What a menu is about, to show it as things are now.
+priv enum McpPage { Other, Servers, Server { name: str, place: McpPlace, problem: str }, Tools { name: str }, Exposure { name: str } }
+
 /// What a menu shows besides its items, and what its keys do.
 priv struct McpView {
+    priv page: McpPage = .Other,
     priv details: Vec<str> = [],
     priv problem: str = "",
     /// In place of the items when there are none.
@@ -29,15 +33,38 @@ priv fn mcp_dialog(title: str, items: Vec<pi_blood.tui.PickerItem>, values: Vec<
 
 priv fn next_menu(d: Dialog) -> Dialog { Dialog { mcp: McpView { is_next: true, ..d.mcp.clone() }, ..d.clone() } }
 
+/// Whether a menu is open that shows how servers are doing.
+priv fn shows_servers(s: ViewState) -> bool { if s.dialog is .Some(d) { !(d.mcp.page is .Other) } else { false } }
+
+/// Shows the menu that is open as things are now.
+priv fn refresh_menu(mut s: ViewState, reports: Vec<pi_blood.coding_agent.mcp.Report>, errors: Vec<str>) {
+    let .Some(d) = s.dialog else { return }
+    let about = match d.mcp.page { .Server { name, .. } | .Tools(name) | .Exposure(name) => name.clone(), _ => "" }
+    let report = reports.find_index { report => report.config.name == about }
+    let fresh = if d.mcp.page is .Servers { servers_dialog(reports, "", errors) } else {
+        let .Some(at) = report else { return }
+        match d.mcp.page {
+            .Server { place, problem, .. } => server_dialog(reports[at], place, problem),
+            .Tools(_) => tools_dialog(reports[at]),
+            _ => exposure_dialog(reports[at]),
+        }
+    }
+    let position = d.picker.position()
+    let same: Option<u64> = if chosen_value(d) is .Some(value) && !(d.mcp.page is .Tools(_)) { fresh.values.find_index({ other => other == value }) } else { .None }
+    if same is .Some(at) { fresh.picker.select(at) } else if position < fresh.values.len() { fresh.picker.select(position) }
+    fresh.mcp.is_next = d.mcp.is_next
+    s.dialog = .Some(fresh)
+}
+
 /// The servers, with `chosen` selected if it is one of them.
-priv fn servers_dialog(reports: Vec<pi_blood.coding_agent.mcp.Report>, chosen: str) -> Dialog {
+priv fn servers_dialog(reports: Vec<pi_blood.coding_agent.mcp.Report>, chosen: str, errors: Vec<str> = []) -> Dialog {
     let sorted = pi_blood.coding_agent.mcp.by_need(reports)
     let items: Vec<pi_blood.tui.PickerItem> = []
     for report in sorted {
         let place = if report.config.saved_in != report.config.source { "user, project override" } else if report.config.from_project { "project" } else { "user" }
         items.push(pi_blood.tui.PickerItem { text: report.config.name.clone(), detail: "${state_line(report)} · ${report.config.exposure.name()} · $place" })
     }
-    let view = McpView { confirm: "manage", cancel: "close", empty: "There are no MCP servers. Add them to mcp.json in the agent directory or to .pi/mcp.json." }
+    let view = McpView { page: .Servers, problem: std.text.join(errors, "\n"), confirm: "manage", cancel: "close", empty: "There are no MCP servers. Add them to mcp.json in the agent directory or to .pi/mcp.json." }
     let d = mcp_dialog("MCP servers", items, ["open ${report.config.name}" for report in sorted], view)
     if sorted.find_index({ report => report.config.name == chosen }) is .Some(at) { d.picker.select(at) }
     d
@@ -79,7 +106,7 @@ priv fn server_dialog(report: pi_blood.coding_agent.mcp.Report, place: McpPlace,
     let reason = match state { .Failed(message) | .Disconnected(message) => message.clone(), _ => "" }
     let problems = [text.clone() for text in [problem.clone(), reason] if !text.is_empty()]
     let items = [pi_blood.tui.PickerItem { text: label.clone(), detail: about.clone() } for (label, about, _) in choices]
-    let view = McpView { details, problem: std.text.join(problems, "\n"), confirm: "select", back: "back $name" }
+    let view = McpView { page: .Server { name: name.clone(), place: place.clone(), problem: problem.clone() }, details, problem: std.text.join(problems, "\n"), confirm: "select", back: "back $name" }
     mcp_dialog("MCP server $name", items, [wish.clone() for (_, _, wish) in choices], view)
 }
 
@@ -106,7 +133,7 @@ priv fn tools_dialog(report: pi_blood.coding_agent.mcp.Report) -> Dialog {
     let details: Vec<str> = ["Exposure ${server.exposure.name()}: ${exposure_meaning(server.exposure)}"]
     if is_mixed { details.push("Some tools have another one, in toolExposure.") }
     let back = "open ${server.name}"
-    mcp_dialog("Tools of ${server.name}", items, [back.clone() for _ in report.status.tools], McpView { details, empty: "The server has no tools.", confirm: "back", back })
+    mcp_dialog("Tools of ${server.name}", items, [back.clone() for _ in report.status.tools], McpView { page: .Tools(server.name.clone()), details, empty: "The server has no tools.", confirm: "back", back })
 }
 
 priv fn exposure_dialog(report: pi_blood.coding_agent.mcp.Report) -> Dialog {
@@ -114,7 +141,7 @@ priv fn exposure_dialog(report: pi_blood.coding_agent.mcp.Report) -> Dialog {
     let offered: Vec<pi_blood.coding_agent.mcp.Exposure> = [.Codemode, .Deferred, .Direct]
     let items = [pi_blood.tui.PickerItem { text: "${if exposure == server.exposure { "✓ " } else { "  " }}${exposure.name()}", detail: exposure_meaning(exposure) } for exposure in offered]
     let values = [if exposure == server.exposure { "open ${server.name}" } else { "expose ${server.name} ${exposure.name()}" } for exposure in offered]
-    let view = McpView { details: ["Saved in ${server.saved_in}"], confirm: "save", back: "open ${server.name}" }
+    let view = McpView { page: .Exposure(server.name.clone()), details: ["Saved in ${server.saved_in}"], confirm: "save", back: "open ${server.name}" }
     let d = mcp_dialog("Exposure of ${server.name}", items, values, view)
     if offered.find_index({ exposure => exposure == server.exposure }) is .Some(at) { d.picker.select(at) }
     d
