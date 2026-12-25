@@ -64,12 +64,13 @@ milestone is done when every documented item in its pages has a test or is liste
 
 ### Left out of milestone 8
 
-- `auth.json`: OAuth credentials are passed over until the decision on subscription sign-in. With them go
-  `auth print-bearer-token`, `--no-browser`, `ANTHROPIC_OAUTH_TOKEN`, Anthropic's workload identity federation and Radius.
+- Sign-ins: Radius, which is Pi's own service. Pi's OAuth clients
+  are its own, so most providers need a client that the user registers (see `oauth` in README.md).
 - `models.json`: image and decision models and their overrides, which only `codemode` can call; `oauth`; `inputLimits`, which changes no request in Pi either;
   `promptCache`, as caches are not kept warm; and `cost.imageOutput`.
-- Providers that only sign in with a subscription: GitHub Copilot, OpenAI Codex, Google AI Ultra and Radius; and TypeSafe, which has
-  no chat models. OpenRouter's list of the models that a key may use is not fetched.
+- TypeSafe, which has no chat models, and GitHub Copilot's models for decisions. ChatGPT plans are asked over HTTP and not over a
+  WebSocket, which Pi tries first. Requests with a sign-in say that pi_blood asks: Pi names GitHub's editor to Copilot and Anthropic's own
+  program to Anthropic, and a provider may refuse a request that does not. OpenRouter's list of the models that a key may use is not fetched.
 - Models: `rank` and `label`, which only extensions set, and catalog updates from pi.dev (`pi update --models`): the
   list of built-in models is part of the program (`tools/catalog.py` writes it), and other ids of a provider work without being on it.
 - Environment: `PI_OFFLINE`, `PI_SKIP_VERSION_CHECK`, `PI_SELF_UPDATE_COMMAND`, `PI_PACKAGE_DIR` and `PI_RADIUS_GATEWAY` are
@@ -77,10 +78,9 @@ milestone is done when every documented item in its pages has a test or is liste
   tunnels through `http://` proxies are written (`http_proxy.blood`). The clipboard and `trash` programs do not get the markers.
 - The llama.cpp router with its `/llama` command, whose models `models.json` can name one by one.
 - Virtual models, `refreshModels` and custom streaming, which extensions register.
-- Vertex AI with a service account, workload identity or the metadata server. A service account signs with
-  RSA, and Blood has no RSA signing. An API key and a `gcloud` sign-in work.
-- Bedrock with AWS profiles that sign in with SSO, a role or a process, and with the metadata server of EC2. Each
-  is a sign-in flow of its own, and `aws configure export-credentials` turns the first three into keys.
+- Clouds: AWS profiles that sign in with `aws login` or need a code from a device, and Google's workload identity with a program
+  or a certificate, for which Blood's HTTP client would need to present one. Pi's libraries would also ask EC2's metadata service
+  when `AWS_PROFILE` names a profile that is not there.
 - What only tells a provider about Pi's own libraries: the headers `x-stainless-*`, `x-goog-api-client`, `sec-fetch-mode` and
   `accept-language`. The `user-agent`, and the names that OpenRouter, NVIDIA and OpenCode are given, are ours.
 - Changing the tools or the system prompt in the middle of a conversation, with `defer_loading` and the placeholder tool
@@ -101,21 +101,19 @@ milestone is done when every documented item in its pages has a test or is liste
 
 ### Left out of milestone 11
 
-- **Commands.** `/share` and `/bug` upload to Pi's own services or a GitHub account. `/login` and `/logout`:
-  subscription sign-in is an open decision. `/changelog` and `/llama`: Pi's release notes, and a provider that is
+- **Commands.** `/share` and `/bug` upload to Pi's own services or a GitHub account. `/changelog` and `/llama`: Pi's release notes, and a provider that is
   out of scope. `/debug` writes a file for Pi's developers.
-- **Keys.** The Windows and WSL defaults: Windows is out of scope, and WSL is not told apart. The actions
-  `tui.input.copy` and `tui.altScreen.search*`: the view has no selection or search of its own. Ctrl-V pastes no
+- **Keys.** The Windows and WSL defaults: Windows is out of scope, and WSL is not told apart. The mouse selects only in
+  the conversation, where Pi also takes the editor and the footer. Ctrl-V pastes no
   images or files on macOS, which has no command for them, and takes only the formats that models do.
   Without Kitty's keyboard protocol Ctrl-J submits, because Blood's terminal input does not tell its byte from Enter.
 - **Themes.** `system` uses the terminal's 16 colors by their numbers, as Pi does for a terminal that
-  answers no queries, instead of building colors from the palette. `searchMatch*` and `export.*` are checked
+  answers no queries, instead of building colors from the palette. `export.*` are checked
   but have nothing to color yet: exported pages keep their own style.
 - **Markdown.** Formulas and mermaid diagrams stay as they were written.
   Languages without rules of their own have the one color of a code block.
 - **Settings.** `/settings` has only settings that something here reads. Missing are `showHardwareCursor`, `outputPad`, `terminal.clearOnShrink`,
-  `transport`, `sessionShareDestination`, `cacheWarming`, `markdown.mermaid`, `collapseChangelog`, `warnings`, `notices` and
-  `fullscreenCopyOnSelect`. A change during a turn counts from its end on.
+  `transport`, `sessionShareDestination`, `cacheWarming`, `markdown.mermaid`, `collapseChangelog`, `warnings` and `notices`. A change during a turn counts from its end on.
 - **Images.** None in regular mode, where the view does not know its place on the screen. None inside tmux, screen or Zellij, unless forced: they do not pass them on. iTerm2 cannot show part of an
   image, so one that is partly scrolled off is blank. Only the first frame of an animation is sent to Kitty.
 
@@ -173,4 +171,5 @@ milestone is done when every documented item in its pages has a test or is liste
 
 ## Open decisions
 
-- **Subscription sign-in.** It needs an OAuth client registered with each provider. Pi's are its own.
+- **Subscription sign-in.** Settled: it is in scope, with clients that the owner registers. Until then only OpenAI,
+  which registers a client during the sign-in, and OpenRouter work out of the box.

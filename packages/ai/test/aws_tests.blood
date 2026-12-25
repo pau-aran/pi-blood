@@ -37,45 +37,29 @@ test "credentials are found where AWS's tools look, in their order" {
     assert found([home.clone()], true)? == r#"{"region":"eu-west-1","id":"D","secret":"DS","token":""}"#
     assert found([home.clone(), id.clone(), secret.clone(), ("AWS_REGION", "ap-south-1")], true)? == r#"{"region":"ap-south-1","id":"E","secret":"ES","token":""}"#
     assert found([home.clone(), id.clone(), secret.clone(), ("AWS_PROFILE", "work")], true)? == r#"{"region":"us-east-2","id":"W","secret":"W/S=","token":"WT"}"#
-    assert found([home.clone(), ("AWS_PROFILE", "sso")], true)?.starts_with("! the AWS profile sso has no access key")
+    assert found([home.clone(), ("AWS_PROFILE", "sso")], true)? == r#"{"recipe":"aws-profile","region":"","name":"sso"}"#
     assert found([id, secret, ("AWS_SESSION_TOKEN", "T"), ("AWS_DEFAULT_REGION", "x")], false)? == r#"{"region":"x","id":"E","secret":"ES","token":"T"}"#
-    assert found([("AWS_WEB_IDENTITY_TOKEN_FILE", "/token"), ("AWS_ROLE_ARN", "arn:r")], false)?
-        == r#"{"region":"","role":"arn:r","identity":"jwt","session":"pi-blood"}"#
-    assert found([("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "/v2/x")], false)? == r#"{"region":"","url":"http://169.254.170.2/v2/x","token":""}"#
-    assert found([("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://127.0.0.1/c"), ("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", "/token")], false)?
-        == r#"{"region":"","url":"http://127.0.0.1/c","token":"jwt"}"#
+    assert found([("AWS_WEB_IDENTITY_TOKEN_FILE", "/token"), ("AWS_ROLE_ARN", "arn:r")], false)? == r#"{"recipe":"aws-web-identity","region":""}"#
+    assert found([("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "/v2/x")], false)? == r#"{"recipe":"aws-container","region":""}"#
 }
 
-/// Asks Bedrock with a credential, after AWS answered a request for keys with `status` and `body`.
-priv fn asked(key: str, status: u16, body: str) -> (Vec<http.ClientRequest>, pi_blood.ai.message.Assistant) fails { pi_blood.ai.provider.SetupError, std.Malformed } {
-    let routes: Vec<http.StubRoute> = [
-        http.StubRoute.any(.Url { url: "https://sts.us-west-2.amazonaws.com/" }, .Ok { status, body: std.bytes.of_str(body) }),
-        http.StubRoute.any(.Url { url: "http://169.254.170.2/v2/x" }, .Ok { status, body: std.bytes.of_str(body) }),
-        http.StubRoute.any(.Any, .Ok { status: 200 }),
-    ]
-    provide { std.sys.Clock.Fixed, std.sys.Env.Fixed(std.sys.EnvMap.from([("X", "")])?), http.Client.Stub(http.ClientStubConfig { routes }) } {
+/// Asks Bedrock with `key`.
+priv fn asked(key: str) -> http.ClientRequest fails { pi_blood.ai.provider.SetupError, std.Malformed } {
+    provide { std.sys.Clock.Fixed, std.sys.Env.Fixed(std.sys.EnvMap.from([("X", "")])?), http.Client.Stub(http.ClientStubConfig.empty()) } {
         let model = pi_blood.ai.provider.configured(pi_blood.ai.provider.select_model("amazon-bedrock/global.anthropic.claude-opus-5")?, key)?
-        let reply = pi_blood.ai.provider.stream(pi_blood.ai.provider.Request { model, api_key: key.clone(), messages: [.User { content: [.Text("Hi")], timestamp: 0 }] }) { _ => () }
-        (http.ClientStubCtrl.requests(), reply)
+        let _ = pi_blood.ai.provider.stream(pi_blood.ai.provider.Request { model, api_key: key.clone(), messages: [.User { content: [.Text("Hi")], timestamp: 0 }] }) { _ => () }
+        http.ClientStubCtrl.requests()[0].clone()
     }
 }
 
-test "a role or a container is asked for keys before the model" {
-    let sts = "<R xmlns=\"x\"><Credentials><AccessKeyId>A</AccessKeyId><SecretAccessKey>S</SecretAccessKey><SessionToken>T=</SessionToken></Credentials></R>"
-    let role = r#"{"region":"us-west-2","role":"arn:aws:iam::1:role/r","identity":"jwt","session":"s"}"#
-    let (sent, _) = asked(role, 200, sts)?
-    let form = if sent[0].body is .Bytes { data } { std.text.from_utf8_lossy(data) } else { "" }
-    assert form == "Action=AssumeRoleWithWebIdentity&Version=2011-06-15&RoleArn=arn%3Aaws%3Aiam%3A%3A1%3Arole%2Fr&RoleSessionName=s&WebIdentityToken=jwt"
-    assert sent[1].url == "https://bedrock-runtime.us-west-2.amazonaws.com/model/global.anthropic.claude-opus-5/converse-stream"
-    assert sent[1].headers.get("x-amz-security-token") == .Some("T=")
-    assert (sent[1].headers.get("authorization") ?? "").starts_with("AWS4-HMAC-SHA256 Credential=A/19700101/us-west-2/bedrock/")
-    let (refused, reply) = asked(role, 403, "<E><Message>Expired token</Message></E>")?
-    assert refused.len() == 1 && reply.error == .Some("AWS gave no credentials for the role: Expired token") && !reply.retryable
-    let (container, _) = asked(r#"{"region":"us-west-2","url":"http://169.254.170.2/v2/x","token":"t"}"#, 200, r#"{"AccessKeyId":"C","SecretAccessKey":"S","Token":"U"}"#)?
-    assert container[0].headers.get("authorization") == .Some("t") && container[1].headers.get("x-amz-security-token") == .Some("U")
+test "a request is signed with the keys, at their region" {
+    let sent = asked(r#"{"region":"us-west-2","id":"A","secret":"S","token":"T="}"#)?
+    assert sent.url == "https://bedrock-runtime.us-west-2.amazonaws.com/model/global.anthropic.claude-opus-5/converse-stream"
+    assert sent.headers.get("x-amz-security-token") == .Some("T=")
+    assert (sent.headers.get("authorization") ?? "").starts_with("AWS4-HMAC-SHA256 Credential=A/19700101/us-west-2/bedrock/")
 }
 
-priv fn keys_in(place: str) -> str { "{\"region\":\"$place\",\"id\":\"A\",\"secret\":\"S\"}" }
+priv fn keys_text(place: str) -> str { "{\"region\":\"$place\",\"id\":\"A\",\"secret\":\"S\"}" }
 
 test "a profile's region goes over the user's, and the address of a model over the usual one" {
     let model = pi_blood.ai.provider.select_model("amazon-bedrock/global.anthropic.claude-opus-5")?
@@ -88,9 +72,9 @@ test "a profile's region goes over the user's, and the address of a model over t
     ] {
         let start = if url.is_empty() { model.base_url.clone() } else { url.clone() }
         provide { std.sys.Clock.Fixed, std.sys.Env.Fixed(std.sys.EnvMap.from([("X", "")])?), http.Client.Stub(http.ClientStubConfig.empty()) } {
-            let there = pi_blood.ai.provider.configured(pi_blood.ai.provider.Model { id: id.clone(), base_url: start, ..model.clone() }, keys_in(place))?
+            let there = pi_blood.ai.provider.configured(pi_blood.ai.provider.Model { id: id.clone(), base_url: start, ..model.clone() }, keys_text(place))?
             let served = host_region(there.base_url)
-            let _ = pi_blood.ai.provider.stream(pi_blood.ai.provider.Request { model: there, api_key: keys_in(place), messages: [] }) { _ => () }
+            let _ = pi_blood.ai.provider.stream(pi_blood.ai.provider.Request { model: there, api_key: keys_text(place), messages: [] }) { _ => () }
             let signed = http.ClientStubCtrl.requests()[0].headers.get("authorization") ?? ""
             let parts = [part.clone() for part in signed.split("/")]
             assert "${if served.is_empty() { "-" } else { served }} ${parts[2]}" == want
@@ -99,10 +83,10 @@ test "a profile's region goes over the user's, and the address of a model over t
 }
 
 test "a proxy that signs by itself gets a signature of any keys" {
-    assert found([("AWS_BEDROCK_SKIP_AUTH", "1"), ("AWS_REGION", "x")], false)? == r#"{"region":"x","id":"dummy-access-key","secret":"dummy-secret-key"}"#
+    assert found([("AWS_BEDROCK_SKIP_AUTH", "1"), ("AWS_REGION", "x")], false)? == r#"{"region":"x","id":"dummy-access-key","secret":"dummy-secret-key","token":""}"#
 }
 
 test "a bearer token goes to the region that the environment names" {
-    let (sent, _) = asked("token", 200, "")?
-    assert sent[0].url.starts_with("https://bedrock-runtime.us-east-1.amazonaws.com/") && sent[0].headers.get("authorization") == .Some("Bearer token")
+    let sent = asked("token")?
+    assert sent.url.starts_with("https://bedrock-runtime.us-east-1.amazonaws.com/") && sent.headers.get("authorization") == .Some("Bearer token")
 }

@@ -1,0 +1,270 @@
+namespace pi_blood.ai.oauth
+
+/// What the user does during a sign-in, and what they have seen. `browser` is what the browser adds to
+/// the address it is sent back to; without it, nobody opens the page.
+priv struct Script { browser: str = "", answers: Vec<str> = [], next: Option<str> = .None, seen: Vec<Event> = [] }
+
+priv layer Scripted(script: Mutex<Script>): Dialog needs { std.sys.Net, std.sys.Stdio } {
+    fn show(event: Event) {
+        let query = script.with { mut s =>
+            s.seen.push(event.clone())
+            if event is .Paste { .. } | .Ask { .. } | .Choose { .. } | .Secret(_) && !s.answers.is_empty() { s.next = .Some(s.answers.remove(0) ?? "") }
+            s.browser.clone()
+        }
+        if event is .Page { url, .. } && !query.is_empty() { visit(url, query) }
+    }
+    fn answer() -> Option<str> { script.with { mut s => std.mem.replace(mut s.next, .None) } }
+}
+
+/// A whole sign-in with what `script` says.
+priv fn run(script: Mutex<Script>, s: SignIn, method: Method, device_id: str = "") -> std.json.Value
+    needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    fails { SignInError, std.Malformed }
+{
+    let env = std.sys.EnvMap.from([]) catch { _ => fail std.Malformed { at: 0 } }
+    provide { std.sys.Env.Fixed(env), Scripted(script) } { login(s, method, device_id)? }
+}
+
+priv fn run_key(script: Mutex<Script>, provider: str, name: str) -> std.json.Value needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { SignInError } {
+    provide { Scripted(script) } { key_login(provider, name)? }
+}
+
+/// Plays the browser: goes where the page `url` sends it after the user has agreed.
+priv fn visit(url: str, answer: str) needs { std.sys.Net, std.sys.Stdio } {
+    let query = url[(url.find("?") ?? 0) + 1..].clone()
+    let back = std.url.parse(if parameter(query, "redirect_uri").is_empty() { parameter(query, "callback_url") } else { parameter(query, "redirect_uri") }) catch { std.Malformed { .. } => return }
+    try {
+        let socket = std.sys.Net.connect(std.sys.SocketAddr.localhost(back.port ?? 0), .None)?
+        defer std.sys.Net.close_quiet(move socket)
+        std.sys.Net.send(socket, std.bytes.of_str("GET ${back.path}?state=${parameter(query, "state")}&$answer HTTP/1.1\r\nHost: x\r\n\r\n"))?
+    } catch { std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("the browser: ${kind.message()}") }
+}
+
+/// The query of the page that was shown, or its address if it has none.
+priv fn page_of(script: Mutex<Script>) -> str {
+    let url = shown_url(script)
+    if url.contains("?") { url[(url.find("?") ?? 0) + 1..].clone() } else { url }
+}
+
+priv fn shown_url(script: Mutex<Script>) -> str {
+    script.with { s =>
+        for event in s.seen {
+            if event is .Page { url, .. } { return url.clone() }
+            if event is .Code { url, .. } { return url.clone() }
+        }
+        ""
+    }
+}
+
+/// Every provider at once, offline. Device codes are pending the first time.
+priv layer Providers: http.Client needs { http.Client, http.ClientStubCtrl } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let asked = http.ClientStubCtrl.requests()
+        let polls = [r.url.clone() for r in asked if r.url == req.url].len()
+        let headers = http.ClientHeaders.new()
+        let form = match req.body { .Text(text) => text.clone(), .Json(text) => text.clone(), _ => "" }
+        let pending = (400u16, r#"{"error":"authorization_pending"}"#)
+        let token = r#"{"access_token":"at","refresh_token":"rt","expires_in":3600,"id_token":"i","scope":"openid chatgpt.tokens.use.direct"}"#
+        let device = r#"{"device_code":"dc","user_code":"AB-12","verification_uri":"https://page.test/device","interval":1,"expires_in":60}"#
+        let (status, body): (u16, str) = match req.url {
+            "https://auth.openai.com/oauth/token" => (200, "{\"access_token\":\"x.${std.enc.base64_str(r#"{"https://api.openai.com/auth":{"chatgpt_account_id":"acc"}}"#, .UrlNoPad)}.y\",\"refresh_token\":\"rt\",\"expires_in\":3600}"),
+            "https://auth.openai.com/api/accounts/deviceauth/usercode" => (200, r#"{"device_auth_id":"da","user_code":"CD-34","interval":"1"}"#),
+            "https://auth.openai.com/api/accounts/deviceauth/token" => if polls == 0 { (403, "{}") } else { (200, r#"{"authorization_code":"ac","code_verifier":"cv"}"#) },
+            "https://openrouter.ai/api/v1/auth/keys" => (200, r#"{"key":"sk-or"}"#),
+            "https://github.com/login/device/code" | "https://auth.x.ai/oauth2/device/code" | "https://auth.meta.com/oidc/device/authorization/" => (200, device),
+            "https://github.com/login/oauth/access_token" => if polls == 0 { (200, pending.1) } else { (200, r#"{"access_token":"gh"}"#) },
+            "https://auth.x.ai/oauth2/token" => if form.contains("device_code") && polls == 0 { pending } else { (200, token) },
+            "https://auth.meta.com/oidc/device/token/" => (200, token),
+            "https://api.meta.ai/muse-code/key" => (200, r#"{"api_key":"mk"}"#),
+            "https://api.github.com/copilot_internal/v2/token" => (200, r#"{"token":"tid=1","expires_at":4000000000}"#),
+            "https://api.individual.githubcopilot.com/models" => (200, r#"{"data":[{"id":"one","model_picker_enabled":true,"capabilities":{"type":"chat","supports":{"tool_calls":true}}},{"id":"gpt-6.1-sol","model_picker_enabled":true,"policy":{"state":"unconfigured"}},{"id":"no-tools","model_picker_enabled":true,"capabilities":{"supports":{"tool_calls":false}}},{"id":"judge","capabilities":{"type":"decisions"}}]}"#),
+            "https://api.individual.githubcopilot.com/models/gpt-6.1-sol/policy" => (200, "{}"),
+            "https://platform.claude.com/v1/oauth/token" | "https://auth.openai.com/api/accounts/oauth/token" => (200, token),
+            _ => (404, "{}"),
+        }
+        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status, headers, body: std.bytes.of_str(body) }))
+        http.Client.open(req)?
+    }
+    ..
+}
+
+priv fn plain(provider: str) -> SignIn {
+    for s in sign_ins() { if s.provider == provider { return s.clone() } }
+    sign_ins()[0].clone()
+}
+
+priv fn ours(provider: str) -> SignIn { SignIn { client_id: "ours", client_secret: "hush", ..plain(provider) } }
+
+/// The bodies that were sent to `url`.
+priv fn bodies(url: str) -> Vec<str> needs { http.ClientStubCtrl } {
+    let all: Vec<str> = []
+    for r in http.ClientStubCtrl.requests() {
+        if r.url == url { all.push(match r.body { .Text(text) => text.clone(), .Json(text) => text.clone(), _ => "" }) }
+    }
+    all
+}
+
+/// Whether the verifier in `form` belongs to the page at `url`.
+priv fn has_verifier(url: str, form: str) -> bool {
+    parameter(url, "code_challenge") == std.enc.base64_str(std.crypto.sha256(parameter(form, "code_verifier")), .UrlNoPad)
+}
+
+test "the browser comes back with a code, and the code brings tokens" {
+    let script = Mutex.new(Script { browser: "code=c1" })
+    defer { let _ = Mutex.into_inner(move script) }
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), Providers } {
+        let entry = run(script, SignIn { redirect_uri: "http://localhost:0/callback", ..ours("anthropic") }, .Browser)?
+        assert text_field(entry, "type") == "oauth" && text_field(entry, "access") == "at" && text_field(entry, "refresh") == "rt"
+        // The token lasts an hour, less five minutes.
+        assert !is_due(entry, 54 * 60_000) && is_due(entry, 56 * 60_000)
+        let page = page_of(script)
+        assert shown_url(script).starts_with("https://claude.ai/oauth/authorize?") && parameter(page, "client_id") == "ours" && parameter(page, "code") == "true"
+        let sent = std.json.Value.parse(bodies("https://platform.claude.com/v1/oauth/token")[0])?
+        assert text_field(sent, "code") == "c1" && text_field(sent, "state") == parameter(page, "state") && text_field(sent, "redirect_uri") == parameter(page, "redirect_uri")
+
+        let codex = run(script, SignIn { redirect_uri: "http://localhost:0/auth/callback", ..ours("openai-codex") }, .Browser)?
+        assert text_field(codex, "accountId") == "acc"
+        assert bodies("https://auth.openai.com/oauth/token")[0].contains("client_id=ours") && !page.contains("hush")
+    }
+}
+
+test "OpenAI and OpenRouter need no client of the user's" {
+    let script = Mutex.new(Script { browser: "code=c2&client_id=issued" })
+    defer { let _ = Mutex.into_inner(move script) }
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), Providers } {
+        let chatgpt = plain("openai")
+        let entry = run(script, SignIn { redirect_uri: "http://127.0.0.1:0/auth/callback", ..chatgpt }, .Browser, "0-1")?
+        assert text_field(entry, "clientId") == "issued" && entry.get("scopes")?.encode() == r#"["openid","chatgpt.tokens.use.direct"]"#
+        let page = page_of(script)
+        assert parameter(page, "client_id") == NEW_CLIENT_ID && parameter(page, "agent_name_hint") == "pi_blood" && parameter(page, "ext_agent_host_id") == "urn:uuid:0-1"
+        let form = bodies("https://auth.openai.com/api/accounts/oauth/token")[0].clone()
+        assert parameter(form, "client_id") == "issued" && has_verifier(page, form)
+        let _ = renew(plain("openai"), entry)?
+        assert bodies("https://auth.openai.com/api/accounts/oauth/token")[1].contains("client_id=issued")
+        let router = run(script, plain("openrouter"), .Browser)?
+        assert text_field(router, "access") == "sk-or" && expiry_of(router) == NEVER_MS && !is_due(router)
+        assert renew(ours("openrouter"), router)?.encode() == router.encode()
+    }
+}
+
+test "a pasted answer has to belong to the sign-in" {
+    let s = ours("openai-codex")
+    let expected = Expected { state: "st" }
+    assert read_pasted(s, expected, " http://localhost:1455/auth/callback?code=a&state=st#x ")?.code == "a"
+    assert read_pasted(s, expected, "code=b&state=st")?.code == "b" && read_pasted(s, expected, "c#st")?.code == "c" && read_pasted(s, expected, "d")?.code == "d"
+    for wrong in ["c#other", "http://localhost/?code=a&state=other", "http://localhost/?error=access_denied&state=st", "http://localhost/?state=st"] {
+        assert (try read_pasted(s, expected, wrong)).is_err()
+    }
+    assert (try read_pasted(s, Expected { state: "st", whole_address: true }, "d")).is_err()
+}
+
+test "a pasted code finishes a sign-in without a browser" {
+    let script = Mutex.new(Script { answers: ["c3"] })
+    defer { let _ = Mutex.into_inner(move script) }
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), Providers } {
+        let entry = run(script, ours("anthropic"), .CopyCode)?
+        assert text_field(entry, "access") == "at" && parameter(page_of(script), "redirect_uri") == COPIED_CODE_URI
+        script.with { mut s => s.answers = ["http://x/?state=nobody&code=1"] }
+        let wrong = run(script, SignIn { redirect_uri: "http://localhost:0/callback", ..ours("anthropic") }, .Browser) catch { SignInError { message, .. } => std.json.Value.Str(message), _ => ? }
+        assert wrong.as_str() == .Some("That address belongs to another sign-in")
+    }
+}
+
+test "device codes are polled until the user has agreed" {
+    let script = Mutex.new(Script { answers: [""] })
+    defer { let _ = Mutex.into_inner(move script) }
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), Providers } {
+        let copilot = run(script, ours("github-copilot"), .Device)?
+        assert text_field(copilot, "access") == "tid=1" && text_field(copilot, "refresh") == "gh" && expiry_of(copilot) == 4_000_000_000_000 - 300_000
+        assert copilot.get("availableModelIds")?.encode() == r#"["one","gpt-6.1-sol"]"# && copilot.get("availableClassifierModelIds")?.encode() == r#"["judge"]"#
+        assert page_of(script) == "https://page.test/device"
+        for r in http.ClientStubCtrl.requests() { assert r.headers.get("user-agent") == .Some("pi_blood") && r.headers.get("editor-version").is_none() }
+        let xai = run(script, ours("xai"), .Device)?
+        assert text_field(xai, "access") == "at" && bodies("https://auth.x.ai/oauth2/token").len() == 2
+        let codex = run(script, ours("openai-codex"), .Device)?
+        assert text_field(codex, "accountId") == "acc" && bodies("https://auth.openai.com/oauth/token")[0].contains("code_verifier=cv")
+        let meta = run(script, ours("meta"), .Device)?
+        assert text_field(meta, "access") == "mk" && text_field(meta, "refresh") == "at"
+    }
+}
+
+test "without a client there is a hint instead of a sign-in" {
+    let script = Mutex.new(Script {})
+    defer { let _ = Mutex.into_inner(move script) }
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        for s in sign_ins() {
+            if !s.login_needs_client { continue }
+            let why = run(script, s, s.methods[0].0) catch { SignInError { message, .. } => std.json.Value.Str(message), _ => ? }
+            assert (why.as_str() ?? "").contains("oauth.${s.provider}.clientId")
+        }
+        assert http.ClientStubCtrl.requests().is_empty()
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PI_OAUTH_KIMI_CODING_CLIENT_ID", "env"), ("KIMI_OAUTH_HOST", "https://kimi.test/")])?) } {
+        let kimi = sign_in_of("kimi-coding", .Null).unwrap_or(ours("xai"))
+        assert kimi.client_id == "env" && kimi.token_url == "https://kimi.test/api/oauth/token"
+    }
+}
+
+test "Google's proofs are signed with the key in the credential" {
+    provide { std.sys.Host } {
+        let key = new_proof_key()?
+        let proof = proof_of(key, "https://oauth2.googleapis.com/token", "id", "n1", 1_700_000_000)?
+        let parts = proof.split(".")
+        let head = std.json.Value.parse_bytes(std.enc.base64_decode_vec(parts[0], .UrlNoPad)?)?
+        assert head.encode().starts_with(r#"{"typ":"dpop+jwt","alg":"ES256","jwk":{"kty":"EC","crv":"P-256","x":""#) && !head.encode().contains("\"d\"")
+        assert token_claims(proof).encode() == r#"{"jti":"id","nonce":"n1","htm":"POST","htu":"https://oauth2.googleapis.com/token","iat":1700000000}"#
+        let signature = std.enc.base64_decode_vec(parts[2], .UrlNoPad)?
+        assert signature.len() == 64
+        let point = std.bytes.Bytes.new()
+        point.push_byte(4)
+        for name in ["x", "y"] { point.push_bytes(std.enc.base64_decode_vec(text_field(key, name), .UrlNoPad)?) }
+        let der = std.bytes.Bytes.new()
+        for half in [signature.slice(0, 32), signature.slice(32, 64)] {
+            let start: u64 = 0
+            while start < 31 && half[start] == 0 { start += 1 }
+            let pad = half[start] >= 0x80
+            der.push_byte(2)
+            der.push_byte((32 - start + if pad { 1 } else { 0 }).to_u8())
+            if pad { der.push_byte(0) }
+            der.push_bytes(half.slice(start, 32))
+        }
+        let whole = std.bytes.Bytes.new()
+        whole.push_byte(0x30)
+        whole.push_byte(der.len().to_u8())
+        whole.push_bytes(der)
+        tls.ecdsa_verify(.P256, point, std.crypto.sha256("${parts[0]}.${parts[1]}"), whole)?
+    }
+}
+
+/// Google's token endpoint, which wants its own nonce in the proof.
+priv layer Nonced: http.Client needs { http.Client, http.ClientStubCtrl } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let has_nonce = token_claims(req.headers.get("dpop") ?? "").encode().contains(r#""nonce":"n2""#)
+        let headers = http.ClientHeaders.new()
+        headers.set("DPoP-Nonce", if has_nonce { "n3" } else { "n2" }) ?? ()
+        let (status, body): (u16, str) = if has_nonce { (200, r#"{"access_token":"new","expires_in":3599}"#) } else { (400, r#"{"error":"use_dpop_nonce"}"#) }
+        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status, headers, body: std.bytes.of_str(body) }))
+        http.Client.open(req)?
+    }
+    ..
+}
+
+test "Google's nonce is taken up and kept" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), Nonced } {
+        let old = object([("type", .Str("oauth")), ("access", .Str("old")), ("refresh", .Str("rt")), ("expires", std.json.Value.from_u64(1)), ("dpopKey", new_proof_key()?)])
+        let new = renew(ours("google-ai-ultra"), old)?
+        assert text_field(new, "access") == "new" && text_field(new, "refresh") == "rt" && text_field(new, "dpopNonce") == "n3" && !text_field(new.get("dpopKey")?, "x").is_empty()
+        assert http.ClientStubCtrl.requests().len() == 2
+    }
+}
+
+test "a cloud asks for more than a key" {
+    let script = Mutex.new(Script { answers: ["file", "p", "global", "/k.json", "k", "acc", "gw"] })
+    defer { let _ = Mutex.into_inner(move script) }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert run_key(script, "google-vertex", "Google Vertex AI")?.encode() == r#"{"type":"api_key","env":{"GOOGLE_CLOUD_PROJECT":"p","GOOGLE_CLOUD_LOCATION":"global","GOOGLE_APPLICATION_CREDENTIALS":"/k.json"}}"#
+        assert run_key(script, "cloudflare-ai-gateway", "Cloudflare")?.encode() == r#"{"type":"api_key","key":"k","env":{"CLOUDFLARE_ACCOUNT_ID":"acc","CLOUDFLARE_GATEWAY_ID":"gw"}}"#
+        script.with { mut s => s.answers = [" ", "one "] }
+        assert (try run_key(script, "openai", "OpenAI")).is_err() && run_key(script, "openai", "OpenAI")?.encode() == r#"{"type":"api_key","key":"one"}"#
+    }
+}

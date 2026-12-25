@@ -1,0 +1,90 @@
+/// What to tell when Google refuses a request of the AI Ultra plan: its own words, and what to do.
+namespace pi_blood.ai.google_interactions
+
+/// What a body says. `limit` is the size of the quota that was exceeded, and `lasts` whether it is for a
+/// day or longer.
+priv struct Complaint { message: str, reason: str = "", limit: Option<f64> = .None, lasts: bool = false }
+
+/// A wait shorter than this is Google's usual answer when it does not know the end of a limit.
+priv const LEAST_RESET_S: f64 = 300.0
+
+pub fn refusal(model: str, status: u16, headers: http.ClientHeaders, body: str) -> pi_blood.ai.provider.Failure {
+    let complaint = read_complaint(body)
+    let wait = std.num.parse_f64((headers.get("retry-after") ?? "").trim()) ?? -1.0
+    let hint = if status == 429 { limit_hint(model, complaint, wait) } else { hint_for(model, status, complaint) }
+    let said = if complaint.message.is_empty() { "Google returned HTTP $status" } else { complaint.message.clone() }
+    // Only a limit for each minute, or a fault of the server, is worth another attempt.
+    let passes = status is 408 | 409 || status >= 500 || (status == 429 && hint.is_empty())
+    let refusal: Option<pi_blood.ai.message.Refusal> = if passes {
+        .Some(pi_blood.ai.message.Refusal { wait_ms: if wait >= 0.0 { .Some((wait * 1000.0).to_u64()) } else { .None } })
+    } else { .None }
+    pi_blood.ai.provider.Failure { stop: .Error, error: "$said${if hint.is_empty() { "" } else { " $hint" }} (HTTP $status)", refusal }
+}
+
+/// Empty for a limit that passes within a minute.
+priv fn limit_hint(model: str, complaint: Complaint, wait: f64) -> str {
+    let said = std.text.ascii_lower_str(complaint.message)
+    let is_allowance = ["reached your monthly ", "reached today's "].any({ words => said.contains(words) }) && (said.contains("allowance") || said.contains("limit"))
+    let per_day = said.contains("rate limit exceeded") && (said.contains(" per month)") || said.contains(" per day)"))
+    let wants_upgrade = said.contains("please upgrade your tier") && !said.contains("please retry in") && wait < 0.0
+    let is_zero = complaint.limit == .Some(0.0) || (per_day && said.contains("(limit: 0 "))
+    if is_zero || (wants_upgrade && !is_allowance) { return not_on_plan(model) }
+    let has_end = wait >= LEAST_RESET_S
+    if !(is_allowance || per_day || complaint.lasts || has_end) { return "" }
+    let end = if has_end { " It is renewed in ${duration(wait)}." } else { "" }
+    if is_allowance { "This is the limit of the plan.$end" } else { "The monthly Google AI Ultra allowance is used up.$end Until then a Gemini API key still works." }
+}
+
+priv fn not_on_plan(model: str) -> str { "$model is not on the Google AI Ultra plan; choose another model with /model." }
+
+/// Empty if Google's own words have to do.
+priv fn hint_for(model: str, status: u16, complaint: Complaint) -> str {
+    let said = std.text.ascii_lower_str(complaint.message)
+    if status == 400 && ["not supported for per-user quota", "isn't supported for this request", "aren't supported for this request"].any({ words => said.contains(words) }) { return not_on_plan(model) }
+    let lacks_scope = complaint.reason == "ACCESS_TOKEN_SCOPE_INSUFFICIENT" || said.contains("insufficient authentication scopes")
+    if status == 401 || (status == 403 && lacks_scope) { return "Sign in again with /login google-ai-ultra." }
+    if status == 403 && (complaint.reason == "SERVICE_DISABLED" || said.contains("oauth client is not authorized")) {
+        return "The project of your OAuth client has no access to the plan's API."
+    }
+    if status is 402 | 403 { return "The Google account has no AI Ultra plan that covers this; a Gemini API key works without one." }
+    ""
+}
+
+priv fn duration(seconds: f64) -> str {
+    let minutes = std.f64.ceil(seconds / 60.0).to_u64()
+    let (days, hours) = (minutes / 1440, minutes % 1440 / 60)
+    if days > 0 { "${days}d ${hours}h" } else if hours > 0 { "${hours}h ${minutes % 60}m" } else { "${minutes}m" }
+}
+
+/// The body is an object, a list of one, or one event of a stream. Anything else is all message.
+priv fn read_complaint(body: str) -> Complaint {
+    let text = body.trim()
+    if !text.starts_with("{") && !text.starts_with("[") {
+        for line in text.split("\n") { if line.starts_with("data:") { text = line[5..].trim(); break } }
+    }
+    let parsed = std.json.Value.parse(text) ?? .Null
+    if parsed is .List { items } && items.len() > 0 { parsed = items[0].clone() }
+    let error = parsed.get("error") ?? .Null
+    let message = (error.get("message") ?? .Null).as_str() ?? return Complaint { message: if text.starts_with("<") { "" } else { text[..text.floor_char_boundary(400)].clone() } }
+    let complaint = Complaint { message }
+    let .List { items: details } = error.get("details") ?? .Null else { return complaint }
+    for i in 0..details.len() {
+        let kind = (details[i].get("@type") ?? .Null).as_str() ?? ""
+        if kind.ends_with("google.rpc.ErrorInfo") { complaint.reason = (details[i].get("reason") ?? .Null).as_str() ?? "" }
+        if kind.ends_with("google.rpc.QuotaFailure") { read_quota(mut complaint, details[i].get("violations") ?? .Null) }
+    }
+    complaint
+}
+
+/// A quota for a day or longer says more than another.
+priv fn read_quota(mut complaint: Complaint, violations: std.json.Value) {
+    let .List { items } = violations else { return }
+    for i in 0..items.len() {
+        let id = (items[i].get("quotaId") ?? .Null).as_str() ?? ""
+        let lasts = ["Month", "Per30Days", "Week", "PerDay"].any { part => id.contains(part) }
+        if i > 0 && (complaint.lasts || !lasts) { continue }
+        let value = items[i].get("quotaValue") ?? .Null
+        complaint.lasts = lasts
+        complaint.limit = if value.as_str() is .Some(text) { (try std.num.parse_f64(text)).ok() } else { value.as_f64() }
+    }
+}

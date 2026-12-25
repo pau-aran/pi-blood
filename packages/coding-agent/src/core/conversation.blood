@@ -77,6 +77,8 @@ pub struct StartOptions {
     pub models: Option<Vec<str>> = .None,
     /// Tools that stay enabled whatever the settings now say.
     pub kept_tools: Vec<str> = [],
+    /// Whether to start even if no provider has a key, with `no_model`.
+    pub may_lack_key: bool = false,
 }
 
 /// Where a conversation is kept. `New` holds the directory for the session file. `Copy` continues a
@@ -170,11 +172,13 @@ pub fn start(
     kept.model = model_name.clone()
     let session = open_storage(move storage, cwd)?
     let tools = builtin_tools(session, settings, options)?
-    let (model, thinking) = first_choice(registry, settings, scope, session, kept, mut notes)?
+    let is_keyless = options.may_lack_key && model_name.is_none() && options.api_key.is_none() && registry.available().is_empty()
+    let (model, thinking) = if is_keyless { (no_model(), pi_blood.ai.message.ThinkingLevel.Off) } else { first_choice(registry, settings, scope, session, kept, mut notes)? }
+    if is_keyless { notes.push("No models available. Use /login to sign in to a provider or to save an API key") }
     if options.api_key is .Some(key) { registry.use_key(model.provider, key) }
     let budget = budget_for(settings, model)?
-    registry.unlock(model.provider)?
-    let (messages, summary) = begin(mut session, model, thinking)?
+    if !is_keyless { registry.unlock(model.provider)? }
+    let (messages, summary) = begin(mut session, if is_keyless { .None } else { .Some(model.clone()) }, thinking)?
     kept.kept_tools = []
     kept.skill_paths = [pi_blood.coding_agent.settings.resolve_path(home(), cwd, path) for path in options.skill_paths]
     kept.theme_paths = [pi_blood.coding_agent.settings.resolve_path(home(), cwd, path) for path in options.theme_paths]
@@ -243,7 +247,7 @@ priv fn open_storage(move storage: Storage, cwd: str) -> pi_blood.coding_agent.s
 
 /// The messages of `session`, and its summary if it was compacted. A new session records `model` and
 /// `level`. An old one goes on without that, unless it says nothing of a level.
-priv fn begin(mut session: pi_blood.coding_agent.session.Session, model: pi_blood.ai.provider.Model, level: pi_blood.ai.message.ThinkingLevel)
+priv fn begin(mut session: pi_blood.coding_agent.session.Session, model: Option<pi_blood.ai.provider.Model>, level: pi_blood.ai.message.ThinkingLevel)
     -> (Vec<pi_blood.ai.message.Message>, Option<str>)
     needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
     fails { ConversationError }
@@ -251,7 +255,7 @@ priv fn begin(mut session: pi_blood.coding_agent.session.Session, model: pi_bloo
     try {
         let context = session.context()?
         let is_old = session.has_context()
-        if !is_old { let _ = session.append_model_change(model.provider, model.id)? }
+        if !is_old && model is .Some(first) { let _ = session.append_model_change(first.provider, first.id)? }
         if !is_old || session.thinking().is_none() { let _ = session.append_thinking_change(level)? }
         let summary: Option<str> = if context.is_empty() { .None } else { summary_of(session, context[0].entry_id) }
         ([item.message.clone() for item in context], summary)
@@ -430,6 +434,7 @@ priv fn Conversation.run_round(
     needs { http.Client, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
     fails { ConversationError }
 {
+    c.registry.borrow_key(c.model)
     let env = session_env(c)
     let system = c.system_text(offer)
     let available = c.offered_tools(offer)
@@ -620,7 +625,7 @@ priv fn ask(
     cache: pi_blood.ai.provider.CacheUse,
     cancel: std.tasks.CancelSource,
     emit: pi_blood.ai.message.Event -> (),
-) -> pi_blood.ai.message.Assistant needs { http.Client, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+) -> pi_blood.ai.message.Assistant needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
     let ready = c.registry.ready(c.model) catch {
         pi_blood.ai.provider.SetupError { message } => {
             let blank = pi_blood.ai.provider.Request { model: c.model.clone(), api_key: "", messages: [] }

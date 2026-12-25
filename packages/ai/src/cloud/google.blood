@@ -1,0 +1,228 @@
+/// Google's Application Default Credentials: https://cloud.google.com/docs/authentication/application-default-credentials
+namespace pi_blood.ai.cloud
+
+const GOOGLE_TOKENS: str = "https://oauth2.googleapis.com/token"
+const GOOGLE_SCOPE: str = "https://www.googleapis.com/auth/cloud-platform"
+const HOUR_S: u64 = 3600
+/// The kinds of credential in a file that `google_lease` can use.
+const GOOGLE_KINDS: Vec<str> = ["authorized_user", "service_account", "external_account", "external_account_authorized_user", "impersonated_service_account"]
+
+/// The recipe for the file that Google's own tools would find, or for the metadata server if
+/// `GCE_METADATA_HOST` names one.
+pub fn google_recipe() -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { pi_blood.ai.provider.SetupError } {
+    let chosen = std.sys.Env.var_non_empty("GOOGLE_APPLICATION_CREDENTIALS")
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    let path = chosen.clone() ?? "${std.sys.Env.var_non_empty("CLOUDSDK_CONFIG") ?? "$home/.config/gcloud"}/application_default_credentials.json"
+    let text = std.sys.Fs.read_text(path) catch {
+        _ => {
+            if chosen.is_some() { fail problem("GOOGLE_APPLICATION_CREDENTIALS names $path, which cannot be read") }
+            if std.sys.Env.var_non_empty("GCE_METADATA_HOST").is_none() { return .None }
+            let _ = google_place()?
+            return .Some(recipe("google-metadata", []))
+        },
+    }
+    let _ = google_place()?
+    let kind = text_at(std.json.Value.parse(text) ?? .Null, "type")
+    if !GOOGLE_KINDS.any({ known => known == kind }) {
+        fail problem("google-vertex cannot use the credential of type \"$kind\" in $path; run gcloud auth application-default login, or set GOOGLE_CLOUD_API_KEY")
+    }
+    .Some(recipe("google", [("path", path)]))
+}
+
+/// The project and the location.
+pub fn google_place() -> (str, str) needs { std.sys.Env } fails { pi_blood.ai.provider.SetupError } {
+    let project = std.sys.Env.var_non_empty("GOOGLE_CLOUD_PROJECT") ?? std.sys.Env.var_non_empty("GCLOUD_PROJECT") ?? ""
+    let location = std.sys.Env.var_non_empty("GOOGLE_CLOUD_LOCATION") ?? ""
+    if project.is_empty() || location.is_empty() { fail problem("google-vertex without a key needs GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION") }
+    (project, location)
+}
+
+/// A token, and what it says next to it.
+priv struct GoogleToken { token: str, expires_ms: Option<u64> }
+
+priv fn google_lease(path: str) -> Lease
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+    fails { pi_blood.ai.provider.SetupError }
+{
+    let saved = std.json.Value.parse(read(path, "has Google's credential")?) ?? .Null
+    let found = token_for(saved, path)?
+    let out = std.json.object()
+    out.push("access_token", .Str(found.token))
+    let billed = text_at(saved, "quota_project_id")
+    if !billed.is_empty() { out.push("quota_project_id", .Str(billed)) }
+    Lease { key: out.finish().encode(), expires_ms: found.expires_ms }
+}
+
+priv fn token_for(saved: std.json.Value, path: str) -> GoogleToken
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+    fails { pi_blood.ai.provider.SetupError }
+{
+    match text_at(saved, "type") {
+        "authorized_user" => {
+            let fields: Vec<(str, str)> = [("grant_type", "refresh_token")]
+            for name in ["client_id", "client_secret", "refresh_token"] { fields.push((name.clone(), text_at(saved, name))) }
+            let answer = ask("Google", form(GOOGLE_TOKENS, fields))?
+            if answer.status != 200 { fail problem("Google did not renew the sign-in (${reason_of(answer)}); run gcloud auth application-default login") }
+            token_in(answer, "Google did not renew the sign-in")?
+        },
+        "service_account" => service_account(saved, path)?,
+        "external_account" => external_account(saved)?,
+        "external_account_authorized_user" => {
+            let fields: Vec<(str, str)> = [("grant_type", "refresh_token"), ("refresh_token", text_at(saved, "refresh_token"))]
+            token_in(ask("Google", form(text_at(saved, "token_url"), fields, client_header(saved)))?, "Google did not renew the sign-in")?
+        },
+        "impersonated_service_account" => {
+            let source = token_for(saved.get("source_credentials") ?? .Null, path)?
+            impersonated(source.token, text_at(saved, "service_account_impersonation_url"), saved.get("delegates") ?? .Null, HOUR_S)?
+        },
+        kind => fail problem("$path has a credential of type \"$kind\", which cannot be used"),
+    }
+}
+
+priv fn token_in(answer: Answer, what: str) -> GoogleToken needs { std.sys.Clock } fails { pi_blood.ai.provider.SetupError } {
+    let data = good(answer, what)?
+    let token = text_at(data, "access_token")
+    if token.is_empty() { fail problem("$what: the answer has no token") }
+    GoogleToken { token, expires_ms: lasts_until(data, "expires_in") }
+}
+
+/// The account signs a statement of its own, and Google gives a token for it.
+priv fn service_account(saved: std.json.Value, path: str) -> GoogleToken
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks }
+    fails { pi_blood.ai.provider.SetupError }
+{
+    let now = now_ms() / 1000
+    let head = std.json.object()
+    head.push("alg", .Str("RS256"))
+    head.push("typ", .Str("JWT"))
+    let id = text_at(saved, "private_key_id")
+    if !id.is_empty() { head.push("kid", .Str(id)) }
+    let claims = std.json.object()
+    for (name, value) in [("iss", text_at(saved, "client_email")), ("scope", GOOGLE_SCOPE.clone()), ("aud", GOOGLE_TOKENS.clone())] { claims.push(name, .Str(value.clone())) }
+    claims.push("exp", std.json.Value.from_u64(now + HOUR_S))
+    claims.push("iat", std.json.Value.from_u64(now))
+    let statement = signed_token(head.finish(), claims.finish(), text_at(saved, "private_key")) catch {
+        std.Malformed { .. } => fail problem("The private key of the service account in $path cannot be used"),
+    }
+    let answer = ask("Google", form(GOOGLE_TOKENS, [("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"), ("assertion", statement)]))?
+    token_in(answer, "Google gave no token for the service account")?
+}
+
+/// Workload and workforce identity: another provider's token is exchanged for one of Google's.
+priv fn external_account(saved: std.json.Value) -> GoogleToken
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+    fails { pi_blood.ai.provider.SetupError }
+{
+    let source = saved.get("credential_source") ?? .Null
+    let audience = text_at(saved, "audience")
+    let subject = if text_at(source, "environment_id").is_empty() { subject_token(source)? } else { aws_statement(source, audience)? }
+    let fields: Vec<(str, str)> = [
+        ("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"), ("audience", audience), ("scope", GOOGLE_SCOPE),
+        ("requested_token_type", "urn:ietf:params:oauth:token-type:access_token"), ("subject_token", subject), ("subject_token_type", text_at(saved, "subject_token_type")),
+    ]
+    let headers = client_header(saved)
+    let billed = text_at(saved, "workforce_pool_user_project")
+    if headers.is_empty() && !billed.is_empty() {
+        let options = std.json.object()
+        options.push("userProject", .Str(billed))
+        fields.push(("options", options.finish().encode()))
+    }
+    let url = text_at(saved, "token_url")
+    if url.is_empty() { url = "https://sts.googleapis.com/v1/token" }
+    let token = token_in(ask("Google", form(url, fields, headers))?, "Google gave no token for the workload's identity")?
+    let account = text_at(saved, "service_account_impersonation_url")
+    if account.is_empty() { return token }
+    let asked = (saved.get("service_account_impersonation") ?? .Null).get("token_lifetime_seconds") ?? .Null
+    let life = if asked.as_f64() is .Some(seconds) && seconds > 0.0 { seconds.to_u64() } else { HOUR_S }
+    impersonated(token.token, account, .Null, life)?
+}
+
+/// The client of a credential, as HTTP's basic authentication.
+priv fn client_header(saved: std.json.Value) -> Vec<(str, str)> {
+    let id = text_at(saved, "client_id")
+    if id.is_empty() { return [] }
+    [("authorization", "Basic ${std.enc.base64_str("$id:${text_at(saved, "client_secret")}", .Standard)}")]
+}
+
+/// The other provider's token, from a file or an address.
+priv fn subject_token(source: std.json.Value) -> str needs { http.Client, std.sys.Fs, std.tasks.Tasks } fails { pi_blood.ai.provider.SetupError } {
+    let (file, url) = (text_at(source, "file"), text_at(source, "url"))
+    let text = if !file.is_empty() { read(file, "has the workload's token")? } else {
+        if url.is_empty() { fail problem("The workload's token has to come from a file, an address or AWS; programs and certificates are not supported") }
+        let headers: Vec<(str, str)> = []
+        if source.get_view("headers") is .Some(.Object { keys, values }) {
+            for i in 0..keys.len() { headers.push((keys[i].clone(), values[i].as_str() ?? "")) }
+        }
+        let answer = ask(url, Question { url: url.clone(), headers })?
+        if answer.status != 200 { fail problem("$url gave no token for the workload: ${reason_of(answer)}") }
+        answer.text
+    }
+    let format = source.get("format") ?? .Null
+    let token = if text_at(format, "type") == "json" { text_at(std.json.Value.parse(text) ?? .Null, text_at(format, "subject_token_field_name")) } else { text }
+    if token.trim().is_empty() { fail problem("There is no token for the workload in ${if file.is_empty() { url } else { file }}") }
+    token
+}
+
+/// A signed question to AWS about who is asking. Google puts it to AWS itself.
+priv fn aws_statement(source: std.json.Value, audience: str) -> str
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.tasks.Tasks }
+    fails { pi_blood.ai.provider.SetupError }
+{
+    let session: Vec<(str, str)> = []
+    let session_url = text_at(source, "imdsv2_session_token_url")
+    let place = pi_blood.ai.aws.chosen_region() ?? ""
+    let own = pi_blood.ai.aws.environment_keys()
+    if !session_url.is_empty() && (place.is_empty() || own.is_none()) { session = pi_blood.ai.aws.metadata_session(session_url)? }
+    if place.is_empty() {
+        let answer = ask("AWS's metadata service", Question { url: text_at(source, "region_url"), headers: session.clone(), limit_ms: LOCAL_LIMIT_MS })?
+        if answer.status != 200 || answer.text.is_empty() { fail problem("AWS's metadata service did not say the region") }
+        // The answer is the zone, which has a letter after the region.
+        place = answer.text.trim()[..answer.text.trim().len() - 1].clone()
+    }
+    let keys = if own is .Some(found) { found } else { pi_blood.ai.aws.metadata_keys(text_at(source, "url"), session)?.keys }
+    let url = text_at(source, "regional_cred_verification_url").replace("{region}", place)
+    if url.is_empty() { url = "https://sts.$place.amazonaws.com?Action=GetCallerIdentity&Version=2011-06-15" }
+    let headers = pi_blood.ai.aws.sign_identity(keys, place, url, audience, std.sys.Clock.wall())
+    let list: Vec<std.json.Value> = []
+    for (name, value) in headers {
+        let one = std.json.object()
+        one.push("key", .Str(name.clone()))
+        one.push("value", .Str(value.clone()))
+        list.push(one.finish())
+    }
+    let whole = std.json.object()
+    whole.push("url", .Str(url))
+    whole.push("method", .Str("POST"))
+    whole.push("headers", array(list))
+    pi_blood.ai.aws.encoded(whole.finish().encode())
+}
+
+priv fn array(items: Vec<std.json.Value>) -> std.json.Value { .List { items: items.clone().items } }
+
+/// A token of the service account that `url` names, for whoever has `token`.
+priv fn impersonated(token: str, url: str, delegates: std.json.Value, life_s: u64) -> GoogleToken
+    needs { http.Client, std.tasks.Tasks }
+    fails { pi_blood.ai.provider.SetupError }
+{
+    let body = std.json.object()
+    if delegates.is_array() { body.push("delegates", delegates) }
+    body.push("scope", array([.Str(GOOGLE_SCOPE.clone())]))
+    body.push("lifetime", .Str("${life_s}s"))
+    let headers: Vec<(str, str)> = [("content-type", "application/json"), ("authorization", "Bearer $token")]
+    let what = "Google did not let the credential act as the service account"
+    let data = good(ask("Google", Question { url: url.clone(), method: .Post, headers, body: body.finish().encode() })?, what)?
+    let own = text_at(data, "accessToken")
+    if own.is_empty() { fail problem("$what: the answer has no token") }
+    GoogleToken { token: own, expires_ms: time_ms(text_at(data, "expireTime")) }
+}
+
+/// The token of the machine's own service account.
+priv fn google_metadata() -> Lease needs { http.Client, std.sys.Clock, std.sys.Env, std.tasks.Tasks } fails { pi_blood.ai.provider.SetupError } {
+    let host = std.sys.Env.var_non_empty("GCE_METADATA_HOST") ?? "metadata.google.internal"
+    let url = "http://$host/computeMetadata/v1/instance/service-accounts/default/token"
+    let answer = ask("Google's metadata server", Question { url, headers: [("metadata-flavor", "Google")], limit_ms: LOCAL_LIMIT_MS })?
+    let found = token_in(answer, "Google's metadata server gave no token")?
+    let out = std.json.object()
+    out.push("access_token", .Str(found.token))
+    Lease { key: out.finish().encode(), expires_ms: found.expires_ms }
+}
