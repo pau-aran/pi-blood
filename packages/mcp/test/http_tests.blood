@@ -1,0 +1,207 @@
+namespace pi_blood.mcp
+
+/// A streamable HTTP server. Method `x` of a request gets the reply that `script` holds for `x`,
+/// with `ID` replaced; every use takes the next one, and the last one stays.
+layer FakeServer(move script: Vec<(str, http.StubReply)>): http.Client needs { http.Client, http.ClientStubCtrl } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let method = method_of(req)
+        let id = if req.body is .Json(body) { ((std.json.Value.parse(body) ?? .Null).get("id") ?? .Null).encode() } else { "" }
+        let used = count_sent(method)
+        let replies = [reply.clone() for (name, reply) in script if name == method]
+        let reply: http.StubReply = if replies.is_empty() { .Ok { status: 202 } } else { replies[std.num.min(used, replies.len() - 1)].clone() }
+        http.ClientStubCtrl.set_default_reply(.Some(with_id(reply, id)))
+        http.Client.open(req)?
+    }
+    ..
+}
+
+priv fn method_of(req: http.ClientRequest) -> str {
+    if req.body is .Json(body) { text_field(std.json.Value.parse(body) ?? .Null, "method") } else { req.method.name() }
+}
+
+priv fn count_sent(method: str) -> u64 needs { http.ClientStubCtrl } {
+    sent(method).len()
+}
+
+/// The requests with that method so far.
+priv fn sent(method: str) -> Vec<http.ClientRequest> needs { http.ClientStubCtrl } {
+    [req.clone() for req in http.ClientStubCtrl.requests() if method_of(req) == method]
+}
+
+priv fn with_id(reply: http.StubReply, id: str) -> http.StubReply {
+    let .Ok { status, headers, body } = reply else { return reply.clone() }
+    .Ok { status, headers: headers.clone(), body: std.bytes.of_str(std.text.from_utf8_lossy(body).replace("ID", id)) }
+}
+
+priv fn answer(status: u16, content_type: str, body: str, extra: Vec<(str, str)> = []) -> http.StubReply {
+    let headers = http.ClientHeaders.new()
+    headers.set("Content-Type", content_type) ?? ()
+    for (name, value) in extra { headers.set(name, value) ?? () }
+    .Ok { status, headers, body: std.bytes.of_str(body) }
+}
+
+priv fn json(result: str) -> http.StubReply { answer(200, "application/json", "{\"jsonrpc\":\"2.0\",\"id\":ID,\"result\":$result}") }
+
+priv const HELLO: str = r#"{"protocolVersion":"2025-11-25","capabilities":{"tools":{"listChanged":true}},"instructions":"Hi"}"#
+
+/// With a session, as servers of the revisions with a handshake can have.
+priv fn hello(session: str) -> http.StubReply {
+    answer(200, "application/json", "{\"jsonrpc\":\"2.0\",\"id\":ID,\"result\":$HELLO}", [("Mcp-Session-Id", session.clone())])
+}
+
+priv fn http_config(headers: Vec<(str, str)> = []) -> Config {
+    Config { endpoint: .Http { url: "http://localhost/mcp", headers: headers.clone() }, root: "/work", client_name: "tester", client_version: "1", timeout_ms: 300 }
+}
+
+/// Connects, runs `body` and closes the client.
+@inline
+priv fn with_client(body: (mut Client, std.tasks.CancelSource) -> () fails E)
+    needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks, http.Client }
+    fails { Error, E }
+{
+    let cancel = std.tasks.CancelSource.new()
+    defer cancel.close()
+    let c = connect(http_config([("X-Team", "blue")]), cancel)?
+    defer close(move c)
+    body(mut c, cancel)?
+}
+
+priv fn tool_params(name: str, arguments: str) -> std.json.Value {
+    object([("name", .Str(name.clone())), ("arguments", std.json.Value.parse(arguments) ?? .Null)])
+}
+
+test "every message carries the session, the version and the configured headers" {
+    let script: Vec<(str, http.StubReply)> = [("initialize", hello("s-1")), ("tools/list", json(r#"{"tools":[{"name":"echo"}]}"#))]
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig { chunk_size: 7 }), FakeServer(script) } {
+        with_client() { mut c, cancel =>
+            assert c.instructions == "Hi" && c.tools(cancel)?.len() == 1
+        }?
+        let first = sent("initialize")[0].headers
+        assert first.get("Accept") == .Some("application/json, text/event-stream") && first.get("X-Team") == .Some("blue")
+        assert !first.contains("Mcp-Session-Id") && !first.contains("MCP-Protocol-Version")
+        for method in ["notifications/initialized", "tools/list", "DELETE"] {
+            let headers = sent(method)[0].headers
+            assert headers.get("Mcp-Session-Id") == .Some("s-1") && headers.get("MCP-Protocol-Version") == .Some("2025-11-25")
+        }
+    }
+}
+
+test "an event stream can carry requests and announcements before the answer" {
+    let stream = "id: 1\ndata:\n\n: ping\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":\"r\",\"method\":\"roots/list\"}\n\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":ID,\"result\":{\"content\":[]}}\n\n"
+    let script: Vec<(str, http.StubReply)> = [("initialize", hello("")), ("tools/call", answer(200, "text/event-stream; charset=utf-8", stream))]
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig { chunk_size: 7 }), FakeServer(script) } {
+        with_client() { mut c, cancel =>
+            assert c.request("tools/call", tool_params("echo", "{}"), cancel)?.encode() == r#"{"content":[]}"#
+            assert c.notices.len() == 1 && c.notices[0] is .ToolsChanged
+        }?
+        let answers = sent("")
+        assert answers.len() == 1 && answers[0].body is .Json(body) && body.contains("file:///work")
+        assert sent("DELETE").is_empty()
+    }
+}
+
+test "a failure that may pass is tried again, but never a tool call" {
+    let busy = answer(503, "text/plain", "busy")
+    let script: Vec<(str, http.StubReply)> = [
+        ("initialize", busy.clone()), ("initialize", .Err(.Connect { detail: "refused" })), ("initialize", hello("")),
+        ("tools/call", busy.clone()), ("resources/read", busy.clone()),
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), FakeServer(script) } {
+        with_client() { mut c, cancel =>
+            assert (try c.request("tools/call", tool_params("echo", "{}"), cancel)) is .Err(.Http { status: 503, message: "busy" })
+            assert (try c.request("resources/read", .Null, cancel)).is_err()
+        }?
+        assert count_sent("initialize") == 3 && count_sent("tools/call") == 1 && count_sent("resources/read") == 2
+    }
+}
+
+test "a forgotten session is opened again and the request repeated" {
+    let gone = answer(404, "application/json", r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32001,"message":"Session not found"}}"#)
+    let script: Vec<(str, http.StubReply)> = [("initialize", hello("s-1")), ("initialize", hello("s-2")), ("tools/call", gone), ("tools/call", json("{}"))]
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), FakeServer(script) } {
+        with_client() { mut c, cancel =>
+            assert c.request("tools/call", tool_params("echo", "{}"), cancel)?.is_object()
+        }?
+        assert sent("tools/call")[1].headers.get("Mcp-Session-Id") == .Some("s-2")
+        assert !sent("initialize")[1].headers.contains("Mcp-Session-Id")
+    }
+}
+
+test "a server that wants a sign-in hands over its challenge" {
+    let script: Vec<(str, http.StubReply)> = [("initialize", answer(401, "text/plain", "", [("WWW-Authenticate", "Bearer scope=\"a\"")]))]
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), FakeServer(script) } {
+        let outcome = try with_client() { _, _ => () }
+        assert outcome is .Err(.Unauthorized("Bearer scope=\"a\""))
+        assert count_sent("server/discover") == 0
+    }
+}
+
+priv const MARKED: str = r#"{"tools":[
+    {"name":"sql","inputSchema":{"type":"object","properties":{"region":{"type":"string","x-mcp-header":"Region"},"where":{"type":"object","properties":{"row":{"type":"integer","x-mcp-header":"Row"}}}}}},
+    {"name":"twice","inputSchema":{"type":"object","properties":{"a":{"type":"string","x-mcp-header":"A"},"b":{"type":"string","x-mcp-header":"a"}}}},
+    {"name":"float","inputSchema":{"type":"object","properties":{"a":{"type":"number","x-mcp-header":"A"}}}},
+    {"name":"nested","inputSchema":{"type":"object","properties":{"a":{"type":"array","items":{"type":"string","x-mcp-header":"A"}}}}},
+    {"name":"spaced","inputSchema":{"type":"object","properties":{"a":{"type":"string","x-mcp-header":"A b"}}}}
+]}"#
+
+test "a stateless server gets the request repeated in headers" {
+    let refusal = answer(400, "application/json", r#"{"jsonrpc":"2.0","id":ID,"error":{"code":-32020,"message":"no version"}}"#)
+    let discovered = json(r#"{"supportedVersions":["2026-07-28"],"capabilities":{"tools":{}},"instructions":"New"}"#)
+    let script: Vec<(str, http.StubReply)> = [("initialize", refusal), ("server/discover", discovered), ("tools/list", json(MARKED)), ("tools/call", json("{}"))]
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), FakeServer(script) } {
+        with_client() { mut c, cancel =>
+            assert [tool.name.clone() for tool in c.tools(cancel)?] == ["sql"]
+            assert c.notices.len() == 4 && c.notices[0] is .Log { level: "warning", .. }
+            let _ = c.request("tools/call", tool_params("sql", r#"{"region":"Zürich","where":{"row":7}}"#), cancel)?
+        }?
+        let headers = sent("tools/call")[0].headers
+        assert headers.get("MCP-Protocol-Version") == .Some("2026-07-28") && headers.get("Mcp-Method") == .Some("tools/call")
+        assert headers.get("Mcp-Name") == .Some("sql") && headers.get("Mcp-Param-Row") == .Some("7")
+        assert headers.get("Mcp-Param-Region") == .Some("=?base64?WsO8cmljaA==?=")
+        assert count_sent("notifications/initialized") == 0
+    }
+}
+
+test "header values that could be misread are encoded" {
+    assert header_value("us-west1") == "us-west1" && header_value("a b") == "a b"
+    assert header_value(" padded ") == "=?base64?IHBhZGRlZCA=?="
+    assert header_value("line1\nline2") == "=?base64?bGluZTEKbGluZTI=?="
+    assert header_value("=?base64?literal?=") == "=?base64?PT9iYXNlNjQ/bGl0ZXJhbD89?="
+}
+
+/// Never answers a tool call.
+layer Silence: http.Client needs { http.Client, std.tasks.Tasks } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        if method_of(req) == "tools/call" {
+            std.tasks.sleep(std.time.millis(20_000)) ?? ()
+            fail http.ClientError.Request { method: req.method, url: req.url.clone(), kind: .Cancelled }
+        }
+        http.Client.open(req)?
+    }
+    ..
+}
+
+test "a call without an answer ends at its time limit and is called off" {
+    let script: Vec<(str, http.StubReply)> = [("initialize", hello("s-1"))]
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), FakeServer(script) } {
+        with_client() { mut c, cancel =>
+            let outcome = provide { Silence } { try c.request("tools/call", tool_params("slow", "{}"), cancel) }
+            assert outcome is .Err(.TimedOut(_))
+        }?
+        assert count_sent("notifications/cancelled") == 1
+    }
+}
+
+test "a listener passes on what the server announces" {
+    let news = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n"
+    let script: Vec<(str, http.StubReply)> = [("initialize", hello("s-1")), ("GET", answer(200, "text/event-stream", news))]
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), FakeServer(script) } {
+        with_client() { mut c, _ =>
+            let heard: u64 = 0
+            let .Some(listener) = c.listener() else { fail Error.Cancelled }
+            listener.follow({ notice => if notice is .ToolsChanged { heard += 1 } })?
+            assert heard == 1
+        }?
+        assert sent("GET")[0].headers.get("Mcp-Session-Id") == .Some("s-1")
+    }
+}

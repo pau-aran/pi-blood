@@ -1,0 +1,76 @@
+/// `tool_search`: finds tools that the model has not been told about and declares them.
+namespace pi_blood.coding_agent.mcp
+
+priv const DEFAULT_MATCHES: u64 = 8
+
+priv fn search_spec() -> pi_blood.ai.message.ToolSpec {
+    pi_blood.ai.message.ToolSpec {
+        name: "tool_search",
+        description: "Find tools that are not listed here, such as those of MCP servers, by what they do. The best matches can be called from your next reply on.",
+        parameters: r#"{"type":"object","properties":{"query":{"type":"string","description":"Words that describe the tool or the task"},"limit":{"type":"integer","description":"Most tools to find (default 8)"}},"required":["query"]}"#,
+    }
+}
+
+/// What the model is told. `loaded_tools` reads it again, so the session file remembers the tools.
+priv fn search_answer(found: Vec<McpTool>) -> str {
+    if found.is_empty() { return "No tool matches." }
+    let text = "You can call these tools from your next reply on:"
+    for tool in found {
+        let summary = tool.description.lines()
+        text.push("\n- ${tool.name}: ${if summary.is_empty() { "" } else { summary[0] }}")
+    }
+    text
+}
+
+/// The tools that earlier searches in this conversation found.
+priv fn loaded_tools(messages: [pi_blood.ai.message.Message]) -> std.Set<str> {
+    let names = std.Set.new<str>()
+    for message in messages {
+        let found: Vec<str> = if message is .ToolResult(result) && result.tool_name == "tool_search" { pi_blood.ai.message.text_of(result.content).lines() } else { [] }
+        for line in found {
+            if line.starts_with("- ") { names.insert(line[2..line.find(":") ?? line.len()].clone()) }
+        }
+    }
+    names
+}
+
+/// The tools that fit `query` best, by BM25 over their names, descriptions and servers.
+priv fn search(tools: Vec<McpTool>, query: str, limit: u64) -> Vec<McpTool> {
+    let documents = [words("${tool.name} ${tool.description} ${tool.about_server}") for tool in tools]
+    let total: u64 = 0
+    for document in documents { total += document.len() }
+    let average = total.to_f64() / std.num.max(documents.len(), 1).to_f64()
+    let ranked: Vec<(f64, u64)> = []
+    for i in 0..documents.len() {
+        let score = 0.0
+        for term in words(query) { score += term_score(term, documents[i], documents, average) }
+        if score > 0.0 { ranked.push((score, i)) }
+    }
+    ranked.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { a.1.cmp(b.1) } }
+    ranked.truncate(limit)
+    [tools[i].clone() for (_, i) in ranked]
+}
+
+/// With the usual constants, k1 = 1.2 and b = 0.75.
+priv fn term_score(term: str, document: Vec<str>, documents: Vec<Vec<str>>, average: f64) -> f64 {
+    let count = [word.len() for word in document if word == term].len().to_f64()
+    let holders = [other.len() for other in documents if other.contains(term)].len().to_f64()
+    let rarity = (1.0 + (documents.len().to_f64() - holders + 0.5) / (holders + 0.5)).ln()
+    rarity * count * 2.2 / (count + 1.2 * (0.25 + 0.75 * document.len().to_f64() / average))
+}
+
+/// The lower-case words of `text`; `_` and a capital inside a word separate words.
+priv fn words(text: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let word = ""
+    let was_lower = false
+    for c in text.chars() {
+        let is_upper = c >= 'A' && c <= 'Z'
+        let is_word = is_upper || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c >= 128
+        if (!is_word || is_upper && was_lower) && !word.is_empty() { found.push(std.mem.take(mut word)) }
+        if is_word { std.text.push_scalar(mut word, if is_upper { c + 32 } else { c }) }
+        was_lower = is_word && !is_upper
+    }
+    if !word.is_empty() { found.push(word) }
+    found
+}
