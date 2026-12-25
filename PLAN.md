@@ -109,8 +109,6 @@ milestone is done when every documented item in its pages has a test or is liste
   but have nothing to color yet: exported pages keep their own style.
 - **Markdown.** Formulas and mermaid diagrams stay as they were written, and links are not terminal hyperlinks (OSC 8).
   Languages without rules of their own have the one color of a code block.
-- **Sessions.** `/resume` lists the sessions of every directory together, those of this one without a path, instead of
-  switching between the two with a key. Deleting one removes the file; there is no `trash`.
 - **Settings.** `/settings` has only settings that something here reads. Missing are `showHardwareCursor`, `outputPad`, `terminal.clearOnShrink`,
   `transport`, `sessionShareDestination`, `cacheWarming`, `markdown.mermaid`, `showLinkUrls`, `collapseChangelog`, `warnings`, `notices` and
   the `fullscreen*` ones but for what is printed at the end and the mouse wheel, whose `auto` is 3 lines without getting faster. A change during a turn counts from its end on.
