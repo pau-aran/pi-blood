@@ -31,6 +31,7 @@ Each provider has its own key. Models are named `<provider>/<id>`; the ids that 
 | `mistral` | `MISTRAL_API_KEY` | `mistral-*` |
 | `azure` | `AZURE_OPENAI_API_KEY` | |
 | `google-vertex` | `GOOGLE_CLOUD_API_KEY`, or a `gcloud` sign-in | |
+| `amazon-bedrock` | `AWS_BEARER_TOKEN_BEDROCK`, or AWS credentials | |
 
 These also take any id that they have, as in `openrouter/<vendor>/<model>`. What their models can do and cost is not
 built in; [`models.json`](#models-and-keys) can say it.
@@ -52,6 +53,10 @@ are not named after their model, and `AZURE_OPENAI_API_VERSION` replaces the API
 Without a key, `google-vertex` uses what `gcloud auth application-default login` saved, or the file that
 `GOOGLE_APPLICATION_CREDENTIALS` names, and needs `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION`. Service
 account files do not work.
+
+Without a token, `amazon-bedrock` signs with the access keys of `AWS_PROFILE`, of the environment or of the
+default profile, or with the credentials of an EKS or ECS role. The region is `AWS_REGION`, then
+`AWS_DEFAULT_REGION`, then the profile's, then `us-east-1`.
 
 Keys can also be in a file, and other models added: see [Models and keys](#models-and-keys).
 
@@ -163,6 +168,7 @@ and answers any other with an error:
 - `get_state`, `get_messages`, `get_last_assistant_text`, `get_session_stats`
 - `new_session`, `switch_session`, `fork`, `clone`, `set_session_name`
 - `get_fork_messages`, `get_entries`, `get_tree`, `export_html`
+- `get_commands`, for the prompt templates and skills
 - `bash`, `abort_bash`
 
 An `abort` lets queued messages go on; send `clear_queue` first to keep them back. Messages can have

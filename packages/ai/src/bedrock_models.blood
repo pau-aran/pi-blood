@@ -1,0 +1,46 @@
+namespace pi_blood.ai.provider
+
+/// Limits, prices and levels as in Pi's model catalog, https://pi.dev/models, for 1.11.0. The address
+/// depends on the region. An id says where the model may run: `global.` costs as much as from its own
+/// vendor, and any other place a tenth more.
+priv fn bedrock_model(id: str) -> Model {
+    let base = Model { provider: "amazon-bedrock", id: id.clone(), api: "bedrock-converse-stream", base_url: "" }
+    if (try id.find("anthropic.claude-")) is .Ok(at) {
+        let own = anthropic_model(claude_name(id[at + "anthropic.".len()..].clone()))
+        let flags = std.json.object()
+        flags.push("forceAdaptiveThinking", .Bool(own.flag("forceAdaptiveThinking")))
+        let share = if id.starts_with("global.") { 1.0 } else { 1.1 }
+        let tiers = [RateTier { input_above: tier.input_above, rates: scaled(tier.rates, share) } for tier in own.rate_tiers]
+        return Model {
+            context_window: own.context_window, max_output: own.max_output, images: true, efforts: own.efforts,
+            rates: scaled(own.rates, share), rate_tiers: tiers, compat: flags.finish(), ..base
+        }
+    }
+    if id.contains("amazon.nova-2-lite") {
+        let efforts: Vec<Effort> = [Effort { level: .Off, value: "" }]
+        push_efforts(mut efforts, [.Low, .Medium, .High])
+        let rates = scaled(.{ input: 0.3, output: 2.5, cache_read: 0.075 }, if id.starts_with("global.") { 1.0 } else { 1.1 })
+        return Model { context_window: 1_000_000, max_output: 65_535, images: true, efforts, rates, ..base }
+    }
+    if id.contains("amazon.nova-pro") {
+        return Model { context_window: 300_000, max_output: 10_000, images: true, rates: .{ input: 0.8, output: 3.2, cache_read: 0.2 }, ..base }
+    }
+    let flags = std.json.object()
+    flags.push("sendMaxTokens", .Bool(false))
+    flags.push("supportsReasoningReplay", .Bool(!id.contains("moonshotai.kimi-k3")))
+    Model { compat: flags.finish(), ..base }
+}
+
+/// Without the date and the version, such as `-20251001-v1:0`, that Bedrock puts behind some names.
+priv fn claude_name(id: str) -> str {
+    let name = id.clone()
+    if (try name.find("-v1")) is .Ok(at) { name = name[..at].clone() }
+    let parts = name.split("-")
+    let last = parts[parts.len() - 1].clone()
+    if last.len() == 8 && last.starts_with("20") { name = name[..name.len() - 9].clone() }
+    name
+}
+
+priv fn scaled(rates: Rates, by: f64) -> Rates {
+    .{ input: rates.input * by, output: rates.output * by, cache_read: rates.cache_read * by, cache_write: rates.cache_write * by }
+}
