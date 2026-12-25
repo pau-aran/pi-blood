@@ -81,7 +81,8 @@ A line that starts with `/` is a command:
 In a list, typing narrows it down, Enter chooses and Escape closes it. In the lists of models and thinking levels
 Ctrl-S also makes the choice the default of new sessions.
 
-The other commands wait for a running turn to end. Copying uses `pbcopy`, `wl-copy`, `xclip` or `xsel`. Over SSH,
+The other commands wait for a running turn to end. A line that starts with `!` is a shell command, whose output the
+model gets to see; with `!!` it does not. Copying uses `pbcopy`, `wl-copy`, `xclip` or `xsel`. Over SSH,
 with `PI_CLIPBOARD_OSC52=1` and where those are missing, it also asks the terminal, by OSC 52.
 
 The view uses the terminal's own colors. `--use-theme` or the `theme` setting picks `dark`, `light` or a
