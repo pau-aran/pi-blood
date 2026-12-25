@@ -120,10 +120,9 @@ milestone is done when every documented item in its pages has a test or is liste
 
 ### Left out of milestone 12
 
-- **Extension UI.** The records of Pi's `rpc-extension-ui.md` wait for the decision on extensions. No
-  `extension_ui_request` is sent, and `extension_ui_response` is passed over. With extensions go the
-  event `extension_error`, the disposition `handled`, `cancelled: true` for a session command, and
-  extension commands in `get_commands`.
+- **Extension UI.** Of the records in Pi's `rpc-extension-ui.md`, `/mcp` sends `notify`, `select` and `input`. The others wait
+  for extensions, with the event `extension_error`, `cancelled: true` for a session command, and extension commands in
+  `get_commands`.
 - **Queries during a run.** `get_entries`, `get_tree` and `get_fork_messages` wait for the end of the run if the session is
   not saved. For a saved one a change of model, level or name is answered at once but shows there only with the next message.
 - **RPC without a key.** Without a key for any model pi_blood does not start; Pi starts with a model named `unknown`.
