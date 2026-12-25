@@ -1,0 +1,112 @@
+/// The two APIs of OpenRouter that make images. Each image is paid for, so a request is not sent again by itself.
+/// https://openrouter.ai/docs/guides/overview/multimodal/image-generation
+namespace pi_blood.ai.special
+
+/// An endpoint of its own for images.
+fn make_images(task: Task, context: std.json.Value, aspect_ratio: str, size: str, mut outcome: Outcome) needs { http.Client, std.tasks.Tasks } fails { pi_blood.ai.provider.Failure } {
+    let texts: Vec<str> = []
+    let references: Vec<std.json.Value> = []
+    for block in items_of(member(context, "input")) { if text_of(block, "type") == "text" { texts.push(text_of(block, "text")) } else { references.push(image_part(block)) } }
+    let prompt = std.text.join(texts, "\n\n").trim().clone()
+    if prompt.is_empty() { fail trouble("An image needs a text that says what to make") }
+    let body: Vec<(str, std.json.Value)> = [("model", .Str(task.model.id.clone())), ("prompt", .Str(prompt)), ("response_format", .Str("b64_json"))]
+    if !aspect_ratio.is_empty() { body.push(("aspect_ratio", .Str(aspect_ratio.clone()))) }
+    if !size.is_empty() { body.push(("resolution", .Str(size.clone()))) }
+    if !references.is_empty() { body.push(("input_references", list(references))) }
+    let reply = post(task, "images", object(body), [], 0)?
+    read_usage(task, member(reply, "usage"), mut outcome)
+    // Here the price may stand alone.
+    if member(member(reply, "usage"), "is_byok").is_null() && member(member(reply, "usage"), "cost").as_f64() is .Some(price) && price >= 0.0 {
+        if outcome.usage.clone() is .Some(usage) {
+            usage.cost.total = price
+            usage.cost.from_provider = .Some(true)
+            outcome.usage = .Some(usage)
+        }
+    }
+    let refused = error_text(reply)
+    if !refused.is_empty() { fail trouble(refused) }
+    let images: Vec<std.json.Value> = []
+    for item in items_of(member(reply, "data")) {
+        let data = text_of(item, "b64_json")
+        if data.is_empty() { continue }
+        if image_of_url(data) is .Some(image) { images.push(image); continue }
+        let kind = text_of(item, "media_type").trim().clone()
+        if kind.is_empty() { fail trouble("an image came without its type") }
+        images.push(object([("type", .Str("image")), ("mimeType", .Str(kind)), ("data", .Str(data))]))
+    }
+    if images.is_empty() { fail trouble("there is no image in the answer") }
+    outcome.fields.push(("output", list(images)))
+}
+
+/// Chat models that answer with images.
+fn chat_images(task: Task, context: std.json.Value, aspect_ratio: str, size: str, mut outcome: Outcome) needs { http.Client, std.tasks.Tasks } fails { pi_blood.ai.provider.Failure } {
+    let parts: Vec<std.json.Value> = []
+    for block in items_of(member(context, "input")) {
+        parts.push(if text_of(block, "type") == "text" { object([("type", .Str("text")), ("text", member(block, "text"))]) } else { image_part(block) })
+    }
+    let writes = items_of(member(task.entry, "output")).any({ kind => kind.as_str() == .Some("text") })
+    let kinds: Vec<std.json.Value> = if writes { [.Str("image"), .Str("text")] } else { [.Str("image")] }
+    let body: Vec<(str, std.json.Value)> = [
+        ("model", .Str(task.model.id.clone())), ("messages", list([object([("role", .Str("user")), ("content", list(parts))])])),
+        ("stream", .Bool(false)), ("modalities", list(kinds)),
+    ]
+    let form: Vec<(str, std.json.Value)> = []
+    if !aspect_ratio.is_empty() { form.push(("aspect_ratio", .Str(aspect_ratio.clone()))) }
+    if !size.is_empty() { form.push(("image_size", .Str(size.clone()))) }
+    if !form.is_empty() { body.push(("image_config", object(form))) }
+    let reply = post(task, "chat/completions", object(body), [], 0)?
+    if !text_of(reply, "id").is_empty() { outcome.fields.push(("responseId", member(reply, "id"))) }
+    read_usage(task, member(reply, "usage"), mut outcome)
+    let choices = items_of(member(reply, "choices"))
+    let refused = if choices.is_empty() { "" } else { error_text(choices[0]) }
+    if refused.is_empty() { refused = error_text(reply) }
+    if !refused.is_empty() { fail trouble(refused) }
+    if choices.is_empty() { fail trouble("the answer is empty") }
+    let reason = text_of(choices[0], "finish_reason")
+    if !(reason is "" | "stop" | "end") {
+        let own = text_of(choices[0], "native_finish_reason")
+        fail trouble("the model stopped early: $reason${if own.is_empty() || own == reason { "" } else { " ($own)" }}")
+    }
+    let message = member(choices[0], "message")
+    let output: Vec<std.json.Value> = []
+    if !text_of(message, "content").is_empty() { output.push(object([("type", .Str("text")), ("text", member(message, "content"))])) }
+    for image in items_of(member(message, "images")) {
+        let url = member(image, "image_url")
+        if image_of_url(url.as_str() ?? text_of(url, "url")) is .Some(found) { output.push(found) }
+    }
+    outcome.fields.push(("output", list(output)))
+}
+
+priv fn image_part(block: std.json.Value) -> std.json.Value { object([("type", .Str("image_url")), ("image_url", object([("url", .Str(data_url(block)))]))]) }
+
+priv fn image_of_url(url: str) -> Option<std.json.Value> {
+    if !url.starts_with("data:") { return .None }
+    let pair = std.text.split_once(url, ";base64,") catch { std.NotFound { .. } => return .None }
+    if pair.after.is_empty() { return .None }
+    .Some(object([("type", .Str("image")), ("mimeType", .Str(pair.before[5..].clone())), ("data", .Str(pair.after.clone()))]))
+}
+
+/// Tokens of images can have a price of their own.
+priv fn read_usage(task: Task, reported: std.json.Value, mut outcome: Outcome) {
+    if !reported.is_object() { return }
+    let details = member(reported, "prompt_tokens_details")
+    let cache_write = tokens(details, "cache_write_tokens")
+    let cached = tokens(details, "cached_tokens")
+    let cache_read = if cache_write > 0 { cached.saturating_sub(cache_write) } else { cached }
+    let written = member(reported, "completion_tokens_details")
+    let usage = pi_blood.ai.message.Usage {
+        input: tokens(reported, "prompt_tokens").saturating_sub(cache_read + cache_write), output: tokens(reported, "completion_tokens"),
+        cache_read, cache_write, reasoning: .Some(tokens(written, "reasoning_tokens")),
+    }
+    usage.cost = task.model.cost(usage)
+    if member(written, "image_tokens").as_u64() is .Some(count) {
+        outcome.image_tokens = .Some(count)
+        if member(member(task.entry, "cost"), "imageOutput").as_f64() is .Some(rate) {
+            let more = (rate - task.model.rates.output) * std.num.min(count, usage.output).to_f64() / 1_000_000.0
+            usage.cost.output += more
+            usage.cost.total += more
+        }
+    }
+    pi_blood.ai.provider.read_billed(mut usage, std.json.Cursor.new(reported.encode()))
+    outcome.usage = .Some(usage)
+}

@@ -66,10 +66,9 @@ milestone is done when every documented item in its pages has a test or is liste
 
 - `auth.json`: OAuth credentials are passed over until the decision on subscription sign-in. With them go
   `auth print-bearer-token`, `--no-browser`, `ANTHROPIC_OAUTH_TOKEN`, Anthropic's workload identity federation and Radius.
-- `models.json`: image and decision models and their overrides, which only `codemode` can call; `oauth`; `inputLimits`, which changes no request in Pi either;
-  `promptCache`, as caches are not kept warm; and `cost.imageOutput`.
-- Providers that only sign in with a subscription: GitHub Copilot, OpenAI Codex, Google AI Ultra and Radius; and TypeSafe, which has
-  no chat models. OpenRouter's list of the models that a key may use is not fetched.
+- `models.json`: `oauth`; `inputLimits`, which changes no request in Pi either;
+  `promptCache`, as caches are not kept warm; and the APIs `pi-decision` and `pi-image`, which are Pi's own service.
+- Providers that only sign in with a subscription: GitHub Copilot, OpenAI Codex, Google AI Ultra and Radius. OpenRouter's list of the models that a key may use is not fetched.
 - Models: `rank` and `label`, which only extensions set, and catalog updates from pi.dev (`pi update --models`): the
   list of built-in models is part of the program (`tools/catalog.py` writes it), and other ids of a provider work without being on it.
 - Environment: `PI_OFFLINE`, `PI_SKIP_VERSION_CHECK`, `PI_SELF_UPDATE_COMMAND`, `PI_PACKAGE_DIR` and `PI_RADIUS_GATEWAY` are
@@ -123,7 +122,7 @@ milestone is done when every documented item in its pages has a test or is liste
 
 - **Extension UI.** The records of Pi's `rpc-extension-ui.md` wait for the decision on extensions. No
   `extension_ui_request` is sent, and `extension_ui_response` is answered as an unknown command. With extensions go the
-  events `extension_error` and `entry_appended`, the disposition `handled`, `cancelled: true` for a session command, and
+  event `extension_error`, the disposition `handled`, `cancelled: true` for a session command, and
   extension commands in `get_commands`.
 - **Commands during a run.** The model, the thinking level, the session name, `set_auto_compaction`, `set_auto_retry` and
   the entries of an unsaved session wait until the run ends, because the run holds the conversation.
@@ -152,7 +151,8 @@ milestone is done when every documented item in its pages has a test or is liste
   that is not trusted yet does not ask; `-a` shows the project's part. Git's own output is not passed on. Packages for one
   run with `-e git:…` are not fetched.
 - **Codemode.** Scripts are Blood, so those that Pi's documents show do not run. They start slower, as they are compiled, and
-  none run without the `blood` toolchain.
+  none run without the `blood` toolchain. The functions have Blood's names, so a call to a model shows as
+  `models.generate_images` where Pi has `models.generateImages`.
 
 ## Verified on 2026-12-24 with Blood 0.0.22
 

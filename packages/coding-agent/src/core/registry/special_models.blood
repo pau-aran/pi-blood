@@ -1,0 +1,114 @@
+/// Image and decision models, which only scripts call. They stay as the JSON that `models.json` writes them in, since
+/// scripts get them so (Pi's docs/models-configuration.md).
+namespace pi_blood.coding_agent.registry
+
+/// The built-in ones with the user's changes, then the user's. `config` is the `providers` object.
+fn special_models(config: std.json.Value, mut warnings: Vec<str>) -> Vec<std.json.Value> {
+    let models: Vec<std.json.Value> = []
+    for model in pi_blood.ai.special.known_models() { models.push(changed(model, member(config, text_at(model, "provider") ?? ""))) }
+    let .Object { keys, values } = config else { return models }
+    for i in 0..keys.len() {
+        let .List { items } = member(values[i], "models") else { continue }
+        for at in 0..items.len() {
+            let kind = text_at(items[at], "type") ?? "chat"
+            if kind == "chat" { continue }
+            match try special_model(keys[i], values[i], items[at], kind, models) {
+                .Ok(model) => {
+                    let same = models.find_index { other => is_same(other, kind, keys[i], text_at(model, "id") ?? "") }
+                    if same is .Some(place) { models[place] = model } else { models.push(model) }
+                },
+                .Err(BadModel { reason }) => warnings.push("models.json: skipped a model of ${keys[i]}: $reason"),
+            }
+        }
+    }
+    models
+}
+
+priv struct BadModel { reason: str }
+
+priv fn is_same(model: std.json.Value, kind: str, provider: str, id: str) -> bool {
+    text_at(model, "id") == .Some(id.clone()) && text_at(model, "provider") == .Some(provider.clone()) && text_at(model, "type") == .Some(kind.clone())
+}
+
+/// A built-in model with what `settings`, its provider's entry, changes.
+priv fn changed(model: std.json.Value, settings: std.json.Value) -> std.json.Value {
+    let is_decision = text_at(model, "type") == .Some("classifier")
+    let out = model.clone()
+    if text_at(settings, "baseUrl") is .Some(url) { out = with_member(out, "baseUrl", .Str(url)) }
+    if is_decision { out = with_compat(out, member(settings, "compat")) }
+    let change = member(member(settings, if is_decision { "classifierModelOverrides" } else { "imageModelOverrides" }), text_at(model, "id") ?? "")
+    let .Object { keys, values } = change else { return out }
+    for i in 0..keys.len() { out = with_member(out, keys[i], merged_deeply(member(out, keys[i]), values[i])) }
+    out
+}
+
+/// Objects are merged field by field; anything else is replaced.
+priv fn merged_deeply(old: std.json.Value, new: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = new else { return new.clone() }
+    if !old.is_object() { return new.clone() }
+    let out = old.clone()
+    for i in 0..keys.len() { out = with_member(out, keys[i], merged_deeply(member(old, keys[i]), values[i])) }
+    out
+}
+
+priv fn with_member(object: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let one = std.json.object()
+    one.push(key, value)
+    pi_blood.ai.provider.merged(object, one.finish())
+}
+
+/// Of a provider's `compat`, decision models have two fields.
+priv fn with_compat(model: std.json.Value, compat: std.json.Value) -> std.json.Value {
+    let out = member(model, "compat")
+    for key in ["imageInput", "sendImageOptInHeader"] { if compat.get_view(key) is .Some(value) { out = with_member(if out.is_null() { std.json.object().finish() } else { out }, key, value.to_owned()) } }
+    if out.is_null() { model.clone() } else { with_member(model, "compat", out) }
+}
+
+priv fn special_model(provider: str, settings: std.json.Value, entry: std.json.Value, kind: str, known: Vec<std.json.Value>) -> std.json.Value fails { BadModel } {
+    let .Some(id) = text_at(entry, "id") else { fail BadModel { reason: "it has no id" } }
+    if !(kind is "image" | "classifier") { fail BadModel { reason: "$id has the type $kind, and there are only chat, image and classifier" } }
+    let replaced = if known.find_index({ other => is_same(other, kind, provider, id) }) is .Some(at) { known[at].clone() } else { std.json.Value.Null }
+    let api = text_at(entry, "api") ?? text_at(replaced, "api") ?? ""
+    if api.is_empty() { fail BadModel { reason: "$id needs an api of its own" } }
+    if pi_blood.ai.special.kind_of_api(api) is .Some(other) && other != kind { fail BadModel { reason: "$api is an API for $other models, and $id is of the type $kind" } }
+    let url = text_at(entry, "baseUrl") ?? text_at(settings, "baseUrl") ?? text_at(replaced, "baseUrl") ?? ""
+    if url.is_empty() { fail BadModel { reason: "$id has no baseUrl" } }
+    let o = std.json.object()
+    o.push("type", .Str(kind.clone()))
+    o.push("id", .Str(id.clone()))
+    o.push("name", .Str(text_at(entry, "name") ?? id))
+    o.push("api", .Str(api))
+    o.push("provider", .Str(provider.clone()))
+    o.push("baseUrl", .Str(url))
+    o.push("input", or_else(member(entry, "input"), r#"["text"]"#))
+    o.push("cost", or_else(member(entry, "cost"), r#"{"input":0,"output":0,"cacheRead":0,"cacheWrite":0}"#))
+    if kind == "image" { o.push("output", or_else(member(entry, "output"), r#"["image"]"#)) }
+    for key in ["contextWindow", "inputLimits", "headers"] { if entry.get_view(key) is .Some(value) { o.push(key, value.to_owned()) } }
+    let model = o.finish()
+    if kind == "image" { return model }
+    if count_at(entry, "contextWindow").is_none() { fail BadModel { reason: "$id has no contextWindow" } }
+    // What the entry says goes over what its provider says.
+    let whole = with_compat(model, member(settings, "compat"))
+    if entry.get_view("compat") is .Some(own) { with_member(whole, "compat", pi_blood.ai.provider.merged(member(whole, "compat"), own.to_owned())) } else { whole }
+}
+
+priv fn or_else(value: std.json.Value, text: str) -> std.json.Value { if value.is_null() { std.json.Value.parse(text) ?? .Null } else { value.clone() } }
+
+/// The image or decision models, by `kind`, of `provider` unless that is empty.
+pub fn Registry.special_of(r: Registry, kind: str, provider: str) -> Vec<std.json.Value> {
+    [model.clone() for model in r.special if text_at(model, "type") == .Some(kind.clone()) && (provider.is_empty() || text_at(model, "provider") == .Some(provider.clone()))]
+}
+
+/// What a call to the model `entry` needs. Commands in `models.json` run now.
+pub fn Registry.ready_special(r: Registry, entry: std.json.Value) -> pi_blood.ai.special.Task needs { std.sys.Process } fails { pi_blood.ai.provider.SetupError } {
+    let cost = member(entry, "cost")
+    let model = pi_blood.ai.provider.Model {
+        provider: text_at(entry, "provider") ?? "", id: text_at(entry, "id") ?? "", api: text_at(entry, "api") ?? "", base_url: text_at(entry, "baseUrl") ?? "",
+        rates: rates_from(cost, .{}), compat: member(entry, "compat"),
+    }
+    if member(cost, "tiers") is .List { items } { model.rate_tiers = tiers_from(items.view_of()) }
+    add_headers(mut model, member(r.config, model.provider))
+    add_headers(mut model, entry)
+    let ready = r.ready(model)?
+    pi_blood.ai.special.Task { entry: entry.clone(), model: ready.model, api_key: ready.api_key }
+}

@@ -65,6 +65,7 @@ The first provider in this table with a key is the one to start with.
 | `xiaomi-token-plan-cn` | `XIAOMI_TOKEN_PLAN_CN_API_KEY` |
 | `xiaomi-token-plan-ams` | `XIAOMI_TOKEN_PLAN_AMS_API_KEY` |
 | `xiaomi-token-plan-sgp` | `XIAOMI_TOKEN_PLAN_SGP_API_KEY` |
+| `typesafe` | `TYPESAFE_API_KEY`, for [decisions in scripts](docs/codemode.md#models) only |
 
 A provider also takes ids that are not in the list, as in `openrouter/<vendor>/<model>`; they are taken to be like its usual model.
 [`models.json`](#models-and-keys) can say more about them. The Cloudflare providers also need `CLOUDFLARE_ACCOUNT_ID`, and the gateway
@@ -464,7 +465,8 @@ with `--json` it prints Pi's JSON, and with `--credentials` the key. `pi_blood a
 ```
 
 That model is `ollama/qwen2.5-coder:7b`. The fields are those of
-[Pi's reference](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models-configuration.md) for chat models;
+[Pi's reference](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models-configuration.md), also for the image and decision models
+that [scripts](docs/codemode.md#models) call;
 [PLAN.md](PLAN.md) lists what is left out. Keys and headers are written as in `auth.json`, but their commands run for every request.
 
 Programs that `pi_blood` starts see `AI_AGENT=pi` and `PI_CODING_AGENT=true`. Commands of the model's `bash` tool also see

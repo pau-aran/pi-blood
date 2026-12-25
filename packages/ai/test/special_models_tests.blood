@@ -1,0 +1,147 @@
+/// Requests of decision and image models, and what becomes of the answers.
+namespace pi_blood.ai.special
+
+priv fn json(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+/// A model with the fields in `more`.
+priv fn task_for(provider: str, api: str, id: str, more: str) -> Task {
+    let entry = json(more)
+    let model = pi_blood.ai.provider.Model {
+        provider: provider.clone(), id: id.clone(), api: api.clone(), base_url: "https://host/v1/", compat: member(entry, "compat"),
+        rates: pi_blood.ai.provider.Rates { input: 2.0, output: 10.0, cache_read: 1.0, cache_write: 0.0 },
+    }
+    Task { entry, model, api_key: "k" }
+}
+
+priv const QUESTIONS: str = r#"{"mood":{"type":"choice","instructions":"Which?","criteria":{"good":"It is good","bad":""}},"rank":{"type":"score","instructions":"How much?","criteria":["low","high"]},"ok":{"type":"bool","instructions":"Is it?","criteria":{"true":"it is","false":"it is not"}}}"#
+
+priv fn context(images: str) -> std.json.Value { json("{\"state\":{\"a\":1},\"images\":$images,\"questions\":$QUESTIONS}") }
+
+priv const PNG: str = r#"[{"type":"image","mimeType":"image/png","data":"QUJD"}]"#
+
+/// The body and headers of the only request, and what came of the answer `reply`.
+priv fn asked(task: Task, context: std.json.Value, status: u16, reply: str) -> (str, Outcome, u64) needs { std.tasks.Tasks } {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig { default_reply: .Some(.Ok { status, body: std.bytes.of_str(reply) }) }) } {
+        let is_image = kind_of_api(task.model.api) == .Some("image")
+        let outcome = if is_image { generate_images(task, context, "16:9", "2K") } else { classify(task, context) }
+        let sent = http.ClientStubCtrl.requests()
+        if sent.is_empty() { return ("", outcome, 0) }
+        let body = if sent[0].body is .Json(data) { std.text.from_utf8_lossy(data) } else { "" }
+        let extra = if sent[0].headers.get("TypeSafe-Danger-Zone-Images") is .Some(value) { " opt-in: $value" } else { "" }
+        ("${sent[0].url}$extra $body", outcome, sent.len())
+    }
+}
+
+priv const SYSTEM_ONE: str = r#"{"id":"r1","answers":{"mood":{"type":"choice","choice":"good","probabilities":{"good":0.75,"bad":0.25},"confidence":0.5},"rank":{"type":"score","score":0.5,"confidence":0.25},"ok":{"type":"noul","noul":0.75}},"usage":{"input_tokens":3000000,"output_tokens":100000,"input_tokens_details":{"cached_tokens":1000000}}}"#
+priv const ANSWERS: str = r#"{"mood":{"type":"choice","choice":"good","probabilities":{"good":0.75,"bad":0.25},"confidence":0.5},"rank":{"type":"score","score":0.5,"confidence":0.25},"ok":{"type":"bool","probability":0.75}}"#
+
+test "TypeSafe's API gets its own name for yes or no, and images beside the state" {
+    provide { std.tasks.PoolTasks } {
+        let sent_questions = QUESTIONS.replace("\"bool\"", "\"noul\"")
+        let (sent, outcome, _) = asked(task_for("typesafe", "typesafe-system-one", "jev", "{}"), context("[]"), 200, SYSTEM_ONE)
+        assert sent == "https://host/v1/systemone {\"model\":\"jev\",\"state\":{\"a\":1},\"questions\":$sent_questions}"
+        assert outcome.error == "" && object(outcome.fields).encode() == "{\"answers\":$ANSWERS,\"responseId\":\"r1\"}"
+        assert outcome.usage is .Some(usage) && usage.input == 2_000_000 && usage.cache_read == 1_000_000 && usage.cost.total == 6.0
+        let seeing = r#"{"input":["text","image"],"inputLimits":{"images":{"maxPerRequest":1}}}"#
+        let (assets, _, _) = asked(task_for("typesafe", "typesafe-system-one", "jev", seeing), context(PNG), 200, SYSTEM_ONE)
+        assert assets.starts_with(r#"https://host/v1/systemone opt-in: true {"model":"jev","state":["<image-1>",{"a":1}],"questions""#)
+        assert assets.ends_with(r#""assets":{"<image-1>":{"type":"image","format":"png","data_base64":"QUJD"}}}"#)
+        let (urls, _, _) = asked(task_for("openrouter", "typesafe-system-one", "jev", seeing), context(PNG), 200, SYSTEM_ONE)
+        assert urls.starts_with(r#"https://host/v1/systemone {"model":"jev","state":[{"type":"image_url","image_url":{"url":"data:image/png;base64,QUJD"}},{"a":1}]"#)
+        // Nothing is sent that would be refused.
+        let (_, blind, none) = asked(task_for("typesafe", "typesafe-system-one", "jev", "{}"), context(PNG), 200, SYSTEM_ONE)
+        assert none == 0 && blind.stop == .Error && blind.error == "jev does not take images"
+        let two = "${PNG.replace("]", ",")}${PNG[1..]}"
+        assert asked(task_for("typesafe", "typesafe-system-one", "jev", seeing), context(two), 200, SYSTEM_ONE).1.error == "jev takes at most 1 images, not 2"
+    }
+}
+
+test "Cloudflare puts an envelope around it" {
+    provide { std.tasks.PoolTasks } {
+        let task = task_for("cloudflare-workers-ai", "cloudflare-workers-ai-system-one", "@cf/cloudflare/clef-1", r#"{"input":["text","image"]}"#)
+        let (sent, outcome, _) = asked(task, context(PNG), 200, "{\"success\":true,\"result\":$SYSTEM_ONE}")
+        assert sent.starts_with(r#"https://host/v1/run {"model":"@cf/cloudflare/clef-1","input":{"state":{"a":1},"#) && sent.ends_with(r#""images":["data:image/png;base64,QUJD"]}}"#)
+        assert outcome.error == "" && outcome.fields[0].1.encode() == ANSWERS
+        assert asked(task, context("[]"), 200, "{\"success\":true,\"result\":{\"state\":\"Completed\",\"result\":$SYSTEM_ONE}}").1.fields[0].1.encode() == ANSWERS
+        assert asked(task, context("[]"), 200, r#"{"success":false,"errors":[{"message":"no"}]}"#).1.error == "Cloudflare refused it: no"
+    }
+}
+
+test "OpenAI's decisions are lists with names" {
+    provide { std.tasks.PoolTasks } {
+        let reply = r#"{"answers":[{"name":"mood","type":"choice","choice":"good","probabilities":[{"value":"good","probability":0.75},{"value":"bad","probability":0.25}],"confidence":0.5},{"name":"rank","type":"score","score":0.5,"confidence":0.25},{"name":"ok","type":"predicate","probability":0.75}]}"#
+        let task = task_for("openai", "openai-decisions", "m", r#"{"input":["text","image"]}"#)
+        let (sent, outcome, _) = asked(task, context("[]"), 200, reply)
+        assert sent == r#"https://host/v1/decisions {"model":"m","input":"{\"a\":1}","questions":[{"type":"choice","name":"mood","instructions":"Which?","choices":[{"value":"good","description":"It is good"},{"value":"bad"}]},{"type":"score","name":"rank","instructions":"How much?","levels":[{"label":"low"},{"label":"high"}]},{"type":"predicate","name":"ok","instructions":"Is it?\n\nTrue means: it is\nFalse means: it is not"}]}"#
+        assert object(outcome.fields).encode() == "{\"answers\":$ANSWERS}" && outcome.usage.is_none()
+        assert asked(task, context(PNG), 200, reply).0.contains(r#""input":[{"role":"user","content":[{"type":"input_text","text":"{\"a\":1}"},{"type":"input_image","image_url":"data:image/png;base64,QUJD"}]}]"#)
+        assert asked(task, context("[]"), 200, reply.replace("predicate", "refusal")).1.error == "the model refused to answer ok"
+    }
+}
+
+test "a server that fails is asked again for a decision, but not for an image" {
+    provide { std.tasks.PoolTasks } {
+        let (_, outcome, count) = asked(task_for("typesafe", "typesafe-system-one", "jev", "{}"), context("[]"), 500, r#"{"error":{"message":"busy"}}"#)
+        assert count == 3 && outcome.stop == .Error && outcome.error == "typesafe returned HTTP 500: busy" && outcome.fields[0].1.encode() == "{}"
+        let (_, image, once) = asked(task_for("openrouter", "openrouter-images", "m", "{}"), json(r#"{"input":[{"type":"text","text":"a cat"}]}"#), 500, "<html>")
+        assert once == 1 && image.error == "openrouter returned HTTP 500" && object(image.fields).encode() == r#"{"output":[]}"#
+    }
+}
+
+test "images come from an endpoint of their own or from a chat" {
+    provide { std.tasks.PoolTasks } {
+        let input = json(r#"{"input":[{"type":"text","text":"a cat"},{"type":"image","mimeType":"image/png","data":"QUJD"},{"type":"text","text":"in a hat"}]}"#)
+        let reference = r#"{"type":"image_url","image_url":{"url":"data:image/png;base64,QUJD"}}"#
+        let (sent, made, _) = asked(task_for("openrouter", "openrouter-images", "m", "{}"), input, 200, r#"{"data":[{"b64_json":"REVG","media_type":"image/webp"}],"usage":{"prompt_tokens":4,"completion_tokens":6,"cost":0.25}}"#)
+        assert sent == "https://host/v1/images {\"model\":\"m\",\"prompt\":\"a cat\\n\\nin a hat\",\"response_format\":\"b64_json\",\"aspect_ratio\":\"16:9\",\"resolution\":\"2K\",\"input_references\":[$reference]}"
+        assert object(made.fields).encode() == r#"{"output":[{"type":"image","mimeType":"image/webp","data":"REVG"}]}"# && made.usage is .Some(paid) && paid.cost.total == 0.25
+        let writer = task_for("openrouter", "openrouter-chat-images", "m", r#"{"output":["image","text"],"cost":{"imageOutput":30}}"#)
+        let reply = r#"{"id":"g1","choices":[{"finish_reason":"stop","message":{"content":"Here","images":[{"image_url":{"url":"data:image/png;base64,REVG"}}]}}],"usage":{"prompt_tokens":1000000,"completion_tokens":1000000,"completion_tokens_details":{"image_tokens":500000}}}"#
+        let (asked_chat, chat, _) = asked(writer, input, 200, reply)
+        assert asked_chat == "https://host/v1/chat/completions {\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"a cat\"},$reference,{\"type\":\"text\",\"text\":\"in a hat\"}]}],\"stream\":false,\"modalities\":[\"image\",\"text\"],\"image_config\":{\"aspect_ratio\":\"16:9\",\"image_size\":\"2K\"}}"
+        assert object(chat.fields).encode() == r#"{"responseId":"g1","output":[{"type":"text","text":"Here"},{"type":"image","mimeType":"image/png","data":"REVG"}]}"#
+        // Half of the output is images, at 30 dollars, and the other half text, at 10.
+        assert chat.usage is .Some(usage) && usage.cost.total == 22.0 && chat.image_tokens == .Some(500_000)
+        assert asked(writer, input, 200, reply.replace("\"stop\"", "\"length\"")).1.error == "the model stopped early: length"
+    }
+}
+
+priv fn reply_at(path: str, body: str) -> http.StubRoute { http.StubRoute.any(.Url { url: "https://host/$path" }, .Ok { status: 200, body: std.bytes.of_str(body) }) }
+
+test "a chat model of llama.cpp decides by the likelihood of its labels" {
+    let task = task_for("local", "llama-cpp-classify", "m", "{}")
+    let two = json(r#"{"type":"choice","instructions":"Which?","criteria":{"a":"x","b":"y"}}"#)
+    assert llama_answer(two, shares([0.0f64, 0.0f64])).encode() == r#"{"type":"choice","choice":"a","probabilities":{"a":0.5,"b":0.5},"confidence":0.0}"#
+    let three = json(r#"{"type":"score","instructions":"?","criteria":["l","m","h"]}"#)
+    assert llama_answer(three, [0.0f64, 0.0f64, 1.0f64]).encode() == r#"{"type":"score","score":2.0,"confidence":1.0}"#
+    let routes: Vec<http.StubRoute> = [
+        reply_at("apply-template", r#"{"prompt":"P<think>"}"#),
+        reply_at("completion", r#"{"completion_probabilities":[{"top_logprobs":[{"id":5,"logprob":0},{"id":6,"logprob":-1.0986122886681098}]}]}"#),
+        reply_at("tokenize", r#"{"tokens":[5]}"#),
+    ]
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig { routes }) } {
+        // Both labels are the same token here, so there is no telling them apart.
+        assert classify(task, json(r#"{"state":{},"questions":{"q":{"type":"bool","instructions":"?","criteria":{"true":"y","false":"n"}}}}"#)).error == "m has one token for two of the labels of q"
+        assert likelihoods(task, "P", [5, 6, 7], 10)?.len() == 2
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[sent.len() - 1].url == "https://host/completion"
+        assert classify(task, context(PNG)).error == "decisions by llama.cpp take no images"
+    }
+}
+
+test "what a script gives a model is checked first" {
+    assert decision_problem(context(PNG)) == ""
+    assert decision_problem(json(r#"{"state":"x"}"#)) == "`state` has to be an object"
+    assert decision_problem(json(r#"{"state":{},"questions":{}}"#)) == "`questions` has to be an object with a question for each id"
+    assert decision_problem(json(r#"{"state":{},"questions":{"q":{"type":"score","instructions":"?","criteria":{}}}}"#)).starts_with("the `criteria` of the score q")
+    assert image_problem(json(r#"{"input":[{"type":"text","text":"a"}]}"#)) == "" && image_problem(json(r#"{"input":[]}"#)) == "`input` has to be a list of texts and images"
+}
+
+test "the catalog has the models that do not chat" {
+    let models = known_models()
+    assert models.len() > 150
+    for model in models {
+        assert kind_of_api(text_of(model, "api")) == .Some(text_of(model, "type"))
+        assert text_of(model, "baseUrl").starts_with("https://") && text_of(model, "id") != ""
+    }
+}
