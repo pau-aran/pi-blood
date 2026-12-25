@@ -67,6 +67,7 @@ The first provider in this table with a key is the one to start with. Without an
 | `xiaomi-token-plan-sgp` | `XIAOMI_TOKEN_PLAN_SGP_API_KEY` |
 
 A provider also takes ids that are not in the list, as in `openrouter/<vendor>/<model>`; they are taken to be like its usual model.
+With a key for OpenRouter the list is what that key may use, asked for when a session starts, with `/model` and after `/login`.
 [`models.json`](#models-and-keys) can say more about them. The Cloudflare providers also need `CLOUDFLARE_ACCOUNT_ID`, and the gateway
 `CLOUDFLARE_GATEWAY_ID`.
 
@@ -100,7 +101,7 @@ Blood's TLS is unaudited, so use a separate key with a low spending limit.
 The model can use `read`, `bash`, `edit` and `write` in the current directory, without asking first.
 The output of a command shows while it runs; what is too long for the model is kept in a temporary file.
 `read` also shows PNG, JPEG, GIF and WebP images to models that see them. Images over 2000 by 2000 pixels or 4.5 MiB
-are made smaller first, unless `images.autoResize` is false; `images.blockImages` keeps all images from the models.
+are made smaller first, or to what `inputLimits.images.resize` in `models.json` says for the model, unless `images.autoResize` is false; `images.blockImages` keeps all images from the models.
 A path that names nothing is also tried with the look-alike spaces, apostrophes and accents that file names may have;
 only `write` takes it literally.
 `grep`, `find` and `ls` are off until a tool option or `defaultTools` in `settings.json` turns them on; they skip what `.gitignore` names.
@@ -129,7 +130,7 @@ In a terminal, `pi_blood` opens the interactive view and asks the prompt, if the
 | Page Up, Page Down, mouse wheel | Scroll; Ctrl-Home and Ctrl-End go to the ends, Ctrl-Up and Ctrl-Down to a prompt |
 
 Below the editor are the directory, the git branch and the session's name, then the tokens sent (`↑`), received (`↓`),
-read from the cache (`R`) and written to it (`W`), the share of the last request that the cache had (`CH`), the cost, and
+read from the cache (`R`) and written to it (`W`), the share of the last request that the cache had (`CH`), the cost, with `(sub)` if a subscription pays, and
 how full the context is: a warning color above 70%, an error color above 90%, and `?` after a compaction until the next
 reply. On the right are the model and its thinking level, and its provider if there are models of several.
 
@@ -172,7 +173,7 @@ A line that starts with `/` is a command:
 | `/scoped-models` | Choose and order the models that Ctrl-P goes through, at once for this session; Ctrl-S saves them as `enabledModels` |
 | `/settings` | Change settings in the settings file of the agent directory. Enter goes through the values, and typing searches |
 | `/name [name]` | Name the session, or show its name |
-| `/session` | Show the session's file, id, messages, tokens and cost |
+| `/session` | Show the session's file, id, messages, tokens and cost, and whether its prompt is kept in the provider's cache |
 | `/clone` | Go on in a copy of the session |
 | `/compact [instructions]` | Replace older messages with a summary, cancelling the turn |
 | `/import <path>` | Copy a session file to where sessions are kept and continue it |
@@ -290,6 +291,11 @@ lookup do not require trust. Trust does not sandbox tools.
 
 A request that fails for a reason that may pass, such as an overloaded provider, is sent again up to three
 times, after two, four and eight seconds. The `retry` settings change that.
+
+Anthropic forgets a cached prompt after five minutes. As in Pi, the last request is sent again for a single token shortly before
+that, for up to an hour in a run and half an hour after it, when it is likely to save at least 5 cents. `"cacheWarming"` in the
+agent directory's settings can be `"idle"`, the default, `"streaming"` for only while a run goes on, or `"off"`;
+`notices.cacheWarming` shows what it costs, and `promptCache` in `models.json` says how long another provider keeps prompts.
 
 When the context is nearly full, a summary replaces its older messages.
 

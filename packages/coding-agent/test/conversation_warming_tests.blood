@@ -1,0 +1,28 @@
+namespace pi_blood.coding_agent.conversation
+
+test "the last request goes out again for one token, until the conversation is another one" {
+    let big = stream_blocks([(r#"{"type":"text","text":""}"#, r#"{"type":"text_delta","text":"Hello"}"#)], "end_turn", 500_000)
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([big, says("x")]) } {
+        let c = start_test("/")?
+        c.auto_compact = false
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let _ = c.run_turn("one", cancel) { _ => () }?
+        let soon = pi_blood.coding_agent.cache_warming.now_ms()
+        assert c.due_request(soon) is .None && c.warming()[0].starts_with("Cache     Warming: idle. Decision in 4m ")
+
+        let .Some((kept, ready)) = c.due_request(soon + 271_000) else { fail NotFound {} }
+        let answer = pi_blood.coding_agent.cache_warming.repeat(kept, ready)
+        let http.ClientBody.Json { data } = http.ClientStubCtrl.requests()[1].body else { fail NotFound {} }
+        assert std.json.Value.parse(data)?.get("max_tokens")?.encode() == "1" && sent(1)? == sent(0)?
+        c.warmer.finish(kept.number, answer, soon + 272_000)
+        let entries = c.save_warming()
+        assert entries.len() == 1 && entries[0].get("kind")?.as_str() == .Some("cache_warm")
+        assert entries[0].get("provider")?.as_str() == .Some("anthropic") && c.save_warming().is_empty()
+        assert c.messages.len() == 2
+
+        // Without the last question the prompt would be another one.
+        c.messages.truncate(0)
+        assert c.due_request(soon + 600_000) is .None && c.warming()[0].ends_with("Inactive (conversation context changed)")
+    }
+}

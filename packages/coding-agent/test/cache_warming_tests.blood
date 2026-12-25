@@ -1,0 +1,57 @@
+namespace pi_blood.coding_agent.cache_warming
+
+priv fn request(name: str) -> pi_blood.ai.provider.Request fails { pi_blood.ai.provider.SetupError } {
+    pi_blood.ai.provider.Request { model: pi_blood.ai.provider.select_model(name)?, api_key: "k", messages: [] }
+}
+
+const MINUTE: u64 = 60_000
+
+test "a refresh is worth it for a large prompt, more so while a run goes on" {
+    // Opus: 5 dollars in, 0.5 from the cache and 6.25 into it, for a million tokens.
+    let model = pi_blood.ai.provider.Model { rates: .{ input: 5.0, output: 25.0, cache_read: 0.5, cache_write: 6.25 }, ..request("anthropic/claude-opus-5-5")?.model }
+    let d = decide(model, 100_000, false)
+    assert thousandths(d.warm_cost) == "$$0.050" && thousandths(d.miss_cost) == "$$0.575" && d.is_worth_it()
+    assert !decide(model, 100_000, true).is_worth_it() && decide(model, 200_000, true).is_worth_it()
+    assert !decide(model, 5_000, false).is_worth_it() && !decide(model, 0, false).known
+}
+
+test "a prompt is kept every nine tenths of its life, for as long as Pi would" {
+    let w = Warmer { prompt: 500_000 }
+    assert w.describe(true, 0) == "Inactive (waiting for first request)"
+    w.start(request("anthropic/claude-opus-5-5")?, 0)
+    assert w.due(269_999) is .None
+    assert w.describe(true, 0).starts_with("Decision in 4m 30s (100% continuation probability while agent is running, expected savings $$")
+    let .Some(kept) = w.due(270_000) else { fail std.NotFound {} }
+    assert w.due(270_000) is .None && w.describe(true, 270_000).starts_with("Warming cache (")
+    let reply = pi_blood.ai.message.Assistant { stop: .Stop, error: .None, ..pi_blood.ai.provider.unfinished_reply("", "anthropic", "claude-opus-5-5", 0) }
+    w.finish(kept.number, reply, 271_000)
+    assert w.spent.len() == 1 && w.due(541_000) is .Some(_)
+
+    // Between runs it ends half an hour after the request.
+    w.finish(kept.number, reply, 25 * MINUTE)
+    w.settle()
+    assert w.due(29 * MINUTE + 30_000) is .Some(_)
+    w.finish(kept.number, reply, 29 * MINUTE + 31_000)
+    assert w.describe(true, 0) == "Inactive (30-minute idle safety limit reached)"
+
+    // A computer that slept is too late.
+    w.start(request("anthropic/claude-opus-5-5")?, 0)
+    assert w.due(286_000) is .None && w.describe(true, 0) == "Inactive (cache refresh deadline missed)"
+}
+
+test "what cannot be kept is left alone" {
+    for (name, mode, reason) in [
+        ("openai/gpt-6.2-sol", Mode.Idle, "cache lifetime unavailable"), ("anthropic/claude-haiku-4-5", .Idle, "request cannot be replayed safely"),
+        ("anthropic/claude-opus-5-5", .Off, "cache warming disabled"),
+    ] {
+        let w = Warmer { mode }
+        w.start(request(name)?, 0)
+        assert w.due(MINUTE * 5) is .None && w.describe(true, 0) == "Inactive ($reason)"
+    }
+    let w = Warmer { mode: .Streaming, prompt: 1_000 }
+    w.start(request("anthropic/claude-opus-5-5")?, 0)
+    assert w.due(270_000) is .None && w.describe(true, 0).starts_with("Stopped (100% continuation probability while agent is running, expected savings ")
+    w.start(request("anthropic/claude-opus-5-5")?, 0)
+    w.settle()
+    assert w.describe(true, 0) == "Inactive (agent run settled)"
+}

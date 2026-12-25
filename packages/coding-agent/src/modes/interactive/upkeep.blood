@@ -1,0 +1,63 @@
+/// What goes on while the user does nothing: the provider's cache is kept, and OpenRouter is asked which
+/// models the key may use.
+namespace pi_blood.coding_agent.interactive
+
+/// `notices.cacheWarming`: whether to show what the cache costs.
+priv fn tells_warming(settings: pi_blood.coding_agent.settings.Settings) -> bool { setting_at(settings, "notices.cacheWarming") == "true" }
+
+/// What the request of a `usage` entry cost.
+priv fn cost_of(entry: std.json.Value) -> f64 {
+    if entry.get_view("usage") is .Some(usage) { pi_blood.coding_agent.message_json.usage_from(usage).cost.total } else { 0.0 }
+}
+
+priv const WARMED: str = "Cache warmed: $$"
+
+/// One line for all requests in a row.
+priv fn show_warmed(mut s: ViewState, cost: f64) {
+    let before = 0.0
+    if s.transcript.len() > 0 {
+        let last = s.transcript[s.transcript.len() - 1].text.clone()
+        if last.starts_with(WARMED) {
+            before = std.num.parse_f64(last[WARMED.len()..]) ?? 0.0
+            s.transcript.truncate(s.transcript.len() - 1)
+        }
+    }
+    s.transcript.push(Entry { kind: .Notice, text: "$WARMED${millionths(before + cost)}" })
+}
+
+priv fn tell_warmed(shared: std.sync.Mutex<pi_blood.coding_agent.conversation.Conversation>, entry: std.json.Value, reporter: Reporter) needs { terminal.TermWakeSys } {
+    shared.with { c =>
+        if tells_warming(c.settings) { send_update(reporter, .Warmed { cost: cost_of(entry) }) }
+        show_status(c, reporter)
+    }
+}
+
+/// With six decimals at most and three at least.
+priv fn millionths(amount: f64) -> str {
+    let units = (amount * 1_000_000.0 + 0.5).to_u64()
+    let decimals = "000000${units % 1_000_000}"
+    decimals = decimals[decimals.len() - 6..].clone()
+    while decimals.len() > 3 && decimals.ends_with("0") { decimals = decimals[..decimals.len() - 1].clone() }
+    "${units / 1_000_000}.$decimals"
+}
+
+/// Runs `body` beside the tasks that do this.
+@inline
+priv fn keeping_up(shared: std.sync.Mutex<pi_blood.coding_agent.conversation.Conversation>, updates: std.sync.Channel<Update>, wake: terminal.WakeChannel, body: () -> i32) -> i32
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks, terminal.TermWakeSys }
+{
+    let waker = wake.waker()
+    scope {
+        let warmer = fork {
+            let reporter = Reporter { updates: updates.sink(), waker }
+            defer close_reporter(move reporter)
+            pi_blood.coding_agent.conversation.stay_warm(shared) { entry =>
+                tell_warmed(shared, entry, reporter)
+            }
+        }
+        defer std.tasks.Task.cancel(move warmer)
+        let lister = fork { pi_blood.coding_agent.conversation.stay_listed(shared) }
+        defer std.tasks.Task.cancel(move lister)
+        body()
+    }
+}
