@@ -57,8 +57,7 @@ Not yet compared with the real Pi, so assume differences:
 - **Footer.** Pi adds a billing label for subscriptions, which are out of scope.
 - **Code.** `highlight_*.blood` colors the common languages as Pi does, apart from rare constructs.
   Ruby, PHP, C#, Kotlin, Swift, Lua and makefiles are only close, and other languages have one color.
-- **Markdown.** Control characters are dropped, where Pi passes them to the terminal. Links are never
-  terminal hyperlinks (OSC 8), which Pi uses where it knows the terminal has them.
+- **Markdown.** Control characters are dropped, where Pi passes them to the terminal.
 - **Tools.** The path of a tool is in the theme's `accent`, which is red here and purple in Pi's
   theme. `Took` is shown for `bash` only; check which other tools Pi shows it for. A successful
   `edit` or `write` has no diff. Our error texts are our own.
@@ -83,13 +82,12 @@ From comparing `pi --help` and Pi's `slash-commands.md` with ours, and the lists
 - **Subscription sign-in** (OAuth) with `auth print-bearer-token`: also an open decision.
 - **Providers without a module:** Cloudflare, GitHub Copilot, OpenCode, Kimi, Meta, MiniMax, Qwen,
   Xiaomi, Moonshot China, Ant Ling, TypeSafe, llama.cpp router.
-- **Settings read by nothing:** `terminal.hyperlinks`, `terminal.trueColor`, `httpProxy`,
-  `retry.provider.maxRetries`, `retry.provider.maxRetryDelayMs`, cache warming.
+- **Settings read by nothing:** cache warming; the list in `PLAN.md` has the others.
 - **Interactive:** search in the transcript, copy of a selection, `!` commands beside a running
-  turn, theme files reloaded when they change, `/resume` switching between this directory and
+  turn, `/resume` switching between this directory and
   all, `trash` on delete, `@image` arguments in interactive mode.
 - Everything under "Left out of milestone N" in `PLAN.md`. Each entry there has its reason;
-  several reasons are limits of Blood (no proxy support, no RSA signing).
+  several reasons are limits of Blood (such as no RSA signing).
 
 ## Not verified
 

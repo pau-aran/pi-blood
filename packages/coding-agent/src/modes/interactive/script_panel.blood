@@ -1,0 +1,110 @@
+/// The panel of a `codemode` call: the script, the calls that it makes, and what it shows.
+namespace pi_blood.coding_agent.interactive
+
+priv const SCRIPT_ROWS: u64 = 10
+priv const SHOWN_CALLS: u64 = 8
+priv const SCRIPT_OUTPUT_ROWS: u64 = 5
+priv const CALL_ARGUMENTS: u64 = 80
+
+fn push_script(mut p: Panel, entry: Entry, arguments: std.json.Value) {
+    let .Some(code) = text_of_argument(arguments, "code") else {
+        pi_blood.tui.push_spans(mut p.rows, [p.bold("codemode", "toolTitle"), p.span(" ", "toolTitle"), p.span("[invalid arg]", "error")])
+        return
+    }
+    pi_blood.tui.push_spans(mut p.rows, [p.bold("codemode", "toolTitle")])
+    if !code.is_empty() {
+        let whole = pi_blood.tui.new_rows(p.width)
+        for line in pi_blood.tui.highlight_code(code.trim_end().split("\n"), "blood", p.style("mdCodeBlock"), p.theme.syntax()) { pi_blood.tui.push_spans(mut whole, line) }
+        p.first_rows(whole.rows, SCRIPT_ROWS)
+    }
+    p.script_calls(entry)
+    let output = if entry.kind == .ToolRunning { "" } else { without_script_header(shown_output(entry, p.display)).trim().clone() }
+    if !output.is_empty() {
+        p.gap()
+        let whole = pi_blood.tui.new_rows(p.width)
+        pi_blood.tui.push_spans(mut whole, [p.span(output, if entry.kind == .ToolFailed { "error" } else { "toolOutput" })])
+        p.first_rows(whole.rows, SCRIPT_OUTPUT_ROWS)
+        let file = detail(entry, "fullOutputPath").and_then({ move path => path.as_str() })
+        if file is .Some(path) && !p.display.full_output { p.text("Full output: $path", "muted") }
+    }
+    p.timer(entry)
+}
+
+/// How long a call has run, or took.
+fn Panel.timer(mut p: Panel, entry: Entry) {
+    if entry.kind == .ToolRunning && entry.started_ns is .Some(start) {
+        p.gap()
+        p.text("Elapsed ${duration((p.display.now_ns - start) / 1_000_000)}", "muted")
+    }
+    if entry.kind != .ToolRunning && entry.took is .Some(ms) {
+        p.gap()
+        p.text("Took ${duration(ms)}", "muted")
+    }
+}
+
+/// The first `limit` of `rows`, and how many more there are.
+priv fn Panel.first_rows(mut p: Panel, rows: Vec<Vec<pi_blood.tui.StyledText>>, limit: u64) {
+    let count = if p.display.full_output { rows.len() } else { std.num.min(rows.len(), limit) }
+    for i in 0..count { p.rows.rows.push(rows[i].clone()) }
+    if count < rows.len() { p.hint_row("${rows.len() - count} more lines") }
+}
+
+/// The user sees by the color of the panel whether the script worked.
+priv fn without_script_header(text: str) -> str {
+    if !text.starts_with("Script completed\nWall time ") && !text.starts_with("Script failed\nWall time ") { return text.clone() }
+    let end = text.find("\nOutput:\n") ?? return text.clone()
+    text[end + "\nOutput:\n".len()..].clone()
+}
+
+priv fn Panel.script_calls(mut p: Panel, entry: Entry) {
+    let .Some(.List(calls)) = detail(entry, "calls") else { return }
+    if calls.len() == 0 { return }
+    p.gap()
+    let from = if p.display.full_output { 0 } else { calls.len().saturating_sub(SHOWN_CALLS) }
+    if from > 0 { p.hint_row("$from earlier calls") }
+    let total = 0.0
+    let priced: u64 = 0
+    for i in 0..calls.len() {
+        let price = calls[i].get_view("cost").and_then({ move v => v.as_f64() }) ?? 0.0
+        total += price
+        if price > 0.0 { priced += 1 }
+        if i >= from { p.script_call(calls[i], price) }
+    }
+    if priced > 1 { p.text("Model calls: ${price_text(total)}", "muted") }
+}
+
+priv fn Panel.script_call(mut p: Panel, call: std.json.Value, price: f64) {
+    let (sign, role) = match pi_blood.mcp.text_field(call, "status") {
+        "running" => ("…", "warning"),
+        "ok" => ("✓", "success"),
+        "error" => ("✗", "error"),
+        _ => ("⊘", "muted"),
+    }
+    let spans: Vec<pi_blood.tui.StyledText> = [p.span(sign, role), p.span(" ${pi_blood.tui.plain_text(pi_blood.mcp.text_field(call, "name"))}", "toolTitle")]
+    let given = pi_blood.tui.plain_text(pi_blood.mcp.text_field(call, "args"))
+    if given.len() > CALL_ARGUMENTS && !p.display.full_output { given = "${given[..given.floor_char_boundary(CALL_ARGUMENTS - 3)]}..." }
+    if !given.is_empty() { spans.push(p.span(" $given", "muted")) }
+    if call.get_view("durationMs").and_then({ move v => v.as_f64() }) is .Some(ms) {
+        let whole = (ms + 0.5).to_u64()
+        spans.push(p.span(if whole < 1000 { " ${whole}ms" } else { " ${(whole + 50) / 1000}.${(whole + 50) / 100 % 10}s" }, "dim"))
+    }
+    if price > 0.0 { spans.push(p.span(" ${price_text(price)}", "dim")) }
+    pi_blood.tui.push_spans(mut p.rows, spans)
+    let problem = pi_blood.tui.plain_text(pi_blood.mcp.text_field(call, "error"))
+    if p.display.full_output && !problem.is_empty() { p.text("    ${problem.replace("\n", "\n    ")}", "error") }
+}
+
+/// Cents, or two digits of what is less than one.
+priv fn price_text(price: f64) -> str {
+    if price >= 0.01 {
+        let cents = (price * 100.0 + 0.5).to_u64()
+        return "$$${cents / 100}.${cents / 10 % 10}${cents % 10}"
+    }
+    let zeros = ""
+    let left = price
+    while left < 0.1 {
+        left *= 10.0
+        zeros.push("0")
+    }
+    "$$0.$zeros${(left * 100.0 + 0.5).to_u64()}"
+}

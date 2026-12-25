@@ -22,19 +22,19 @@ git diff | ./pi_blood -p "Review this change"
 ```
 
 Each provider has its own key. Models are named `<provider>/<id>`, and `--list-models` shows those that the keys give access to.
-The first provider in this table with a key is the one to start with.
+The first provider in this table with a key is the one to start with. Without any key the interactive mode opens all the same, and `/login` saves one.
 
 | Provider | Key |
 |---|---|
 | `amazon-bedrock` | `AWS_BEARER_TOKEN_BEDROCK`, or AWS credentials |
 | `ant-ling` | `ANT_LING_API_KEY` |
-| `anthropic` | `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` |
+| `anthropic` | `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or `ANTHROPIC_OAUTH_TOKEN`, or a sign-in |
 | `openai` | `OPENAI_API_KEY` |
 | `azure` | `AZURE_OPENAI_API_KEY` |
 | `nvidia` | `NVIDIA_API_KEY` |
 | `deepseek` | `DEEPSEEK_API_KEY` |
 | `google` | `GEMINI_API_KEY` |
-| `google-vertex` | `GOOGLE_CLOUD_API_KEY`, or a `gcloud` sign-in |
+| `google-vertex` | `GOOGLE_CLOUD_API_KEY`, or Google Cloud credentials |
 | `openrouter` | `OPENROUTER_API_KEY` |
 | `vercel-ai-gateway` | `AI_GATEWAY_API_KEY` |
 | `xai` | `XAI_API_KEY` |
@@ -75,12 +75,23 @@ Azure also needs `AZURE_OPENAI_BASE_URL`, such as `https://<resource>.openai.azu
 are not named after their model, and `AZURE_OPENAI_API_VERSION` replaces the API version `v1`.
 
 Without a key, `google-vertex` uses what `gcloud auth application-default login` saved, or the file that
-`GOOGLE_APPLICATION_CREDENTIALS` names, and needs `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION`. Service
-account files do not work.
+`GOOGLE_APPLICATION_CREDENTIALS` names, and needs `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION`. The file can also be of a
+service account, of workload identity federation (with a token from a file, an address or AWS), or of a service account to
+act as. On a machine of Google's, `GCE_METADATA_HOST=metadata.google.internal` takes the machine's own account.
 
-Without a token, `amazon-bedrock` signs with the access keys of `AWS_PROFILE`, of the environment or of the
-default profile, or with the credentials of an EKS or ECS role. The region is `AWS_REGION`, then
-`AWS_DEFAULT_REGION`, then the profile's, then `us-east-1`.
+Without a token, `amazon-bedrock` signs with the profile that `AWS_PROFILE` names, the access keys of the environment, the default
+profile, or the credentials of an EKS or ECS role. A profile can have access keys, a role to assume, a web identity, a
+`credential_process`, or a sign-in of `aws sso login`, which is renewed when it can be. On a machine of EC2,
+`AWS_EC2_METADATA_SERVICE_ENDPOINT=http://169.254.169.254` takes the machine's own role, and so does a profile with
+`credential_source = Ec2InstanceMetadata`. The region is `AWS_REGION`, then `AWS_DEFAULT_REGION`, then the profile's, then `us-east-1`.
+`AWS_BEDROCK_FORCE_CACHE=1` caches the prompt of a model that is not recognised as Claude, and `AWS_BEDROCK_SKIP_AUTH=1` is for a
+proxy that signs by itself.
+
+Without a key, `anthropic` exchanges the token of a workload for one of Anthropic's if `ANTHROPIC_FEDERATION_RULE_ID`,
+`ANTHROPIC_ORGANIZATION_ID` and `ANTHROPIC_IDENTITY_TOKEN_FILE` are set; `ANTHROPIC_SERVICE_ACCOUNT_ID` and `ANTHROPIC_WORKSPACE_ID`
+are optional.
+
+What a cloud lends is used until five minutes before it ends, and then asked for again.
 
 Keys can also be in a file, and other models added: see [Models and keys](#models-and-keys).
 
@@ -126,6 +137,11 @@ Images in prompts and tool results are shown in Kitty, Ghostty, iTerm2 and WezTe
 `terminal.images` (`"kitty"`, `"iterm2"`, `false`) or `PI_IMAGE_PROTOCOL` decides where that is not found out, and
 `terminal.showImages` and `terminal.imageWidthCells` say whether and how wide.
 
+Where the terminal is known to open links (OSC 8), a click on a link, or on the path of a tool, opens it, and the
+address is not written out unless `markdown.showLinkUrls` is on. `terminal.hyperlinks` (`true`, `false`, `"auto"`) goes
+before `PI_HYPERLINKS` (`1`, `0`, `auto`), and that before what is found out. `terminal.trueColor` and `PI_TRUE_COLOR` do
+the same for 24-bit colors; without them the view uses 256.
+
 A paste of more than 10 lines or 1000 characters shows as a marker such as `[paste #1 +50 lines]`; the prompt gets
 the whole text.
 
@@ -146,6 +162,8 @@ A line that starts with `/` is a command:
 | Command | Action |
 |---|---|
 | `/model [provider/model]` | Switch to a model, or choose from those that have a key. Tab goes between all of them and the scoped ones |
+| `/login [provider]` | Sign in with an account or save an API key; what is typed is saved in `auth.json` |
+| `/logout [provider]` | Remove what `/login` saved |
 | `/thinking [level]` | Set how much the model thinks, or choose from the levels it has |
 | `/new` | Start a new session, cancelling the turn |
 | `/resume` | Continue another session. Tab switches between those of this directory and all; typing searches what was said, with `"phrases"` and `re:patterns`. Ctrl+S orders, Ctrl+N shows only named ones, Ctrl+R renames and Ctrl+D deletes, with the `trash` command if there is one |
@@ -175,7 +193,8 @@ messages behind asks whether to summarize them. Shift-L labels an entry, Ctrl-O 
 Ctrl-Right fold and unfold a branch or jump between branches, and Ctrl-X copies the entry.
 
 The other commands wait for a running turn to end. A line that starts with `!` is a shell command, whose output the
-model gets to see; with `!!` it does not. Copying uses `pbcopy`, `wl-copy`, `xclip` or `xsel`. Over SSH,
+model gets to see; with `!!` it does not. It runs at once, also beside a turn, whose end it then waits for to
+join the conversation. Copying uses `pbcopy`, `wl-copy`, `xclip` or `xsel`. Over SSH,
 with `PI_CLIPBOARD_OSC52=1` and where those are missing, it also asks the terminal, by OSC 52.
 
 The view is laid out as Pi's is. A header stays above the conversation: Pi's mark in three reds, the
@@ -292,9 +311,11 @@ describes the file.
 `add` and `remove` take `-l` for the project's file. `list` connects to every enabled server and exits
 with 1 if one does not work or an entry is invalid; `--json` is for programs.
 
-The model sees tools with `"exposure": "direct"` at once and finds all others with `tool_search`,
-because there is no codemode here. `--exclude-tools` and entries of `--tools` that start with `mcp__` choose among
-MCP tools too. A `--tools` list without such entries has to name `tool_search` for the model to find them. What a server logs goes to
+The model sees tools with `"exposure": "direct"` at once. The tools of other servers are for `codemode`, a tool that runs
+scripts the model writes; a server that needs it turns it on. Pi's scripts are JavaScript and ours are Blood, so this needs the
+`blood` toolchain, and without it the model finds those tools with `tool_search`. [docs/codemode.md](docs/codemode.md)
+describes the scripts and the `codemode` settings. `--exclude-tools` and entries of `--tools` that start with `mcp__` choose among
+MCP tools too. A `--tools` list without such entries has to name `codemode` or `tool_search` for the model to reach them. What a server logs goes to
 `~/.pi/agent/mcp.log`. A session that goes on in another directory gets the servers of that project in place of the
 earlier ones.
 
@@ -310,6 +331,43 @@ kept in `~/.pi/agent/mcp-auth.json`, in Pi's format, and renewed when needed. pi
 with the server, or uses `oauth.clientId`: it has no Client ID Metadata Document, so
 `"clientRegistration": "cimd"` is refused. With `"auth": { "provider": "..." }` a server gets the key of a
 model provider instead.
+
+## Packages
+
+A package brings extensions, skills, prompt templates and themes from a git repository or a local directory:
+
+```sh
+./pi_blood install git:github.com/user/repo@v1     # a tag, branch or commit; without one the newest commit
+./pi_blood install https://github.com/user/repo
+./pi_blood install ./local/path
+./pi_blood list
+./pi_blood update --extensions                     # or: update <source>
+./pi_blood remove git:github.com/user/repo
+./pi_blood config                                  # choose single resources in the terminal
+```
+
+`-l` changes the project's `.pi/settings.json` instead of the user's. Commands, the setting `packages` with its
+filters, and the directories are those of
+[Pi's page](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/packages.md), so the two
+programs see each other's packages. A package that is in the settings but not on the disk is fetched at the start,
+unless `PI_OFFLINE` is `1`.
+
+A package says what it contains in `pi.json`, or in the key `pi` of `package.json` if it is made for Pi:
+
+```json
+{ "extensions": ["./extensions"], "skills": ["./skills"], "prompts": ["./prompts/*.md"], "themes": ["./themes"] }
+```
+
+Without either, its directories `extensions/`, `skills/`, `prompts/` and `themes/` are searched. An extension is a
+Blood package, a directory with `package.blood`.
+
+What is different from Pi:
+
+- **No npm.** Blood has no registry, and pi_blood does not run npm. An `npm:` source cannot be installed or updated,
+  but what Pi has installed from npm is found.
+- **Extensions in TypeScript or JavaScript are not loaded.** They are named in a warning at the start. The skills,
+  prompt templates and themes of the same package work.
+- `update` never updates pi_blood itself or its list of models.
 
 ## Options
 
@@ -365,6 +423,9 @@ An exported page holds the whole session, with its other branches folded. Read i
 Prompts are cached at the provider. `PI_CACHE_RETENTION=long` keeps Anthropic's for an hour instead of five
 minutes, at a higher price.
 
+`HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` count, in either case of letters, and `httpProxy` in the settings of the
+agent directory stands in for the first two, also for the commands that run. The proxy has to be an `http://` one that allows tunnels (`CONNECT`).
+
 ## Models and keys
 
 Choose the model with these flags. A pattern is an id, with or without its provider, or part of an id or name;
@@ -391,12 +452,34 @@ models that take a number.
 
 A key is written as itself, as `$NAME` or `${NAME}` for a variable, or as `!command` for what a command prints
 within ten seconds; `$$` and `$!` stand for `$` and `!`. The command runs once. An `env` object next to `key` holds
-variables that count for this provider only. Sign-ins that Pi saved there are left alone but not used.
+variables that count for this provider only.
 
-`pi_blood auth login <provider>` asks for a key and saves it there, readable only by you, and `pi_blood auth logout <provider>`
-removes it. `pi_blood auth check --provider <provider>` prints `ready`, `not_ready` or `invalid` and exits with 0, 1 or 2;
-with `--json` it prints JSON. `pi_blood auth print-api-key --provider <provider>` prints the key. Both take `--model` too.
-`ANTHROPIC_AUTH_TOKEN` is sent as a bearer token.
+The file also holds sign-ins, in Pi's format and with Pi's lock: a sign-in from Pi works here and the other way around.
+Tokens are renewed when they are about to expire, and the new ones are written back.
+
+| Command | What it does |
+|---|---|
+| `pi_blood auth login <provider>` | Signs in with an account in the browser, or asks for a key if the provider has no accounts; `--api-key` always asks for a key, and `--no-browser` signs in with a device code or a code to paste |
+| `pi_blood auth logout <provider>` | Removes what is saved |
+| `pi_blood auth check --provider <provider>`, or `status` | Prints `ready`, `not_ready` or `invalid` and exits with 0, 1 or 2; takes `--json`, `--credentials`, which prints the key, and `--no-refresh` |
+| `pi_blood auth print-api-key --provider <provider>` | Prints the key |
+| `pi_blood auth print-bearer-token --provider <provider>` | Prints the token of a sign-in, good for `--min-expiry` (30m) |
+
+The last three take `--model` in place of `--provider`. `ANTHROPIC_AUTH_TOKEN` is sent as a bearer token and goes before
+`ANTHROPIC_OAUTH_TOKEN` and `ANTHROPIC_API_KEY`.
+
+A sign-in takes an OAuth client, and Pi's belong to Pi. `openai` and `openrouter` need none. For the others, register your own
+with the provider and put it in `settings.json`, or in variables such as `PI_OAUTH_XAI_CLIENT_ID`:
+
+```json
+{ "oauth": { "xai": { "clientId": "..." } } }
+```
+
+That works for `anthropic`, `openai-codex`, `github-copilot`, `google-ai-ultra`, `kimi-coding`, `meta` and `xai`. There are also
+`clientSecret`, `scope`, `authorizeUrl`, `tokenUrl`, `deviceUrl` and `redirectUri`. These count in your own settings only, not
+in those of a project. Whether a subscription accepts requests from another client is up to its provider: pi_blood says
+who it is and does not pretend to be another program. A sign-in from Pi works without a client until its token expires;
+those to `openai`, `openrouter`, `meta` and `github-copilot` can be renewed too.
 
 `models.json` in the same directory adds servers that speak a known API, and changes built-in providers:
 

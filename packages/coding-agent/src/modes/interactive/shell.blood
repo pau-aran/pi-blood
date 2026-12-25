@@ -1,7 +1,19 @@
 /// `!command` runs a command for the user and tells the model about it; `!!command` does not tell it.
+/// It runs beside the model's turn, and joins the conversation when that has ended.
 namespace pi_blood.coding_agent.interactive
 
+priv const SHELL_ROWS: u64 = 20
+/// How much of a running command's output the view keeps, in bytes.
+priv const SHELL_KEEPS: u64 = 100_000
+
 priv struct ShellLine { priv command: str, priv exclude: bool }
+
+/// What a command needs of the conversation, which the turn may have for itself.
+priv struct ShellPlace { priv session: str, priv cwd: str, priv env: std.sys.EnvMap, priv shell: pi_blood.coding_agent.settings.Shell }
+
+priv fn place_of(c: pi_blood.coding_agent.conversation.Conversation) -> ShellPlace {
+    ShellPlace { session: c.history().id.clone(), cwd: c.cwd(), env: c.env.clone(), shell: c.settings.shell.clone() }
+}
 
 priv fn read_shell(text: str) -> Option<ShellLine> {
     let rest = (try std.text.strip_prefix(text.trim(), "!")).ok()?
@@ -12,30 +24,199 @@ priv fn read_shell(text: str) -> Option<ShellLine> {
     .Some(ShellLine { command, exclude })
 }
 
-priv fn run_shell(
+priv fn is_running_shell(entry: Entry) -> bool { entry.kind == .Shell && entry.runs }
+
+/// The command stands beside the transcript, or in it.
+priv fn shell_runs(s: ViewState) -> bool {
+    s.aside.any({ entry => is_running_shell(entry) }) || s.transcript.any({ entry => is_running_shell(entry) })
+}
+
+/// Changes the entry of the running command.
+priv fn change_shell(mut s: ViewState, change: (mut Entry) -> ()) {
+    for entry in mut s.aside { if is_running_shell(entry) { change(mut entry); return } }
+    for entry in mut s.transcript { if is_running_shell(entry) { change(mut entry); return } }
+}
+
+/// Starts the command in the editor, unless one is running.
+priv fn submit_shell(mut s: ViewState) -> Request {
+    if shell_runs(s) {
+        show_warning(mut s, "A shell command is still running. Press ${key_hint(s.keys, "app.interrupt")} to cancel it first.")
+        return .None
+    }
+    let text = take_line(mut s)
+    let .Some(line) = read_shell(text) else { return .None }
+    let entry = Entry { kind: .Shell, title: line.command.clone(), text: "", excluded: line.exclude, runs: true }
+    if s.activity != .None { s.aside.push(entry) } else { s.transcript.push(entry) }
+    .RunShell(text)
+}
+
+/// Moves what ran beside a turn to its place after it.
+priv fn settle_shells(mut s: ViewState) { s.transcript.append_move(std.mem.take(mut s.aside)) }
+
+priv fn grow_shell(mut s: ViewState, chunk: str) {
+    change_shell(mut s) { mut entry =>
+        entry.text.push(chunk)
+        if entry.text.len() > SHELL_KEEPS {
+            let from = entry.text.find_from("\n", entry.text.len() - SHELL_KEEPS / 2) ?? 0
+            entry.text = entry.text[from..].clone()
+        }
+        entry.wrapped_at = 0
+    }
+}
+
+priv fn finish_shell(mut s: ViewState, run: pi_blood.coding_agent.message_json.BashExecution) {
+    change_shell(mut s) { mut entry => entry = shell_entry(run) }
+}
+
+priv fn shell_entry(run: pi_blood.coding_agent.message_json.BashExecution) -> Entry {
+    let notes: Vec<(str, str)> = []
+    if run.cancelled { notes.push(("(cancelled)", "warning")) } else if (run.exit_code ?? 0) != 0 { notes.push(("(exit ${run.exit_code ?? 0})", "error")) }
+    if run.truncated {
+        notes.push((if run.full_output_path is .Some(path) { "Output truncated. Full output: $path" } else if run.full_output_error is .Some(why) { "Output truncated. Could not save the full output: $why" } else { "Output truncated" }, "warning"))
+    }
+    Entry { kind: .Shell, title: run.command.clone(), text: run.output.clone(), excluded: run.exclude_from_context, notes }
+}
+
+/// A command between two rules. Its rows cover the whole screen, `width` and a column on either side.
+priv fn push_shell(mut r: pi_blood.tui.StyledRows, entry: Entry, width: u64, theme: pi_blood.coding_agent.theme.Theme, display: Display) {
+    let ink = theme.style(if entry.excluded { "dim" } else { "bashMode" })
+    let rule: Vec<pi_blood.tui.StyledText> = [pi_blood.tui.span("─".repeat(width + 2), ink)]
+    let inside = pi_blood.tui.new_rows(width)
+    pi_blood.tui.push_spans(mut inside, [pi_blood.tui.span("$$ ${entry.title}", tui.Style { bold: true, ..ink })])
+    let output = pi_blood.tui.plain_text(entry.text.replace("\r\n", "\n").replace("\r", "\n"))
+    let lines: Vec<str> = if output.is_empty() { [] } else { output.split("\n") }
+    let hidden = lines.len().saturating_sub(SHELL_ROWS)
+    if !lines.is_empty() {
+        let shown = pi_blood.tui.new_rows(width)
+        let from = if display.full_output { 0 } else { hidden }
+        pi_blood.tui.push_spans(mut shown, [pi_blood.tui.span("\n${std.text.join(lines[from..].to_vec(), "\n")}", theme.style("muted"))])
+        let skipped = if display.full_output { 0 } else { shown.rows.len().saturating_sub(SHELL_ROWS) }
+        for row in shown.rows[skipped..] { inside.rows.push(row.clone()) }
+    }
+    if entry.runs {
+        inside.rows.push([])
+        pi_blood.tui.push_spans(mut inside, [
+            pi_blood.tui.span(turn_of_sign(display.now_ns - (entry.started_ns ?? display.now_ns)), ink),
+            pi_blood.tui.span(" Running...${in_brackets(display.interrupt_key, "to cancel")}", theme.style("muted")),
+        ])
+    } else {
+        let has_hint = hidden > 0 && !display.output_key.is_empty()
+        if has_hint || !entry.notes.is_empty() { inside.rows.push([]) }
+        if has_hint {
+            let lead = if display.full_output { "(" } else { "... $hidden more lines (" }
+            pi_blood.tui.push_spans(mut inside, [
+                pi_blood.tui.span(lead, theme.style("muted")), pi_blood.tui.span(display.output_key, theme.style("dim")),
+                pi_blood.tui.span(if display.full_output { " to collapse)" } else { " to expand)" }, theme.style("muted")),
+            ])
+        }
+        for (text, color) in entry.notes { pi_blood.tui.push_spans(mut inside, [pi_blood.tui.span(text, theme.style(color))]) }
+    }
+    r.rows.push(rule.clone())
+    for row in inside.rows {
+        let padded: Vec<pi_blood.tui.StyledText> = [pi_blood.tui.span(" ", tui.Style {})]
+        for piece in row { padded.push(piece.clone()) }
+        r.rows.push(padded)
+    }
+    r.rows.push(rule)
+}
+
+/// Runs `body` beside a task that runs the commands sent on its first argument, one by one, until they
+/// end or its second argument is cancelled, and a task that adds them to the conversation.
+@inline
+priv fn shelling(
     conversation: std.sync.Mutex<pi_blood.coding_agent.conversation.Conversation>,
-    line: ShellLine,
-    cancel: std.tasks.CancelSource,
-    reporter: Reporter,
-)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, terminal.TermWakeSys }
+    place: std.sync.Mutex<ShellPlace>,
+    turn: std.sync.Mutex<std.tasks.CancelSource>,
+    updates: std.sync.Channel<Update>,
+    wake: terminal.WakeChannel,
+    body: (std.sync.Channel<str>, std.sync.Mutex<std.tasks.CancelSource>) -> i32,
+) -> i32
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks, terminal.TermWakeSys }
+{
+    let waker = wake.waker()
+    let lines = std.sync.Channel.new<str>(1)
+    let ended = std.sync.Channel.unbounded<(str, pi_blood.coding_agent.message_json.BashExecution)>()
+    let stop = std.sync.Mutex.new(std.tasks.CancelSource.new())
+    let status = 0i32
+    scope {
+        let runner = fork {
+            let reporter = Reporter { updates: updates.sink(), waker }
+            while (try lines.recv()).ok() is .Some(text) {
+                let .Some(line) = read_shell(text) else { continue }
+                let cancel = stop.with { source => source.share() }
+                let at = place.with { p => ShellPlace { session: p.session.clone(), cwd: p.cwd.clone(), env: p.env.clone(), shell: p.shell.clone() } }
+                let run = run_shell(at, line, cancel, reporter)
+                std.tasks.CancelSource.close(move cancel)
+                // Before the view can start the next one.
+                let _ = ended.send((at.session.clone(), run.clone()))
+                send_update(reporter, .ShellDone(run))
+            }
+            close_reporter(move reporter)
+        }
+        let recorder = fork {
+            let reporter = Reporter { updates: updates.sink(), waker }
+            // A turn has the conversation until it ends.
+            while (try ended.recv()).ok() is .Some((session, run)) { record_shell(conversation, session, run, reporter) }
+            close_reporter(move reporter)
+        }
+        status = body(lines, stop)
+        stop.with { source => source.cancel() }
+        turn.with { source => source.cancel() }
+        std.sync.Channel.close(lines)
+        std.tasks.Task.join_ok(move runner)
+        std.sync.Channel.close(ended)
+        std.tasks.Task.join_ok(move recorder)
+    }
+    std.sync.Channel.release(move lines)
+    std.sync.Channel.release(move ended)
+    std.tasks.CancelSource.close(std.sync.Mutex.into_inner(move stop))
+    status
+}
+
+priv fn run_shell(at: ShellPlace, line: ShellLine, cancel: std.tasks.CancelSource, reporter: Reporter) -> pi_blood.coding_agent.message_json.BashExecution
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, terminal.TermWakeSys }
 {
     let arguments = std.json.object()
     arguments.push("command", .Str(line.command.clone()))
-    let call = pi_blood.ai.message.ToolCall { id: "", name: if line.exclude { "!!" } else { "!" }, arguments: arguments.finish() }
-    send_update(reporter, .Agent(.ToolStart(call.clone())))
+    let call = pi_blood.ai.message.ToolCall { id: "", name: "bash", arguments: arguments.finish() }
+    let outcome = provide { std.sys.Env.Fixed(at.env.clone()) } {
+        pi_blood.coding_agent.bash_tool.run_outcome(call, at.cwd, cancel, at.shell) { chunk => send_update(reporter, .ShellOutput(chunk.clone())) }
+    }
+    if outcome.exit_code.is_none() && !outcome.cancelled {
+        // A signal ended it, or it did not start.
+        let why = pi_blood.ai.message.text_of(outcome.result.content).split("\n\n")
+        send_update(reporter, .TurnFailed(why[why.len() - 1].clone()))
+    }
+    pi_blood.coding_agent.message_json.BashExecution { states_exclusion: true, ..outcome.execution(line.command, line.exclude) }
+}
+
+priv fn record_shell(
+    conversation: std.sync.Mutex<pi_blood.coding_agent.conversation.Conversation>,
+    session: str,
+    run: pi_blood.coding_agent.message_json.BashExecution,
+    reporter: Reporter,
+)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random, terminal.TermWakeSys }
+{
     try {
         conversation.with { mut c =>
-            let live = pi_blood.coding_agent.bash_tool.LiveEnd { text: "" }
-            let outcome = provide { std.sys.Env.Fixed(c.env.clone()) } {
-                pi_blood.coding_agent.bash_tool.run_outcome(call, c.cwd(), cancel, c.settings.shell) { chunk =>
-                    send_update(reporter, .Agent(.ToolUpdate { call: call.clone(), partial: live.grow(call, chunk) }))
-                }
-            }
-            send_update(reporter, .Agent(.ToolEnd(outcome.result.clone())))
-            let _ = c.add_bash_execution(outcome.execution(line.command, line.exclude))?
+            // It says nothing to a session that has been opened since.
+            if c.history().id == session { let _ = c.add_bash_execution(run)? }
         }
     } catch {
         pi_blood.coding_agent.conversation.ConversationError { message } => send_update(reporter, .TurnFailed(message)),
+    }
+}
+
+/// Starts or stops a command for the view; `.None` for any other request.
+priv fn shell_request(request: Request, lines: std.sync.Channel<str>, stop: std.sync.Mutex<std.tasks.CancelSource>) {
+    match request {
+        .RunShell(text) => {
+            let finished = stop.with { mut source => std.mem.replace(mut source, std.tasks.CancelSource.new()) }
+            std.tasks.CancelSource.close(move finished)
+            let _ = lines.send(text.clone())
+        },
+        .StopShell => stop.with { source => source.cancel() },
+        _ => (),
     }
 }

@@ -1,11 +1,13 @@
 /// `pi_blood auth`: keeps keys and tells which are there, without a session.
 namespace pi_blood.coding_agent.auth_commands
 
-/// Saves an API key for a provider in auth.json. It is read from the terminal and not shown.
+/// Signs in to a provider with an account in the browser, or saves an API key in auth.json.
 @derive(cli.Command)
 pub struct Login {
-    @cli.Command(help: "Ask for an API key, which is the only way there is")
+    @cli.Command(conflicts: "no_browser", help: "Save an API key instead of signing in with an account")
     api_key: bool,
+    @cli.Command(help: "Do not open a browser; sign in another way if there is one, such as with a device code")
+    no_browser: bool,
     @cli.Command(positional: true, help: "Provider, such as anthropic")
     provider: str,
 }
@@ -26,10 +28,21 @@ pub struct Check {
     model: Option<str>,
     @cli.Command(help: "Print JSON")
     json: bool,
-    @cli.Command(help: "Also print the key")
+    @cli.Command(help: "Print the key too with --json, or else in place of ready")
     credentials: bool,
-    @cli.Command(help: "Accepted for Pi's sake: there are no sign-ins to refresh")
+    @cli.Command(help: "Do not renew a sign-in that has expired")
     no_refresh: bool,
+}
+
+/// Prints the token of a sign-in, which is renewed first if it expires soon.
+@derive(cli.Command)
+pub struct PrintToken {
+    @cli.Command(value_name: "NAME", help: "Provider of the token")
+    provider: Option<str>,
+    @cli.Command(value_name: "PATTERN", help: "Use the provider of this model")
+    model: Option<str>,
+    @cli.Command(value_name: "DURATION", help: "How long the token has to last, such as 30m or 1h [default: 30m]")
+    min_expiry: Option<str>,
 }
 
 /// Prints the API key that requests would use.
@@ -43,15 +56,20 @@ pub struct PrintKey {
 
 priv struct Refused { reason: str }
 
-priv const MAX_KEY_BYTES: u64 = 65536
 priv const USAGE: str = "Usage:
-  pi_blood auth login <provider> [--api-key]
+  pi_blood auth login <provider> [--api-key] [--no-browser]
   pi_blood auth logout <provider>
-  pi_blood auth check --provider <provider> | --model <model> [--json] [--credentials]
-  pi_blood auth print-api-key --provider <provider> | --model <model>"
+  pi_blood auth check --provider <provider> | --model <model> [--json] [--credentials] [--no-refresh]
+  pi_blood auth print-api-key --provider <provider> | --model <model>
+  pi_blood auth print-bearer-token --provider <provider> | --model <model> [--min-expiry <duration>]"
 
 /// Runs `words`, what follows `pi_blood auth`, and returns the exit status.
-pub fn run(words: Vec<str>, agent_dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty } {
+pub fn run(words: Vec<str>, agent_dir: str) -> u8
+    needs {
+        http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Tty,
+        std.tasks.Tasks,
+    }
+{
     try {
         if words.is_empty() || words[0] is "--help" | "-h" {
             std.sys.Stdio.write_out("$USAGE\n")?
@@ -59,15 +77,15 @@ pub fn run(words: Vec<str>, agent_dir: str) -> u8 needs { std.sys.Env, std.sys.F
         }
         let rest = words.slice(1, words.len())
         match words[0] {
-            "login" => login(cli.parse_versioned<Login>("pi_blood auth login", pi_blood.coding_agent.version.VERSION, rest)?.provider, agent_dir)?,
+            "login" => login(cli.parse_versioned<Login>("pi_blood auth login", pi_blood.coding_agent.version.VERSION, rest)?, agent_dir)?,
             "logout" => logout(cli.parse_versioned<Logout>("pi_blood auth logout", pi_blood.coding_agent.version.VERSION, rest)?.provider, agent_dir)?,
-            "check" => return check(cli.parse_versioned<Check>("pi_blood auth check", pi_blood.coding_agent.version.VERSION, rest)?, agent_dir)?,
+            "check" | "status" => return check(cli.parse_versioned<Check>("pi_blood auth check", pi_blood.coding_agent.version.VERSION, rest)?, agent_dir)?,
             "print-api-key" => {
                 let args = cli.parse_versioned<PrintKey>("pi_blood auth print-api-key", pi_blood.coding_agent.version.VERSION, rest)?
                 let registry = pi_blood.coding_agent.registry.load(agent_dir, std.sys.Env.snapshot())
                 std.sys.Stdio.write_out("${api_key(registry, provider_of(registry, args.provider, args.model)?)?}\n")?
             },
-            "print-bearer-token" => fail Refused { reason: "Sign-ins are not supported, so there are no bearer tokens" },
+            "print-bearer-token" => print_token(cli.parse_versioned<PrintToken>("pi_blood auth print-bearer-token", pi_blood.coding_agent.version.VERSION, rest)?, agent_dir)?,
             other => fail Refused { reason: "Unknown command \"$other\"\n$USAGE" },
         }
         0
@@ -75,8 +93,9 @@ pub fn run(words: Vec<str>, agent_dir: str) -> u8 needs { std.sys.Env, std.sys.F
         Refused { reason } => complain(reason),
         pi_blood.ai.provider.SetupError { message } => complain(message),
         pi_blood.coding_agent.settings.InvalidSetting { message } => complain(message),
+        pi_blood.ai.oauth.SignInError { message, .. } => complain(message),
         std.sys.IoError { kind, path } => complain("$path: ${kind.message()}"),
-        usage => cli.report(usage),
+        usage => if cli.report(usage) == 0 { 0 } else { 1 },
     }
 }
 
@@ -95,58 +114,248 @@ priv fn provider_of(registry: pi_blood.coding_agent.registry.Registry, provider:
 
 /// The key of `provider`, but never a sign-in of another program that stands in for one.
 priv fn api_key(registry: pi_blood.coding_agent.registry.Registry, provider: str) -> str needs { std.sys.Process } fails { Refused, pi_blood.ai.provider.SetupError } {
+    if registry.is_signed_in(provider) { fail Refused { reason: "$provider has a sign-in, not a key; print-bearer-token prints its token" } }
     let key = registry.key(provider)?
     if pi_blood.ai.provider.is_google_credential(key) { fail Refused { reason: "$provider has a sign-in, not a key" } }
     key
 }
 
-priv fn login(provider: str, agent_dir: str)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty }
-    fails { Refused, pi_blood.coding_agent.settings.InvalidSetting, std.sys.IoError }
+/// The token of the sign-in to a provider, good for as long as asked.
+priv fn print_token(args: PrintToken, agent_dir: str)
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    fails { Refused, pi_blood.ai.provider.SetupError, std.sys.IoError }
 {
-    if !pi_blood.coding_agent.registry.load(agent_dir, std.sys.Env.snapshot()).knows(provider) { fail Refused { reason: "Unknown provider \"$provider\"" } }
-    if !std.sys.Stdio.is_tty(0) { fail Refused { reason: "auth login needs a terminal; without one, set the provider's variable or write auth.json" } }
-    let typed = std.sys.Tty.prompt_no_echo("API key for $provider: ", MAX_KEY_BYTES)?
-    save_key(provider, (try typed.to_str()).ok() ?? "", agent_dir)?
-}
-
-priv fn save_key(provider: str, typed: str, agent_dir: str)
-    needs { std.sys.Fs, std.sys.Stdio }
-    fails { Refused, pi_blood.coding_agent.settings.InvalidSetting, std.sys.IoError }
-{
-    let key = typed.trim()
-    if key.is_empty() { fail Refused { reason: "No key was given, so nothing has changed" } }
-    let path = pi_blood.coding_agent.registry.save_key(agent_dir, provider, key)?
-    std.sys.Stdio.write_out("Saved the key for $provider in $path\n")?
-}
-
-priv fn logout(provider: str, agent_dir: str)
-    needs { std.sys.Fs, std.sys.Stdio }
-    fails { pi_blood.coding_agent.settings.InvalidSetting, std.sys.IoError }
-{
-    let removed = pi_blood.coding_agent.registry.remove_credential(agent_dir, provider)?
-    std.sys.Stdio.write_out(if removed { "Removed the credentials of $provider\n" } else { "There is nothing stored for $provider\n" })?
-}
-
-priv fn check(args: Check, agent_dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let least = if args.min_expiry is .Some(text) { duration_ms(text)? } else { 30 * 60_000 }
     let registry = pi_blood.coding_agent.registry.load(agent_dir, std.sys.Env.snapshot())
-    let provider = args.provider.clone() ?? ""
-    let (state, status, detail): (str, u8, str) = try {
-        provider = provider_of(registry, args.provider, args.model)?
-        if registry.has_credential(provider) { ("ready", 0, if args.credentials { api_key(registry, provider)? } else { registry.key(provider)? }) } else { ("not_ready", 1, "There is no key for $provider") }
-    } catch {
-        Refused { reason } => ("invalid", 2, reason),
-        pi_blood.ai.provider.SetupError { message } => ("invalid", 2, message),
+    let provider = provider_of(registry, args.provider, args.model)?
+    if !registry.is_signed_in(provider) { fail Refused { reason: "$provider has no sign-in, so there is no bearer token" } }
+    std.sys.Stdio.write_out("${registry.fresh_key(provider, least)?}\n")?
+}
+
+priv fn duration_ms(text: str) -> u64 fails { Refused } {
+    let lower = std.text.ascii_lower_str(text)
+    for (unit, factor) in [("ms", 1u64), ("s", 1_000), ("m", 60_000), ("h", 3_600_000)] {
+        if lower.ends_with(unit) && (try std.num.parse_u64(lower[..lower.len() - unit.len()])).ok() is .Some(amount) { return amount.saturating_mul(factor) }
     }
-    if args.json {
-        let o = std.json.object()
-        o.push("status", .Str(state.clone()))
-        if !provider.is_empty() { o.push("provider", .Str(provider)) }
-        if status != 0 { o.push("reason", .Str(detail)) } else if args.credentials { o.push("credential", .Str(detail)) }
-        std.sys.Stdio.write_out("${o.finish().encode()}\n")?
-        return status
+    fail Refused { reason: "--min-expiry takes a duration such as 30m or 1h, not \"$text\"" }
+}
+
+priv fn login(args: Login, agent_dir: str)
+    needs {
+        http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Tty,
+        std.tasks.Tasks,
     }
-    std.sys.Stdio.write_out("$state\n")?
-    if status != 0 { std.sys.Stdio.eprintln("pi_blood: $detail") } else if args.credentials { std.sys.Stdio.write_out("$detail\n")? }
-    status
+    fails { Refused, pi_blood.ai.oauth.SignInError, pi_blood.coding_agent.settings.InvalidSetting, std.sys.IoError }
+{
+    let registry = pi_blood.coding_agent.registry.load(agent_dir, std.sys.Env.snapshot())
+    let provider = pi_blood.ai.provider.id_of(args.provider)
+    if !registry.knows(provider) { fail Refused { reason: "Unknown provider \"$provider\"\nProviders: ${std.text.join(known_providers(), ", ")}" } }
+    if !std.sys.Stdio.is_tty(0) { fail Refused { reason: "auth login needs a terminal; without one, set the provider's variable or write auth.json" } }
+    let sign_in: Option<pi_blood.ai.oauth.SignIn> = if args.api_key { .None } else { registry.sign_in_of(provider) }
+    let talk = Mutex.new(Talk { opens_browser: !args.no_browser })
+    defer { let _ = Mutex.into_inner(move talk) }
+    sign_in_with(talk, args, agent_dir, sign_in, provider)?
+}
+
+priv fn sign_in_with(talk: Mutex<Talk>, args: Login, agent_dir: str, sign_in: Option<pi_blood.ai.oauth.SignIn>, provider: str)
+    needs {
+        http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Tty,
+        std.tasks.Tasks,
+    }
+    fails { pi_blood.ai.oauth.SignInError, pi_blood.coding_agent.settings.InvalidSetting, std.sys.IoError }
+{
+    let name = pi_blood.ai.provider.name_of(provider)
+    provide { InTerminal(talk) } {
+        if sign_in is .Some(way) {
+            let method = choose_method(way, args.no_browser)?
+            let device_id = pi_blood.coding_agent.settings.device_id(agent_dir)?
+            let path = pi_blood.coding_agent.registry.save_credential(agent_dir, provider, pi_blood.ai.oauth.login(way, method, device_id)?)?
+            let done = if way.signed_in.is_empty() { "Logged in to $name" } else { way.signed_in.clone() }
+            std.sys.Stdio.write_out("$done. Credentials saved to $path\n")?
+        } else {
+            let entry = ask_for_key(talk, provider, name)?
+            let path = pi_blood.coding_agent.registry.save_credential(agent_dir, provider, entry)?
+            std.sys.Stdio.write_out("Saved API key for $name. Credentials saved to $path\n")?
+        }
+    }
+}
+
+/// The questions come from a task, because only the one that owns the terminal can hide what is typed.
+priv fn ask_for_key(talk: Mutex<Talk>, provider: str, name: str) -> std.json.Value
+    needs { pi_blood.ai.oauth.Dialog, std.sys.Stdio, std.sys.Tty, std.tasks.Tasks }
+    fails { pi_blood.ai.oauth.SignInError }
+{
+    let entry: Mutex<std.json.Value> = Mutex.new(.Null)
+    let problem = Mutex.new("")
+    let has_ended = std.sync.Latch.new(1)
+    scope {
+        let asking = fork {
+            put_key(provider, name, entry, problem)
+            has_ended.count_down()
+        }
+        while !has_ended.try_wait() {
+            let secret = talk.with { mut t => std.mem.replace(mut t.secret, .None) }
+            if secret is .Some(message) {
+                let typed = std.sys.Tty.prompt_no_echo("$message: ", MAX_KEY_BYTES) ?? std.bytes.Bytes.new()
+                talk.with { mut t => t.answered = .Some(std.text.from_utf8_lossy(typed)) }
+            }
+            std.tasks.sleep(std.time.millis(20)) ?? ()
+        }
+        std.tasks.Task.join_ok(move asking)
+    }
+    let message = Mutex.into_inner(move problem)
+    let made = Mutex.into_inner(move entry)
+    if !message.is_empty() { fail pi_blood.ai.oauth.SignInError { message } }
+    made
+}
+
+priv fn put_key(provider: str, name: str, entry: Mutex<std.json.Value>, problem: Mutex<str>) needs { pi_blood.ai.oauth.Dialog, std.tasks.Tasks } {
+    let made = pi_blood.ai.oauth.key_login(provider, name) catch {
+        pi_blood.ai.oauth.SignInError { message, .. } => {
+            problem.with { mut p => p = message.clone() }
+            return
+        },
+    }
+    entry.with { mut e => e = made.clone() }
+}
+
+priv fn known_providers() -> Vec<str> {
+    let ids = [provider.id.clone() for provider in pi_blood.ai.provider.providers()]
+    ids.sort()
+    ids
+}
+
+/// The first way, or without a browser the next one. Only the browser may be all there is.
+priv fn choose_method(way: pi_blood.ai.oauth.SignIn, no_browser: bool) -> pi_blood.ai.oauth.Method needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let at: u64 = if no_browser && way.methods.len() > 1 { 1 } else { 0 }
+    let (method, _) = way.methods[at]
+    if !no_browser && way.methods.len() > 1 {
+        std.sys.Stdio.write_out("To use \"${way.methods[1].1}\" instead, run \"pi_blood auth login ${way.provider} --no-browser\"\n")?
+    }
+    method
+}
+
+/// A sign-in in a plain terminal. `answered` waits for whoever asked, and `ids` are the choices on
+/// offer. `secret` is a question whose answer must not be shown.
+priv struct Talk { opens_browser: bool, answered: Option<str> = .None, ids: Vec<str> = [], waits: bool = false, secret: Option<str> = .None, typed: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+priv const MAX_KEY_BYTES: u64 = 65536
+
+priv layer InTerminal(talk: Mutex<Talk>): pi_blood.ai.oauth.Dialog needs { std.sys.Poll, std.sys.Process, std.sys.Stdio } {
+    fn show(event: pi_blood.ai.oauth.Event) { show_event(talk, event) }
+    fn answer() -> Option<str> {
+        talk.with { mut t =>
+            let known = std.mem.replace(mut t.answered, .None)
+            if known.is_some() || !t.waits { known } else { typed_answer(mut t) }
+        }
+    }
+}
+
+priv fn typed_answer(mut t: Talk) -> Option<str> needs { std.sys.Poll, std.sys.Stdio } {
+    let .Some(line) = pi_blood.coding_agent.mcp_commands.typed_line(mut t.typed) else { return .None }
+    if t.ids.is_empty() { return .Some(line) }
+    let number = std.num.parse_u64(line) ?? 0
+    if number >= 1 && number <= t.ids.len() { return .Some(t.ids[number - 1].clone()) }
+    std.sys.Stdio.eprintln("Enter a number from 1 to ${t.ids.len()}.")
+    .None
+}
+
+priv fn show_event(talk: Mutex<Talk>, event: pi_blood.ai.oauth.Event) needs { std.sys.Process, std.sys.Stdio } {
+    let opens = talk.with { mut t =>
+        t.ids = []
+        t.waits = event is .Paste { .. } | .Ask { .. } | .Choose { .. }
+        t.opens_browser
+    }
+    match event {
+        .Page { url, hint } => {
+            std.sys.Stdio.eprintln("Open this URL to sign in:\n  $url")
+            if !hint.is_empty() { std.sys.Stdio.eprintln(hint) }
+            if opens { let _ = pi_blood.coding_agent.mcp.open_browser(url) }
+        },
+        .Code { url, code } => {
+            std.sys.Stdio.eprintln("Open $url and enter code: $code")
+            if opens { let _ = pi_blood.coding_agent.mcp.open_browser(url) }
+            std.sys.Stdio.eprintln("Waiting for authentication...")
+        },
+        .Progress(text) => std.sys.Stdio.eprintln(text),
+        .Info { message, name, url } => std.sys.Stdio.eprintln("$message\n  $name: $url"),
+        .Paste { message, example } | .Ask { message, example } => std.sys.Stdio.eprintln(if example.is_empty() { "$message" } else { "$message ($example)" }),
+        .Secret(message) => talk.with { mut t => t.secret = .Some(message.clone()) },
+        .Choose { message, choices } => {
+            std.sys.Stdio.eprintln(message)
+            for i in 0..choices.len() { std.sys.Stdio.eprintln("  ${i + 1}. ${choices[i].1}") }
+            std.sys.Stdio.eprintln("Select 1-${choices.len()}:")
+            talk.with { mut t => t.ids = [id.clone() for (id, _) in choices] }
+        },
+    }
+}
+
+priv fn logout(named: str, agent_dir: str)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { Refused, pi_blood.coding_agent.settings.InvalidSetting, std.sys.IoError }
+{
+    let provider = pi_blood.ai.provider.id_of(named)
+    let kinds = pi_blood.coding_agent.registry.stored_kinds(agent_dir)?
+    let name = pi_blood.ai.provider.name_of(provider)
+    let is_stored = kinds.any({ kind => kind.0 == provider })
+    if !is_stored && pi_blood.ai.provider.find_provider(provider).is_none() {
+        let ids = [id.clone() for (id, _) in kinds]
+        ids.sort()
+        fail Refused { reason: "Unknown provider \"$provider\"\nStored credentials: ${if ids.is_empty() { "none" } else { std.text.join(ids, ", ") }}" }
+    }
+    let text = match pi_blood.coding_agent.registry.remove_credential(agent_dir, provider)? {
+        .None => "No stored credentials for $name. Environment variables and models.json are unchanged.",
+        .Some("oauth") => "Logged out of $name.",
+        .Some(_) => "Removed stored API key for $name. Environment variables and models.json are unchanged.",
+    }
+    std.sys.Stdio.write_out("$text\n")?
+}
+
+/// What Pi's programs look for in the answer: `status`, and `reason` unless it is ready.
+priv struct Answer { status: str, exit: u8, provider: str, reason: str = "", key: str = "", kind: str = "api_key" }
+
+priv fn check(args: Check, agent_dir: str) -> u8
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    if args.provider.is_none() && args.model.is_none() {
+        std.sys.Stdio.eprintln("pi_blood: Give --provider <provider> or --model <model>")
+        return 2
+    }
+    let answer = readiness(args, pi_blood.coding_agent.registry.load(agent_dir, std.sys.Env.snapshot()))
+    let shown = answer.exit == 0 && args.credentials
+    if !args.json {
+        std.sys.Stdio.write_out("${if shown { answer.key } else { answer.status }}\n")?
+        return answer.exit
+    }
+    let o = std.json.object()
+    o.push("status", .Str(answer.status.clone()))
+    o.push("provider", .Str(answer.provider.clone()))
+    if answer.exit == 0 { o.push("authType", .Str(answer.kind.clone())) } else { o.push("reason", .Str(answer.reason.clone())) }
+    if shown { o.push("credentials", .Str(answer.key.clone())) }
+    std.sys.Stdio.write_out("${o.finish().encode()}\n")?
+    answer.exit
+}
+
+/// Tries what a request would use, so a command runs and a sign-in is renewed, unless `args` say not to.
+priv fn readiness(args: Check, registry: pi_blood.coding_agent.registry.Registry) -> Answer
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+{
+    let broken = Answer { status: "invalid", exit: 2, provider: args.provider.clone() ?? args.model.clone() ?? "", reason: "invalid_state" }
+    let provider = broken.provider.clone()
+    if args.model is .Some(pattern) {
+        let chosen = registry.choose(pattern, args.provider) catch { pi_blood.ai.provider.SetupError { .. } => return broken }
+        provider = chosen.model.provider.clone()
+    }
+    if registry.warnings.any({ warning => warning.contains("models.json") && !warning.starts_with("models.json: skipped") }) { return Answer { provider, ..broken } }
+    let missing = Answer { status: "not_ready", exit: 1, provider: provider.clone(), reason: "credentials_not_configured" }
+    if !registry.knows(provider) { return Answer { reason: "provider_not_found", ..missing } }
+    if !registry.has_credential(provider) { return missing }
+    if registry.is_signed_in(provider) {
+        let token = try { if args.no_refresh { registry.key(provider)? } else { registry.fresh_key(provider)? } } catch { pi_blood.ai.provider.SetupError { .. } => return Answer { provider, ..broken } }
+        return Answer { status: "ready", exit: 0, provider, key: token, kind: "oauth" }
+    }
+    let key = registry.key(provider) catch { pi_blood.ai.provider.SetupError { .. } => return missing }
+    if args.credentials && pi_blood.ai.provider.is_google_credential(key) { return Answer { reason: "credential_not_available", ..missing } }
+    Answer { status: "ready", exit: 0, provider, key }
 }

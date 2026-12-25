@@ -14,52 +14,33 @@ pub fn configured(model: Model, key: str) -> Model needs { std.sys.Env } fails {
 }
 
 /// What `provider` can use in place of a key, from the files of its vendor's own tools. It goes where the
-/// key would, and only the provider's API reads it.
+/// key would. If it is a recipe, `cloud.resolve` has to follow it first.
 pub fn saved_sign_in(provider: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { SetupError } {
     match provider {
-        "google-vertex" => google_credential()?,
+        "google-vertex" => pi_blood.ai.cloud.google_recipe()?,
         "amazon-bedrock" => pi_blood.ai.aws.credential()?,
+        "anthropic" => pi_blood.ai.cloud.anthropic_recipe(),
         _ => .None,
     }
 }
 
 /// The catalog's address is only where a model is served without a region of the user's own.
-priv fn bedrock_endpoint(model: Model, key: str) -> Model needs { std.sys.Env } {
-    if !model.base_url.starts_with("https://bedrock-runtime.") || !model.base_url.contains(".amazonaws.com") { return model.clone() }
-    let named = if pi_blood.ai.aws.is_credential(key) { std.json.Cursor.new(key).str_or("region", "") ?? "" } else { pi_blood.ai.aws.chosen_region() ?? "" }
-    if named.is_empty() { return model.clone() }
-    Model { base_url: "https://bedrock-runtime.$named.${pi_blood.ai.aws.domain(named)}", ..model.clone() }
+priv fn bedrock_endpoint(served: Model, key: str) -> Model needs { std.sys.Env } {
+    let model = served.clone()
+    if std.sys.Env.var("AWS_BEDROCK_FORCE_CACHE") == .Some("1") {
+        let forced = std.json.object()
+        forced.push("forceCachePoints", .Bool(true))
+        model.compat = merged(if model.compat.is_object() { model.compat.clone() } else { std.json.object().finish() }, forced.finish())
+    }
+    if pi_blood.ai.aws.host_region(model.base_url).is_empty() { return model }
+    let named = pi_blood.ai.aws.arn_region(model.id)
+    if named.is_empty() { named = if pi_blood.ai.aws.is_credential(key) { std.json.Cursor.new(key).str_or("region", "") ?? "" } else { pi_blood.ai.aws.chosen_region() ?? "" } }
+    if named.is_empty() { return model }
+    Model { base_url: "https://bedrock-runtime.$named.${pi_blood.ai.aws.domain(named)}", ..model }
 }
 
 /// Whether a key is really a file of Google's Application Default Credentials.
 pub fn is_google_credential(key: str) -> bool { key.trim().starts_with("{") }
-
-/// The credential that Google's own tools would find:
-/// https://cloud.google.com/docs/authentication/application-default-credentials
-priv fn google_credential() -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { SetupError } {
-    let chosen = std.sys.Env.var_non_empty("GOOGLE_APPLICATION_CREDENTIALS")
-    let home = std.sys.Env.var_non_empty("HOME") ?? ""
-    let path = chosen.clone() ?? "${std.sys.Env.var_non_empty("CLOUDSDK_CONFIG") ?? "$home/.config/gcloud"}/application_default_credentials.json"
-    let text = std.sys.Fs.read_text(path) catch {
-        _ => {
-            if chosen.is_none() { return .None }
-            fail SetupError { message: "GOOGLE_APPLICATION_CREDENTIALS names $path, which cannot be read" }
-        },
-    }
-    let _ = vertex_place()?
-    let kind = std.json.Cursor.new(text).str_or("type", "") ?? ""
-    // A service account signs with RSA, which Blood's std does not have.
-    if kind != "authorized_user" { fail SetupError { message: "google-vertex cannot use the credential of type \"$kind\" in $path; run gcloud auth application-default login, or set GOOGLE_CLOUD_API_KEY" } }
-    .Some(text)
-}
-
-/// The project and the location.
-priv fn vertex_place() -> (str, str) needs { std.sys.Env } fails { SetupError } {
-    let project = std.sys.Env.var_non_empty("GOOGLE_CLOUD_PROJECT") ?? std.sys.Env.var_non_empty("GCLOUD_PROJECT") ?? ""
-    let location = std.sys.Env.var_non_empty("GOOGLE_CLOUD_LOCATION") ?? ""
-    if project.is_empty() || location.is_empty() { fail SetupError { message: "google-vertex without a key needs GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION" } }
-    (project, location)
-}
 
 /// A key says which project it is for.
 priv fn vertex_endpoint(model: Model, key: str) -> Model needs { std.sys.Env } fails { SetupError } {
@@ -68,7 +49,7 @@ priv fn vertex_endpoint(model: Model, key: str) -> Model needs { std.sys.Env } f
         let host = if own.is_empty() { "https://aiplatform.googleapis.com" } else { own.clone() }
         return Model { base_url: "$host/v1/publishers/google", ..model.clone() }
     }
-    let (project, location) = vertex_place()?
+    let (project, location) = pi_blood.ai.cloud.google_place()?
     let host = if !own.is_empty() { own.clone() } else {
         match location {
             "global" => "https://aiplatform.googleapis.com",

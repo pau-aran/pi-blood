@@ -8,6 +8,7 @@ priv struct Decoder {
     /// Where the usage of OpenRouter says what the reply cost.
     priv bills: bool = false,
     priv open: Vec<(u64, u64)> = [],
+    priv started: bool = false,
     priv done: bool = false,
 }
 
@@ -30,6 +31,7 @@ priv fn Decoder.apply(mut d: Decoder, event: http.SseEvent) fails { std.json.Bad
     let data = std.json.Cursor.new(event.data)
     match event.event {
         "message_start" => {
+            d.started = true
             let message = data.field("message")?
             d.b.reply.identify(message.opt_str("id")?, message.opt_str("model")?)
             d.b.reply.usage.cache_write_1h = .Some(0)
@@ -98,8 +100,14 @@ priv fn Decoder.apply_stop(mut d: Decoder, data: std.json.Cursor) fails { std.js
         "end_turn" | "stop_sequence" | "pause_turn" => d.b.reply.stop = .Stop,
         "max_tokens" | "model_context_window_exceeded" => d.b.reply.stop = .Length,
         "tool_use" => d.b.reply.stop = .ToolUse,
+        "refusal" => d.fail_reply(.Error, refusal_text(data)?),
         _ => d.fail_reply(.Error, "${d.provider} stopped the reply: $reason"),
     }
+}
+
+priv fn refusal_text(data: std.json.Cursor) -> str fails { std.json.Bad } {
+    if data.field("delta")?.opt_field("stop_details")? is .Some(details) && details.opt_str("explanation")? is .Some(why) && !why.is_empty() { return why.clone() }
+    "The model refused to answer"
 }
 
 /// Counts are cumulative, and an event may leave some out.
@@ -118,12 +126,19 @@ priv fn betas(request: pi_blood.ai.provider.Request) -> str {
     if !request.tools.is_empty() && !eager_tools(request.model) { names.push("fine-grained-tool-streaming-2025-05-14") }
     let thinks = request.model.effort(request.thinking) is .Some(effort) && effort.level != .Off
     if thinks && !request.model.flag("forceAdaptiveThinking") { names.push("interleaved-thinking-2025-05-14") }
+    if !request.model.fallbacks().is_empty() { names.push("server-side-fallback-2026-07-01") }
     if checks_thinking(request.model) {
         names.push("mid-conversation-output-config-2026-07-01")
         names.push("thinking-binding-controls-2026-08-01")
     }
+    if is_sign_in_token(request.api_key) { names.push("oauth-2025-04-20") }
     std.text.join(names, ",")
 }
+
+/// Whether a key is what signing in with an account or a workload's identity brings.
+priv fn is_sign_in_token(key: str) -> bool { key.contains("sk-ant-oat") || key.starts_with("{") }
+
+priv fn token_of(key: str) -> str { if key.starts_with("{") { std.json.Cursor.new(key).str_or("access_token", "") ?? "" } else { key.clone() } }
 
 /// Streams one reply. A failure comes back in its `stop` and `error`. Cancelling the task scope aborts
 /// the reply, even mid-wait.
@@ -137,8 +152,8 @@ pub fn stream(
     let bills = pi_blood.ai.provider.is_open_router(request.model)
     let d = Decoder { b: pi_blood.ai.reply_stream.builder(reply), provider: request.model.provider.clone(), bills }
     let headers: Vec<(str, str)> = [("anthropic-version", "2023-06-01"), ("anthropic-dangerous-direct-browser-access", "true")]
-    // A bearer token is among the model's headers instead.
-    if !request.api_key.is_empty() { headers.push(("x-api-key", request.api_key.clone())) }
+    // A bearer token for others than Anthropic is among the model's headers instead.
+    if is_sign_in_token(request.api_key) { headers.push(("authorization", "Bearer ${token_of(request.api_key)}")) } else if !request.api_key.is_empty() { headers.push(("x-api-key", request.api_key.clone())) }
     if request.model.flag("sendSessionAffinityHeaders", bills) && !request.session_id.is_empty() && request.cache != .No {
         headers.push((if bills { "x-session-id" } else { "x-session-affinity" }, request.session_id.clone()))
     }
@@ -154,6 +169,8 @@ pub fn stream(
             for change in d.b.take_events() { on_event(change)? }
             d.done
         }?
+        // A stop reason is not the end: what a proxy cut off after it has no complete usage.
+        if d.started && !d.done { d.fail_reply(.Error, "the reply ended before it was complete", true) }
     } catch {
         std.json.Bad { .. } => d.fail_reply(.Error, "a tool's parameters are not valid JSON"),
         pi_blood.ai.provider.Failure { stop, error, retryable, refusal } => {

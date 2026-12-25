@@ -3,18 +3,16 @@
 namespace pi_blood.ai.bedrock
 
 priv fn encode_request(request: pi_blood.ai.provider.Request) -> str fails { std.json.Bad } {
-    let model = request.model
     let messages = pi_blood.ai.provider.replayable(request)
     let o = std.json.object()
     if !request.system.is_empty() {
         let system: Vec<std.json.Value> = [text_part(request.system)]
-        if caches(model) { system.push(cache_point(request)) }
+        if caches(request) { system.push(cache_point(request)) }
         o.push("system", list(move system))
     }
     o.push("messages", encode_messages(request, messages))
-    // The others count what they think too, and end a reply that the limit in the catalog is too small for.
-    if is_claude(model) { o.push("inferenceConfig", field("maxTokens", std.json.Value.from_u64(model.max_output))) }
-    let tools = encode_tools(request.tools, messages)?
+    o.push("inferenceConfig", field("maxTokens", std.json.Value.from_u64(request.reply_limit())))
+    let tools = encode_tools(request)?
     if !tools.is_empty() { o.push("toolConfig", field("tools", list(move tools))) }
     if thinking_fields(request) is .Some(fields) { o.push("additionalModelRequestFields", fields) }
     o.finish().encode()
@@ -31,9 +29,13 @@ priv fn is_claude(model: pi_blood.ai.provider.Model) -> bool { is_one_of(model, 
 
 const NEWEST: [str; 6] = ["opus-4-7", "opus-4-8", "opus-5", "sonnet-5", "haiku-5", "fable-5"]
 
-/// Nova caches by itself, and other models refuse a cache point.
-priv fn caches(model: pi_blood.ai.provider.Model) -> bool {
-    is_one_of(model, ["claude"]) && is_one_of(model, ["fable-5", "opus-5", "sonnet-5", "haiku-5", "-4-", "claude-3-7-sonnet", "claude-3-5-haiku"])
+/// Nova caches by itself, and other models refuse a cache point. The id of an inference profile can
+/// hide a model that takes one, so the user can insist.
+priv fn caches(request: pi_blood.ai.provider.Request) -> bool {
+    let model = request.model
+    if request.cache == .No { return false }
+    if !is_one_of(model, ["claude"]) { return model.flag("forceCachePoints") }
+    is_one_of(model, ["fable-5", "opus-5", "sonnet-5", "haiku-5", "-4-", "claude-3-7-sonnet", "claude-3-5-haiku"])
 }
 
 /// Bedrock hands these on to the model, so they are as its own vendor has them. The regions for the
@@ -55,7 +57,7 @@ priv fn thinking_fields(request: pi_blood.ai.provider.Request) -> Option<std.jso
     let adaptive = newest || is_one_of(model, ["opus-4-6", "sonnet-4-6"])
     let how = std.json.object()
     how.push("type", .Str(if adaptive { "adaptive" } else { "enabled" }))
-    if !adaptive { how.push("budget_tokens", std.json.Value.from_u64(request.budget(effort.level))) }
+    if !adaptive { how.push("budget_tokens", std.json.Value.from_u64(std.num.min(request.budget(effort.level), request.reply_limit().saturating_sub(1024)))) }
     if !government { how.push("display", .Str("summarized")) }
     if newest && !government { how.push("block_binding", field("prefix_mismatch_behavior", .Str("drop_block"))) }
     let out = std.json.object()
@@ -66,55 +68,56 @@ priv fn thinking_fields(request: pi_blood.ai.provider.Request) -> Option<std.jso
     .Some(out.finish())
 }
 
-/// Bedrock wants a definition of every tool that the conversation called, even if there are none to call now.
-priv fn encode_tools(tools: Vec<pi_blood.ai.message.ToolSpec>, messages: Vec<pi_blood.ai.message.Message>) -> Vec<std.json.Value> fails { std.json.Bad } {
+priv fn encode_tools(request: pi_blood.ai.provider.Request) -> Vec<std.json.Value> fails { std.json.Bad } {
     let out: Vec<std.json.Value> = []
-    for tool in tools { out.push(tool_spec(tool.name, tool.description, std.json.Value.parse(tool.parameters)?)) }
-    if !out.is_empty() { return out }
-    let seen: std.Set<str> = std.Set.new()
-    for m in messages {
-        if m is .ToolResult(result) && seen.insert(result.tool_name.clone()) {
-            out.push(tool_spec(result.tool_name, "No longer available.", field("type", .Str("object"))))
-        }
+    let can_be_strict = request.model.flag("supportsStrictMode")
+    for tool in request.tools {
+        let schema = std.json.Value.parse(tool.parameters)?
+        let strict = if can_be_strict && tool.strict { pi_blood.ai.strict_schema.of(schema) } else { Option<std.json.Value>.None }
+        let spec = std.json.object()
+        spec.push("name", .Str(tool.name.clone()))
+        spec.push("description", .Str(tool.description.clone()))
+        spec.push("inputSchema", field("json", if strict is .Some(exact) { exact.clone() } else { schema }))
+        if strict.is_some() { spec.push("strict", .Bool(true)) }
+        out.push(field("toolSpec", spec.finish()))
     }
     out
 }
 
-priv fn tool_spec(name: str, description: str, schema: std.json.Value) -> std.json.Value {
-    let spec = std.json.object()
-    spec.push("name", .Str(name.clone()))
-    if !description.is_empty() { spec.push("description", .Str(description.clone())) }
-    spec.push("inputSchema", field("json", schema))
-    field("toolSpec", spec.finish())
-}
-
-/// Roles have to alternate, so what follows in the same role joins the message before it. Everything
-/// up to the cache point at the end is found again by the next request.
+/// The results of one turn's calls go back together. Everything up to the cache point at the end is
+/// found again by the next request.
 priv fn encode_messages(request: pi_blood.ai.provider.Request, messages: Vec<pi_blood.ai.message.Message>) -> std.json.Value {
     let turns: Vec<std.json.Value> = []
-    let role = ""
-    let parts: Vec<std.json.Value> = []
-    for m in messages {
-        let (next, more): (str, Vec<std.json.Value>) = match m {
-            .User { content, .. } => ("user", encode_parts(content)),
-            .Assistant(reply) => ("assistant", encode_reply(request.model, reply)),
-            .ToolResult(result) => ("user", [encode_result(result)]),
+    let results: Vec<std.json.Value> = []
+    let images: Vec<std.json.Value> = []
+    for i in 0..messages.len() {
+        match messages[i] {
+            .User { content, .. } => {
+                let parts = encode_parts(content)
+                if caches(request) && i + 1 == messages.len() { parts.push(cache_point(request)) }
+                turns.push(turn("user", parts))
+            },
+            .Assistant(reply) => {
+                let parts = encode_reply(request.model, reply)
+                if !parts.is_empty() { turns.push(turn("assistant", parts)) }
+            },
+            .ToolResult(result) => {
+                results.push(encode_result(request.model, result, mut images))
+                if i + 1 < messages.len() && messages[i + 1] is .ToolResult(_) { continue }
+                results.append_move(std.mem.take(mut images))
+                if caches(request) && i + 1 == messages.len() { results.push(cache_point(request)) }
+                turns.push(turn("user", std.mem.take(mut results)))
+            },
         }
-        if next != role { close_turn(mut turns, role, mut parts) }
-        role = next
-        parts.append_move(move more)
     }
-    if caches(request.model) && role == "user" && !parts.is_empty() { parts.push(cache_point(request)) }
-    close_turn(mut turns, role, mut parts)
-    list(move turns)
+    list(turns)
 }
 
-priv fn close_turn(mut turns: Vec<std.json.Value>, role: str, mut parts: Vec<std.json.Value>) {
-    if parts.is_empty() { return }
+priv fn turn(role: str, move parts: Vec<std.json.Value>) -> std.json.Value {
     let turn = std.json.object()
     turn.push("role", .Str(role.clone()))
-    turn.push("content", list(std.mem.take(mut parts)))
-    turns.push(turn.finish())
+    turn.push("content", list(parts))
+    turn.finish()
 }
 
 priv fn cache_point(request: pi_blood.ai.provider.Request) -> std.json.Value {
@@ -132,7 +135,7 @@ priv fn encode_parts(content: Vec<pi_blood.ai.message.Part>) -> Vec<std.json.Val
             .Text(text) => if !text.trim().is_empty() { out.push(text_part(text)) },
             .Image { data, mime_type } => {
                 let image = std.json.object()
-                image.push("format", .Str(mime_type.replace("image/", "")))
+                image.push("format", .Str(mime_type.replace("image/", "").replace("jpg", "jpeg")))
                 image.push("source", field("bytes", .Str(data.clone())))
                 out.push(field("image", image.finish()))
             },
@@ -149,10 +152,20 @@ priv fn encode_reply(model: pi_blood.ai.provider.Model, reply: pi_blood.ai.messa
             .Text { text, .. } => out.push(text_part(text)),
             .Thinking { text, signature, redacted } => {
                 if !model.flag("supportsReasoningReplay", true) { continue }
+                if redacted {
+                    if !signature.is_empty() && is_base64(signature) { out.push(field("reasoningContent", field("redactedContent", .Str(signature.clone())))) }
+                    continue
+                }
+                if text.trim().is_empty() { continue }
+                // Only Claude signs its thoughts, and takes none back that are not signed.
+                if is_claude(model) && signature.trim().is_empty() {
+                    out.push(text_part(text))
+                    continue
+                }
                 let whole = std.json.object()
                 whole.push("text", .Str(text.clone()))
-                whole.push("signature", .Str(signature.clone()))
-                out.push(field("reasoningContent", if redacted { field("redactedContent", .Str(signature.clone())) } else { field("reasoningText", whole.finish()) }))
+                if is_claude(model) { whole.push("signature", .Str(signature.clone())) }
+                out.push(field("reasoningContent", field("reasoningText", whole.finish())))
             },
             .Call(call) => {
                 let use = std.json.object()
@@ -166,10 +179,26 @@ priv fn encode_reply(model: pi_blood.ai.provider.Model, reply: pi_blood.ai.messa
     out
 }
 
-priv fn encode_result(result: pi_blood.ai.message.ToolResult) -> std.json.Value {
+priv fn is_base64(text: str) -> bool { (try std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard)) is .Ok(_) }
+
+/// Claude takes only text in the result of a call that failed. Its images go into `extra`, which
+/// follows the results of the turn.
+priv fn encode_result(model: pi_blood.ai.provider.Model, result: pi_blood.ai.message.ToolResult, mut extra: Vec<std.json.Value>) -> std.json.Value {
+    let content = result.content.clone()
+    if result.is_error && is_claude(model) && content.any({ part => part is .Image { .. } }) {
+        content = []
+        extra.push(text_part("Images from the failed call ${result.call_id} of ${result.tool_name}:"))
+        let was_image = false
+        for part in result.content {
+            let is_image = part is .Image { .. }
+            if is_image { extra.append_move(encode_parts([part.clone()])) }
+            if !is_image { content.push(part.clone()) } else if !was_image { content.push(.Text("(the image is after the tool results)")) }
+            was_image = is_image
+        }
+    }
     let o = std.json.object()
     o.push("toolUseId", .Str(result.call_id.clone()))
-    o.push("content", list(encode_parts(result.content)))
+    o.push("content", list(encode_parts(content)))
     o.push("status", .Str(if result.is_error { "error" } else { "success" }))
     field("toolResult", o.finish())
 }
@@ -184,140 +213,124 @@ priv fn field(key: str, value: std.json.Value) -> std.json.Value {
 
 priv fn list(move items: Vec<std.json.Value>) -> std.json.Value { .List { items: items.items } }
 
-/// What the block being streamed is. Only a call is announced; the others show it by their first delta.
-@derive(Copy)
-priv enum Kind { Nothing, Text, Thinking, Redacted, Call }
-
-/// Turns the frames of one stream into a reply.
+/// Turns the frames of one stream into a reply. `open` pairs the numbers of the unfinished blocks
+/// with their places.
 priv struct Decoder {
-    priv reply: pi_blood.ai.message.Assistant,
+    priv b: pi_blood.ai.reply_stream.Builder,
     priv frames: Frames = Frames { data: std.bytes.Bytes.new() },
-    priv kind: Kind = .Nothing,
-    priv text: str = "",
-    priv signature: str = "",
-    priv id: str = "",
-    priv name: str = "",
-    priv bad_call: bool = false,
+    priv open: Vec<(u64, u64)> = [],
     priv done: bool = false,
 }
 
-/// The deltas in the frames that `chunk` completes. A finished block, of any kind, is reported by a
-/// `ThinkingDelta` without text; no other delta is empty.
-priv fn Decoder.push(mut d: Decoder, chunk: [u8]) -> Vec<pi_blood.ai.message.Event> {
-    let events: Vec<pi_blood.ai.message.Event> = []
+/// Reads the frames that `chunk` completes.
+priv fn Decoder.push(mut d: Decoder, chunk: [u8]) {
     d.frames.data.push_bytes(chunk)
     while !d.done {
         try {
             let .Some(frame) = next_frame(mut d.frames)? else { break }
-            d.apply(frame, mut events)?
+            d.apply(frame)?
         } catch {
-            BadFrame {} => d.end(.Error, "${d.reply.provider} sent a malformed event stream"),
-            std.json.Bad { .. } => d.end(.Error, "${d.reply.provider} sent a malformed event"),
+            BadFrame {} => d.fail_with("${d.b.reply.provider} sent a malformed event stream"),
+            std.json.Bad { .. } => d.fail_with("${d.b.reply.provider} sent a malformed event"),
         }
     }
-    events
 }
 
-priv fn Decoder.end(mut d: Decoder, stop: pi_blood.ai.message.StopReason, error: str, retryable: bool = false) {
-    d.reply.stop = stop
-    d.reply.error = .Some(error.clone())
-    d.reply.retryable = retryable
+priv fn Decoder.fail_with(mut d: Decoder, error: str, retryable: bool = false) {
+    d.b.reply.stop = .Error
+    d.b.reply.error = .Some(error.clone())
+    d.b.reply.retryable = retryable
     d.done = true
 }
 
-/// A cut-off call is dropped, as its arguments are not whole.
-priv fn Decoder.finish(move d: Decoder) -> pi_blood.ai.message.Assistant {
-    if !(d.kind is .Call) { let _ = d.close_block() }
-    d.reply
-}
-
-priv fn Decoder.apply(mut d: Decoder, frame: Frame, mut events: Vec<pi_blood.ai.message.Event>) fails { std.json.Bad } {
+priv fn Decoder.apply(mut d: Decoder, frame: Frame) fails { std.json.Bad } {
     let data = std.json.Cursor.new(frame.payload)
     if frame.failed {
         let message = data.str_or("message", "") ?? frame.payload
         let passing = frame.kind is "throttlingException" | "serviceUnavailableException" | "internalServerException" | "modelStreamErrorException"
-        d.end(.Error, "${d.reply.provider} error: $message (${frame.kind})", passing)
+        d.fail_with("${d.b.reply.provider} error: $message (${frame.kind})", passing)
         return
     }
     match frame.kind {
-        "contentBlockStart" => {
-            if d.close_block() { events.push(.ThinkingDelta("")) }
-            if data.field("start")?.opt_field("toolUse")? is .Some(call) {
-                d.kind = .Call
-                d.id = call.field("toolUseId")?.as_str()?
-                d.name = call.field("name")?.as_str()?
-            }
+        // Only a call is announced; the others show what they are by their first delta.
+        "contentBlockStart" => if data.field("start")?.opt_field("toolUse")? is .Some(call) {
+            let id = call.field("toolUseId")?.as_str()?
+            let _ = d.start(data, .Call(pi_blood.ai.message.ToolCall { id, name: call.field("name")?.as_str()?, arguments: std.json.object().finish() }))?
         },
-        "contentBlockDelta" => d.delta(data.field("delta")?, mut events)?,
-        "contentBlockStop" => if d.close_block() { events.push(.ThinkingDelta("")) },
+        "contentBlockDelta" => d.delta(data, data.field("delta")?)?,
+        "contentBlockStop" => if d.place(data)? is .Some(at) {
+            d.b.end(at)
+            d.open = d.open.filter { pair => pair.1 != at }
+        },
         "messageStop" => {
-            if d.close_block() { events.push(.ThinkingDelta("")) }
+            for (_, at) in std.mem.take(mut d.open) { d.b.end(at) }
             let reason = data.field("stopReason")?.as_str()?
-            d.reply.raw_stop = .Some(reason.clone())
+            d.b.reply.raw_stop = .Some(reason.clone())
             d.stop(reason)
         },
         // This comes last.
         "metadata" => {
-            if data.opt_field("usage")? is .Some(usage) { read_usage(mut d.reply.usage, usage)? }
+            if data.opt_field("usage")? is .Some(usage) { read_usage(mut d.b.reply.usage, usage)? }
             d.done = true
         },
         _ => {},
     }
 }
 
-priv fn Decoder.delta(mut d: Decoder, delta: std.json.Cursor, mut events: Vec<pi_blood.ai.message.Event>) fails { std.json.Bad } {
+/// The place of the unfinished block that `data` is about.
+priv fn Decoder.place(d: Decoder, data: std.json.Cursor) -> Option<u64> fails { std.json.Bad } {
+    let index = data.u64_or("contentBlockIndex", 0)?
+    for (known, at) in d.open { if known == index { return .Some(at) } }
+    .None
+}
+
+priv fn Decoder.start(mut d: Decoder, data: std.json.Cursor, block: pi_blood.ai.message.Block) -> u64 fails { std.json.Bad } {
+    let index = data.u64_or("contentBlockIndex", 0)?
+    let at = d.b.start(block)
+    d.open.push((index, at))
+    at
+}
+
+priv fn Decoder.delta(mut d: Decoder, data: std.json.Cursor, delta: std.json.Cursor) fails { std.json.Bad } {
+    let known = d.place(data)?
     if delta.opt_field("toolUse")? is .Some(call) {
-        d.text.push(call.str_or("input", "")?)
+        if known is .Some(at) { d.b.extend(at, call.str_or("input", "")?) }
     } else if delta.opt_str("text")? is .Some(text) {
-        d.kind = .Text
-        d.text.push(text)
-        if !text.is_empty() { events.push(.TextDelta(text)) }
+        d.b.extend(known ?? d.start(data, .Text { text: "" })?, text)
     } else if delta.opt_field("reasoningContent")? is .Some(thought) {
-        if thought.opt_str("redactedContent")? is .Some(data) {
-            d.kind = .Redacted
-            d.signature.push(data)
-            return
-        }
-        d.kind = .Thinking
-        d.signature.push(thought.str_or("signature", "")?)
+        let at = known ?? d.start(data, .Thinking { text: "", signature: "", redacted: false })?
         let text = thought.str_or("text", "")?
-        d.text.push(text)
-        if !text.is_empty() { events.push(.ThinkingDelta(text)) }
+        if !text.is_empty() { d.b.extend(at, text) }
+        let hidden = d.b.reply.content[at] is .Thinking { redacted: true, .. }
+        if !hidden { d.b.sign(at, thought.str_or("signature", "")?) }
+        if thought.opt_str("redactedContent")? is .Some(secret) && !secret.is_empty() {
+            if !hidden { d.b.extend(at, "[Reasoning redacted]") }
+            let sealed = if hidden { joined(d.b.signature(at), secret) } else { secret }
+            d.b.reply.content[at] = .Thinking { text: "", signature: sealed, redacted: true }
+        }
     }
 }
 
-/// Whether there was a block to close.
-priv fn Decoder.close_block(mut d: Decoder) -> bool {
-    let kind = std.mem.replace(mut d.kind, .Nothing)
-    let text = std.mem.take(mut d.text)
-    let signature = std.mem.take(mut d.signature)
-    match kind {
-        .Nothing => return false,
-        .Text => d.reply.content.push(.Text { text }),
-        .Thinking => d.reply.content.push(.Thinking { text, signature, redacted: false }),
-        .Redacted => d.reply.content.push(.Thinking { text, signature, redacted: true }),
-        .Call => {
-            let input = if text.is_empty() { "{}" } else { text }
-            if (try std.json.Value.parse(input)) is .Ok(arguments) {
-                d.reply.content.push(.Call(pi_blood.ai.message.ToolCall { id: d.id.clone(), name: d.name.clone(), arguments }))
-            } else {
-                d.bad_call = true
-            }
-        },
-    }
-    true
+/// The base64 of what two pieces of base64 say, one after the other.
+priv fn joined(first: str, second: str) -> str {
+    let all = std.enc.base64_decode_vec(std.bytes.of_str(first), .Standard) ?? []
+    let more = std.enc.base64_decode_vec(std.bytes.of_str(second), .Standard) ?? []
+    all.append_move(move more)
+    std.enc.base64_str(all, .Standard)
 }
 
 /// The usage still follows, so this does not end the reply unless it failed.
 priv fn Decoder.stop(mut d: Decoder, reason: str) {
-    d.reply.retryable = false
-    d.reply.error = .None
+    d.b.reply.retryable = false
+    d.b.reply.error = .None
     match reason {
-        "end_turn" | "stop_sequence" => { d.reply.stop = .Stop },
-        "max_tokens" | "model_context_window_exceeded" => { d.reply.stop = .Length },
-        "tool_use" if !d.bad_call => { d.reply.stop = .ToolUse },
-        "tool_use" => d.end(.Error, "${d.reply.provider} sent a tool call whose arguments are not valid JSON"),
-        _ => d.end(.Error, "${d.reply.provider} stopped the reply: $reason"),
+        "end_turn" | "stop_sequence" => { d.b.reply.stop = .Stop },
+        "max_tokens" | "model_context_window_exceeded" => { d.b.reply.stop = .Length },
+        "tool_use" => { d.b.reply.stop = .ToolUse },
+        _ => {
+            d.fail_with("${d.b.reply.provider} stopped the reply: $reason")
+            d.done = false
+        },
     }
 }
 
@@ -327,46 +340,61 @@ priv fn read_usage(mut u: pi_blood.ai.message.Usage, data: std.json.Cursor) fail
     u.cache_read = data.u64_or("cacheReadInputTokens", 0)?
     u.cache_write = data.u64_or("cacheWriteInputTokens", 0)?
     let .Some(details) = data.opt_field("cacheDetails")? else { return }
+    u.cache_write_1h = .Some(0)
     while details.next_elem()? is .Some(part) {
         if part.str_or("ttl", "")? == "1h" { u.cache_write_1h = .Some((u.cache_write_1h ?? 0) + part.u64_or("inputTokens", 0)?) }
     }
 }
 
-priv fn auth_headers(request: pi_blood.ai.provider.Request, path: str, body: str) -> Vec<(str, str)> needs { http.Client, std.sys.Clock } fails { pi_blood.ai.provider.Failure } {
+/// A profile's region goes over the user's own, and that over the one of the address.
+priv fn region_of(model: pi_blood.ai.provider.Model, chosen: str) -> str {
+    let own = pi_blood.ai.aws.arn_region(model.id)
+    if !own.is_empty() { return own }
+    if !chosen.is_empty() { return chosen.clone() }
+    let served = pi_blood.ai.aws.host_region(model.base_url)
+    if served.is_empty() { pi_blood.ai.aws.USUAL_REGION } else { served }
+}
+
+priv fn auth_headers(request: pi_blood.ai.provider.Request, path: str, body: str) -> Vec<(str, str)> needs { std.sys.Clock } fails { pi_blood.ai.provider.Failure } {
     if !pi_blood.ai.aws.is_credential(request.api_key) { return [("authorization", "Bearer ${request.api_key}")] }
     try {
         let credential = std.json.Cursor.new(request.api_key)
-        let keys = pi_blood.ai.aws.keys_of(request, credential)?
-        pi_blood.ai.aws.sign(keys, credential.field("region")?.as_str()?, "bedrock", "${request.model.base_url}$path", body, std.sys.Clock.wall())
+        let keys = pi_blood.ai.aws.keys_in(credential)?
+        pi_blood.ai.aws.sign(keys, region_of(request.model, credential.str_or("region", "")?), "bedrock", "${request.model.base_url}$path", body, std.sys.Clock.wall())
     } catch {
         std.json.Bad { .. } => fail pi_blood.ai.provider.Failure { stop: .Error, error: "the AWS credentials are not as expected" },
-        _ => ?,
     }
 }
 
-/// Streams one reply, passing text and thinking to `on_event` as they arrive, and a `ThinkingDelta`
-/// without text after each finished block. A failure comes back in the reply's `stop` and `error`.
-/// Cancelling the task scope aborts the reply, even mid-wait.
+/// Streams one reply. A failure comes back in its `stop` and `error`. Cancelling the task scope aborts
+/// the reply, even mid-wait.
 pub fn stream(
     request: pi_blood.ai.provider.Request,
     on_event: pi_blood.ai.message.Event -> () fails E,
 ) -> pi_blood.ai.message.Assistant needs { http.Client, std.sys.Clock } fails E {
-    let d = Decoder { reply: pi_blood.ai.provider.new_reply(request) }
+    let reply = pi_blood.ai.provider.new_reply(request)
+    let blank = reply.clone()
+    let d = Decoder { b: pi_blood.ai.reply_stream.builder(reply) }
     try {
         let body = encode_request(request)?
-        let path = "/model/${pi_blood.ai.aws.encoded(request.model.id)}/converse-stream"
+        let path = "/model/${pi_blood.ai.aws.encoded(request.model.wire_name())}/converse-stream"
         let headers = auth_headers(request, path, body)?
+        let opened = false
         pi_blood.ai.provider.exchange_bytes(request, path, headers, body) { chunk =>
-            for delta in d.push(chunk) { on_event(delta)? }
+            if !opened { on_event(pi_blood.ai.reply_stream.open(blank))? }
+            opened = true
+            d.push(chunk)
+            for change in d.b.take_events() { on_event(change)? }
             d.done
         }?
     } catch {
-        std.json.Bad { .. } => d.end(.Error, "a tool's parameters are not valid JSON"),
+        std.json.Bad { .. } => d.fail_with("a tool's parameters are not valid JSON"),
         pi_blood.ai.provider.Failure { stop, error, retryable, refusal } => {
-            d.end(stop, error, retryable)
-            d.reply.refusal = refusal
+            d.fail_with(error, retryable)
+            d.b.reply.stop = stop
+            d.b.reply.refusal = refusal
         },
         _ => ?,
     }
-    Decoder.finish(move d)
+    pi_blood.ai.reply_stream.Builder.finish(move d.b)
 }

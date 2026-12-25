@@ -81,18 +81,28 @@ pub fn main() -> u8 {
     // An MCP server may run on this machine without TLS. Only the user names such an address.
     let network = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
     provide {
-        std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(network), pi_blood.coding_agent.interactive.Terminal,
+        std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, pi_blood.coding_agent.interactive.Terminal,
     } {
         let said = everywhere(std.os.args()) catch { Refused { reason } => return complain(reason) }
         let words = said.words.clone()
         let cwd = std.sys.Fs.resolve(".") catch { std.sys.IoError { kind, path } => return complain("$path: ${kind.message()}") }
-        provide { std.sys.Env.Fixed(environment_of(said, pi_blood.coding_agent.child_env.marked(std.sys.Env.snapshot()), cwd)) } {
-            if !words.is_empty() && words[0] == "mcp" { return run_mcp(words.slice(1, words.len())) }
-            if !words.is_empty() && words[0] == "auth" {
-                return pi_blood.coding_agent.auth_commands.run(words.slice(1, words.len()), pi_blood.coding_agent.conversation.agent_dir())
-            }
-            try { run(parse_args(words)?) } catch {
-                usage => answer_usage(move usage),
+        provide { std.sys.Env.Fixed(with_proxy(environment_of(said, pi_blood.coding_agent.child_env.marked(std.sys.Env.snapshot()), cwd))) } {
+            let routes = pi_blood.coding_agent.http_proxy.routes_of(std.sys.Env.snapshot(), "") catch { pi_blood.coding_agent.settings.InvalidSetting { message } => return complain(message) }
+            let names = std.sync.Shared.new_mutex(pi_blood.coding_agent.http_proxy.no_names())
+            defer std.sync.Shared.release_mutex(move names)
+            provide {
+                pi_blood.coding_agent.http_proxy.Tunnels(routes, names), pi_blood.coding_agent.http_proxy.ProxiedNames(routes, names), http.Client.Reactor(network),
+            } {
+                provide { pi_blood.coding_agent.http_proxy.Noted(names) } {
+                    if !words.is_empty() && words[0] == "mcp" { return run_mcp(words.slice(1, words.len())) }
+                    if !words.is_empty() && words[0] == "auth" {
+                        return pi_blood.coding_agent.auth_commands.run(words.slice(1, words.len()), pi_blood.coding_agent.conversation.agent_dir())
+                    }
+                    if !words.is_empty() && pi_blood.coding_agent.package_commands.is_command(words[0]) { return run_packages(words) }
+                    try { run(parse_args(words)?) } catch {
+                        usage => answer_usage(move usage),
+                    }
+                }
             }
         }
     }
@@ -137,6 +147,15 @@ priv fn run_mcp(words: Vec<str>) -> u8
     let agent_dir = pi_blood.coding_agent.conversation.agent_dir()
     let settings = pi_blood.coding_agent.settings.load_settings(pi_blood.coding_agent.conversation.home(), agent_dir, cwd, .None)
     pi_blood.coding_agent.mcp_commands.run(words, agent_dir, cwd, settings.trusted)
+}
+
+priv fn run_packages(words: Vec<str>) -> u8
+    needs { pi_blood.coding_agent.interactive.Terminal, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+{
+    let cwd = std.sys.Fs.resolve(".") catch { std.sys.IoError { kind, path } => return complain("$path: ${kind.message()}") }
+    pi_blood.coding_agent.package_commands.run(
+        words[0], words.slice(1, words.len()), pi_blood.coding_agent.conversation.home(), pi_blood.coding_agent.conversation.agent_dir(), cwd,
+    )
 }
 
 priv fn run(args: Args) -> u8
@@ -200,7 +219,7 @@ priv fn given_models(args: Args) -> Option<Vec<str>> {
     .Some([entry.trim() for entry in list.split(",") if !entry.trim().is_empty()])
 }
 
-priv fn start_options(args: Args) -> pi_blood.coding_agent.conversation.StartOptions fails { Refused } {
+priv fn start_options(args: Args) -> pi_blood.coding_agent.conversation.StartOptions needs { std.sys.Stdio } fails { Refused } {
     if args.api_key.is_some() && args.model.is_none() && args.models.is_none() { fail Refused { reason: "--api-key needs --model or --models" } }
     pi_blood.coding_agent.conversation.StartOptions {
         provider: args.provider.clone(), api_key: args.api_key.clone(), thinking: given_level(args), models: given_models(args),
@@ -214,6 +233,7 @@ priv fn start_options(args: Args) -> pi_blood.coding_agent.conversation.StartOpt
         append_system_prompt: args.append_system_prompt.clone(),
         no_themes: args.no_themes,
         theme_paths: args.theme.clone(),
+        may_lack_key: is_interactive(args),
     }
 }
 
@@ -277,11 +297,16 @@ priv fn converse(args: Args, move place: Choice, body: (move pi_blood.coding_age
     let conversation = open_conversation(args, move place)?
     let cwd = conversation.cwd()
     let agent_dir = pi_blood.coding_agent.conversation.agent_dir()
-    let config = if args.no_mcp { pi_blood.coding_agent.mcp.Config { servers: [], errors: [], auto_enable_search: false, is_off: true } } else {
+    let has_mcp = !args.no_mcp && conversation.packages.has_builtin("builtin:mcp")
+    let config = if !has_mcp { pi_blood.coding_agent.mcp.Config { servers: [], errors: [], auto_enable_search: false, is_off: true } } else {
         pi_blood.coding_agent.mcp.load_config(agent_dir, cwd, conversation.settings.trusted)
     }
     let flags = tool_flags(args)
     flags.search_by_default = conversation.settings.default_tools.contains("tool_search")
+    for (path, tool) in [("builtin:tool-search", "tool_search"), ("builtin:codemode", "codemode")] {
+        if conversation.packages.has_builtin(path) { continue }
+        flags.exclude_tools = .Some(if flags.exclude_tools is .Some(list) { "$list,$tool" } else { tool.clone() })
+    }
     config.select_tools(flags)
     conversation.warnings.append_cloned(config.errors)
     // The modes ask to be called before any task starts, because a running thread would take their

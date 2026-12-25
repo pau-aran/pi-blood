@@ -1,0 +1,228 @@
+/// Google's Interactions API as it serves the subscribers of the AI Ultra plan. A conversation is a list
+/// of steps, and the reply comes as more of them. Nothing is stored, so all of them are sent every time.
+namespace pi_blood.ai.google_interactions
+
+priv fn string(s: str) -> std.json.Value { .Str(s.clone()) }
+
+priv fn list(items: Vec<std.json.Value>) -> std.json.Value { .List { items: items.clone().items } }
+
+priv fn object(fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o = std.json.object()
+    for (key, value) in fields { o.push(key, value) }
+    o.finish()
+}
+
+/// Fails when a tool's `parameters` is not JSON.
+priv fn encode_request(request: pi_blood.ai.provider.Request) -> str fails { std.json.Bad } {
+    let body: Vec<(str, std.json.Value)> = [("model", string(request.model.wire_name())), ("store", .Bool(false)), ("stream", .Bool(true))]
+    if !request.system.is_empty() { body.push(("system_instruction", string(request.system))) }
+    if !request.tools.is_empty() {
+        let tools: Vec<std.json.Value> = []
+        for tool in request.tools {
+            tools.push(object([
+                ("type", string("function")), ("name", string(tool.name)), ("description", string(tool.description)), ("parameters", std.json.Value.parse(tool.parameters)?),
+            ]))
+        }
+        body.push(("tools", list(tools)))
+    }
+    let config: Vec<(str, std.json.Value)> = []
+    if request.model.effort(request.thinking) is .Some(effort) && effort.level != .Off {
+        config.push(("thinking_level", string(if effort.value.is_empty() { effort.level.name() } else { std.text.ascii_lower_str(effort.value) })))
+        config.push(("thinking_summaries", string("auto")))
+    }
+    config.push(("max_output_tokens", std.json.Value.from_u64(request.reply_limit())))
+    body.push(("generation_config", object(config)))
+    body.push(("input", list(encode_steps(request))))
+    request.with_sampling(object(body)).encode()
+}
+
+priv fn encode_steps(request: pi_blood.ai.provider.Request) -> Vec<std.json.Value> {
+    let steps: Vec<std.json.Value> = []
+    for message in pi_blood.ai.provider.replayable(request) {
+        match message {
+            .User { content, .. } => {
+                let parts = [encode_part(part) for part in content]
+                steps.push(object([("type", string("user_input")), ("content", list(parts))]))
+            },
+            .Assistant(reply) => push_reply(mut steps, reply),
+            .ToolResult(result) => steps.push(encode_result(result)),
+        }
+    }
+    steps
+}
+
+priv fn encode_part(part: pi_blood.ai.message.Part) -> std.json.Value {
+    match part {
+        .Text(text) => text_part(text),
+        .Image { data, mime_type } => object([("type", string("image")), ("mime_type", string(mime_type)), ("data", string(data))]),
+    }
+}
+
+priv fn text_part(text: str) -> std.json.Value { object([("type", string("text")), ("text", string(text))]) }
+
+/// Google refuses the calls of a turn that has no signed thought before them, unless it is told not to
+/// check: https://ai.google.dev/gemini-api/docs/thought-signatures
+priv fn push_reply(mut steps: Vec<std.json.Value>, reply: pi_blood.ai.message.Assistant) {
+    let is_signed = false
+    // Texts that follow one another are one step.
+    let texts: Vec<std.json.Value> = []
+    for block in reply.content {
+        if block is .Text { text, .. } { texts.push(text_part(text)); continue }
+        flush_texts(mut steps, mut texts)
+        if block is .Thinking { text, signature, .. } {
+            let fields: Vec<(str, std.json.Value)> = [("type", string("thought"))]
+            if !signature.is_empty() { fields.push(("signature", string(signature))) }
+            if !text.trim().is_empty() { fields.push(("summary", list([text_part(text)]))) }
+            is_signed = is_signed || !signature.is_empty()
+            steps.push(object(fields))
+        }
+        if block is .Call(call) {
+            if !is_signed { steps.push(object([("type", string("thought")), ("signature", string("skip_thought_signature_validator"))])) }
+            is_signed = true
+            steps.push(object([("type", string("function_call")), ("id", string(call.id)), ("name", string(call.name)), ("arguments", call.arguments.clone())]))
+        }
+    }
+    flush_texts(mut steps, mut texts)
+}
+
+priv fn flush_texts(mut steps: Vec<std.json.Value>, mut texts: Vec<std.json.Value>) {
+    if !texts.is_empty() { steps.push(object([("type", string("model_output")), ("content", list(std.mem.take(mut texts)))])) }
+}
+
+priv fn encode_result(result: pi_blood.ai.message.ToolResult) -> std.json.Value {
+    let text = pi_blood.ai.message.text_of([part.clone() for part in result.content if part is .Text(_)])
+    let images = [encode_part(part) for part in result.content if part is .Image { .. }]
+    let shown = if images.is_empty() { string(text) } else {
+        let parts: Vec<std.json.Value> = if text.is_empty() { [] } else { [text_part(text)] }
+        parts.append_move(move images)
+        list(parts)
+    }
+    let fields: Vec<(str, std.json.Value)> = [
+        ("type", string("function_result")), ("call_id", string(result.call_id)), ("name", string(result.tool_name)), ("result", shown),
+    ]
+    if result.is_error { fields.push(("is_error", .Bool(true))) }
+    object(fields)
+}
+
+/// Turns the events of one stream into a reply. `open` pairs the number of each unfinished step with the
+/// place of its block.
+priv struct Decoder {
+    priv b: pi_blood.ai.reply_stream.Builder,
+    priv provider: str,
+    priv open: Vec<(u64, u64)> = [],
+    priv done: bool = false,
+}
+
+priv fn Decoder.stop(mut d: Decoder, stop: pi_blood.ai.message.StopReason, error: Option<str>, retryable: bool = false) {
+    d.b.reply.stop = stop
+    d.b.reply.error = error.clone()
+    d.b.reply.retryable = retryable
+    d.done = true
+}
+
+priv fn Decoder.push(mut d: Decoder, event: http.SseEvent) {
+    if d.done || event.data.trim() == "[DONE]" { return }
+    d.apply(event) catch { std.json.Bad { .. } => d.stop(.Error, .Some("${d.provider} sent a malformed event")) }
+}
+
+priv fn Decoder.apply(mut d: Decoder, event: http.SseEvent) fails { std.json.Bad } {
+    let data = std.json.Cursor.new(event.data)
+    match data.str_or("event_type", event.event)? {
+        "step.start" => {
+            let step = data.field("step")?
+            let block = match step.str_or("type", "")? {
+                "thought" => pi_blood.ai.message.Block.Thinking { text: "", signature: step.str_or("signature", "")?, redacted: false },
+                "model_output" => pi_blood.ai.message.Block.Text { text: "" },
+                "function_call" => pi_blood.ai.message.Block.Call(pi_blood.ai.message.ToolCall {
+                    id: step.field("id")?.as_str()?, name: step.field("name")?.as_str()?, arguments: std.json.object().finish(),
+                }),
+                // What Google runs itself is not shown.
+                _ => return,
+            }
+            d.open.push((data.u64_or("index", 0)?, d.b.start(block)))
+        },
+        "step.delta" => if d.place(data)? is .Some(at) { d.extend(at, data.field("delta")?)? },
+        "step.stop" => if d.place(data)? is .Some(at) {
+            d.b.end(at)
+            d.open = d.open.filter { pair => pair.1 != at }
+        },
+        "interaction.completed" => d.complete(data.field("interaction")?)?,
+        "error" => {
+            let said: Option<str> = if data.opt_field("error")? is .Some(error) { error.opt_str("message")? } else { .None }
+            d.stop(.Error, .Some(said ?? "${d.provider} ended the reply with an error"))
+        },
+        _ => {},
+    }
+}
+
+priv fn Decoder.place(d: Decoder, data: std.json.Cursor) -> Option<u64> fails { std.json.Bad } {
+    let index = data.u64_or("index", 0)?
+    for (known, at) in d.open { if known == index { return .Some(at) } }
+    .None
+}
+
+priv fn Decoder.extend(mut d: Decoder, at: u64, delta: std.json.Cursor) fails { std.json.Bad } {
+    let kind = d.b.reply.content[at].kind()
+    match delta.str_or("type", "")? {
+        "text" if kind is .Text => d.b.extend(at, delta.str_or("text", "")?),
+        "arguments_delta" if kind is .Call => d.b.extend(at, delta.str_or("arguments", "")?),
+        "thought_signature" if kind is .Thinking => d.b.sign(at, delta.str_or("signature", "")?),
+        "thought_summary" if kind is .Thinking => if delta.opt_field("content")? is .Some(content) && content.str_or("type", "")? == "text" {
+            let text = content.str_or("text", "")?
+            if !text.is_empty() { d.b.extend(at, text) }
+        },
+        _ => {},
+    }
+}
+
+/// Google counts cache reads inside the input and thinking outside the output.
+priv fn Decoder.complete(mut d: Decoder, interaction: std.json.Cursor) fails { std.json.Bad } {
+    d.b.reply.identify(interaction.opt_str("id")?)
+    if interaction.opt_field("usage")? is .Some(usage) {
+        let cached = usage.opt_u64("total_cached_tokens")? ?? 0
+        let thought = usage.opt_u64("total_thought_tokens")? ?? 0
+        d.b.reply.usage.cache_read = cached
+        d.b.reply.usage.input = (usage.opt_u64("total_input_tokens")? ?? 0).saturating_sub(cached)
+        d.b.reply.usage.output = (usage.opt_u64("total_output_tokens")? ?? 0) + thought
+        d.b.reply.usage.reasoning = .Some(thought)
+    }
+    let status = interaction.str_or("status", "")?
+    d.b.reply.raw_stop = .Some(status.clone())
+    match status {
+        "completed" => d.stop(.Stop, .None),
+        "requires_action" => d.stop(.ToolUse, .None),
+        "incomplete" => d.stop(.Length, .None),
+        _ => d.stop(.Error, .Some("${d.provider} stopped the reply: ${if status.is_empty() { "no reason given" } else { status }}")),
+    }
+}
+
+/// Streams one reply. A failure comes back in its `stop` and `error`. Cancelling the task scope aborts
+/// the reply, even mid-wait.
+pub fn stream(
+    request: pi_blood.ai.provider.Request,
+    on_event: pi_blood.ai.message.Event -> () fails E,
+) -> pi_blood.ai.message.Assistant needs { http.Client, std.sys.Clock } fails E {
+    let reply = pi_blood.ai.provider.new_reply(request)
+    let blank = reply.clone()
+    let d = Decoder { b: pi_blood.ai.reply_stream.builder(reply), provider: request.model.provider.clone() }
+    let headers: Vec<(str, str)> = [("authorization", "Bearer ${request.api_key}"), ("accept", "text/event-stream")]
+    try {
+        let body = encode_request(request)?
+        pi_blood.ai.provider.exchange_from(request, "/interactions:createPerUserQuota", headers, body) { arrival =>
+            match arrival {
+                .Open => on_event(pi_blood.ai.reply_stream.open(blank))?,
+                .Event(event) => d.push(event),
+            }
+            for change in d.b.take_events() { on_event(change)? }
+            d.done
+        }?
+    } catch {
+        std.json.Bad { .. } => d.stop(.Error, .Some("a tool's parameters are not valid JSON")),
+        pi_blood.ai.provider.Failure { stop, error, retryable, refusal } => {
+            d.stop(stop, .Some(error.clone()), retryable)
+            d.b.reply.refusal = refusal
+        },
+        _ => ?,
+    }
+    pi_blood.ai.reply_stream.Builder.finish(move d.b)
+}

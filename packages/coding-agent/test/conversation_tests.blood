@@ -123,14 +123,15 @@ test "the model edits a file and hears how it went" {
 }
 
 test "every advertised tool runs, and disabled tools do not" {
-    provide { std.sys.Host, pi_blood.coding_agent.mcp.Mcp.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, pi_blood.coding_agent.mcp.Mcp.None } {
         let cancel = std.tasks.CancelSource.new()
         defer cancel.close()
         let catalog = all_tools()
+        let scripts = Scripts { is_on: true, catalog: with_own_tools(catalog.view_of(), pi_blood.coding_agent.mcp.Offer {}.catalog), kept: .Null }
         let shell = pi_blood.coding_agent.settings.Shell {}
         for tool in catalog {
             let call = pi_blood.ai.message.ToolCall { id: "c1", name: tool.name.clone(), arguments: std.json.Value.parse("{}")? }
-            assert execute(call, "/", catalog.view_of(), cancel, shell, pi_blood.coding_agent.images.Rules {}, { _ => () }) is .Some(result) && result.is_error == (tool.name != "ls")
+            assert execute_in(std.sys.Env.snapshot(), call, "/", catalog.view_of(), scripts, cancel, shell, pi_blood.coding_agent.images.Rules {}, { _ => () }) is .Some(result) && result.is_error == (tool.name != "ls")
         }
         let call = pi_blood.ai.message.ToolCall { id: "c1", name: "nope", arguments: .Null }
         assert execute(call, "/", catalog.view_of(), cancel, shell, pi_blood.coding_agent.images.Rules {}, { _ => () }) is .None
@@ -563,7 +564,7 @@ test "add_bash_execution saves bashExecution, respects excludeFromContext, and s
 test "the model gets the image it reads, unless images are blocked or it cannot see them" {
     provide {
         std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()),
-        ScriptedModel([calls("read", r#"{"path":"dot.png"}"#), says("A dot"), says("Hidden"), says("Blind")]),
+        ScriptedModel([calls("read", r#"{"path":"dot.png"}"#), says("A dot"), says("Hidden"), calls("read", r#"{"path":"dot.png"}"#), says("Blind")]),
     } {
         let dir = std.r#test.TempDir.with_prefix("conversation")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -580,7 +581,12 @@ test "the model gets the image it reads, unless images are blocked or it cannot 
         c.settings.values = values
         c.model.images = false
         let _ = c.run_turn("again", cancel) { _ => () }?
-        assert !sent(3)?.contains("media_type")
+        assert !sent(3)?.contains("media_type") && !sent(4)?.contains("media_type")
+        let told: Vec<str> = []
+        for message in c.messages() {
+            if message is .ToolResult(result) { told.push(if result.details is .Some(d) { d.encode() } else { "" }) }
+        }
+        assert told == ["", "{\"imageUnsupportedByModel\":\"${c.model.id}\"}"]
     }
 }
 

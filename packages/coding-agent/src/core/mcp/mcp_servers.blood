@@ -62,8 +62,9 @@ priv struct Switch {
     has_warned: Atomic<bool>,
 }
 
-/// Where a session works, and the environment, which tasks cannot read themselves.
-priv struct Place { session_dir: str, agent_dir: str, temp_dir: str, env: std.sys.EnvMap, auto_enable_search: bool, trusted: bool }
+/// Where a session works, and the environment, which tasks cannot read themselves. `has_blood` is whether scripts can
+/// be compiled.
+priv struct Place { session_dir: str, agent_dir: str, temp_dir: str, env: std.sys.EnvMap, auto_enable_search: bool, has_blood: bool, trusted: bool }
 
 /// The most servers there can be, unless the session starts with more.
 priv const MAX_SERVERS: u64 = 64
@@ -86,7 +87,7 @@ priv fn unused_config() -> ServerConfig {
     }
 }
 
-pub fn open_servers(config: Config, session_dir: str, agent_dir: str) -> Servers needs { std.sys.Env } {
+pub fn open_servers(config: Config, session_dir: str, agent_dir: str) -> Servers needs { std.sys.Env, std.sys.Fs } {
     let list = Vec.new_linear<Server>()
     for i in 0..std.num.max(config.servers.len(), MAX_SERVERS) {
         let server = if i < config.servers.len() { config.servers[i].clone() } else { unused_config() }
@@ -99,7 +100,7 @@ pub fn open_servers(config: Config, session_dir: str, agent_dir: str) -> Servers
     let place = Place {
         session_dir: session_dir.clone(), agent_dir: agent_dir.clone(),
         temp_dir: std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp", env: std.sys.Env.snapshot(), auto_enable_search: config.auto_enable_search,
-        trusted: config.trusted,
+        trusted: config.trusted, has_blood: pi_blood.coding_agent.codemode.find_blood().is_some(),
     }
     Servers {
         list, place: Shared.new_mutex(place), selection: config.selection.clone(), is_off: config.is_off,
@@ -144,7 +145,7 @@ pub fn Servers.reload(servers: Servers, session_dir: str, trusted: bool) needs {
 
 /// Connects every enabled server, then follows what those over HTTP announce until the task that
 /// runs it is cancelled. Do that before `close`.
-pub fn Servers.connect_all(servers: Servers) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+pub fn Servers.connect_all(servers: Servers) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
     while !std.tasks.scope_cancelled() {
         // Whoever changes the servers looks at `is_attended` after `changes`, and we the other way around.
         servers.switch.with { s => s.is_attended.store(true, .SeqCst) }
@@ -157,7 +158,7 @@ pub fn Servers.connect_all(servers: Servers) needs { http.Client, std.sys.Clock,
 
 /// The outer scope is there because Blood does not let a task borrow the token of the scope that
 /// runs it.
-priv fn Servers.attend_until_changed(servers: Servers, current: u64) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+priv fn Servers.attend_until_changed(servers: Servers, current: u64) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
     scope {
         let work = std.tasks.scope_token()
         scope {
@@ -174,7 +175,7 @@ priv fn Servers.attend_until_changed(servers: Servers, current: u64) needs { htt
 }
 
 /// Connects every enabled server and returns once each is connected or has failed.
-pub fn Servers.connect_once(servers: Servers) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+pub fn Servers.connect_once(servers: Servers) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
     let place = servers.place()
     std.tasks.for_n_unordered(servers.len(), servers.len() + 1) { i => connect_first(servers.list[i], place) }
 }
@@ -264,7 +265,7 @@ priv fn close_clients(move clients: Vec<pi_blood.mcp.Client>) needs { http.Clien
 }
 
 /// Connects the server and follows each connection for as long as it announces anything.
-priv fn attend(server: Server, place: Place) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+priv fn attend(server: Server, place: Place) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
     connect_first(server, place)
     let silent: u64 = 0
     while !std.tasks.scope_cancelled() {
@@ -275,7 +276,7 @@ priv fn attend(server: Server, place: Place) needs { http.Client, std.sys.Clock,
 }
 
 /// Listens once. Returns whether to do so again.
-priv fn follow(server: Server, place: Place) -> bool needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+priv fn follow(server: Server, place: Place) -> bool needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
     let used = (try authorization_for(config_of(server), place, "")).ok().unwrap_or("")
     let listener = server.client.with { mut client =>
         if client.is_empty() { Option<pi_blood.mcp.Listener>.None } else {
@@ -293,7 +294,7 @@ priv fn follow(server: Server, place: Place) -> bool needs { http.Client, std.sy
     }
 }
 
-priv fn connect_first(server: Server, place: Place) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+priv fn connect_first(server: Server, place: Place) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
     if !config_of(server).enabled { return }
     if connect_now(server, place) { return }
     let state = state_of(server)
@@ -302,7 +303,7 @@ priv fn connect_first(server: Server, place: Place) needs { http.Client, std.sys
 }
 
 /// Connects the server, in place of an earlier connection. Its state says why that did not work.
-priv fn connect_now(server: Server, place: Place) -> bool needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+priv fn connect_now(server: Server, place: Place) -> bool needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
     let cancel = std.tasks.CancelSource.new()
     defer cancel.close()
     let outcome = try {
@@ -329,7 +330,7 @@ pub fn State.describe(state: State) -> str {
 /// server does not take the first.
 @inline
 priv fn with_authorization<R>(server: Server, place: Place, attempt: str -> Result<R, pi_blood.mcp.Error>) -> R
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
     fails { pi_blood.mcp.Error }
 {
     let used = authorization_for(config_of(server), place, "")?
@@ -358,7 +359,7 @@ priv fn with_authorization<R>(server: Server, place: Place, attempt: str -> Resu
 
 /// Fills the empty `client` and takes over the server's tools, or notes why that did not work.
 priv fn connect_locked(server: Server, mut client: Vec<pi_blood.mcp.Client>, place: Place, cancel: std.tasks.CancelSource)
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
     fails { pi_blood.mcp.Error }
 {
     server.status.with { mut status => status.state = .Connecting }
@@ -445,7 +446,7 @@ priv fn append_log(agent_dir: str, line: str) needs { std.sys.Clock, std.sys.Fs 
 
 /// Sends a request to a connected server. A connection that has dropped is made again first.
 priv fn request(server: Server, method: str, params: std.json.Value, place: Place, cancel: std.tasks.CancelSource) -> std.json.Value
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
     fails { pi_blood.mcp.Error }
 {
     let state = server.status.with { status => status.state.clone() }
@@ -474,7 +475,7 @@ priv fn disconnect(server: Server, mut client: Vec<pi_blood.mcp.Client>, message
 
 /// Reads what an idle server has sent, and lists its tools again if they have changed.
 priv fn refresh(server: Server, place: Place, cancel: std.tasks.CancelSource)
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
 {
     let state = state_of(server)
     if state is .NeedsSignIn && has_new_token(server, place) { let _ = connect_now(server, place) }
@@ -494,7 +495,7 @@ priv fn refresh(server: Server, place: Place, cancel: std.tasks.CancelSource)
 
 /// Whether there is another token than the one that the server refused, from a sign-in elsewhere.
 priv fn has_new_token(server: Server, place: Place) -> bool
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
 {
     let found = (try authorization_for(config_of(server), place, "")).ok().unwrap_or("")
     !found.is_empty() && found != server.status.with { status => status.refused.clone() }
