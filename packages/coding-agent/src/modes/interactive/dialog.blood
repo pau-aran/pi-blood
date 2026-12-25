@@ -1,0 +1,85 @@
+/// Lists that open in place of the editor. Choosing from one runs the command that opened it again,
+/// with the choice as its argument.
+namespace pi_blood.coding_agent.interactive
+
+priv const MAX_DIALOG_ROWS: u64 = 16
+
+@derive(Copy, Eq)
+priv enum DialogKind { Model, Thinking }
+
+priv struct Dialog {
+    priv kind: DialogKind,
+    priv picker: pi_blood.tui.Picker,
+    /// What each item of `picker` stands for in a command.
+    priv values: Vec<str>,
+    priv memory: pi_blood.tui.EditMemory,
+}
+
+priv fn new_dialog(kind: DialogKind, move picker: pi_blood.tui.Picker, values: Vec<str>) -> Dialog {
+    Dialog { kind, picker, values: values.clone(), memory: pi_blood.tui.new_edit_memory() }
+}
+
+/// The value of the selected item.
+priv fn Dialog.value(d: Dialog) -> Option<str> { .Some(d.values[d.picker.selected()?].clone()) }
+
+/// The command that opens a dialog of this kind.
+priv fn DialogKind.command(kind: DialogKind) -> str {
+    match kind {
+        .Model => "/model",
+        .Thinking => "/thinking",
+    }
+}
+
+priv fn press_dialog_key(mut s: ViewState, event: terminal.Event, key: tui.KeyEvent) -> Request {
+    let .Some(d) = std.mem.take(mut s.dialog) else { return .None }
+    if is_key(s.keys, "tui.select.cancel", event) { return .None }
+    let command = d.kind.command()
+    if is_key(s.keys, "tui.select.confirm", event) {
+        if d.value() is .Some(value) { return ask_worker(mut s, "$command $value") }
+    }
+    if is_key(s.keys, "app.models.save", event) && d.value() is .Some(value) { return ask_worker(mut s, "$command $SAVE $value") }
+    move_in_dialog(mut d, s.keys, event, key)
+    s.dialog = .Some(d)
+    .None
+}
+
+/// Moves the selection, or edits what is searched for.
+priv fn move_in_dialog(mut d: Dialog, keys: Keybindings, event: terminal.Event, key: tui.KeyEvent) {
+    if is_key(keys, "tui.select.up", event) { d.picker.step(false); return }
+    if is_key(keys, "tui.select.down", event) { d.picker.step(true); return }
+    if is_key(keys, "tui.select.pageUp", event) { d.picker.turn_page(false); return }
+    if is_key(keys, "tui.select.pageDown", event) { d.picker.turn_page(true); return }
+    if edit_for(keys, event) is .Some(command) {
+        if command != .NewLine { pi_blood.tui.edit(mut d.picker.query, mut d.memory, command) }
+    } else if is_text(key) {
+        let _ = d.picker.query.insert(std.text.from_scalar(key.code))
+    }
+    d.picker.search()
+}
+
+priv fn paste_in_dialog(mut d: Dialog, text: str) {
+    let _ = d.picker.query.insert(text.replace("\r", " ").replace("\n", " "))
+    d.picker.search()
+}
+
+/// How many items a dialog shows on a screen of `height` rows.
+priv fn dialog_rows(d: Dialog, height: u64) -> u64 {
+    std.num.clamp(d.picker.items.len(), 1, std.num.clamp(height / 2, 4, MAX_DIALOG_ROWS))
+}
+
+priv fn draw_dialog(mut d: Dialog, rows: u64, keys: Keybindings, theme: pi_blood.coding_agent.theme.Theme, mut v: tui.View<Update>) {
+    let styles = pi_blood.tui.PickerStyles {
+        text: theme.style("text"), title: tui.Style { bold: true, ..theme.style("accent") }, faint: theme.style("muted"),
+        accent: theme.style("accent"), selected_background: theme.color("selectedBg"),
+    }
+    pi_blood.tui.draw_picker(mut v, mut d.picker, rows, dialog_hint(d.kind, keys), styles)
+}
+
+priv fn dialog_hint(kind: DialogKind, keys: Keybindings) -> str {
+    let hints: Vec<(str, str)> = [("tui.select.confirm", "choose")]
+    match kind {
+        .Model | .Thinking => hints.push(("app.models.save", "choose and make it the default")),
+    }
+    hints.push(("tui.select.cancel", "close"))
+    std.text.join(["${key_hint(keys, action)} $meaning" for (action, meaning) in hints if !keys_label(keys, action).is_empty()], " · ")
+}

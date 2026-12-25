@@ -13,7 +13,9 @@ priv enum Update {
     TurnFailed { reason: str },
     TurnDone,
     /// The model for the next turn.
-    Model { id: str },
+    Model { id: str, thinking: pi_blood.ai.message.ThinkingLevel },
+    /// Something to choose from.
+    Open { dialog: Dialog },
     /// The conversation goes on in another session, which has these messages.
     Session { cwd: str, model: str, commands: Vec<CommandInfo>, messages: Vec<pi_blood.ai.message.Message> },
     /// A signal asks the program to end.
@@ -40,7 +42,10 @@ priv struct Entry {
 priv struct ViewState {
     priv cwd: str,
     priv model: str,
+    priv thinking: pi_blood.ai.message.ThinkingLevel = .Off,
     priv editor: tui.TextInputState,
+    /// What is shown in place of the editor.
+    priv dialog: Option<Dialog> = .None,
     priv memory: pi_blood.tui.EditMemory,
     priv keys: Keybindings,
     priv themes: pi_blood.coding_agent.theme.Themes,
@@ -118,7 +123,11 @@ priv fn apply_update(mut s: ViewState, move update: Update) {
             s.running = false
             s.cancelling = false
         },
-        .Model(id) => s.model = pi_blood.tui.printable(id),
+        .Model { id, thinking } => {
+            s.model = pi_blood.tui.printable(id)
+            s.thinking = thinking
+        },
+        .Open(dialog) => s.dialog = .Some(dialog),
         .Session { cwd, model, commands, messages } => {
             s.cwd = pi_blood.tui.printable(cwd)
             s.model = pi_blood.tui.printable(model)
@@ -202,6 +211,11 @@ priv fn handle_input(mut s: ViewState, event: terminal.Event, input: [u8]) -> Re
         .Paste(span) => {
             let start = span.off.to_u64()
             let text = std.text.from_utf8_lossy(input[start..start + span.len.to_u64()])
+            if std.mem.take(mut s.dialog) is .Some(d) {
+                paste_in_dialog(mut d, text)
+                s.dialog = .Some(d)
+                return .None
+            }
             let _ = s.editor.paste(text.replace("\r\n", "\n").replace("\r", "\n"))
             .None
         },
@@ -220,6 +234,7 @@ priv fn handle_input(mut s: ViewState, event: terminal.Event, input: [u8]) -> Re
 priv fn is_modifier_key(code: u32) -> bool { code >= 57441 && code <= 57454 }
 
 priv fn press_key(mut s: ViewState, event: terminal.Event, key: tui.KeyEvent) -> Request {
+    if s.dialog.is_some() { return press_dialog_key(mut s, event, key) }
     let exit_armed = std.mem.replace(mut s.exit_armed, false)
     if s.memory.is_jumping() {
         let typed = is_text(key)
@@ -237,6 +252,9 @@ priv fn press_key(mut s: ViewState, event: terminal.Event, key: tui.KeyEvent) ->
     if is_key(s.keys, "app.interrupt", event) { return cancel_turn(mut s) }
     if is_key(s.keys, "app.message.copy", event) { return copy_reply(mut s) }
     if scroll_key(mut s, event) { return .None }
+    for (action, command) in COMMAND_KEYS {
+        if is_key(s.keys, action, event) { return ask_worker(mut s, command) }
+    }
     if edit_for(s.keys, event) is .Some(command) {
         pi_blood.tui.edit(mut s.editor, mut s.memory, command)
         return .None
@@ -247,6 +265,12 @@ priv fn press_key(mut s: ViewState, event: terminal.Event, key: tui.KeyEvent) ->
     }
     .None
 }
+
+/// Keys that run a command.
+priv const COMMAND_KEYS: [(str, str); 4] = [
+    ("app.model.select", "/model"), ("app.model.cycleForward", "/model --next"), ("app.model.cycleBackward", "/model --previous"),
+    ("app.thinking.cycle", "/thinking --next"),
+]
 
 /// Whether the key types a character. AltGr can report Ctrl and Alt with one that is not ASCII.
 priv fn is_text(key: tui.KeyEvent) -> bool {
@@ -324,7 +348,10 @@ priv fn draw_view(mut s: ViewState, mut v: tui.View<Update>) {
 
 priv fn draw_screen(mut s: ViewState, mut v: tui.View<Update>) {
     let editor_rows = std.num.clamp(s.editor.line_count(), 1, MAX_EDITOR_ROWS)
-    s.page = v.height().to_u64().saturating_sub(editor_rows + 3)
+    let height = v.height().to_u64()
+    let list_rows = if s.dialog is .Some(d) { dialog_rows(d, height) } else { 0 }
+    let below = if s.dialog.is_some() { pi_blood.tui.picker_height(list_rows) } else { editor_rows + 2 }
+    s.page = height.saturating_sub(below + 1)
     let width = std.num.max(v.width().to_u64(), 3) - 2
     s.editor.sync_scroll(width.to_u16(), editor_rows.to_u16())
     let total = wrap_transcript(mut s, width)
@@ -335,17 +362,32 @@ priv fn draw_screen(mut s: ViewState, mut v: tui.View<Update>) {
         v.col(tui.Box { width: .Fill, height: .fixed(s.page.to_u16()) }) { mut v =>
             draw_transcript(s, top, mut v)
         }
-        tui.text_input_themed(
-            mut v, "editor", mut s.editor, "Ask for a change, or ask a question",
-            tui.TextInputOptions { border: .Rounded, border_color: editor_border(s), height: .fixed(editor_rows.to_u16() + 2) },
-        )
+        if std.mem.take(mut s.dialog) is .Some(d) {
+            draw_dialog(mut d, list_rows, s.keys, s.theme, mut v)
+            s.dialog = .Some(d)
+        } else {
+            let border_color = editor_border(s)
+            tui.text_input_themed(
+                mut v, "editor", mut s.editor, "Ask for a change, or ask a question",
+                tui.TextInputOptions { border: .Rounded, border_color, height: .fixed(editor_rows.to_u16() + 2) },
+            )
+        }
         tui.kit.status_bar(mut v, "footer", s.cwd, footer_status(s))
     }
 }
 
-/// Tells a `!` command from a prompt.
+/// Shows how much the model thinks, and tells a `!` command from a prompt.
 priv fn editor_border(s: ViewState) -> tui.Color {
-    s.theme.color(if s.editor.text().starts_with("!") { "bashMode" } else { "borderAccent" })
+    if s.editor.text().starts_with("!") { return s.theme.color("bashMode") }
+    s.theme.color(match s.thinking {
+        .Off => "thinkingOff",
+        .Minimal => "thinkingMinimal",
+        .Low => "thinkingLow",
+        .Medium => "thinkingMedium",
+        .High => "thinkingHigh",
+        .XHigh => "thinkingXhigh",
+        .Max => "thinkingMax",
+    })
 }
 
 /// Brings every entry's rows up to date and returns how many there are, with a gap after each entry.

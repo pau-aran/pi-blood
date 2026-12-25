@@ -1,0 +1,90 @@
+/// `/model` and `/thinking`: with an argument they set, without one they open a dialog.
+namespace pi_blood.coding_agent.interactive
+
+/// In front of the argument: also makes it the default of new sessions.
+priv const SAVE: str = "--save"
+priv const NEXT: str = "--next"
+priv const PREVIOUS: str = "--previous"
+
+/// `argument` without `flag` in front of it; `.None` when it has none.
+priv fn after_flag(argument: str, flag: str) -> Option<str> {
+    let rest = (try std.text.strip_prefix(argument, flag)).ok()?
+    if rest.is_empty() || rest.starts_with(" ") { .Some(rest.trim()) } else { .None }
+}
+
+/// Returns what to tell the user; nothing when a dialog opens.
+priv fn run_model_command(mut c: pi_blood.coding_agent.conversation.Conversation, argument: str, reporter: Reporter) -> str
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, terminal.TermWakeSys }
+    fails { pi_blood.coding_agent.conversation.ConversationError, pi_blood.ai.provider.SetupError, std.sys.IoError }
+{
+    if argument.is_empty() {
+        send_update(reporter, .Open(model_dialog(c)?))
+        return ""
+    }
+    let to_save = after_flag(argument, SAVE)
+    if argument == NEXT || argument == PREVIOUS { c.cycle_model(argument == NEXT)? } else { c.set_model(to_save ?? argument)? }
+    let model = c.model().clone()
+    if to_save.is_some() {
+        save_default(c, "defaultProvider", model.provider)?
+        save_default(c, "defaultModel", model.id)?
+    }
+    show_model(c, reporter)
+    "The model is now ${model.provider}/${model.id}${if to_save.is_some() { ", also in new sessions" } else { "" }}"
+}
+
+priv fn model_dialog(c: pi_blood.coding_agent.conversation.Conversation) -> Dialog fails { pi_blood.ai.provider.SetupError } {
+    let models = c.available_models()
+    if models.is_empty() { fail pi_blood.ai.provider.SetupError { message: "No provider has a key" } }
+    let now = "${c.model().provider}/${c.model().id}"
+    let values = ["${model.provider}/${model.id}" for model in models]
+    let items: Vec<pi_blood.tui.PickerItem> = []
+    for i in 0..models.len() {
+        items.push(pi_blood.tui.PickerItem { text: values[i].clone(), detail: models[i].name.clone(), current: values[i] == now })
+    }
+    new_dialog(.Model, pi_blood.tui.new_picker("Model", items), values)
+}
+
+priv fn run_thinking_command(mut c: pi_blood.coding_agent.conversation.Conversation, argument: str, reporter: Reporter) -> str
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random, terminal.TermWakeSys }
+    fails { pi_blood.coding_agent.conversation.ConversationError, std.sys.IoError }
+{
+    let levels = c.thinking_levels()
+    if argument.is_empty() && !levels.is_empty() {
+        let now = c.thinking()
+        let items = [pi_blood.tui.PickerItem { text: level.name(), current: level == now } for level in levels]
+        send_update(reporter, .Open(new_dialog(.Thinking, pi_blood.tui.new_picker("Thinking", items, true), [level.name() for level in levels])))
+        return ""
+    }
+    let to_save = after_flag(argument, SAVE)
+    if argument == NEXT { c.cycle_thinking()? } else {
+        let name = to_save ?? argument
+        let .Some(level) = pi_blood.ai.message.thinking_level(name) else {
+            if levels.is_empty() { fail refusal("${c.model().id} has no thinking levels") }
+            fail refusal("There is no thinking level \"$name\": use ${std.text.join([level.name() for level in levels], ", ")}")
+        }
+        c.set_thinking(level)?
+    }
+    let now = c.thinking().name()
+    if to_save.is_some() { save_default(c, "defaultThinkingLevel", now)? }
+    show_model(c, reporter)
+    "The thinking level is now $now${if to_save.is_some() { ", also in new sessions" } else { "" }}"
+}
+
+priv fn refusal(message: str) -> pi_blood.coding_agent.conversation.ConversationError {
+    pi_blood.coding_agent.conversation.ConversationError { message: message.clone() }
+}
+
+/// Writes to the settings of the agent directory, not to those of the project.
+priv fn save_default(c: pi_blood.coding_agent.conversation.Conversation, key: str, value: str)
+    needs { std.sys.Fs }
+    fails { pi_blood.coding_agent.conversation.ConversationError, std.sys.IoError }
+{
+    pi_blood.coding_agent.settings.write_setting(std.path.join(c.store().agent_dir, "settings.json"), key, .Str(value.clone())) catch {
+        pi_blood.coding_agent.settings.InvalidSetting { message } => fail refusal(message),
+        _ => ?,
+    }
+}
+
+priv fn show_model(c: pi_blood.coding_agent.conversation.Conversation, reporter: Reporter) needs { terminal.TermWakeSys } {
+    send_update(reporter, .Model { id: c.model().id.clone(), thinking: c.thinking() })
+}
