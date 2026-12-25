@@ -1,0 +1,198 @@
+/// Sends the requests of `http.Client` through proxies. The client has no notion of them, but asks other
+/// services for addresses and connections. So a host behind a proxy gets an address that nobody has, and a
+/// connection to that one is made to the proxy, which `CONNECT` has open a tunnel. As in Pi, http goes
+/// through a tunnel too.
+namespace pi_blood.ai.proxy
+
+/// Where a connection to a made-up address goes.
+priv struct Target { host: str, port: u16, proxy: Option<Proxy> }
+
+/// Keeps what the parts below tell each other.
+pub shareable service Tunnels {
+    /// Finds the way for a request, or says what is wrong with the proxy.
+    fn plan(secure: bool, host: str, port: u16) -> Result<(), str>;
+    /// The made-up address of a host that is behind a proxy.
+    fn address_of(host: str) -> Option<str>;
+    fn target_of(address: str) -> Option<Target>;
+    /// A connection that is still being made, by its number.
+    fn wait_for(fd: i32, target: Target);
+    fn take(fd: i32) -> Option<Target>;
+}
+
+priv struct Plans { hosts: Vec<str>, targets: Map<str, Target>, waiting: Vec<(i32, Target)> }
+
+/// Longest wait for a proxy to open a tunnel.
+const TUNNEL_LIMIT_NS: u64 = 30_000_000_000
+
+pub layer Planned(proxies: Proxies): Tunnels {
+    let plans: std.sync.Mutex<Plans> = std.sync.Mutex.new(Plans { hosts: [], targets: Map.new(), waiting: [] })
+    defer forget(move plans)
+
+    fn plan(secure: bool, host: str, port: u16) -> Result<(), str> {
+        let name = bare(host)
+        let proxy: Option<Proxy> = match proxies.route(secure, host, port) {
+            .Some(.Ok(found)) => .Some(found.clone()),
+            .Some(.Err(problem)) => return .Err(problem.clone()),
+            .None => .None,
+        }
+        plans.with { mut p =>
+            let at = p.hosts.find_index({ known => known == name })
+            // Without a proxy the usual ways do, unless another port of the host has one.
+            if at.is_some() || proxy.is_some() {
+                if at.is_none() { p.hosts.push(name.clone()) }
+                p.targets.insert("${made_up(at ?? p.hosts.len() - 1)}:$port", Target { host: name.clone(), port, proxy: proxy.clone() })
+            }
+        }
+        .Ok(())
+    }
+    fn address_of(host: str) -> Option<str> {
+        let name = bare(host)
+        plans.with { p => if p.hosts.find_index({ known => known == name }) is .Some(at) { .Some(made_up(at)) } else { .None } }
+    }
+    fn target_of(address: str) -> Option<Target> { plans.with { p => p.targets.lookup(address) } }
+    fn wait_for(fd: i32, target: Target) { plans.with { mut p => p.waiting.push((fd, target.clone())) } }
+    fn take(fd: i32) -> Option<Target> {
+        plans.with { mut p =>
+            let found: Option<Target> = .None
+            let rest: Vec<(i32, Target)> = []
+            for (number, target) in p.waiting { if number == fd { found = .Some(target.clone()) } else { rest.push((number, target.clone())) } }
+            p.waiting = rest
+            found
+        }
+    }
+}
+
+priv fn forget(move plans: std.sync.Mutex<Plans>) { let _ = std.sync.Mutex.into_inner(move plans) }
+
+/// From the range that is only for measuring networks (RFC 2544).
+priv fn made_up(n: u64) -> str { "198.18.${(n + 1) / 256 % 256}.${(n + 1) % 256}" }
+
+/// The addresses that `http.Client` asks for.
+pub layer Lookup: http.HostLookup needs { Tunnels, std.sys.Dns } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        if Tunnels.address_of(host) is .Some(address) { return [address] }
+        provide { http.DnsLookup } { http.HostLookup.resolve(host)? }
+    }
+}
+
+/// `http.Client`, which has the way for every request planned before it asks for an address.
+pub layer Client: http.Client needs { http.Client, Tunnels } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        plan_for(req)?
+        http.Client.open(req)?
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } { http.Client.read_body(mut handle, max_bytes)? }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { http.Client.close_body(move handle)? }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        // What is wrong with a proxy shows when its made-up address is not there.
+        for request in reqs { plan_for(request) ?? () }
+        http.Client.execute_all(reqs, max_in_flight)
+    }
+}
+
+priv fn plan_for(request: http.ClientRequest) needs { Tunnels } fails { http.ClientError } {
+    let place = std.url.parse(request.url) ?? return
+    let secure = place.scheme == "https"
+    let port: u16 = if place.port is .Some(own) { own } else if secure { 443 } else { 80 }
+    if Tunnels.plan(secure, place.host, port) is .Err(problem) {
+        fail http.ClientError.Request { method: request.method, url: request.url.clone(), kind: .Connect { detail: problem.clone() } }
+    }
+}
+
+/// `std.sys.Net` for `http.Client`, with tunnels behind the made-up addresses.
+pub layer Net: std.sys.Net needs { std.sys.Net, Tunnels, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } {
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        let .Some(target) = Tunnels.target_of(std.text.show(addr)) else { return std.sys.Net.connect_start(addr)? }
+        let (host, port) = if target.proxy is .Some(proxy) { (proxy.host.clone(), proxy.port) } else { (target.host.clone(), target.port) }
+        match std.sys.Net.connect_start(address(host, port)?)? {
+            .Connected { fd } => {
+                let failure: Option<std.sys.IoError> = try { open_tunnel(fd, target)?; .None } catch { e => .Some(e) }
+                if failure is .Some(e) {
+                    std.sys.Net.close(move fd) ?? ()
+                    fail e
+                }
+                std.os.TcpConnectStart.Connected { fd }
+            },
+            .InProgress { fd } => {
+                Tunnels.wait_for(fd.borrow().raw_fd(), target)
+                std.os.TcpConnectStart.InProgress { fd }
+            },
+        }
+    }
+    fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError } {
+        let target = Tunnels.take(fd.borrow().raw_fd())
+        std.sys.Net.connect_finish(fd)?
+        if target is .Some(found) { open_tunnel(fd, found)? }
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let _ = Tunnels.take(fd.borrow().raw_fd())
+        std.sys.Net.close(move fd)?
+    }
+    fn socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.socket(family, kind)? }
+    fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.listen(addr, options)? }
+    fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.accept(listener)? }
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.accept_nonblocking(listener)? }
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.connect(addr, timeout)? }
+    fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError } { std.sys.Net.set_nonblocking(fd, on)? }
+    fn local_port(fd: std.os.Fd) -> u16 fails { std.sys.IoError } { std.sys.Net.local_port(fd)? }
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { std.sys.Net.send(fd, bytes)? }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } { std.sys.Net.send_from(fd, tx, from)? }
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Net.send_vectored2(fd, a, b)? }
+    fn try_sendfile_os(fd: std.os.Fd, file: std.sys.NativeFileFd, offset: u64, len: u64) -> Option<u64> fails { std.sys.IoError } { std.sys.Net.try_sendfile_os(fd, file, offset, len)? }
+    fn native_fd(fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { std.sys.Net.native_fd(fd) }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } { std.sys.Net.recv_upto(fd, mut into, max_bytes)? }
+    fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { std.sys.Net.readable(fd)? }
+    fn shutdown_write(fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Net.shutdown_write(fd)? }
+    fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } { std.sys.Net.bind(fd, addr)? }
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Net.send_to(fd, addr, bytes)? }
+    fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } { std.sys.Net.recv_from(fd, mut into, max)? }
+}
+
+/// An address of a proxy, or of a host whose other port is behind one.
+priv fn address(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys.Dns } fails { std.sys.IoError } {
+    let found = std.sys.Dns.resolve(host) catch { _ => fail std.sys.IoError { kind: .NotFound, path: "the proxy $host" } }
+    // Few proxies have more than one address, and IPv4 works in more places.
+    let best = found.find_index({ one => !one.contains(":") }) ?? 0
+    let ip = std.sys.IpAddr.parse(found[best]) catch { _ => fail std.sys.IoError { kind: .NotFound, path: "the proxy $host" } }
+    std.sys.SocketAddr.from_ip(ip, port)
+}
+
+/// Has the proxy at the other end of `fd`, which does not block, connect to the host of `target`.
+priv fn open_tunnel(fd: std.os.Fd, target: Target) needs { std.sys.Clock, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let .Some(proxy) = target.proxy else { return }
+    let host = if target.host.contains(":") { "[${target.host}]" } else { target.host.clone() }
+    let ask = "CONNECT $host:${target.port} HTTP/1.1\r\nHost: $host:${target.port}\r\n"
+    if !proxy.login.is_empty() { ask.push("Proxy-Authorization: ${proxy.login}\r\n") }
+    ask.push("\r\n")
+    let end = std.sys.Clock.now() + TUNNEL_LIMIT_NS
+    let place = "the proxy ${proxy.host}:${proxy.port}"
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(std.bytes.of_str(ask))
+    let sent: u64 = 0
+    while sent < out.len() {
+        match try std.sys.Net.send_from(fd, out, sent) {
+            .Ok(count) => sent += count,
+            .Err(e) if e.kind is .WouldBlock => wait_a_moment(end, place)?,
+            .Err(e) => fail std.sys.IoError { kind: e.kind, path: place },
+        }
+    }
+    let head = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(head).contains("\r\n\r\n") {
+        if head.len() > 65_536 { fail std.sys.IoError { kind: .Invalid, path: "$place, whose answer is too long" } }
+        match try std.sys.Net.recv_upto(fd, mut head, 4_096) {
+            .Ok(0) => fail std.sys.IoError { kind: .UnexpectedEof, path: "$place, which hung up" },
+            .Ok(_) => {},
+            .Err(e) if e.kind is .WouldBlock => wait_a_moment(end, place)?,
+            .Err(e) => fail std.sys.IoError { kind: e.kind, path: place },
+        }
+    }
+    let words = std.text.from_utf8_lossy(head).lines()[0].split(" ")
+    let status = if words.len() > 1 { words[1].clone() } else { "nothing" }
+    if status == "407" { fail std.sys.IoError { kind: .Denied, path: "$place, which wants a user and a password (HTTP 407)" } }
+    if status != "200" { fail std.sys.IoError { kind: .Denied, path: "$place, which answered $status for $host:${target.port}" } }
+}
+
+priv fn wait_a_moment(end: u64, place: str) needs { std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    if std.sys.Clock.now() > end { fail std.sys.IoError { kind: .TimedOut, path: place.clone() } }
+    std.tasks.sleep(std.time.millis(2)) catch { std.tasks.Cancelled {} => fail std.sys.IoError { kind: .TimedOut, path: place.clone() } }
+}

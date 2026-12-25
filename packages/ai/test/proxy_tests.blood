@@ -1,0 +1,86 @@
+namespace pi_blood.ai.proxy
+
+priv fn way(pairs: Vec<(str, str)>, url: str) -> str fails { std.Malformed } {
+    let place = std.url.parse(url)?
+    let port: u16 = if place.port is .Some(own) { own } else if place.scheme == "https" { 443 } else { 80 }
+    match from_env(std.sys.EnvMap.from(pairs)?).route(place.scheme == "https", place.host, port) {
+        .None => "direct",
+        .Some(.Ok(proxy)) => "${proxy.host}:${proxy.port}${if proxy.login.is_empty() { "" } else { " ${proxy.login}" }}",
+        .Some(.Err(problem)) => "! $problem",
+    }
+}
+
+test "the variables name the proxies, small letters first" {
+    let both: Vec<(str, str)> = [("HTTP_PROXY", "http://plain:3128"), ("HTTPS_PROXY", "http://u%40x:p@safe:8080/")]
+    assert way(both, "http://a.com")? == "plain:3128" && way(both, "https://a.com")? == "safe:8080 Basic dUB4OnA="
+    assert way([("HTTP_PROXY", "http://plain")], "https://a.com")? == "plain:80"
+    assert way([("HTTPS_PROXY", "http://safe")], "http://a.com")? == "direct"
+    assert way([("https_proxy", ""), ("HTTPS_PROXY", "http://safe")], "https://a.com")? == "direct"
+    assert way([("HTTPS_PROXY", "socks5://s:1")], "https://a.com")? == "! a proxy has to start with http://, not socks5://"
+    assert way([("HTTPS_PROXY", "safe:80")], "https://a.com")?.starts_with("! ")
+}
+
+test "no_proxy names hosts, what is below them, and ports" {
+    let cases: Vec<(str, str, bool)> = [
+        ("a.com", "https://a.com", true), ("a.com", "https://x.A.com.", true), ("a.com", "https://ba.com", false), (".a.com", "https://a.com", true),
+        ("*.a.com", "https://a.com", false), ("*.a.com", "https://x.a.com", true), ("x, a.com:8443", "https://a.com:8443", true),
+        ("a.com:8443", "https://a.com", false), ("b *", "https://a.com", true), ("*:80", "https://a.com", false), ("*:80", "http://a.com", true),
+        ("::1", "http://[::1]:9", true), ("[::1]:9", "http://[::1]:9", true), ("[::1]:8", "http://[::1]:9", false), ("127.0.0.1", "http://127.0.0.1:5", true),
+    ]
+    for (exceptions, url, is_direct) in cases { assert (way([("HTTP_PROXY", "http://p"), ("NO_PROXY", exceptions.clone())], url)? == "direct") == is_direct }
+}
+
+/// Takes one connection on `door`, and answers what comes with `answers`, one after another. Returns what came.
+priv fn stand_in(door: std.os.Fd, answers: Vec<str>) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    let peer = std.sys.Net.accept(door)?
+    defer std.sys.Net.close(move peer) ?? ()
+    let heard: Vec<str> = []
+    for answer in answers {
+        let text = std.bytes.Bytes.new()
+        while !std.text.from_utf8_lossy(text).contains("\r\n\r\n") { if std.sys.Net.recv_upto(peer, mut text, 4096)? == 0 { break } }
+        heard.push(std.text.from_utf8_lossy(text))
+        std.sys.Net.send(peer, std.bytes.of_str(answer))?
+    }
+    heard
+}
+
+priv fn tried(through: Vec<(str, str)>, door: std.os.Fd, answers: Vec<str>, url: str) -> (str, Vec<str>)
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { std.Malformed }
+{
+    let network = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+    let proxies = from_env(std.sys.EnvMap.from(through)?)
+    scope {
+        let other = fork { stand_in(door, answers)? }
+        let said = provide { Planned(proxies) } {
+            provide { Net, Lookup } {
+                provide { http.Client.Reactor(network) } {
+                    provide { Client } {
+                        try { std.text.from_utf8_lossy(http.Client.execute(http.ClientRequest.get(url))?.body) } catch { e => "! ${http.ClientError.describe(e)}" }
+                    }
+                }
+            }
+        }
+        (said, (std.tasks.Task.join(move other)).ok() ?? [])
+    }
+}
+
+test "a request goes through a tunnel of the proxy" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close(move door) ?? ()
+        let port = std.sys.Net.local_port(door)?
+        let through: Vec<(str, str)> = [("http_proxy", "http://me:pw@127.0.0.1:$port")]
+        let answer = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi"
+        let (said, heard) = tried(through, door, ["HTTP/1.1 200 Connection established\r\n\r\n", answer.clone()], "http://model.invalid:81/v1")?
+        assert said == "hi"
+        assert heard[0] == "CONNECT model.invalid:81 HTTP/1.1\r\nHost: model.invalid:81\r\nProxy-Authorization: Basic bWU6cHc=\r\n\r\n"
+        assert heard[1].starts_with("GET /v1 HTTP/1.1\r\n") && heard[1].contains("model.invalid:81") && !heard[1].contains("Proxy-")
+
+        let (refused, _) = tried(through, door, ["HTTP/1.1 403 No\r\n\r\n"], "https://model.invalid/")?
+        assert refused.contains("the proxy 127.0.0.1:$port, which answered 403 for model.invalid:443")
+        let direct: Vec<(str, str)> = [("http_proxy", "http://127.0.0.1:1"), ("no_proxy", "127.0.0.1")]
+        let (own, asked) = tried(direct, door, [answer], "http://127.0.0.1:$port/")?
+        assert own == "hi" && asked[0].starts_with("GET / ")
+    }
+}
