@@ -1,0 +1,92 @@
+namespace pi_blood.coding_agent.interactive
+
+priv fn footer_state() -> ViewState {
+    let s = new_view_state("/home/me/demo", "test-model")
+    s.home = "/home/me"
+    s.status = Status { model: "test-model", provider: "acme", window: 272_000 }
+    s
+}
+
+/// The two rows, without the spaces that end them.
+priv fn footer_text(s: ViewState, width: u64) -> Vec<str> {
+    [std.text.join([piece.text.clone() for piece in row], "") for row in footer_rows(s, width)]
+}
+
+priv fn filled(tokens: u64) -> pi_blood.coding_agent.conversation.Gauge { pi_blood.coding_agent.conversation.Gauge { tokens } }
+
+test "the first row of the footer has the directory, the branch and the session's name" {
+    let s = footer_state()
+    assert footer_text(s, 60)[0] == "~/demo"
+    s.branch = "feature/a-long-branch-name"
+    s.status.session_name = "My session"
+    assert footer_text(s, 60)[0] == "~/demo (feature/a-long-branch-name) • My session"
+    assert footer_text(s, 40)[0] == "~/demo (feature/a-long-branch-name) •..." && footer_text(s, 2)[0] == ".."
+}
+
+test "the footer shows tokens, the cache hit rate, cost and how full the context is, leaving out what is zero" {
+    let s = footer_state()
+    assert footer_text(s, 40)[1] == "0.0%/272k (auto)              test-model"
+    s.status.gauge = filled(14_400)
+    s.status.usage = pi_blood.ai.message.Usage { input: 28_412, output: 1160, cost: pi_blood.ai.message.Cost { total: 0.0912 } }
+    s.status.cache_hit = .Some(0.0)
+    assert footer_text(s, 60)[1].starts_with("↑28k ↓1.2k $$0.091 5.3%/272k (auto) ")
+    s.auto_compact = false
+    s.status.usage = pi_blood.ai.message.Usage { cache_read: 1_250_000, cache_write: 2_400 }
+    s.status.cache_hit = .Some(0.58823)
+    assert footer_text(s, 60)[1].starts_with("R1.3M W2.4k CH58.8% 5.3%/272k ")
+}
+
+test "the context figure is a warning above 70%, an error above 90% and unknown after a compaction" {
+    let s = footer_state()
+    s.status.gauge = filled(190_400)
+    assert footer_rows(s, 80)[1][0].style.foreground == s.theme.color("dim") && gauge_color(s) == "dim"
+    s.status.gauge = filled(190_401)
+    assert gauge_color(s) == "warning"
+    s.status.gauge = filled(244_801)
+    assert gauge_color(s) == "error" && footer_rows(s, 80)[1][0].style.foreground == s.theme.color("error")
+    s.status.gauge.known = false
+    assert gauge_color(s) == "dim" && footer_text(s, 60)[1].starts_with("?/272k (auto) ")
+}
+
+test "the footer names the thinking level of models that have them, and the provider when there are several" {
+    let s = footer_state()
+    s.status.thinks = true
+    assert footer_text(s, 60)[1].ends_with(" test-model • thinking off")
+    s.status.thinking = .High
+    assert footer_text(s, 60)[1].ends_with(" test-model • high")
+    s.status.providers = 2
+    assert footer_text(s, 60)[1].ends_with(" (acme) test-model • high")
+    // Only as long as there is room for all of it.
+    assert footer_text(s, 42)[1] == "0.0%/272k (auto)  (acme) test-model • high"
+    assert footer_text(s, 41)[1] == "0.0%/272k (auto)        test-model • high"
+    assert footer_text(s, 27)[1] == "0.0%/272k (auto)  test-mode"
+    assert footer_text(s, 18)[1] == "0.0%/272k (auto)"
+    assert footer_text(s, 12)[1] == "0.0%/272k..."
+}
+
+test "the terminal's title names the session and the directory" {
+    let s = footer_state()
+    assert new_title(mut s) == "\u{1b}]2;pi-blood - demo\u{7}" && new_title(mut s).is_empty()
+    s.status.session_name = "My session"
+    assert new_title(mut s) == "\u{1b}]2;pi-blood - My session - demo\u{7}"
+}
+
+test "messages after the last reply count as an estimate" {
+    let gauge = filled(0)
+    // The first message brings the system prompt along.
+    gauge.add(pi_blood.ai.message.user_message("12345678", 0), 100)
+    assert gauge.tokens == 102
+    let blank = pi_blood.ai.provider.unfinished_reply("", "", "", 0)
+    gauge.add(.Assistant(pi_blood.ai.message.Assistant { usage: pi_blood.ai.message.Usage { input: 1000, output: 50 }, stop: .Stop, error: .None, ..blank }), 100)
+    gauge.known = true
+    gauge.add(pi_blood.ai.message.user_message("1234", 0), 100)
+    assert gauge.tokens == 1051
+    gauge.known = false
+    gauge.add(pi_blood.ai.message.user_message("1234", 0), 100)
+    assert !gauge.known
+}
+
+test "the share of the prompt that came from the cache" {
+    assert pi_blood.coding_agent.conversation.cache_hit(pi_blood.ai.message.Usage { output: 5 }) is .None
+    assert pi_blood.coding_agent.conversation.cache_hit(pi_blood.ai.message.Usage { input: 600, cache_read: 300, cache_write: 100 }) == .Some(0.3)
+}

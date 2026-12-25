@@ -16,9 +16,8 @@ const TURN_PREFIX_INSTRUCTIONS: str = "This transcript is the first part of a tu
 
 const TOOL_RESULT_LIMIT: u64 = 2000
 
-/// Four bytes for each of the 4,784 tokens that an image takes at most:
-/// https://platform.claude.com/docs/en/build-with-claude/vision
-const IMAGE_BYTES: u64 = 19_136
+/// What Pi counts for an image, in characters.
+const IMAGE_UNITS: u64 = 4800
 
 pub struct Plan {
     /// Index of the first message kept verbatim.
@@ -104,40 +103,42 @@ pub fn is_measured(messages: [pi_blood.ai.message.Message]) -> bool {
 }
 
 /// Zero for anything but a completed reply that reported usage.
-fn reported_tokens(m: pi_blood.ai.message.Message) -> u64 {
+pub fn reported_tokens(m: pi_blood.ai.message.Message) -> u64 {
     let .Assistant { message } = m else { return 0 }
     if message.stop is .Error | .Aborted { return 0 }
     message.usage.total_tokens()
 }
 
-/// About four bytes per token.
-fn estimate_tokens(m: pi_blood.ai.message.Message) -> u64 {
-    let bytes = match m {
-        .User { content, .. } => part_bytes(content.view_of()),
-        .ToolResult { result } => part_bytes(result.content.view_of()),
-        .Assistant { message } => content_bytes(message.content.view_of()),
+/// The length of `text` as JavaScript counts it, by which Pi estimates.
+pub fn text_units(text: str) -> u64 {
+    let units: u64 = 0
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        // Each character has one byte that does not continue it, and those of four bytes count twice.
+        if byte & 0xc0 != 0x80 { units += if byte >= 0xf0 { 2 } else { 1 } }
     }
-    (bytes + 3) / 4
+    units
 }
 
-fn part_bytes(content: [pi_blood.ai.message.Part]) -> u64 {
-    let bytes: u64 = 0
-    for part in content {
-        bytes += match part { .Text(text) => text.len(), .Image { .. } => IMAGE_BYTES }
+/// About four characters per token.
+pub fn estimate_tokens(m: pi_blood.ai.message.Message) -> u64 {
+    let units: u64 = 0
+    match m {
+        .User { content, .. } => for part in content { units += part_units(part) },
+        .ToolResult { result } => for part in result.content { units += part_units(part) },
+        .Assistant { message } => for block in message.content {
+            units += match block {
+                .Text { text, .. } => text_units(text),
+                .Thinking { text, .. } => text_units(text),
+                .Call { call } => text_units(call.name) + text_units(call.arguments.encode()),
+            }
+        },
     }
-    bytes
+    (units + 3) / 4
 }
 
-fn content_bytes(content: [pi_blood.ai.message.Block]) -> u64 {
-    let bytes: u64 = 0
-    for block in content {
-        bytes = bytes + match block {
-            .Text { text, .. } => text.len(),
-            .Thinking { text, .. } => text.len(),
-            .Call { call } => call.name.len() + call.arguments.encode().len(),
-        }
-    }
-    bytes
+fn part_units(part: pi_blood.ai.message.Part) -> u64 {
+    match part { .Text(text) => text_units(text), .Image { .. } => IMAGE_UNITS }
 }
 
 /// Where to cut so that about `keep` tokens remain, or 0.

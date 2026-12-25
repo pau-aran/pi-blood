@@ -1,0 +1,63 @@
+/// Notices what changes outside the program while the view is open: the git branch and the file of
+/// the theme in use.
+namespace pi_blood.coding_agent.interactive
+
+priv const LOOK_EVERY_MS: i64 = 400
+
+/// What to look at.
+@derive(Eq)
+priv struct Watched {
+    priv dir: str = "",
+    /// Empty for a built-in theme.
+    priv theme_file: str = "",
+}
+
+priv fn watch_for(watched: std.sync.Mutex<Watched>, s: ViewState) {
+    watched.with { mut w =>
+        if w.dir != s.dir { w.dir = s.dir.clone() }
+        if w.theme_file != s.theme.path { w.theme_file = s.theme.path.clone() }
+    }
+}
+
+priv fn branch_at(dir: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    if pi_blood.coding_agent.git.head_of(dir) is .Some(head) { head.branch() } else { "" }
+}
+
+/// Runs `body` beside a task that reports changes to `updates`.
+@inline
+priv fn watching(watched: std.sync.Mutex<Watched>, updates: std.sync.Channel<Update>, wake: terminal.WakeChannel, body: () -> i32) -> i32
+    needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, terminal.TermWakeSys }
+{
+    let waker = wake.waker()
+    scope {
+        let watcher = fork {
+            let reporter = Reporter { updates: updates.sink(), waker }
+            defer close_reporter(move reporter)
+            let last = Seen {}
+            while (try std.tasks.sleep(std.time.millis(LOOK_EVERY_MS))).is_ok() {
+                look(watched.with { w => w.clone() }, mut last, reporter)
+            }
+        }
+        defer std.tasks.Task.cancel(move watcher)
+        body()
+    }
+}
+
+/// What the last look found.
+priv struct Seen { priv watched: Watched = Watched {}, priv stamp: str = "", priv theme: str = "" }
+
+/// Reports the branch of a directory that is new and every change after that.
+priv fn look(now: Watched, mut last: Seen, reporter: Reporter) needs { std.sys.Fs, std.sys.Process, terminal.TermWakeSys } {
+    let head = pi_blood.coding_agent.git.head_of(now.dir)
+    let stamp = if head is .Some(found) { "${found.path}\n${found.stamp()}" } else { "" }
+    if stamp != last.stamp || now.dir != last.watched.dir {
+        send_update(reporter, .Branch(if head is .Some(found) { found.branch() } else { "" }))
+        last.stamp = stamp
+    }
+    let theme = if now.theme_file.is_empty() { "" } else { (try std.sys.Fs.read_text(now.theme_file)).ok() ?? last.theme.clone() }
+    if theme != last.theme && now.theme_file == last.watched.theme_file && pi_blood.coding_agent.theme.reread(now.theme_file) is .Some(changed) {
+        send_update(reporter, .Theme(changed))
+    }
+    last.theme = theme
+    last.watched = now.clone()
+}

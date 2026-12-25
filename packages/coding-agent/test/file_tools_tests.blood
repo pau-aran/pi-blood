@@ -5,9 +5,9 @@ priv fn call(tool: str, dir: str, arguments: str) -> str needs { std.sys.Fs } fa
     let value = std.json.Value.parse(arguments)?
     try {
         match tool {
-            "write" => run_write(dir, value)?,
+            "write" => run_write(dir, value)?.text,
             "edit" => run_edit(dir, value)?.text,
-            _ => run_read(dir, value)?,
+            _ => run_read(dir, value)?.text,
         }
     } catch {
         ToolError { message } => "ERR $message",
@@ -47,10 +47,11 @@ test "read pages with offset and limit" {
         defer std.r#test.TempDir.close(move dir)?
         put(dir.path(), "a.txt", "1\n2\n3\n4\n")?
         assert call("read", dir.path(), r#"{"path":"a.txt","offset":2,"limit":2}"#)?
-            == "2\n3\n\n[Showing lines 2-3 of 4. Use offset=4 to continue.]"
+            == "2\n3\n\n[Showing lines 2-3 of 5. Use offset=4 to continue.]"
         assert call("read", dir.path(), r#"{"path":"a.txt","offset":4,"limit":null}"#)? == "4\n"
-        assert call("read", dir.path(), r#"{"path":"a.txt","offset":5}"#)?
-            == "ERR offset 5 is past the end of the file (4 lines)."
+        assert call("read", dir.path(), r#"{"path":"a.txt","offset":5}"#)? == ""
+        assert call("read", dir.path(), r#"{"path":"a.txt","offset":6}"#)?
+            == "ERR offset 6 is past the end of the file (5 lines)."
         assert call("read", dir.path(), r#"{"path":"a.txt","offset":0}"#)?
             == "ERR offset must be a positive integer."
         assert call("read", dir.path(), r#"{"path":"a.txt","limit":"2"}"#)?
@@ -64,7 +65,7 @@ test "read truncates at 2000 lines" {
         defer std.r#test.TempDir.close(move dir)?
         put(dir.path(), "a.txt", numbered(2001))?
         let out = call("read", dir.path(), r#"{"path":"a.txt","limit":5000}"#)?
-        assert out.ends_with("line 2000\n\n[Showing lines 1-2000 of 2001. Use offset=2001 to continue.]")
+        assert out.ends_with("line 2000\n\n[Showing lines 1-2000 of 2002. Use offset=2001 to continue.]")
     }
 }
 
@@ -79,7 +80,7 @@ test "read truncates at 50KB on a line boundary without splitting characters" {
         for _ in 0..30 { text.push("$line\n") }
         put(dir.path(), "a.txt", text)?
         let out = call("read", dir.path(), r#"{"path":"a.txt"}"#)?
-        let hint = "\n\n[Showing lines 1-25 of 30. Use offset=26 to continue.]"
+        let hint = "\n\n[Showing lines 1-25 of 31. Use offset=26 to continue.]"
         assert out.ends_with("é$hint")
         assert out.len() == 25 * 2001 - 1 + hint.len()
     }
@@ -93,7 +94,7 @@ test "read points to bash for a single line over 50KB" {
         for _ in 0..26000 { text.push("é") }
         put(dir.path(), "a.txt", text)?
         assert call("read", dir.path(), r#"{"path":"a.txt"}"#)?
-            == "ERR Line 1 is 52000 bytes, over the 51200-byte limit of read. Use bash to read it in pieces."
+            == "[Line 1 is 52000 bytes, over the 51200-byte limit of read. Use bash to read it in pieces.]"
     }
 }
 
@@ -273,4 +274,37 @@ test "edit also takes oldText and newText beside or in place of edits" {
         assert std.sys.Fs.read_text("/f")? == "one 2\n"
         assert (try run_edit("/", std.json.Value.parse(r#"{"path":"f","oldText":"one"}"#)?)) is .Err(e) && e.message == NO_EDITS
     }
+}
+
+test "read tells how it cut a file, and an edit what it changed" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/long", numbered(2500))?
+        let cut = run_read("/", std.json.Value.parse(r#"{"path":"long","offset":11}"#)?)?.details ?? .Null
+        assert cut.encode() == r#"{"truncation":{"truncated":true,"truncatedBy":"lines","totalLines":2490,"totalBytes":23822,"outputLines":2000,"outputBytes":18921,"lastLinePartial":false,"firstLineExceedsLimit":false,"maxLines":2000,"maxBytes":51200}}"#
+        assert run_read("/", std.json.Value.parse(r#"{"path":"long","limit":5}"#)?)?.details.is_none()
+        std.sys.write_text("/wide", "é".repeat(26000))?
+        let wide = run_read("/", std.json.Value.parse(r#"{"path":"wide"}"#)?)?.details ?? .Null
+        assert wide.get_view("truncation") is .Some(t) && t.encode().contains(r#""outputLines":0,"outputBytes":0,"lastLinePartial":false,"firstLineExceedsLimit":true"#)
+        std.sys.write_text("/f", "\u{FEFF}one\r\ntwo\r\n")?
+        let changed = run_edit("/", std.json.Value.parse(r#"{"path":"f","edits":[{"oldText":"two","newText":"2\n3"}]}"#)?)?
+        assert (changed.details ?? .Null).encode() == r#"{"diff":" 1 one\n-2 two\n+2 2\n+3 3","patch":"--- f\n+++ f\n@@ -1,2 +1,3 @@\n one\n-two\n+2\n+3\n","firstChangedLine":2}"#
+    }
+}
+
+test "the diff of an edit numbers its rows and marks what it leaves out" {
+    let before = numbered(120)
+    let after = before.replace("line 20\n", "line twenty\n").replace("line 29\n", "").replace("line 60\n", "line 60\nnew\n")
+    let details = edit_details("f", before, after)
+    let diff = details.get("diff")?.as_str() ?? ""
+    let rows = diff.lines()
+    assert rows[0] == "     ..." && rows[1] == "  16 line 16" && rows[5] == "- 20 line 20" && rows[6] == "+ 20 line twenty"
+    // Eight unchanged lines between two changes are all shown.
+    assert rows[7] == "  21 line 21" && rows[14] == "  28 line 28" && rows[15] == "- 29 line 29" && rows[16] == "  30 line 30"
+    assert rows[20] == "     ..." && rows[21] == "  57 line 57" && rows[25] == "+ 60 new" && rows[26] == "  61 line 61"
+    assert rows[30] == "     ..." && rows.len() == 31
+    assert details.get("firstChangedLine")?.as_u64() == .Some(20)
+    // Without a newline at the end, and from or to nothing.
+    assert edit_details("f", "a", "b").get("diff")?.as_str() == .Some("-1 a\n+1 b")
+    assert edit_details("f", "", "x\n").get("diff")?.as_str() == .Some("+1 x")
+    assert edit_details("f", "x\ny\n", "y\n").get("diff")?.as_str() == .Some("-1 x\n 2 y")
 }
