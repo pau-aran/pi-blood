@@ -112,7 +112,6 @@ milestone is done when every documented item in its pages has a test or is liste
   codemode, so `codemode` tools are found with `tool_search`.
 - **Servers from extensions, tool annotations for permission extensions, and replacing the MCP support by an
   extension.** They wait for extensions.
-- **`/reload`.** `mcp.json` is read at the start and when a session moves to another directory.
 - **Prompts, sampling and elicitation.** Pi's MCP page describes no use of server prompts, and Pi refuses the
   other two as well.
 - **`2026-07-28` extensions and servers started elsewhere (`PipeTransport`).** Pi's package has them for other
