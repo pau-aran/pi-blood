@@ -85,6 +85,7 @@ A line that starts with `/` is a command:
 | `/resume [id]` | Continue another session, or choose from the saved ones |
 | `/tree` | Go back to an earlier point of the session, on any of its branches |
 | `/fork` | Start a new session from an earlier prompt |
+| `/settings [key] [value]` | Change common settings, such as the theme, in the settings file of the agent directory |
 | `/name [name]` | Name the session, or show its name |
 | `/session` | Show the session's file, id, messages, tokens and cost |
 | `/clone` | Go on in a copy of the session |
