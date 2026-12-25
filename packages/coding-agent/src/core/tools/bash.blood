@@ -32,7 +32,8 @@ pub struct Outcome {
 priv struct Report { output: str, exit_code: Option<u8>, cancelled: bool, truncation: Option<Truncation>, problem: Option<str> }
 
 /// What the shown end of the output leaves out. `log` holds the path of the whole output, or why there is none.
-priv struct Truncation { lines: u64, bytes: u64, log: Result<str, str> }
+/// `in_line` if it starts inside a line.
+priv struct Truncation { lines: u64, bytes: u64, log: Result<str, str>, in_line: bool }
 
 /// The output so far: its end, how long all of it is, and the file that gets everything.
 priv struct Recorded {
@@ -140,14 +141,17 @@ priv fn now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_0
 
 priv fn truncation_details(shown: str, cut: Truncation) -> std.json.Value {
     let truncation = std.json.object()
-    let lines = shown.lines().len()
+    let shown_lines = shown.lines().len()
+    truncation.push("content", .Str(shown.clone()))
     truncation.push("truncated", .Bool(true))
-    truncation.push("truncatedBy", .Str(if lines == MAX_LINES { "lines" } else { "bytes" }))
-    for (key, count) in [("totalLines", cut.lines), ("totalBytes", cut.bytes), ("outputLines", lines), ("outputBytes", shown.len())] {
+    truncation.push("truncatedBy", .Str(if shown_lines >= MAX_LINES { "lines" } else { "bytes" }))
+    for (key, count) in [("totalLines", cut.lines), ("totalBytes", cut.bytes), ("outputLines", shown_lines), ("outputBytes", shown.len())] {
         truncation.push(key, std.json.Value.from_u64(count))
     }
-    // A cut inside a character moves at most three bytes.
-    truncation.push("lastLinePartial", .Bool(lines == 1 && shown.len() + 3 >= MAX_BYTES))
+    truncation.push("lastLinePartial", .Bool(cut.in_line))
+    truncation.push("firstLineExceedsLimit", .Bool(false))
+    truncation.push("maxLines", std.json.Value.from_u64(MAX_LINES))
+    truncation.push("maxBytes", std.json.Value.from_u64(MAX_BYTES))
     let details = std.json.object()
     details.push("truncation", truncation.finish())
     match cut.log {
@@ -277,10 +281,10 @@ priv fn run_logged(
     let shown = tail(output)
     let truncation: Option<Truncation> = if shown.len() < output.len() {
         let kept: Result<str, str> = if recorded.file is .Err(reason) { .Err(reason.clone()) } else { log.clone() }
-        .Some(Truncation { lines: recorded.newlines + if output.ends_with("\n") { 0 } else { 1 }, bytes: recorded.bytes, log: kept })
+        .Some(Truncation { lines: recorded.newlines + if output.ends_with("\n") { 0 } else { 1 }, bytes: recorded.bytes, log: kept, in_line: output.byte(output.len() - shown.len() - 1) != '\n' })
     } else { .None }
     Report {
-        output: shown.to_owned(),
+        output: if truncation.is_some() && shown.ends_with("\n") { shown[..shown.len() - 1].clone() } else { shown.to_owned() },
         exit_code: if end is .Exited(.Code(code)) { .Some(code) } else { .None },
         cancelled: end is .Aborted,
         truncation,

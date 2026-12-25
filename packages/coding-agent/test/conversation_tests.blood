@@ -269,7 +269,7 @@ priv fn overflowed_after(model: str, move reply: http.StubReply) -> bool
         let cancel = std.tasks.CancelSource.new()
         defer cancel.close()
         let _ = c.run_turn("one", cancel) { _ => () }?
-        overflowed(c)
+        if c.last_reply() is .Some(reply) { overflowed(c, reply) } else { false }
     }
 }
 
@@ -290,6 +290,8 @@ test "a context that is too long is told from other refusals by what the provide
 priv fn describe(progress: Progress) -> str {
     match progress {
         .User(_) => "user ",
+        .System(_) => "",
+        .Omitted(_) => "omitted ",
         .Agent(.AssistantEnd(_)) => "reply ",
         .Agent(.ToolMessage(_)) => "tool ",
         .Agent(_) => "",
@@ -299,8 +301,6 @@ priv fn describe(progress: Progress) -> str {
         .RetryEnd { attempt, error } => if error is .Some(reason) { "gave-up$attempt:$reason " } else { "recovered$attempt " },
         .SummaryRetry(step) => match step { .Wait(_) => "summary-wait ", .Start => "summary-again ", .Finished => "summary-done " },
         .Problem(_) => "problem ",
-        .RunEnd => "end ",
-        .Appended(_) => "omitted ",
     }
 }
 
@@ -357,7 +357,7 @@ test "a failed summary leaves the conversation whole and the turn goes on" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel(script) } {
         let c = start_test("/")?
         let (stop, reports) = run_long_turn(mut c)?
-        assert stop == .Stop && reports == "user reply tool threshold failed reply end threshold failed "
+        assert stop == .Stop && reports == "user reply tool threshold failed reply threshold failed "
         assert sent(3)?.contains("\"one\"") && c.messages().len() == 6
     }
 }
@@ -383,14 +383,18 @@ test "a refusal to summarise leaves the conversation whole" {
 
 test "a request that is too long is compacted and sent again once" {
     for (last, stop, reports) in [
-        (says("Done"), pi_blood.ai.message.StopReason.Stop, "user reply end omitted overflow compacted reply "),
-        (too_long(), .Error, "user reply end omitted overflow compacted reply end failed "),
+        (says("Done"), pi_blood.ai.message.StopReason.Stop, "user reply omitted overflow compacted reply "),
+        (too_long(), .Error, "user reply omitted overflow compacted reply failed "),
     ] {
-        provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([says("First"), too_long(), says("Notes"), last.clone()]) } {
+        provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([says("First"), too_long(), says("Notes"), says("Asked for much"), last.clone()]) } {
             let c = start_test("/")?
-            assert run_long_turn(mut c)? == (stop, reports.clone())
-            assert http.ClientStubCtrl.request_count() == 4
-            assert sent(3)?.contains("Notes") && sent(3)?.contains("abcd") && !sent(3)?.contains("First")
+            let (ended, reported) = run_long_turn(mut c)?
+            assert reported == reports
+            assert ended == stop
+            assert http.ClientStubCtrl.request_count() == 5
+            // As in Pi, a prompt that is too long to keep is summarized when nothing of its turn is left.
+            assert sent(3)?.contains("abcd") && !sent(3)?.contains("First")
+            assert sent(4)?.contains("Notes") && sent(4)?.contains("Asked for much") && !sent(4)?.contains("abcd")
         }
     }
 }
@@ -398,7 +402,7 @@ test "a request that is too long is compacted and sent again once" {
 test "a request that stays too long because its summary failed ends the turn" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([says("First"), too_long(), says("Not", "max_tokens")]) } {
         let c = start_test("/")?
-        assert run_long_turn(mut c)? == (.Error, "user reply end omitted overflow failed ")
+        assert run_long_turn(mut c)? == (.Error, "user reply omitted overflow failed ")
         assert http.ClientStubCtrl.request_count() == 3 && c.messages().len() == 3
     }
 }
@@ -411,15 +415,17 @@ priv fn measured(stop: str, input: u64, output: u64) -> http.StubReply {
 
 test "a full context is compacted after the last reply, and a reply cut short is asked for again" {
     for (answer, stop, reports) in [
-        (measured("end_turn", 990_000, 10), pi_blood.ai.message.StopReason.Stop, "user reply end threshold compacted "),
+        (measured("end_turn", 990_000, 10), pi_blood.ai.message.StopReason.Stop, "user reply threshold compacted "),
         // The provider took more than the model can, and says nothing.
-        (measured("end_turn", 1_000_001, 10), .Stop, "user reply end overflow compacted "),
-        (measured("max_tokens", 50_000, 100), .Stop, "user reply end omitted overflow compacted reply "),
+        (measured("end_turn", 1_000_001, 10), .Stop, "user reply overflow compacted "),
+        (measured("max_tokens", 50_000, 100), .Stop, "user reply omitted overflow compacted reply "),
         (measured("max_tokens", 50_000, 128_000), .Length, "user reply "),
     ] {
-        provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([says("First"), answer.clone(), says("Notes"), says("Done")]) } {
+        provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([says("First"), answer.clone(), says("Notes"), says("Asked for much"), says("Done")]) } {
             let c = start_test("/")?
-            assert run_long_turn(mut c)? == (stop, reports.clone())
+            let (ended, reported) = run_long_turn(mut c)?
+            assert reported == reports
+            assert ended == stop
         }
     }
 }

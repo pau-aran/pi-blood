@@ -1,0 +1,123 @@
+/// Breaks a styled line into rows: between words, inside a word only if it is longer than a row, and
+/// around every Chinese or Japanese character. Spaces at a break are dropped.
+namespace pi_blood.tui
+
+priv const WORD: u8 = 0
+priv const GAP: u8 = 1
+priv const SINGLE: u8 = 2
+
+/// The next piece of `text` that is not broken if it can be helped: where it ends, its columns, its kind.
+priv fn next_piece(text: str, at: u64) -> (u64, u64, u8) {
+    if text.byte(at) == ' ' {
+        let n = run_of(text, at, ' ')
+        return (at + n, n, GAP)
+    }
+    if breaks_anywhere(char_after(text, at)) {
+        let cluster = std.text.cluster_at(text, at)
+        return (cluster.end, cluster.width, SINGLE)
+    }
+    let end = at
+    let wide: u64 = 0
+    while end < text.len() && text.byte(end) != ' ' && !breaks_anywhere(char_after(text, end)) {
+        let cluster = std.text.cluster_at(text, end)
+        wide += cluster.width
+        end = cluster.end
+    }
+    (end, wide, WORD)
+}
+
+priv fn has_style(part: StyledText) -> bool { !part.style.foreground.is_default() || part.style.resolved_attributes() != 0 }
+
+/// Whether the character at byte `at` of `line` has a color or a mark.
+priv fn is_styled(line: Vec<StyledText>, at: u64) -> bool {
+    let from: u64 = 0
+    for part in line {
+        if at < from + part.text.len() { return has_style(part) }
+        from += part.text.len()
+    }
+    false
+}
+
+/// Whether the style changes from byte `at` of `line` up to `end`.
+priv fn changes_style(line: Vec<StyledText>, at: u64, end: u64) -> bool {
+    let from: u64 = 0
+    let was = false
+    for part in line {
+        let is = has_style(part)
+        if from >= at && from < end && (is || was) { return true }
+        was = is
+        from += part.text.len()
+    }
+    false
+}
+
+/// The end of `text[start..end]` without the spaces that it ends with.
+priv fn last_mark(text: str, start: u64, end: u64) -> u64 {
+    let at = end
+    while at > start && text.byte(at - 1) == ' ' { at -= 1 }
+    at
+}
+
+/// Where each row of `line`, which is `text`, starts and ends.
+priv fn row_spans(line: Vec<StyledText>, text: str, width: u64) -> Vec<(u64, u64)> {
+    if columns_of(text) <= width { return [(0, text.len())] }
+    let rows: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    let used: u64 = 0
+    // As in Pi, a styled space at a break leaves an empty row if the next word is too long for one.
+    let leaves_row = false
+    let at: u64 = 0
+    while at < text.len() {
+        let (end, wide, kind) = next_piece(text, at)
+        if wide > width && kind != GAP {
+            if at > from || leaves_row { rows.push((from, at)) }
+            leaves_row = false
+            from = at
+            used = 0
+            while at < end {
+                let cluster = std.text.cluster_at(text, at)
+                if used + cluster.width > width {
+                    rows.push((from, at))
+                    from = at
+                    used = 0
+                }
+                used += cluster.width
+                at = cluster.end
+            }
+            continue
+        }
+        if used == 0 && wide > width && changes_style(line, at, end) {
+            from = end
+        } else if used + wide > width && used > 0 {
+            rows.push((from, at))
+            from = if kind == GAP { end } else { at }
+            used = if kind == GAP { 0 } else { wide }
+            leaves_row = kind == GAP && is_styled(line, at)
+        } else {
+            used += wide
+            leaves_row = false
+        }
+        at = end
+    }
+    if from < text.len() || leaves_row { rows.push((from, text.len())) }
+    [(row.0, last_mark(text, row.0, row.1)) for row in rows]
+}
+
+/// `line` as rows of at most `width` columns; at least one.
+priv fn wrap_styled(line: Vec<StyledText>, width: u64) -> Vec<Vec<StyledText>> {
+    let text = ""
+    for part in line { text.push(part.text) }
+    let out: Vec<Vec<StyledText>> = []
+    for (start, end) in row_spans(line, text, std.num.max(width, 1)) {
+        let row: Vec<StyledText> = []
+        let at: u64 = 0
+        for part in line {
+            let from = std.num.max(start, at)
+            let to = std.num.min(end, at + part.text.len())
+            if from < to { row.push(StyledText { text: part.text[from - at..to - at].clone(), style: part.style }) }
+            at += part.text.len()
+        }
+        out.push(row)
+    }
+    out
+}
