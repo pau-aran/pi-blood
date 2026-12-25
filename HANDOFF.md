@@ -48,12 +48,7 @@ Not yet compared with the real Pi, so assume differences:
 - Every selector and dialog: `/model`, `/settings`, `/resume`, `/tree`, `/theme`, `/hotkeys`,
   `/session`, `/mcp`, the trust prompt, the login prompt.
 - Completion menus for `/`, `@` and paths; the queue shown while a turn runs; `!` commands.
-- A turn while it runs: Pi has an animated working line with its own messages; ours is a fixed
-  `Working...` on the upper rule.
-- Thinking blocks, shown and hidden; a running tool; live `bash` output; a long tool result cut
-  short; ctrl+o full output; `write`, `grep`, `find`, `ls` panels; an edit that works, which Pi
-  shows as a diff.
-- Images, compaction and retry notices, errors from the provider, cancelling.
+- Images.
 - The light theme, the `system` theme, and narrow terminals.
 - Print mode, `--mode json` and RPC mode output, byte for byte against Pi for the same script.
 
