@@ -31,6 +31,8 @@ pub struct Conversation {
     pub approval: Option<bool>,
     /// Context files, skills, templates and system prompt files that were skipped or look wrong, ready to show.
     pub warnings: Vec<str>,
+    /// Those of them that also matter to a program which runs this one: about settings and models.
+    pub script_warnings: Vec<str> = [],
     /// The context files that were read, in the order the model sees them.
     pub context_paths: Vec<str> = [],
     /// What of `warnings` is about resources that were left out.
@@ -192,15 +194,17 @@ pub fn start(
     } else {
         pi_blood.coding_agent.context.load_context(agent_dir(), cwd)
     }
+    let script_warnings: Vec<str> = []
     let packages = pi_blood.coding_agent.packages.prepare(
-        pi_blood.coding_agent.packages.Places { home: home(), agent: agent_dir(), cwd: cwd.clone() }, settings.trusted, mut warnings,
+        pi_blood.coding_agent.packages.Places { home: home(), agent: agent_dir(), cwd: cwd.clone() }, settings.trusted, mut script_warnings,
     )
     let loaded = pi_blood.coding_agent.skills.load_skills(if options.no_skills { [] } else { packages.enabled(.Skills) }, cwd, kept.skill_paths)
     if !settings.trusted && !options.no_skills { pi_blood.coding_agent.skills.note_untrusted(mut loaded, home(), agent_dir(), cwd) }
     let pi_blood.coding_agent.skills.Skills { skills, warnings: skill_warnings, issues } = move loaded
-    for warning in settings.warnings { warnings.push(warning.clone()) }
-    for warning in registry.warnings { warnings.push(warning.clone()) }
-    for warning in move notes { warnings.push(warning) }
+    script_warnings.append_cloned(settings.warnings)
+    script_warnings.append_cloned(registry.warnings)
+    script_warnings.append_move(notes)
+    warnings.append_cloned(script_warnings)
     for warning in move skill_warnings { warnings.push(warning) }
     let prompts = pi_blood.coding_agent.prompt_templates.load_templates(if options.no_prompt_templates { [] } else { packages.enabled(.Prompts) }, cwd, kept.prompt_template_paths)
     if !settings.trusted && !options.no_prompt_templates { pi_blood.coding_agent.prompt_templates.note_untrusted(mut prompts, agent_dir(), cwd) }
@@ -228,7 +232,7 @@ pub fn start(
         context_paths, issues, packages,
         auto_compact: budget.enabled, auto_retry: settings.retry.enabled,
         model, thinking, scope, settings, budget, registry, cwd: cwd.clone(), system, skills, tools: enabled, templates, env: std.sys.Env.snapshot(), messages, summary,
-        session, session_dir: .None, approval: .None, warnings, options: kept,
+        session, session_dir: .None, approval: .None, warnings, script_warnings, options: kept,
     }
 }
 
@@ -357,7 +361,8 @@ pub fn Conversation.run_inputs(
         let offer = pi_blood.coding_agent.mcp.Mcp.offer(c.messages.view_of(), cancel)
         for problem in offer.problems { report(.Problem(problem.clone())) }
         let stop = c.run_round(offer, cancel) { event => report(.Agent(event.clone())) }?
-        if stop is .Error && c.wait_to_retry(attempt, cancel, { wait =>
+        let too_long = overflowed(c)
+        if stop is .Error && !too_long && c.wait_to_retry(attempt, cancel, { wait =>
             attempt = wait.attempt
             report(.RetryWait(wait.clone()))
         }) { continue }
@@ -365,9 +370,10 @@ pub fn Conversation.run_inputs(
             report(.RetryEnd { attempt, error: if stop is .Error | .Aborted { c.last_error() } else { .None } })
             attempt = 0
         }
-        if c.auto_compact && stop is .Error && !recovered && overflowed(c) {
+        if c.auto_compact && too_long && !recovered {
             recovered = true
-            if !c.auto_compact(.Overflow, cancel, report) { return stop }
+            // A reply that came through all the same needs no other.
+            if !c.auto_compact(.Overflow, cancel, report) || stop is .Stop { return stop }
         } else if !(stop is .ToolUse && c.ends_with_tool_result()) {
             return stop
         }
@@ -430,6 +436,8 @@ priv fn Conversation.run_round(
     fails { ConversationError }
 {
     let env = session_env(c)
+    let session_id = c.session.id.clone()
+    let cache: pi_blood.ai.provider.CacheUse = if c.registry.env_of(c.model.provider).get("PI_CACHE_RETENTION") == .Some("long") { .Long } else { .Short }
     let messages = std.mem.take(mut c.messages)
     let session = std.mem.take(mut c.session)
     let saved = messages.len()
@@ -445,7 +453,7 @@ priv fn Conversation.run_round(
                     asked = true
                     let available = c.tools.clone()
                     available.append_cloned(offer.tools)
-                    ask(c, if offer.section.is_empty() { c.system.clone() } else { "${c.system}\n${offer.section}\n" }, history, available, cancel, emit)
+                    ask(c, if offer.section.is_empty() { c.system.clone() } else { "${c.system}\n${offer.section}\n" }, history, available, session_id, cache, cancel, emit)
                 }
             },
             { call => order_of(call, c.cwd, c.tools.view_of(), offer.tools.view_of()) },
@@ -505,15 +513,10 @@ priv fn Conversation.is_nearly_full(c: Conversation) -> bool {
     pi_blood.coding_agent.compaction.should_compact(used, c.model.context_window, c.budget.reserve)
 }
 
-/// Whether the last request was refused because the context is too long. OpenAI documents an error
-/// code for that. Anthropic documents only this message, under the type of every invalid request:
-/// https://platform.claude.com/docs/en/build-with-claude/context-windows
-/// https://developers.openai.com/api/docs/guides/error-codes
 priv fn overflowed(c: Conversation) -> bool {
     if c.messages.is_empty() { return false }
     let .Assistant(reply) = c.messages[c.messages.len() - 1] else { return false }
-    let error = reply.error.clone() ?? ""
-    error.contains("prompt is too long") || error.contains("context_length_exceeded")
+    pi_blood.ai.failure.is_too_long(reply, c.model.context_window)
 }
 
 /// Compacts and reports it. Returns whether it did. With nothing to summarise it reports nothing.
@@ -598,7 +601,7 @@ priv fn summarise(c: Conversation, request: pi_blood.ai.message.Message, extra: 
     let question = pi_blood.ai.message.user_message("${pi_blood.ai.message.text_of(content)}$extra", timestamp)
     let retries: u64 = 0
     let reply = loop {
-        let reply = ask(c, pi_blood.coding_agent.compaction.SYSTEM_PROMPT, [question.clone()], [], cancel) { _ => () }
+        let reply = ask(c, pi_blood.coding_agent.compaction.SYSTEM_PROMPT, [question.clone()], [], c.session.id, .No, cancel) { _ => () }
         let again = pi_blood.ai.retry.wait_to_retry(c.retry_settings(), reply, retries, cancel) { wait => report(.SummaryRetry(.Wait(wait.clone()))) }
         if !again { break reply }
         retries += 1
@@ -609,6 +612,8 @@ priv fn summarise(c: Conversation, request: pi_blood.ai.message.Message, extra: 
     for block in reply.content {
         if block is .Text { text: part, .. } { summary.push(part) }
     }
+    // A refusal must not take the place of the conversation.
+    if reply.declined { fail ConversationError { message: "The model refused to write the summary" } }
     if !(reply.stop is .Stop) || summary.trim().is_empty() {
         fail ConversationError { message: reply.error.clone() ?? "The model did not finish the summary" }
     }
@@ -700,6 +705,8 @@ priv fn ask(
     system: str,
     messages: Vec<pi_blood.ai.message.Message>,
     tools: Vec<pi_blood.ai.message.ToolSpec>,
+    session_id: str,
+    cache: pi_blood.ai.provider.CacheUse,
     cancel: std.tasks.CancelSource,
     emit: pi_blood.ai.message.Event -> (),
 ) -> pi_blood.ai.message.Assistant needs { http.Client, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
@@ -719,9 +726,11 @@ priv fn ask(
                 model, api_key: ready.api_key.clone(), system: system.clone(), messages: messages.clone(), tools: tools.clone(),
                 thinking: c.thinking, budgets: c.settings.thinking_budgets,
                 timeout_ms: c.settings.retry.provider_timeout_ms,
-                long_cache: c.registry.env_of(c.model.provider).get("PI_CACHE_RETENTION") == .Some("long"),
+                cache, session_id: session_id.clone(),
             }
-            pi_blood.ai.provider.stream(question, emit)
+            let retry = c.settings.retry
+            let again = pi_blood.ai.retry.ProviderSettings { max_retries: retry.provider_max_retries, max_delay_ms: retry.provider_max_retry_delay_ms }
+            pi_blood.ai.retry.stream(again, question, emit)
         }
     }
 }
