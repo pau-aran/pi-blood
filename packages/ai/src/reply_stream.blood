@@ -1,0 +1,197 @@
+/// The events of a reply that arrives in blocks.
+namespace pi_blood.ai.reply_stream
+
+/// A reply under construction. Blocks may grow side by side. The events of what changed wait in it
+/// until `take_events`.
+pub struct Builder {
+    pub reply: pi_blood.ai.message.Assistant,
+    /// The text of each block so far; for a call, its arguments as the model writes them.
+    priv written: Vec<str>,
+    /// Which blocks have ended.
+    priv ended: Vec<bool>,
+    priv events: Vec<pi_blood.ai.message.Event>,
+}
+
+pub fn builder(move reply: pi_blood.ai.message.Assistant) -> Builder {
+    Builder { reply, written: [], ended: [], events: [] }
+}
+
+/// Starts a block and returns its place. The first block of a kind that shows ends the one before it.
+pub fn Builder.start(mut b: Builder, block: pi_blood.ai.message.Block) -> u64 {
+    let at = b.written.len()
+    if at > 0 && !b.ended[at - 1] { b.events.push(.ThinkingDelta("")) }
+    let text = match block { .Text { text, .. } | .Thinking { text, .. } => text.clone(), .Call(_) => "" }
+    b.written.push(text.clone())
+    b.ended.push(false)
+    b.reply.content.push(block.clone())
+    b.step(.Start { at, block: block.clone() })
+    b.show(block.kind(), text)
+    at
+}
+
+pub fn Builder.extend(mut b: Builder, at: u64, text: str) {
+    b.written[at].push(text)
+    let kind = b.reply.content[at].kind()
+    b.show(kind, text)
+    b.step(.Delta { at, kind, text: text.clone() })
+}
+
+priv fn Builder.show(mut b: Builder, kind: pi_blood.ai.message.BlockKind, text: str) {
+    if text.is_empty() { return }
+    match kind {
+        .Text => b.events.push(.TextDelta(text.clone())),
+        .Thinking => b.events.push(.ThinkingDelta(text.clone())),
+        .Call => {},
+    }
+}
+
+pub fn Builder.set_signature(mut b: Builder, at: u64, signature: str) {
+    if b.reply.content[at] is .Thinking { text, redacted, .. } {
+        let block = pi_blood.ai.message.Block.Thinking { text: text.clone(), signature: signature.clone(), redacted }
+        b.reply.content[at] = block
+    }
+}
+
+/// More of the signature of a thinking block.
+pub fn Builder.sign(mut b: Builder, at: u64, more: str) {
+    if b.reply.content[at] is .Thinking { text, signature, redacted } {
+        let block = pi_blood.ai.message.Block.Thinking { text: text.clone(), signature: "$signature$more", redacted }
+        b.reply.content[at] = block
+    }
+}
+
+/// The id or the name of a call that began without them.
+pub fn Builder.identify(mut b: Builder, at: u64, id: str, name: str) {
+    if b.reply.content[at] is .Call(call) {
+        let named = pi_blood.ai.message.ToolCall {
+            id: if call.id.is_empty() { id.clone() } else { call.id.clone() },
+            name: if call.name.is_empty() { name.clone() } else { call.name.clone() },
+            ..call.clone()
+        }
+        b.reply.content[at] = .Call(named)
+    }
+}
+
+pub fn Builder.end(mut b: Builder, at: u64) {
+    b.settle(at)
+    b.ended[at] = true
+    if at + 1 == b.ended.len() { b.events.push(.ThinkingDelta("")) }
+    b.step(.End { at, block: b.reply.content[at].clone() })
+}
+
+/// Gives a block the text that has arrived for it.
+priv fn Builder.settle(mut b: Builder, at: u64) {
+    let text = b.written[at].clone()
+    let block = match b.reply.content[at] {
+        .Text { signature, .. } => pi_blood.ai.message.Block.Text { text, signature: signature.clone() },
+        .Thinking { signature, redacted, .. } => pi_blood.ai.message.Block.Thinking { text, signature: signature.clone(), redacted },
+        .Call(call) => pi_blood.ai.message.Block.Call { call: pi_blood.ai.message.written_call(call, text) },
+    }
+    b.reply.content[at] = block
+}
+
+priv fn Builder.step(mut b: Builder, step: pi_blood.ai.message.Step) {
+    b.events.push(.Step { step: step.clone(), usage: b.reply.usage.clone() })
+}
+
+pub fn Builder.take_events(mut b: Builder) -> Vec<pi_blood.ai.message.Event> {
+    std.mem.take(mut b.events)
+}
+
+/// The reply as far as it came. A call that broke off has the arguments that can be made out.
+pub fn Builder.finish(move b: Builder) -> pi_blood.ai.message.Assistant {
+    for at in 0..b.written.len() {
+        if b.ended[at] { continue }
+        if b.reply.content[at] is .Call(call) {
+            let cut = pi_blood.ai.message.ToolCall { arguments: pi_blood.ai.message.cut_arguments(b.written[at]), ..call.clone() }
+            b.reply.content[at] = .Call(cut)
+        } else {
+            b.settle(at)
+        }
+    }
+    b.reply
+}
+
+/// The event for a provider that has accepted the request. `blank` is the reply before anything arrived.
+pub fn open(blank: pi_blood.ai.message.Assistant) -> pi_blood.ai.message.Event { step(.Open(blank.clone())) }
+
+/// Adds the `Step`s for an API whose module reports only text and thinking.
+pub struct Follower {
+    /// The module reports steps itself.
+    priv exact: bool,
+    pub open: bool,
+    priv at: u64,
+    priv kind: Option<pi_blood.ai.message.BlockKind>,
+    priv text: str,
+}
+
+pub fn follower() -> Follower {
+    Follower { exact: false, open: false, at: 0, kind: .None, text: "" }
+}
+
+/// What to report for `event`. `blank` is the reply before anything arrived.
+pub fn Follower.follow(mut f: Follower, event: pi_blood.ai.message.Event, blank: pi_blood.ai.message.Assistant) -> Vec<pi_blood.ai.message.Event> {
+    if event is .Step { step, .. } {
+        f.open = true
+        if !(step is .Open(_)) { f.exact = true }
+    }
+    let out: Vec<pi_blood.ai.message.Event> = [event.clone()]
+    if f.exact { return out }
+    match event {
+        .TextDelta(text) => f.delta(mut out, .Text, text, blank),
+        .ThinkingDelta("") => f.end(mut out),
+        .ThinkingDelta(text) => f.delta(mut out, .Thinking, text, blank),
+        _ => {},
+    }
+    out
+}
+
+/// What is left to report of `reply`, which has ended.
+pub fn Follower.finish(mut f: Follower, reply: pi_blood.ai.message.Assistant, blank: pi_blood.ai.message.Assistant) -> Vec<pi_blood.ai.message.Event> {
+    let out: Vec<pi_blood.ai.message.Event> = []
+    if f.exact || reply.stop is .Error | .Aborted { return out }
+    f.begin(mut out, blank)
+    if f.kind.is_some() { f.end(mut out) }
+    for at in 0..reply.content.len() {
+        if reply.content[at] is .Call(call) {
+            let started = pi_blood.ai.message.ToolCall { arguments: std.json.object().finish(), ..call.clone() }
+            out.push(step(.Start { at, block: .Call(started) }))
+            out.push(step(.Delta { at, kind: .Call, text: call.arguments.encode() }))
+            out.push(step(.End { at, block: reply.content[at].clone() }))
+        }
+    }
+    out
+}
+
+priv fn step(step: pi_blood.ai.message.Step) -> pi_blood.ai.message.Event {
+    .Step { step: step.clone(), usage: pi_blood.ai.message.Usage {} }
+}
+
+priv fn Follower.begin(mut f: Follower, mut out: Vec<pi_blood.ai.message.Event>, blank: pi_blood.ai.message.Assistant) {
+    if f.open { return }
+    f.open = true
+    out.push(step(.Open(blank.clone())))
+}
+
+priv fn Follower.delta(mut f: Follower, mut out: Vec<pi_blood.ai.message.Event>, kind: pi_blood.ai.message.BlockKind, text: str, blank: pi_blood.ai.message.Assistant) {
+    f.begin(mut out, blank)
+    if f.kind is .Some(open) && open != kind { f.end(mut out) }
+    if f.kind.is_none() {
+        f.kind = .Some(kind)
+        out.push(step(.Start { at: f.at, block: block(kind, "") }))
+    }
+    f.text.push(text)
+    out.push(step(.Delta { at: f.at, kind, text: text.clone() }))
+}
+
+/// A block that streamed nothing, such as a call, still takes up its place.
+priv fn Follower.end(mut f: Follower, mut out: Vec<pi_blood.ai.message.Event>) {
+    if f.kind is .Some(kind) { out.push(step(.End { at: f.at, block: block(kind, f.text) })) }
+    f.at += 1
+    f.kind = .None
+    f.text = ""
+}
+
+priv fn block(kind: pi_blood.ai.message.BlockKind, text: str) -> pi_blood.ai.message.Block {
+    if kind is .Thinking { .Thinking { text: text.clone(), signature: "", redacted: false } } else { .Text { text: text.clone() } }
+}
