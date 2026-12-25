@@ -137,6 +137,9 @@ Ctrl-Shift-F searches the conversation, whatever the capitals: Enter and Shift-E
 Escape closes the search. The mouse selects text, a double click words and a triple click rows, and what is selected is
 copied. With `fullscreenCopyOnSelect` `false` Ctrl-X copies it instead. A click opens a link.
 
+With `"notices": {"cacheMisses": true}` the conversation says when much of a prompt that the cache should have is billed
+again, and with `"compactionCosts": true` what the summaries of compactions and branches cost.
+
 Below the editor are the directory, the git branch and the session's name, then the tokens sent (`↑`), received (`↓`),
 read from the cache (`R`) and written to it (`W`), the share of the last request that the cache had (`CH`), the cost, and
 how full the context is: a warning color above 70%, an error color above 90%, and `?` after a compaction until the next
