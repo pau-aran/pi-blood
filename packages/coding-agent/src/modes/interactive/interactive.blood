@@ -61,7 +61,7 @@ priv enum Update {
 
 /// What a key press asks the caller to do.
 @derive(Eq, Show)
-priv enum Request { None, Submit { prompt: str }, RunShell { line: str }, StopShell, Queue { text: str, delivery: Delivery }, Dequeue, ListFiles { listing: Listing }, Copy { text: str }, Reply { text: str }, Visit { url: str, code: str }, Save { key: str, value: bool }, PasteClipboard, EditOutside, Suspend, Cancel, Exit }
+priv enum Request { None, Submit { prompt: str }, RunShell { line: str }, StopShell, Queue { text: str, delivery: Delivery }, Dequeue, ListFiles { listing: Listing }, Copy { text: str }, OpenLink { url: str }, Reply { text: str }, Visit { url: str, code: str }, Save { key: str, value: bool }, PasteClipboard, EditOutside, Suspend, Cancel, Exit }
 
 @derive(Copy, Eq)
 priv enum EntryKind { User, Skill, Shell, Kept, Compaction, Branch, Thinking, Assistant, ToolRunning, ToolOk, ToolFailed, Error, Warning, Notice }
@@ -183,6 +183,11 @@ priv struct ViewState {
     /// Rows above the last full screen, and rows on one screen, as last drawn.
     priv last_top: u64 = 0,
     priv scrolling: Scrolling = Scrolling {},
+    priv search: Search = Search {},
+    priv selection: Selection = Selection {},
+    /// The setting `fullscreenCopyOnSelect`.
+    priv copies_selection: bool = true,
+    priv flash: Flash = Flash {},
     priv page: u64 = 0,
     /// The mode in place of the one in the settings, unless empty.
     priv fixed_mode: str = "",
@@ -315,6 +320,7 @@ priv fn apply_update(mut s: ViewState, move update: Update) {
             set_resources(mut s, resources)
             s.exit_on_close = false
             s.transcript = []
+            s.selection = Selection {}
             s.aside = []
             s.streaming = .None
             s.said = .None
@@ -459,6 +465,7 @@ priv fn handle_input(mut s: ViewState, event: terminal.Event, input: [u8]) -> Re
                 s.dialog = .Some(d)
                 return .None
             }
+            if s.search.open { paste_in_search(mut s, text); return .None }
             paste_text(mut s, text)
             s.completion = Completion {}
             .None
@@ -468,8 +475,9 @@ priv fn handle_input(mut s: ViewState, event: terminal.Event, input: [u8]) -> Re
             apply_theme(mut s)
             .None
         },
-        .Mouse { kind, button, col, row, mods, .. } => {
-            use_mouse(mut s, kind, button, col.to_u64(), row.to_u64(), mods)
+        .Mouse { kind, button, col, row, mods, .. } => use_mouse(mut s, kind, button, col.to_u64(), row.to_u64(), mods),
+        .Focus(has_focus) if !has_focus => {
+            drop_press(mut s)
             .None
         },
         _ => .None,
@@ -485,6 +493,7 @@ priv fn is_deletion(command: Option<pi_blood.tui.Edit>) -> bool {
 
 priv fn press_key(mut s: ViewState, event: terminal.Event, key: tui.KeyEvent) -> Request {
     if s.dialog.is_some() { return press_dialog_key(mut s, event, key) }
+    if search_key(mut s, event, key) { return .None }
     let escape_armed = std.mem.replace(mut s.escape_armed, false)
     if s.memory.is_jumping() {
         let typed = is_text(key)
@@ -511,7 +520,7 @@ priv fn press_key(mut s: ViewState, event: terminal.Event, key: tui.KeyEvent) ->
         s.escape_armed = !escape_armed
         return if escape_armed { run_or_wait(mut s, s.double_escape.clone()) } else { .None }
     }
-    if is_key(s.keys, "app.message.copy", event) { return copy_reply(mut s) }
+    if is_key(s.keys, "app.message.copy", event) { return copy_with_key(mut s) }
     if is_key(s.keys, "app.clipboard.pasteImage", event) { return .PasteClipboard }
     if is_key(s.keys, "app.editor.external", event) { return .EditOutside }
     if is_key(s.keys, "app.suspend", event) { return .Suspend }
@@ -637,12 +646,15 @@ priv fn draw_screen(mut s: ViewState, mut v: tui.View<Update>) {
     let total = wrap_transcript(mut s, text_width)
     find_place(mut s)
     s.last_top = if s.regular { s.printed.len() } else { total.saturating_sub(s.page) }
+    s.scrolling.total = total
+    pull_selection(mut s)
+    find_matches(mut s, total)
     if s.top is .Some(row) && row >= s.last_top { s.top = .None }
     let top = s.top ?? s.last_top
     settle_scrolling(mut s, v.width().to_u64())
     v.col(tui.Box.fill()) { mut v =>
         v.col(tui.Box { width: .Fill, height: .fixed(s.page.to_u16()) }) { mut v =>
-            if !s.regular && s.page > 1 && (s.top.is_some() || has_bar(s)) { draw_scrolled(mut s, top, mut v) } else { draw_transcript(mut s, top, mut v) }
+            if !s.regular && s.page > 1 && (s.top.is_some() || has_bar(s) || has_marks(s)) { draw_scrolled(mut s, top, mut v) } else { draw_transcript(mut s, top, mut v) }
         }
         let at: u64 = 0
         for entry in s.aside { draw_entry(entry, s.theme, beside - aside_rows, aside_rows, mut at, mut v) }

@@ -120,31 +120,34 @@ priv fn starts_answer(entries: Vec<Entry>, at: u64) -> bool {
 priv fn is_reply(kind: EntryKind) -> bool { kind is .Assistant | .Thinking }
 
 /// What the mouse does to the conversation.
-priv fn use_mouse(mut s: ViewState, kind: u8, button: u8, col: u64, row: u64, mods: u8) {
-    if s.regular { return }
+priv fn use_mouse(mut s: ViewState, kind: u8, button: u8, col: u64, row: u64, mods: u8) -> Request {
+    if s.regular { return .None }
     if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
         let down = kind == terminal.MOUSE_SCROLL_DOWN
         let rows = if s.scrolling.wheel_rows > 0 { s.scrolling.wheel_rows } else { turn_wheel(mut s.scrolling.wheel, down, s.now_ns.to_f64() / 1_000_000.0) }
         if (mods & terminal.MOD_ALT) != 0 { rows *= ALT_WHEEL }
         if down { scroll_down(mut s, rows) } else { scroll_up(mut s, rows) }
         note_pointer(mut s, col, row)
-        return
+        return .None
     }
     if s.scrolling.grab is .Some(at) {
         if kind == terminal.MOUSE_RELEASE { s.scrolling.grab = .None } else { drag_bar(mut s, row, at) }
         if kind == terminal.MOUSE_RELEASE { note_pointer(mut s, col, row) }
-        return
+        return .None
     }
+    if search_mouse(mut s, kind, button, col, row) { return .None }
     if kind == terminal.MOUSE_PRESS && button == 0 {
-        if s.scrolling.back is .Some((at, from, to)) && row == at && col >= from && col < to { scroll_to(mut s, s.last_top); return }
+        if s.scrolling.back is .Some((at, from, to)) && row == at && col >= from && col < to { scroll_to(mut s, s.last_top); return .None }
         if has_bar(s) && is_on_bar(s, col, row) && thumb_of(s) is .Some((from, len)) {
             let is_on_thumb = row >= from && row < from + len
             let at = if is_on_thumb { row - from } else { len / 2 }
             if !is_on_thumb { drag_bar(mut s, row, at) }
             s.scrolling.grab = .Some(at)
+            return .None
         }
     }
     note_pointer(mut s, col, row)
+    select_with_mouse(mut s, kind, button, col, row)
 }
 
 /// Shows the bar while the pointer is where it is, and for a moment after.
@@ -191,7 +194,11 @@ priv fn settle_scrolling(mut s: ViewState, cols: u64) {
     s.scrolling.cols = cols
     if std.mem.take(mut s.scrolling.moved) { s.scrolling.until_ns = s.now_ns + BAR_STAYS_NS }
     s.scrolling.back = .None
+    if std.mem.take(mut s.flash.is_new) { s.flash.until_ns = s.now_ns + NOTE_STAYS_NS }
 }
+
+/// Whether anything is drawn over the conversation apart from the bar.
+priv fn has_marks(s: ViewState) -> bool { s.search.open || s.now_ns < s.flash.until_ns || selected_range(s).is_some() }
 
 /// Draws the conversation from row `top` with the bar and the way back over it.
 priv fn draw_scrolled(mut s: ViewState, top: u64, mut v: tui.View<Update>) {
@@ -201,10 +208,13 @@ priv fn draw_scrolled(mut s: ViewState, top: u64, mut v: tui.View<Update>) {
     let has_bar = has_bar(s)
     let (thumb, len): (u64, u64) = if has_bar { thumb_of(s) ?? (0, 0) } else { (0, 0) }
     let label = back_label(s, if has_bar { cols - 1 } else { cols })
+    let box = search_box(mut s, cols)
+    let told = if s.now_ns < s.flash.until_ns { " ${s.flash.text} " } else { "" }
     for y in 0..seen {
         let row = if y < rows.len() { rows[y].clone() } else { PrintedRow { spans: [], background: "" } }
         let ground = s.theme.color(row.background)
         let spans = [pi_blood.tui.StyledText { style: tui.Style { background: ground, ..piece.style }, ..piece.clone() } for piece in row.spans]
+        spans = mark_selected(s, top + y, mark_matches(s, top + y, spans, cols), cols)
         if y + 1 == seen && !label.is_empty() && !row.is_picture {
             let width = ui.tokens.str_width_with(label, .Unicode)
             let from = cols.saturating_sub(width) / 2
@@ -220,6 +230,11 @@ priv fn draw_scrolled(mut s: ViewState, top: u64, mut v: tui.View<Update>) {
             let is_thumb = y >= thumb && y < thumb + len
             let sign = if !is_thumb { "│" } else if s.scrolling.hover || s.scrolling.grab.is_some() { "█" } else { "┃" }
             shown.push(pi_blood.tui.span(sign, tui.Style { background: if s.scrolling.bar == .Always { tui.Color {} } else { ground }, ..s.theme.style(if is_thumb { "scrollbarThumb" } else { "scrollbarTrack" }) }))
+        }
+        if y >= 1 && y < 4 && box is .Some((left, lines)) { shown = laid_over(shown, lines[y - 1], left, cols, ground) }
+        if y == 0 && !told.is_empty() {
+            let over: Vec<pi_blood.tui.StyledText> = [pi_blood.tui.span(told[..bytes_of_columns(told, cols)].clone(), tui.Style { reverse: true })]
+            shown = laid_over(shown, over, cols.saturating_sub(columns_in(told)), cols, ground)
         }
         draw_header_row(shown, mut v)
     }
@@ -280,6 +295,7 @@ priv struct Anchor { priv entry: u64, priv before: u64 }
 priv fn hold_place(mut s: ViewState, width: u64) {
     if s.scrolling.width == width { return }
     s.scrolling.width = width
+    s.selection = Selection {}
     let .Some(top) = s.top else { s.scrolling.anchor = .None; return }
     if s.scrolling.anchor.is_some() { return }
     if top < s.header.len() { return }

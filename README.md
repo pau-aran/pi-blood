@@ -132,6 +132,10 @@ The view stays where it was scrolled to while the conversation goes on; a click 
 end. A scrollbar shows while the view moves and under the pointer, and can be dragged; `fullscreenScrollbar` (`"auto"`,
 `"always"`, `"hidden"`) changes that, and `fullscreenWheelScrollLines` how many rows a step of the wheel moves.
 
+Ctrl-Shift-F searches the conversation, whatever the capitals: Enter and Shift-Enter go to the next and the previous match,
+Escape closes the search. The mouse selects text, a double click words and a triple click rows, and what is selected is
+copied. With `fullscreenCopyOnSelect` `false` Ctrl-X copies it instead. A click opens a link.
+
 Below the editor are the directory, the git branch and the session's name, then the tokens sent (`↑`), received (`↓`),
 read from the cache (`R`) and written to it (`W`), the share of the last request that the cache had (`CH`), the cost, and
 how full the context is: a warning color above 70%, an error color above 90%, and `?` after a compaction until the next

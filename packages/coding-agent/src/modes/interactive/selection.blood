@@ -1,0 +1,228 @@
+/// Selecting text of the conversation with the mouse. A double click takes words, a triple click rows.
+namespace pi_blood.coding_agent.interactive
+
+priv const CLICKS_WITHIN_MS: u64 = 500
+/// How long a pointer held at the edge takes for each row.
+priv const PULL_NS: u64 = 50_000_000
+priv const NOTE_STAYS_NS: u64 = 1_000_000_000
+
+@derive(Copy, Eq)
+priv enum SelectUnit { Cell, Word, Row }
+
+/// A cell of the conversation, or with `is_edge` the line before it.
+@derive(Copy, Eq)
+priv struct Point { priv row: u64, priv col: u64, priv is_edge: bool = false }
+
+@derive(Copy, Eq)
+priv struct Click { priv at_ms: u64, priv from: Point, priv to: Point, priv count: u64 }
+
+priv struct Selection {
+    priv anchor: Option<Point> = .None,
+    priv focus: Option<Point> = .None,
+    priv unit: SelectUnit = .Cell,
+    /// What the first click took.
+    priv first: Option<(Point, Point)> = .None,
+    priv is_pressed: bool = false,
+    /// The address that the button went down on, until the pointer moves.
+    priv link: Option<str> = .None,
+    priv last_click: Option<Click> = .None,
+    /// Where the pointer is while it drags at the edge of the screen, and up to when that has scrolled.
+    priv pulls: Option<(u64, u64)> = .None,
+    priv pulled_ns: u64 = 0,
+}
+
+/// What the view tells for a moment at its top right.
+priv struct Flash { priv text: str = "", priv is_new: bool = false, priv until_ns: u64 = 0 }
+
+priv fn flash(mut s: ViewState, text: str) { s.flash = Flash { text: text.clone(), is_new: true } }
+
+priv fn select_with_mouse(mut s: ViewState, kind: u8, button: u8, col: u64, row: u64) -> Request {
+    if kind == terminal.MOUSE_PRESS && button == 0 {
+        let clicked = s.selection.last_click
+        s.selection = Selection {}
+        if row >= seen_rows(s) { return .None }
+        let point = point_at(s, col, row)
+        let (from, to) = word_at(row_text(s, point.row), point)
+        let count: u64 = 1
+        if clicked is .Some(last) && s.now_ms - std.num.min(last.at_ms, s.now_ms) <= CLICKS_WITHIN_MS && last.from == from && last.to == to { count = last.count % 3 + 1 }
+        let unit: SelectUnit = match count {
+            2 => .Word,
+            3 => .Row,
+            _ => .Cell,
+        }
+        let (first, last) = unit_at(s, unit, point)
+        let link = link_at(s, col, row)
+        s.selection = Selection {
+            anchor: .Some(first), focus: .Some(last), unit, link: if count == 1 && !link.is_empty() { .Some(link) } else { .None }, first: .Some((first, last)), is_pressed: true,
+            last_click: .Some(Click { at_ms: s.now_ms, from, to, count }),
+        }
+        return .None
+    }
+    if !s.selection.is_pressed { return .None }
+    if kind == terminal.MOUSE_DRAG {
+        s.selection.last_click = .None
+        s.selection.link = .None
+        extend_selection(mut s, col, row)
+        if s.selection.pulls.is_none() { s.selection.pulled_ns = s.now_ns }
+        s.selection.pulls = if row == 0 || row + 1 >= seen_rows(s) { .Some((col, row)) } else { .None }
+        return .None
+    }
+    if kind != terminal.MOUSE_RELEASE { return .None }
+    extend_selection(mut s, col, row)
+    s.selection.is_pressed = false
+    s.selection.pulls = .None
+    let link = std.mem.take(mut s.selection.link) ?? ""
+    if !link.is_empty() {
+        s.selection = Selection {}
+        return .OpenLink(link)
+    }
+    if s.copies_selection { copy_selection(mut s) } else { .None }
+}
+
+/// The terminal has lost the focus, and will not say when the button goes up.
+priv fn drop_press(mut s: ViewState) {
+    if s.selection.is_pressed { s.selection = Selection {} }
+    s.scrolling.grab = .None
+    if s.scrolling.hover {
+        s.scrolling.hover = false
+        s.scrolling.moved = true
+    }
+    s.search.pointed = .Stay
+}
+
+/// Scrolls on while the pointer is held at the top or the bottom.
+priv fn pull_selection(mut s: ViewState) {
+    let .Some((col, row)) = s.selection.pulls else { return }
+    let rows = s.now_ns.saturating_sub(s.selection.pulled_ns) / PULL_NS
+    s.selection.pulled_ns += rows * PULL_NS
+    if row == 0 { scroll_up(mut s, rows) } else { scroll_down(mut s, rows) }
+    extend_selection(mut s, col, row)
+}
+
+priv fn copy_selection(mut s: ViewState) -> Request {
+    let text = selected_text(s)
+    if text.is_empty() { return .None }
+    flash(mut s, "Copied")
+    .Copy(text)
+}
+
+priv fn point_at(s: ViewState, col: u64, row: u64) -> Point {
+    let last = s.scrolling.total.saturating_sub(2)
+    Point { row: std.num.min((s.top ?? s.last_top) + std.num.min(row, seen_rows(s).saturating_sub(1)), last), col: std.num.min(col, s.scrolling.cols.saturating_sub(1)) }
+}
+
+priv fn row_text(s: ViewState, row: u64) -> str {
+    let rows = rows_between(s, row, row + 1)
+    if rows.is_empty() { return "" }
+    std.text.join([piece.text.clone() for piece in rows[0].spans], "")
+}
+
+priv fn unit_at(s: ViewState, unit: SelectUnit, point: Point) -> (Point, Point) {
+    match unit {
+        .Cell => (point, point),
+        .Word => word_at(row_text(s, point.row), point),
+        .Row => (Point { row: point.row, col: 0 }, Point { row: point.row, col: s.scrolling.cols, is_edge: true }),
+    }
+}
+
+/// The word around `point`, where paths and addresses are words, or its cell.
+priv fn word_at(line: str, point: Point) -> (Point, Point) {
+    let col: u64 = 0
+    let start: u64 = 0
+    let is_inside = false
+    for c in line.chars() {
+        let width = columns_in(std.text.from_scalar(c))
+        let is_part = std.text.is_alphanumeric(std.text.Char(c)) || "/-+\\~_.".contains(std.text.from_scalar(c))
+        if !is_part || !is_inside {
+            if is_inside && point.col < col { break }
+            start = col
+        }
+        is_inside = is_part
+        col += width
+        if !is_part && point.col < col { break }
+    }
+    if point.col >= col { return (point, Point { row: point.row, col: point.col + 1, is_edge: true }) }
+    (Point { row: point.row, col: start }, Point { row: point.row, col, is_edge: true })
+}
+
+priv fn is_before(a: Point, b: Point) -> bool { a.row < b.row || a.row == b.row && a.col < b.col }
+
+priv fn extend_selection(mut s: ViewState, col: u64, row: u64) {
+    let .Some((first, last)) = s.selection.first else { return }
+    let (from, to) = unit_at(s, s.selection.unit, point_at(s, col, row))
+    if s.selection.unit == .Cell { s.selection.focus = .Some(to); return }
+    if is_before(from, first) {
+        s.selection.anchor = .Some(last)
+        s.selection.focus = .Some(from)
+    } else {
+        s.selection.anchor = .Some(first)
+        s.selection.focus = .Some(to)
+    }
+}
+
+/// The first and the last cell, or `.None` when nothing is selected.
+priv fn selected_range(s: ViewState) -> Option<(Point, Point)> {
+    let anchor = s.selection.anchor?
+    let focus = s.selection.focus?
+    if anchor.row == focus.row && anchor.col == focus.col { return .None }
+    .Some(if is_before(anchor, focus) { (anchor, focus) } else { (focus, anchor) })
+}
+
+/// The selected columns of row `row`, whose text is `line` and which is `width` wide.
+priv fn selected_columns(bounds: (Point, Point), row: u64, line: str, width: u64) -> (u64, u64) {
+    let (first, last) = bounds
+    if row < first.row || row > last.row { return (0, 0) }
+    let from = if row == first.row { cell_around(line, first.col).0 } else { 0 }
+    let to = if row < last.row { width } else if last.is_edge { last.col } else { cell_around(line, last.col).1 }
+    (std.num.min(from, width), std.num.min(to, width))
+}
+
+/// The columns of the character in column `col`.
+priv fn cell_around(line: str, col: u64) -> (u64, u64) {
+    let at: u64 = 0
+    for c in line.chars() {
+        let width = columns_in(std.text.from_scalar(c))
+        if col < at + width { return (at, at + width) }
+        at += width
+    }
+    (col, col + 1)
+}
+
+priv fn selected_text(s: ViewState) -> str {
+    let .Some((first, last)) = selected_range(s) else { return "" }
+    let rows = rows_between(s, first.row, last.row + 1)
+    let lines: Vec<str> = []
+    for i in 0..rows.len() {
+        let line = std.text.join([piece.text.clone() for piece in rows[i].spans], "")
+        let (from, to) = selected_columns((first, last), first.row + i, line, columns_in(line))
+        let kept = if from < to { take_columns(rows[i].spans, from, to, tui.Color {}) } else { [] }
+        lines.push(std.text.join([piece.text.clone() for piece in kept], "").trim_end().clone())
+    }
+    let text = std.text.join(lines, "\n")
+    if text.trim().is_empty() { "" } else { text }
+}
+
+/// Shows what of row `row` is selected. Only the gaps between entries have no width.
+priv fn mark_selected(s: ViewState, row: u64, spans: Vec<pi_blood.tui.StyledText>, cols: u64) -> Vec<pi_blood.tui.StyledText> {
+    let .Some(bounds) = selected_range(s) else { return spans.clone() }
+    let line = std.text.join([piece.text.clone() for piece in spans], "")
+    let (from, to) = selected_columns(bounds, row, line, if spans.is_empty() { 0 } else { cols })
+    if from >= to { return spans.clone() }
+    restyled(spans, from, to, cols) { style => tui.Style { reverse: true, ..style } }
+}
+
+/// The address under the pointer that a browser or a mail program opens.
+priv fn link_at(s: ViewState, col: u64, row: u64) -> str {
+    for spot in s.links {
+        if spot.row == row && col >= spot.col && col < spot.col + spot.width && pi_blood.tui.is_web_address(spot.url) { return spot.url.clone() }
+    }
+    ""
+}
+
+/// Copies what is selected if selecting does not, or else the last reply.
+priv fn copy_with_key(mut s: ViewState) -> Request {
+    if !s.regular && !s.copies_selection && !selected_text(s).is_empty() { return copy_selection(mut s) }
+    if s.regular || s.last_reply.is_empty() { return copy_reply(mut s) }
+    flash(mut s, "Copied")
+    .Copy(s.last_reply.clone())
+}
