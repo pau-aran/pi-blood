@@ -13,6 +13,8 @@ priv enum Update {
     Notice { text: str },
     /// More output of the user's shell command, and how it ended.
     ShellOutput { text: str },
+    /// The conversation as it stands after a compaction.
+    Compacted { shown: Vec<pi_blood.coding_agent.session.Shown> },
     ShellDone { run: pi_blood.coding_agent.message_json.BashExecution },
     /// What a command has done, which the next one's answer replaces if it is one line.
     Answer { text: str },
@@ -49,7 +51,7 @@ priv enum Update {
     /// The settings and files of the user have been read again.
     Preferences { preferences: Preferences },
     /// The conversation goes on in another session, which has these messages.
-    Session { cwd: str, model: str, commands: Vec<CommandInfo>, resources: Resources, messages: Vec<pi_blood.ai.message.Message> },
+    Session { cwd: str, model: str, commands: Vec<CommandInfo>, resources: Resources, shown: Vec<pi_blood.coding_agent.session.Shown>, compactions: u64 },
     /// A signal asks the program to end.
     Exit,
 }
@@ -59,7 +61,7 @@ priv enum Update {
 priv enum Request { None, Submit { prompt: str }, RunShell { line: str }, StopShell, Queue { text: str, delivery: Delivery }, Dequeue, ListFiles { listing: Listing }, Copy { text: str }, Save { key: str, value: bool }, PasteClipboard, EditOutside, Suspend, Cancel, Exit }
 
 @derive(Copy, Eq)
-priv enum EntryKind { User, Skill, Shell, Thinking, Assistant, ToolRunning, ToolOk, ToolFailed, Error, Warning, Notice }
+priv enum EntryKind { User, Skill, Shell, Kept, Compaction, Branch, Thinking, Assistant, ToolRunning, ToolOk, ToolFailed, Error, Warning, Notice }
 
 priv struct Entry {
     priv kind: EntryKind,
@@ -215,20 +217,14 @@ priv fn apply_theme(mut s: ViewState) {
 }
 
 /// Shows the messages of a resumed session as if they had just arrived.
-priv fn show_history(mut s: ViewState, history: [pi_blood.ai.message.Message]) {
-    for message in history {
-        match message {
-            .User { content, .. } => {
-                let pictures = pictures_in(mut s.pictures, content)
-                s.transcript.append_move(prompt_entries(pi_blood.ai.message.text_of(content), pictures))
-            },
-            .Assistant(reply) => show_reply(mut s, reply),
-            .ToolResult(result) => finish_tool(mut s, result),
-        }
-    }
-    // A session that ended during a call has no result for it.
-    for entry in mut s.transcript {
-        if entry.kind == .ToolRunning { entry.kind = .ToolFailed }
+priv fn show_message(mut s: ViewState, message: pi_blood.ai.message.Message) {
+    match message {
+        .User { content, .. } => {
+            let pictures = pictures_in(mut s.pictures, content)
+            s.transcript.append_move(prompt_entries(pi_blood.ai.message.text_of(content), pictures))
+        },
+        .Assistant(reply) => show_reply(mut s, reply),
+        .ToolResult(result) => finish_tool(mut s, result),
     }
 }
 
@@ -256,6 +252,7 @@ priv fn apply_update(mut s: ViewState, move update: Update) {
         .Notice(text) => s.transcript.push(Entry { kind: .Notice, text }),
         .Answer(text) => show_answer(mut s, text),
         .ShellOutput(text) => grow_shell(mut s, text),
+        .Compacted(shown) => show_compacted(mut s, shown),
         .ShellDone(run) => finish_shell(mut s, run),
         .Warning(text) => show_warning(mut s, text),
         .Tick => (),
@@ -301,7 +298,7 @@ priv fn apply_update(mut s: ViewState, move update: Update) {
             remove_queued(mut s, text)
             expect_prompt(mut s, text)
         },
-        .Session { cwd, model, commands, resources, messages } => {
+        .Session { cwd, model, commands, resources, shown, compactions } => {
             s.cwd = pi_blood.tui.printable(cwd)
             s.dir = cwd
             s.status = Status { model: pi_blood.tui.printable(model) }
@@ -314,7 +311,7 @@ priv fn apply_update(mut s: ViewState, move update: Update) {
             s.said = .None
             s.last_reply = ""
             s.top = .None
-            show_history(mut s, messages)
+            show_history(mut s, shown, compactions)
         },
         .Exit => {},
     }
@@ -738,6 +735,7 @@ priv fn entry_rows(entry: Entry, width: u64, theme: pi_blood.coding_agent.theme.
     match entry.kind {
         .User => pi_blood.tui.push_markdown(mut r, entry.text, markdown, .Prompt(theme.style("userMessageText"))),
         .Skill => push_skill(mut r, entry, theme, display),
+        .Kept | .Compaction | .Branch => push_summary(mut r, entry, theme, display),
         .Shell => push_shell(mut r, entry, width, theme, display),
         .Error => pi_blood.tui.push_plain(mut r, entry.text, theme.style("error")),
         .Warning => pi_blood.tui.push_plain(mut r, entry.text, theme.style("warning")),
@@ -751,7 +749,7 @@ priv fn entry_rows(entry: Entry, width: u64, theme: pi_blood.coding_agent.theme.
 }
 
 /// A prompt and a tool sit on a tinted panel, which has an empty row above and below its text.
-priv fn is_panel(kind: EntryKind) -> bool { kind is .User | .Skill | .ToolRunning | .ToolOk | .ToolFailed }
+priv fn is_panel(kind: EntryKind) -> bool { kind is .User | .Skill | .Kept | .Compaction | .Branch | .ToolRunning | .ToolOk | .ToolFailed }
 
 priv fn draw_transcript(mut s: ViewState, top: u64, mut v: tui.View<Update>) {
     let at: u64 = 0
@@ -785,7 +783,7 @@ priv fn draw_entry(entry: Entry, theme: pi_blood.coding_agent.theme.Theme, top: 
 priv fn background_role(kind: EntryKind) -> str {
     match kind {
         .User => "userMessageBg",
-        .Skill => "customMessageBg",
+        .Skill | .Kept | .Compaction | .Branch => "customMessageBg",
         .ToolRunning => "toolPendingBg",
         .ToolOk => "toolSuccessBg",
         .ToolFailed => "toolErrorBg",
