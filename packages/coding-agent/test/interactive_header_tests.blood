@@ -1,0 +1,103 @@
+namespace pi_blood.coding_agent.interactive
+
+priv fn loaded(name: str, path: str, scope: pi_blood.coding_agent.resources.Scope, usual: bool = true) -> Loaded {
+    Loaded { name: name.clone(), path: path.clone(), origin: pi_blood.coding_agent.resources.Origin { scope, usual } }
+}
+
+priv fn issue(kind: pi_blood.coding_agent.resources.Kind, path: str, message: str, name: str = "", winner: str = "") -> pi_blood.coding_agent.resources.Issue {
+    pi_blood.coding_agent.resources.Issue { kind, path: path.clone(), message: message.clone(), name: name.clone(), winner: winner.clone(), text: message.clone() }
+}
+
+priv fn header_state() -> ViewState {
+    let s = new_view_state("/home/me/demo", "test-model")
+    s.home = "/home/me"
+    s.resources = Resources {
+        context: ["/home/me/demo/.pi/SYSTEM.md", "/home/me/.pi/agent/AGENTS.md", "/home/me/demo/AGENTS.md"],
+        skills: [
+            loaded("zed", "/home/me/.agents/skills/zed/SKILL.md", .User), loaded("commit", "/home/me/demo/.pi/skills/commit/SKILL.md", .Project),
+            loaded("Beta", "/opt/beta/SKILL.md", .Path, false),
+        ],
+        prompts: [loaded("/review", "/home/me/.pi/agent/prompts/review.md", .User), loaded("/plan", "/home/me/plans/plan.md", .User, false)],
+    }
+    s
+}
+
+priv fn header_text(s: ViewState, width: u64) -> Vec<str> {
+    [std.text.join([piece.text.clone() for piece in row], "") for row in header_rows(s, width)]
+}
+
+/// The rows from the one that says `from` on.
+priv fn rows_after(rows: Vec<str>, from: str) -> Vec<str> {
+    let at = rows.find_index({ row => row == from }) ?? rows.len()
+    rows[at..].to_vec()
+}
+
+test "the header shows the mark, the first keys and names what was loaded" {
+    assert header_text(header_state(), 90) == [
+        "", " ▀▀█  v${pi_blood.coding_agent.version.VERSION}",
+        " █▀ █ escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash · ctrl+o more",
+        " Press ctrl+o to show every key and all that was loaded.", "",
+        " pi_blood follows Pi's commands, settings and keys. /hotkeys lists the keys.", "", "",
+        "[Context]", "  .pi/SYSTEM.md, ~/.pi/agent/AGENTS.md, AGENTS.md", "",
+        "[Skills]", "  Beta, commit, zed", "", "[Prompts]", "  /plan, /review", "", "",
+    ]
+}
+
+test "the header is wrapped as one text on a narrow terminal" {
+    let rows = header_text(header_state(), 40)
+    assert rows[2..5] == [" █▀ █ escape interrupt · ctrl+c/ctrl+d", " clear/exit · / commands · ! bash ·", " ctrl+o more"]
+    assert rows_after(rows, "[Context]")[1..3] == ["  .pi/SYSTEM.md, ~/.pi/agent/AGENTS.md,", "AGENTS.md"]
+}
+
+test "opened, the header has a row for every key and whole paths by where they come from" {
+    let s = header_state()
+    s.open_header = true
+    let rows = header_text(s, 90)
+    assert rows[2] == " █▀ █ escape to stop the turn" && rows[3] == " ctrl+c to clear the editor" && rows[4] == " ctrl+c twice to quit"
+    assert rows.contains(" ctrl+p/shift+ctrl+p for the next or the previous model") && rows.contains(" drop files to put their paths in the prompt")
+    assert rows_after(rows, "[Context]") == [
+        "[Context]", "  ~/demo/.pi/SYSTEM.md", "  ~/.pi/agent/AGENTS.md", "  ~/demo/AGENTS.md", "",
+        "[Skills]", "  project", "    ~/demo/.pi/skills/commit/SKILL.md", "  user", "    ~/.agents/skills/zed/SKILL.md", "  path", "    /opt/beta/SKILL.md", "",
+        "[Prompts]", "  user", "    /review", "    /plan", "", "",
+    ]
+}
+
+test "the header names the models in scope" {
+    let s = header_state()
+    s.status.scope = ["demo-1", "think-1:high"]
+    assert header_text(s, 90)[5..9] == [" pi_blood follows Pi's commands, settings and keys. /hotkeys lists the keys.", "", " Model scope: demo-1, think-1:high (Ctrl+P to cycle)", ""]
+    s.startup = .Header
+    assert !header_text(s, 90).any { row => row.contains("Model scope") }
+}
+
+test "quietStartup leaves the header, or nothing but what went wrong, above the conversation" {
+    let s = header_state()
+    s.startup = .Header
+    let rows = header_text(s, 90)
+    assert rows[3] == " Press ctrl+o to show every key." && rows.len() == 8 && rows[6].is_empty() && rows[7].is_empty()
+    s.startup = .Quiet
+    assert header_text(s, 90) == [""]
+    s.resources.issues = [
+        issue(.Skill, "/home/me/demo/.pi/skills/commit/SKILL.md", "looks wrong"), issue(.Skill, "/home/me/skills/commit", "second", "commit", "/home/me/demo/.pi/skills/commit/SKILL.md"),
+        issue(.Prompt, "/p/review.md", "second", "review", "/home/me/plans/plan.md"), issue(.Theme, "/home/me/x.json", "invalid JSON"),
+    ]
+    assert header_text(s, 90) == [
+        "[Skill warnings]", "  \"commit\" collision:", "    ✓ auto (project) ~/demo/.pi/skills/commit/SKILL.md", "    ✗ ~/skills/commit (skipped)",
+        "  auto (project) ~/demo/.pi/skills/commit/SKILL.md", "    looks wrong", "",
+        "[Prompt conflicts]", "  \"review\" collision:", "    ✓ user ~/plans/plan.md", "    ✗ /p/review.md (skipped)", "",
+        "[Theme conflicts]", "  ~/x.json", "    invalid JSON", "", "",
+    ]
+    assert header_rows(s, 90)[2][1].style.foreground == s.theme.color("success")
+}
+
+test "the header stays above the conversation, with the mark in its three reds, and ctrl+o opens it" {
+    let screen = open_screen(90, 40)
+    screen.state.startup = .Full
+    let _ = send_keys(mut screen, "hi\r")
+    assert screen.app.row(1) == " ▀▀█  v${pi_blood.coding_agent.version.VERSION}" && screen.app.contains("\n hi\n")
+    assert terminal.cell_style(screen.app.rt.grid, 1, 1).fg == tui.Color.hex(MARK_TOP).to_term()
+    assert terminal.cell_style(screen.app.rt.grid, 1, 1).bg == tui.Color.hex(MARK_STEM).to_term()
+    assert terminal.cell_style(screen.app.rt.grid, 4, 2).fg == tui.Color.hex(MARK_DOT).to_term()
+    let _ = send_keys(mut screen, "\u{0f}")
+    assert screen.app.contains("escape to stop the turn")
+}

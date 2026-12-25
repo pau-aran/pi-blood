@@ -1,0 +1,250 @@
+/// What stays above the first prompt: the mark with the keys beside it, then the files, skills and
+/// prompt templates that were loaded and those that were not.
+namespace pi_blood.coding_agent.interactive
+
+/// The reds of the mark, lightest first: its top, its stem and its dot.
+priv const MARK_TOP: u32 = 0xfb9890
+priv const MARK_STEM: u32 = 0xdc1f3a
+priv const MARK_DOT: u32 = 0x8e3e3a
+
+/// What `quietStartup` leaves above the conversation.
+@derive(Copy, Eq)
+priv enum Startup { Full, Header, Quiet }
+
+priv fn startup_of(settings: pi_blood.coding_agent.settings.Settings) -> Startup {
+    let .Some(value) = settings.values.get_view("quietStartup") else { return .Full }
+    if value.as_str() == .Some("header") { return .Header }
+    if value.as_bool() ?? false { .Quiet } else { .Full }
+}
+
+/// A skill or a prompt template, and the file it is in.
+priv struct Loaded { priv name: str, priv path: str, priv origin: pi_blood.coding_agent.resources.Origin }
+
+/// What the header lists.
+priv struct Resources {
+    priv context: Vec<str> = [],
+    priv skills: Vec<Loaded> = [],
+    priv prompts: Vec<Loaded> = [],
+    /// Those of the themes as well.
+    priv issues: Vec<pi_blood.coding_agent.resources.Issue> = [],
+}
+
+priv fn resources_of(c: pi_blood.coding_agent.conversation.Conversation) -> Resources {
+    Resources {
+        context: c.context_paths.clone(), issues: c.issues.clone(),
+        skills: [Loaded { name: skill.name.clone(), path: skill.path.clone(), origin: skill.origin } for skill in c.skills],
+        prompts: [Loaded { name: "/${template.name}", path: template.path.clone(), origin: template.origin } for template in c.templates],
+    }
+}
+
+/// The mark, two rows of half-row tiles in three reds.
+priv fn mark_rows() -> (Vec<pi_blood.tui.StyledText>, Vec<pi_blood.tui.StyledText>) {
+    let light = tui.Style { foreground: tui.Color.hex(MARK_TOP) }
+    let stem = tui.Style { foreground: tui.Color.hex(MARK_STEM) }
+    let top: Vec<pi_blood.tui.StyledText> = [part("▀", tui.Style { background: tui.Color.hex(MARK_STEM), ..light }), part("▀█", light)]
+    let bottom: Vec<pi_blood.tui.StyledText> = [part("█▀", stem), part(" █", tui.Style { foreground: tui.Color.hex(MARK_DOT) })]
+    (top, bottom)
+}
+
+priv fn key_and_use(s: ViewState, name: str, meaning: str) -> Vec<pi_blood.tui.StyledText> { [part(name, s.theme.style("dim")), part(" $meaning", s.theme.style("muted"))] }
+
+/// The keys for the row beside the mark, with dots between them.
+priv fn brief_hints(s: ViewState) -> Vec<pi_blood.tui.StyledText> {
+    let line: Vec<pi_blood.tui.StyledText> = []
+    let hints: Vec<(str, str)> = [
+        (key_hint(s.keys, "app.interrupt"), "interrupt"), ("${key_hint(s.keys, "app.clear")}/${key_hint(s.keys, "app.exit")}", "clear/exit"),
+        ("/", "commands"), ("!", "bash"), (key_hint(s.keys, "app.tools.expand"), "more"),
+    ]
+    for (name, meaning) in hints {
+        if name.is_empty() { continue }
+        if !line.is_empty() { line.push(part(" · ", s.theme.style("muted"))) }
+        line.append_cloned(key_and_use(s, name, meaning))
+    }
+    line
+}
+
+/// Every key that has to do with a prompt, one to a line.
+priv fn all_hints(s: ViewState) -> Vec<Vec<pi_blood.tui.StyledText>> {
+    let clear = key_hint(s.keys, "app.clear")
+    let next = key_hint(s.keys, "app.model.cycleForward")
+    let previous = key_hint(s.keys, "app.model.cycleBackward")
+    let hints: Vec<(str, str)> = [
+        (key_hint(s.keys, "app.interrupt"), "to stop the turn"),
+        (clear.clone(), "to clear the editor"),
+        (if clear.is_empty() { "" } else { "$clear twice" }, "to quit"),
+        (key_hint(s.keys, "app.exit"), "to quit when the editor is empty"),
+        (key_hint(s.keys, "app.suspend"), "to suspend to the shell"),
+        (key_hint(s.keys, "tui.editor.deleteToLineEnd"), "to delete to the end of the line"),
+        (key_hint(s.keys, "app.thinking.cycle"), "for the next thinking level"),
+        (if next.is_empty() || previous.is_empty() { "$next$previous" } else { "$next/$previous" }, "for the next or the previous model"),
+        (key_hint(s.keys, "app.model.select"), "to choose a model"),
+        (key_hint(s.keys, "app.tools.expand"), "to show tool output in full or cut"),
+        (key_hint(s.keys, "app.thinking.toggle"), "to show or hide thinking"),
+        (key_hint(s.keys, "app.editor.external"), "to write the prompt in your own editor"),
+        ("/", "for commands"),
+        ("!", "to run a command in bash"),
+        ("!!", "to run one that the model is not told about"),
+        (key_hint(s.keys, "app.message.followUp"), "to queue a prompt for after the turn"),
+        (key_hint(s.keys, "app.message.dequeue"), "to take queued prompts back"),
+        (key_hint(s.keys, "app.clipboard.pasteImage"), "to paste an image or text"),
+        ("drop files", "to put their paths in the prompt"),
+    ]
+    [key_and_use(s, name, meaning) for (name, meaning) in hints if !name.is_empty()]
+}
+
+/// `path` as it is written from `s.dir`, or from the home directory.
+priv fn short_path(s: ViewState, path: str) -> str {
+    if (try std.text.strip_prefix(path, "${s.dir}/")).ok() is .Some(rest) { return rest }
+    home_path(s, path)
+}
+
+priv fn home_path(s: ViewState, path: str) -> str {
+    if !s.home.is_empty() && s.home != "/" && (path == s.home || path.starts_with("${s.home}/")) { return "~${path[s.home.len()..]}" }
+    path.clone()
+}
+
+/// `lines`, wrapped, with `left` empty columns on both sides.
+priv fn push_lines(mut rows: Vec<Vec<pi_blood.tui.StyledText>>, lines: Vec<Vec<pi_blood.tui.StyledText>>, width: u64, left: u64) {
+    let wrapped = pi_blood.tui.new_rows(std.num.max(width.saturating_sub(left * 2), 1))
+    for line in lines { pi_blood.tui.push_spans(mut wrapped, line) }
+    for row in wrapped.rows {
+        let padded: Vec<pi_blood.tui.StyledText> = if left == 0 || row.is_empty() { [] } else { [part(" ".repeat(left), tui.Style {})] }
+        padded.append_cloned(row)
+        rows.push(move padded)
+    }
+}
+
+/// The mark, the keys and what is known of the session, then what was loaded. Each row starts at the
+/// edge of the screen.
+priv fn header_rows(s: ViewState, width: u64) -> Vec<Vec<pi_blood.tui.StyledText>> {
+    let rows: Vec<Vec<pi_blood.tui.StyledText>> = []
+    if s.startup != .Quiet { push_mark(mut rows, s, width) }
+    if s.startup == .Full { push_resources(mut rows, s, width) }
+    push_issues(mut rows, s, width)
+    rows.push([])
+    rows
+}
+
+priv fn push_mark(mut rows: Vec<Vec<pi_blood.tui.StyledText>>, s: ViewState, width: u64) {
+    let faint = s.theme.style("dim")
+    let (top, bottom) = mark_rows()
+    top.push(part("  v${pi_blood.coding_agent.version.VERSION}", faint))
+    bottom.push(part(" ", faint))
+    let lines: Vec<Vec<pi_blood.tui.StyledText>> = [move top]
+    let more = key_hint(s.keys, "app.tools.expand")
+    if s.open_header {
+        for line in all_hints(s) {
+            let beside = std.mem.take(mut bottom)
+            beside.append_cloned(line)
+            lines.push(move beside)
+        }
+    } else {
+        bottom.append_cloned(brief_hints(s))
+        lines.push(move bottom)
+        if !more.is_empty() { lines.push([part("Press $more to show every key${if s.startup == .Full { " and all that was loaded" } else { "" }}.", faint)]) }
+    }
+    lines.push([])
+    lines.push([part("pi_blood follows Pi's commands, settings and keys. /hotkeys lists the keys.", faint)])
+    rows.push([])
+    push_lines(mut rows, lines, width, 1)
+    rows.push([])
+    if s.startup == .Full && !s.status.scope.is_empty() {
+        let line: Vec<pi_blood.tui.StyledText> = [part("Model scope: ${std.text.join(s.status.scope, ", ")}", faint)]
+        let keys = key_title(s.keys, "app.model.cycleForward")
+        if !keys.is_empty() { line.push(part(" ($keys to cycle)", s.theme.style("muted"))) }
+        push_lines(mut rows, [move line], width, 1)
+        rows.push([])
+    }
+}
+
+/// `[label]` with `lines` below it and an empty row after them.
+priv fn push_section(mut rows: Vec<Vec<pi_blood.tui.StyledText>>, s: ViewState, label: str, role: str, lines: Vec<Vec<pi_blood.tui.StyledText>>, width: u64) {
+    push_lines(mut rows, [[part("[$label]", s.theme.style(role))]], width, 0)
+    push_lines(mut rows, lines, width, 0)
+    rows.push([])
+}
+
+priv fn push_resources(mut rows: Vec<Vec<pi_blood.tui.StyledText>>, s: ViewState, width: u64) {
+    let faint = s.theme.style("dim")
+    let r = s.resources
+    if !r.context.is_empty() {
+        rows.push([])
+        let lines: Vec<Vec<pi_blood.tui.StyledText>> = if s.open_header { [[part("  ${home_path(s, path)}", faint)] for path in r.context] } else { [[part("  ${std.text.join([short_path(s, path) for path in r.context], ", ")}", faint)]] }
+        push_section(mut rows, s, "Context", "mdHeading", lines, width)
+    }
+    if !r.skills.is_empty() {
+        push_section(mut rows, s, "Skills", "mdHeading", if s.open_header { scope_groups(s, r.skills, true) } else { names_line(s, r.skills) }, width)
+    }
+    if !r.prompts.is_empty() {
+        push_section(mut rows, s, "Prompts", "mdHeading", if s.open_header { scope_groups(s, r.prompts, false) } else { names_line(s, r.prompts) }, width)
+    }
+}
+
+/// All names in one line.
+priv fn names_line(s: ViewState, items: Vec<Loaded>) -> Vec<Vec<pi_blood.tui.StyledText>> {
+    let names = [item.name.clone() for item in items]
+    names.sort_by { a, b => std.text.ascii_lower_str(a).cmp(std.text.ascii_lower_str(b)) }
+    [[part("  ${std.text.join(names, ", ")}", s.theme.style("dim"))]]
+}
+
+/// The paths or the names of `items` below where they come from.
+priv fn scope_groups(s: ViewState, items: Vec<Loaded>, by_path: bool) -> Vec<Vec<pi_blood.tui.StyledText>> {
+    let sorted = items.clone()
+    sorted.sort_by { a, b => std.text.ascii_lower_str(a.path).cmp(std.text.ascii_lower_str(b.path)) }
+    let lines: Vec<Vec<pi_blood.tui.StyledText>> = []
+    for scope in [pi_blood.coding_agent.resources.Scope.Project, .User, .Path] {
+        let found = [item.clone() for item in sorted if item.origin.scope == scope]
+        if found.is_empty() { continue }
+        lines.push([part("  ${scope_name(scope)}", s.theme.style("accent"))])
+        for item in found { lines.push([part("    ${if by_path { home_path(s, item.path) } else { item.name.clone() }}", s.theme.style("dim"))]) }
+    }
+    lines
+}
+
+priv fn scope_name(scope: pi_blood.coding_agent.resources.Scope) -> str {
+    match scope { .Project => "project", .User => "user", .Path => "path" }
+}
+
+/// What was left out, or looks wrong. `quietStartup` does not hide it.
+priv fn push_issues(mut rows: Vec<Vec<pi_blood.tui.StyledText>>, s: ViewState, width: u64) {
+    for (kind, label) in [(pi_blood.coding_agent.resources.Kind.Skill, "Skill warnings"), (.Prompt, "Prompt conflicts"), (.Theme, "Theme conflicts")] {
+        let issues = [issue.clone() for issue in s.resources.issues if issue.kind == kind]
+        if !issues.is_empty() { push_section(mut rows, s, label, "warning", issue_lines(s, issues), width) }
+    }
+}
+
+/// Second resources of one name together below that name, then everything else.
+priv fn issue_lines(s: ViewState, issues: Vec<pi_blood.coding_agent.resources.Issue>) -> Vec<Vec<pi_blood.tui.StyledText>> {
+    let faint = s.theme.style("dim")
+    let warning = s.theme.style("warning")
+    let lines: Vec<Vec<pi_blood.tui.StyledText>> = []
+    let named: Vec<str> = []
+    for issue in issues {
+        if issue.name.is_empty() || named.contains(issue.name) { continue }
+        named.push(issue.name.clone())
+        lines.push([part("  \"${issue.name}\" collision:", warning)])
+        lines.push([part("    ", faint), part("✓", s.theme.style("success")), part(" ${known_path(s, issue.winner)}", faint)])
+        for other in issues {
+            if other.name == issue.name { lines.push([part("    ", faint), part("✗", warning), part(" ${home_path(s, other.path)} (skipped)", faint)]) }
+        }
+    }
+    for issue in issues {
+        if !issue.name.is_empty() { continue }
+        lines.push([part("  ${known_path(s, issue.path)}", warning)])
+        lines.push([part("    ${issue.message}", warning)])
+    }
+    lines
+}
+
+/// `path`, after where it comes from if something was loaded from it.
+priv fn known_path(s: ViewState, path: str) -> str {
+    let shown = home_path(s, path)
+    for list in [s.resources.skills.clone(), s.resources.prompts.clone()] {
+        for item in list {
+            if item.path != path { continue }
+            let from = scope_name(item.origin.scope)
+            return if item.origin.usual { "auto ($from) $shown" } else if item.origin.scope == .Path { "path (temp) $shown" } else { "$from $shown" }
+        }
+    }
+    shown
+}

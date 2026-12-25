@@ -48,12 +48,7 @@ Not yet compared with the real Pi, so assume differences:
 - Every selector and dialog: `/model`, `/settings`, `/resume`, `/tree`, `/theme`, `/hotkeys`,
   `/session`, `/mcp`, the trust prompt, the login prompt.
 - Completion menus for `/`, `@` and paths; the queue shown while a turn runs; `!` commands.
-- A turn while it runs: Pi has an animated working line with its own messages; ours is a fixed
-  `Working...` on the upper rule.
-- Thinking blocks, shown and hidden; a running tool; live `bash` output; a long tool result cut
-  short; ctrl+o full output; `write`, `grep`, `find`, `ls` panels; an edit that works, which Pi
-  shows as a diff.
-- Images, compaction and retry notices, errors from the provider, cancelling.
+- Images.
 - The light theme, the `system` theme, and narrow terminals.
 - Print mode, `--mode json` and RPC mode output, byte for byte against Pi for the same script.
 
@@ -65,8 +60,8 @@ Not yet compared with the real Pi, so assume differences:
 - **Tools.** The path of a tool is in the theme's `accent`, which is red here and purple in Pi's
   theme. `Took` is shown for `bash` only; check which other tools Pi shows it for. A successful
   `edit` or `write` has no diff. Our error texts are our own.
-- **Header.** Pi lists `[Extensions]` too. Its line about explaining itself is replaced by one
-  about `/hotkeys`. ctrl+o shows our key list, not Pi's startup help.
+- **Header.** Pi lists `[Extensions]` and their issues too. Its line about explaining itself is
+  replaced by one about `/hotkeys`.
 - **Keys.** Names are lowercase as in Pi, but `pi_blood.tui.key_label` still decides the words
   (`escape`, `ctrl+c`); check the rest against Pi's `keybindings.md`.
 - **Messages.** All wording is ours, as `AGENTS.md` requires. "Exactly like Pi" stops there
