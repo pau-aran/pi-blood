@@ -1,0 +1,256 @@
+/// What the completion menu is about at the cursor, and what there is to choose from.
+namespace pi_blood.coding_agent.interactive
+
+/// Files that an `@` search looks through. More would make typing slow.
+priv const MAX_FILES: u64 = 20_000
+priv const MAX_FOUND: u64 = 20
+
+@derive(Copy, Eq, Show)
+priv enum CompletionKind {
+    /// After `/` at the start of a line: a command.
+    Command,
+    /// Behind the name of a command.
+    Argument,
+    /// After `@`: any file below a directory.
+    Search,
+    /// What a path can become.
+    Path,
+}
+
+/// `start` is where the text to replace starts; it ends at the cursor. `typed` is that text without its
+/// `/`, `@` or quote.
+priv struct CompletionContext {
+    priv kind: CompletionKind,
+    priv start: u64,
+    priv typed: str,
+    priv is_quoted: bool = false,
+    priv command: str = "",
+}
+
+/// What a request for files asks for: those in `dir` as typed, and with `deep` those below it.
+@derive(Eq, Show)
+priv struct Listing { priv dir: str, priv deep: bool }
+
+priv fn completion_context(s: ViewState) -> Option<CompletionContext> {
+    let text = s.editor.text()
+    let caret = s.editor.caret()
+    if s.found is .Some(found) && in_found_path(found, text, caret) {
+        let start = found.before.len()
+        let is_quoted = text[start..].starts_with("\"")
+        return .Some(CompletionContext { kind: .Search, start, typed: text[if is_quoted { start + 1 } else { start }..caret].clone(), is_quoted })
+    }
+    let line = 0u64
+    let before = text[..caret].clone()
+    if (try std.text.rfind(before, "\n")).ok() is .Some(at) { line = at + 1 }
+    context_in(text[line..caret].clone(), line, s.completion.paths_only)
+}
+
+/// Whether the cursor is still in, or right behind, a path that came from a search.
+priv fn in_found_path(found: FoundPath, text: str, caret: u64) -> bool {
+    let start = found.before.len()
+    if caret < start || !text.starts_with(found.before) { return false }
+    let token = text[start..caret]
+    if !token.starts_with(found.text) { return false }
+    if token.starts_with("\"") { !token[1..].contains("\"") } else { !has_separator(token) }
+}
+
+/// `line` is the text before the cursor on its line, which starts at `offset`.
+priv fn context_in(line: str, offset: u64, paths_only: bool) -> Option<CompletionContext> {
+    let quote = open_quote(line)
+    if quote is .Some(at) && at > 0 && line[..at].ends_with("@") && starts_token(line, at - 1) {
+        return .Some(CompletionContext { kind: .Search, start: offset + at - 1, typed: line[at + 1..].clone(), is_quoted: true })
+    }
+    let start = token_start(line)
+    if line[start..].starts_with("@") {
+        return .Some(CompletionContext { kind: .Search, start: offset + start, typed: line[start + 1..].clone() })
+    }
+    let command = line.trim_start()
+    if !paths_only && command.starts_with("/") {
+        let first = line.len() - command.len()
+        let .Some(space) = (try command.find(" ")).ok() else {
+            return .Some(CompletionContext { kind: .Command, start: offset + first, typed: command[1..].clone() })
+        }
+        return .Some(CompletionContext { kind: .Argument, start: offset + first + space + 1, typed: command[space + 1..].clone(), command: command[1..space].clone() })
+    }
+    if quote is .Some(at) && starts_token(line, at) {
+        return .Some(CompletionContext { kind: .Path, start: offset + at, typed: line[at + 1..].clone(), is_quoted: true })
+    }
+    let typed = line[start..].clone()
+    let looks_like_path = typed.contains("/") || typed.starts_with(".") || (typed.is_empty() && !line.is_empty() && !line.ends_with("=") && !line.ends_with("\"") && !line.ends_with("'"))
+    if paths_only || looks_like_path { .Some(CompletionContext { kind: .Path, start: offset + start, typed }) } else { .None }
+}
+
+/// Where a quote starts that is still open at the end of `line`.
+priv fn open_quote(line: str) -> Option<u64> {
+    let start: Option<u64> = .None
+    for at in 0..line.len() { if line.byte(at) == '"' { start = if start.is_some() { .None } else { .Some(at) } } }
+    start
+}
+
+/// Where the last word of `line` starts, without brackets around it that are still open.
+priv fn token_start(line: str) -> u64 {
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < line.len() {
+        let next = std.text.next_grapheme(line, at)
+        if ends_token(line[at..next].clone()) { start = next }
+        at = next
+    }
+    while start < line.len() {
+        let .Some(closer) = closing(line.byte(start)) else { break }
+        if line[start + 1..].contains(closer) { break }
+        start += 1
+    }
+    start
+}
+
+/// Whether a path can start at `at`: at the start, or behind a space, a quote, `=` or an open bracket.
+priv fn starts_token(line: str, at: u64) -> bool {
+    let start = at
+    while start > 0 && closing(line.byte(start - 1)).is_some() { start -= 1 }
+    if start == 0 { return true }
+    let before = std.text.prev_grapheme(line, start)
+    ends_token(line[before..start].clone())
+}
+
+priv fn closing(byte: u8) -> Option<str> {
+    match byte { '(' => .Some(")"), '[' => .Some("]"), '{' => .Some("}"), '<' => .Some(">"), '`' => .Some("`"), _ => .None }
+}
+
+priv fn ends_token(grapheme: str) -> bool {
+    grapheme == "\"" || grapheme == "'" || grapheme == "=" || has_separator(grapheme)
+}
+
+priv fn has_separator(text: str) -> bool {
+    for c in text.chars() { if is_separator(c) { return true } }
+    false
+}
+
+/// Spaces, and the punctuation of Chinese and Japanese, which goes without them.
+priv fn is_separator(c: u32) -> bool {
+    c == ' ' || (c >= 9 && c <= 13) || c == 0xa0 || (c >= 0x2000 && c <= 0x200a) || (c >= 0x3000 && c <= 0x3003) || (c >= 0x3008 && c <= 0x3011) || (c >= 0x3014 && c <= 0x301f)
+        || c == 0xff01 || c == 0xff08 || c == 0xff09 || c == 0xff0c || c == 0xff0e || c == 0xff1a || c == 0xff1b || c == 0xff1f || c == 0xff3b || c == 0xff3d || c == 0xff5b || c == 0xff5d || c == 0x2014 || (c >= 0x2018 && c <= 0x201d) || c == 0x2026
+}
+
+/// The characters that open a menu again after it had nothing to show.
+priv fn is_word(c: u32) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_' || (c >= 0x3040 && c <= 0x9fff) || (c >= 0xac00 && c <= 0xd7a3)
+}
+
+/// The directory of `path` with its `/`, and the rest.
+priv fn split_path(path: str) -> (str, str) {
+    let end = std.text.rfind(path, "/") ?? { return ("", path.clone()) }
+    (path[0..end + 1].clone(), path[end + 1..].clone())
+}
+
+/// Best match first. The name of a skill counts before `skill:` does.
+priv fn command_choices(commands: Vec<CommandInfo>, typed: str) -> Vec<Choice> {
+    let order = pi_blood.tui.rank(typed, [(try std.text.strip_prefix(command.name, "skill:")).ok() ?? command.name.clone() for command in commands])
+    let whole = [i for i in pi_blood.tui.rank(typed, [command.name.clone() for command in commands]) if commands[i].name.starts_with("skill:") && !order.contains(i)]
+    order.append_cloned(whole)
+    let choices: Vec<Choice> = []
+    for i in order {
+        let command = commands[i].clone()
+        let parts = [text.clone() for text in [command.argument, command.description] if !text.is_empty()]
+        choices.push(Choice { label: one_line(command.name), detail: std.text.join(parts, " — "), value: "/${command.name}" })
+    }
+    choices
+}
+
+priv fn argument_choices(offers: Offers, command: str, typed: str) -> Vec<Choice> {
+    let from: Vec<Offered> = match command {
+        "model" => offers.models.clone(),
+        "thinking" => [Offered { label: level.clone(), value: level.clone(), search: level.clone() } for level in offers.levels],
+        _ => [],
+    }
+    [Choice { label: one_line(from[i].label), detail: from[i].detail.clone(), value: from[i].value.clone() } for i in pi_blood.tui.rank(typed, [offered.search.clone() for offered in from])]
+}
+
+/// How well the last part of `path` fits, and 0 if nothing of it does.
+priv fn file_score(path: str, name: str) -> u64 {
+    if name.is_empty() { return 1 }
+    let is_dir = path.ends_with("/")
+    let whole = std.text.lower(if is_dir { path[..path.len() - 1].clone() } else { path.clone() })
+    let wanted = std.text.lower(name)
+    let (_, last) = split_path(whole)
+    let score: u64 = if last == wanted { 100 } else if last.starts_with(wanted) { 80 } else if last.contains(wanted) { 50 } else if whole.contains(wanted) { 30 } else { 0 }
+    if is_dir && score > 0 { score + 10 } else { score }
+}
+
+/// The files below `dir` whose name has `name` in it, or their path when that has a `/`.
+/// A capital letter in it has to be one.
+priv fn search_files(files: Vec<str>, dir: str, name: str, is_quoted: bool) -> Vec<Choice> {
+    let has_capital = std.text.lower(name) != name
+    let found: Vec<(u64, u64, str)> = []
+    for file in files {
+        let bare = if file.ends_with("/") { file[..file.len() - 1].clone() } else { file.clone() }
+        let (_, last) = split_path(bare)
+        let place = if name.contains("/") { "/$file" } else { last }
+        if !place.contains(name) && (has_capital || !std.text.lower(place).contains(std.text.lower(name))) { continue }
+        let score = file_score(file, name)
+        if score > 0 { found.push((score, bare.count("/"), file.clone())) }
+    }
+    found.sort_by { a, b => b.0.cmp(a.0).then(a.1.cmp(b.1)).then(a.2.len().cmp(b.2.len())).then(compare_names(a.2, b.2)) }
+    let choices: Vec<Choice> = []
+    for (_, _, file) in found {
+        if choices.len() == MAX_FOUND { break }
+        let bare = if file.ends_with("/") { file[..file.len() - 1].clone() } else { file.clone() }
+        let (_, last) = split_path(bare)
+        let path = "$dir$file"
+        // At the start of a prompt neither a shell command nor a slash command is meant.
+        if path.starts_with("!") { path = "./$path" }
+        let is_like_command = path.starts_with("/") && !path[1..].contains("/")
+        choices.push(Choice { label: one_line(if file.ends_with("/") { "$last/" } else { last }), detail: "$dir$bare", value: quoted_path(path, is_quoted || is_like_command) })
+    }
+    choices
+}
+
+/// What is in `dir` and starts with `name`, in any case: directories first.
+priv fn matching_names(files: Vec<str>, dir: str, name: str, is_quoted: bool) -> Vec<Choice> {
+    let found = [file.clone() for file in files if std.text.lower(file).starts_with(std.text.lower(name))]
+    found.sort_by { a, b => b.ends_with("/").cmp(a.ends_with("/")).then(compare_names(a, b)) }
+    [Choice { label: one_line(file), value: quoted_path("$dir$file", is_quoted) } for file in found]
+}
+
+priv fn quoted_path(path: str, always: bool) -> str { if always || has_separator(path) { "\"$path\"" } else { path.clone() } }
+
+/// Alphabetical, with punctuation before digits before letters, and capitals only deciding between
+/// names that are the same without them.
+priv fn compare_names(a: str, b: str) -> std.Ordering {
+    let one = [name_place(c) for c in a.chars()]
+    let other = [name_place(c) for c in b.chars()]
+    for i in 0..std.num.min(one.len(), other.len()) { if one[i] != other[i] { return one[i].cmp(other[i]) } }
+    one.len().cmp(other.len()).then(b.cmp(a))
+}
+
+priv const PUNCTUATION: str = "_-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$$"
+
+priv fn name_place(c: u32) -> u32 {
+    if c < 128 && (try PUNCTUATION.find(std.text.from_scalar(c))).ok() is .Some(at) { return at.to_u32() }
+    if c >= 'A' && c <= 'Z' { c + 32 + 64 } else { c + 64 }
+}
+
+/// The paths for `listing`, relative to its directory, which is in `cwd` unless it is absolute or
+/// starts with `~`. A search leaves out what `.gitignore` names.
+priv fn list_files(listing: Listing, home: str, cwd: str) -> Vec<str> needs { std.sys.Fs } {
+    let root = pi_blood.coding_agent.settings.resolve_path(home, cwd, listing.dir)
+    let options = walk.Options.new([root])
+    options.hidden = true
+    if listing.deep { options.gitignore = .Always } else {
+        options.no_ignore = true
+        options.max_depth = 1
+    }
+    let files: Vec<str> = []
+    let walker = walk.Walk.new(options)
+    while files.len() < MAX_FILES && walker.next() is .Some(entry) {
+        if entry.rel.is_empty() { continue }
+        files.push(if entry.kind is .Dir || leads_to_dir(entry) { "${entry.rel}/" } else { entry.rel })
+    }
+    files
+}
+
+priv fn leads_to_dir(entry: walk.Entry) -> bool needs { std.sys.Fs } {
+    if !(entry.kind is .Symlink) { return false }
+    let target = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(entry.path))).ok()
+    if target is .Some(info) { info.kind is .Dir } else { false }
+}

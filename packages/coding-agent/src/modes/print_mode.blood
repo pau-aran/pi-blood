@@ -1,11 +1,11 @@
-/// `pi_blood -p`: one turn, with the reply on stdout and everything else on stderr.
+/// `pi_blood -p`: the last reply on stdout, and problems on stderr.
 namespace pi_blood.coding_agent.print_mode
 
 /// How long `/mcp` waits for servers that are still connecting.
 priv const MCP_WAIT_MS: u64 = 60_000
 
-/// Returns the exit status: 0 only when every prompt finishes cleanly and is written out. Ctrl-C,
-/// SIGTERM and SIGHUP abort the run, so call this before starting any task.
+/// Runs every prompt, then writes the text of the last reply. Returns the exit status: 0 if that reply
+/// is complete, or that of the signal that ended the run. Call this before starting any task.
 pub fn run(mut conversation: pi_blood.coding_agent.conversation.Conversation, prompts: [pi_blood.coding_agent.conversation.Input]) -> u8
     needs {
         http.Client, pi_blood.coding_agent.mcp.Mcp, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals,
@@ -14,28 +14,43 @@ pub fn run(mut conversation: pi_blood.coding_agent.conversation.Conversation, pr
     fails { std.sys.IoError, pi_blood.coding_agent.conversation.ConversationError }
 {
     std.sys.Process.ignore_sigpipe()
-    for warning in conversation.warnings { std.sys.Stdio.eprintln(warning) }
+    for warning in conversation.script_warnings { std.sys.Stdio.eprintln(warning) }
     let cancel = std.tasks.CancelSource.new()
     defer cancel.close()
-    let ok = pi_blood.coding_agent.bash_tool.cancel_on_interrupt(cancel, true) {
+    pi_blood.coding_agent.ending.until_signal(cancel) {
         provide { InterruptibleOutput(cancel) } {
+            let answered = false
             for prompt in prompts {
+                if cancel.is_cancelled() { break }
                 if pi_blood.coding_agent.mcp.read_command(prompt.text) is .Some(argument) {
-                    if !run_mcp_command(argument, cancel) { break false }
+                    if !run_mcp_command(argument, cancel) { return 1 }
                     continue
                 }
+                answered = true
                 let pending: Vec<pi_blood.coding_agent.conversation.Input> = [prompt.clone()]
-                let stop = conversation.run_inputs(cancel, { => std.mem.take(mut pending) }) { progress =>
-                    if progress is .Agent(event) { show(event, cancel) }
-                    if progress.compaction_notice() is .Some(notice) { std.sys.Stdio.eprintln(notice) }
-                }?
-                if !(stop is .Stop) || cancel.is_cancelled() { break false }
-            } else {
-                true
+                let _ = conversation.run_inputs(cancel, { => std.mem.take(mut pending) }) { _ => () }?
             }
+            if answered && !finish(conversation.messages(), cancel) || cancel.is_cancelled() { 1 } else { 0 }
         }
     }?
-    if ok { 0 } else { 1 }
+}
+
+/// Writes the last reply, or why there is none. Returns whether it is complete.
+priv fn finish(messages: [pi_blood.ai.message.Message], cancel: std.tasks.CancelSource) -> bool needs { std.sys.Stdio } {
+    if messages.is_empty() { return false }
+    let .Assistant(reply) = messages[messages.len() - 1] else {
+        std.sys.Stdio.eprintln("Cancelled before the model replied")
+        return false
+    }
+    if reply.stop is .Error | .Aborted {
+        std.sys.Stdio.eprintln(reply.error.clone() ?? "The request failed")
+        return false
+    }
+    for block in reply.content {
+        if block is .Text { text, .. } { print("$text\n", cancel) }
+    }
+    if reply.stop is .Length { std.sys.Stdio.eprintln("The reply was cut off at the output limit") }
+    !(reply.stop is .Length)
 }
 
 /// `/mcp` is for us and not for the model. Returns whether it worked.
@@ -67,16 +82,6 @@ pub layer InterruptibleOutput(cancel: std.tasks.CancelSource): std.sys.Stdio nee
     ..
 }
 
-priv fn show(event: pi_blood.ai.message.Event, cancel: std.tasks.CancelSource) needs { std.sys.Stdio } {
-    match event {
-        .TextDelta(text) => print(text, cancel),
-        .AssistantEnd(message) => finish_reply(message, cancel),
-        .ToolStart(call) => std.sys.Stdio.eprintln("${call.name} ${call.arguments.encode()}"),
-        .ToolEnd(result) if result.is_error => std.sys.Stdio.eprintln(pi_blood.ai.message.text_of(result.content)),
-        _ => {},
-    }
-}
-
 /// Nobody can read the rest of the reply once stdout fails, so that ends the turn.
 priv fn print(text: str, cancel: std.tasks.CancelSource) needs { std.sys.Stdio } {
     if cancel.is_cancelled() { return }
@@ -86,14 +91,4 @@ priv fn print(text: str, cancel: std.tasks.CancelSource) needs { std.sys.Stdio }
             cancel.cancel()
         },
     }
-}
-
-priv fn finish_reply(message: pi_blood.ai.message.Assistant, cancel: std.tasks.CancelSource) needs { std.sys.Stdio } {
-    let text = ""
-    for block in message.content {
-        if block is .Text { text: part, .. } { text.push(part) }
-    }
-    if !text.is_empty() && !text.ends_with("\n") { print("\n", cancel) }
-    if message.error is .Some(error) { std.sys.Stdio.eprintln(error) }
-    if message.stop is .Length { std.sys.Stdio.eprintln("The reply was cut off at the output limit") }
 }

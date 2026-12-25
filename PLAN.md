@@ -120,9 +120,8 @@ milestone is done when every documented item in its pages has a test or is liste
 - **Commands during a run.** The model, the thinking level, the session name, `set_auto_compaction`, `set_auto_retry` and
   the entries of an unsaved session wait until the run ends, because the run holds the conversation.
 - **Images.** `@image` arguments work with `-p` and `--mode json`; interactive mode refuses them.
-- **Streaming.** A tool call arrives whole, as one `toolcall_delta`, and `message_update` has no usage until the reply ends.
-- **Second signal.** Pi's RPC mode exits at once on a second signal. Ours first ends the commands that still run, so
-  that none is left behind.
+- **Print mode.** A reply that was cut off or that did not fit the context is an error with status 1. Pi prints nothing
+  then and exits with 0.
 - **Retries.** `retry.provider.maxRetries` and `maxRetryDelayMs`: requests are repeated by the conversation only.
 
 ### Left out of milestone 13
