@@ -153,7 +153,7 @@ A line that starts with `/` is a command:
 | `/model [provider/model]` | Switch to a model, or choose from those that have a key. Tab goes between all of them and the scoped ones |
 | `/thinking [level]` | Set how much the model thinks, or choose from the levels it has |
 | `/new` | Start a new session, cancelling the turn |
-| `/resume [id]` | Continue another session, or choose from the saved ones |
+| `/resume` | Continue another session. Tab switches between those of this directory and all; typing searches what was said, with `"phrases"` and `re:patterns`. Ctrl+S orders, Ctrl+N shows only named ones, Ctrl+R renames and Ctrl+D deletes, with the `trash` command if there is one |
 | `/tree` | Go back to an earlier point of the session, on any of its branches |
 | `/fork` | Start a new session from an earlier prompt |
 | `/scoped-models` | Choose and order the models that Ctrl-P goes through, at once for this session; Ctrl-S saves them as `enabledModels` |
