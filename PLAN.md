@@ -120,10 +120,9 @@ milestone is done when every documented item in its pages has a test or is liste
 
 ### Left out of milestone 12
 
-- **Extension UI.** The records of Pi's `rpc-extension-ui.md` wait for the decision on extensions. No
-  `extension_ui_request` is sent, and `extension_ui_response` is passed over. With extensions go the
-  event `extension_error`, the disposition `handled`, `cancelled: true` for a session command, and
-  extension commands in `get_commands`.
+- **Extension UI.** Of the records in Pi's `rpc-extension-ui.md`, `/mcp` sends `notify`, `select` and `input`. The others wait
+  for extensions, with the event `extension_error`, `cancelled: true` for a session command, and extension commands in
+  `get_commands`.
 - **Queries during a run.** `get_entries`, `get_tree` and `get_fork_messages` wait for the end of the run if the session is
   not saved. For a saved one a change of model, level or name is answered at once but shows there only with the next message.
 - **RPC without a key.** Without a key for any model pi_blood does not start; Pi starts with a model named `unknown`.
@@ -137,7 +136,8 @@ milestone is done when every documented item in its pages has a test or is liste
 
 - **Client ID Metadata Documents.** Pi identifies itself with a document on pi.dev. That document is Pi's and
   names Pi; we have not published one, so we register instead.
-- **`/mcp` over RPC and `--mode json`.** Pi's documents name no record for what it prints there.
+- **Problems of MCP servers in RPC mode.** The notice about them comes with the first prompt. Pi sends it once
+  the servers have been tried after startup.
 - **Servers from extensions, tool annotations for permission extensions, and replacing the MCP support by an
   extension.** They wait for extensions.
 - **Prompts, sampling and elicitation.** Pi's MCP page describes no use of server prompts, and Pi refuses the
@@ -148,13 +148,12 @@ milestone is done when every documented item in its pages has a test or is liste
 ### Left out of milestone 14
 
 - **Packages.** npm sources and the npm dependencies of a git package: there is no JavaScript here, and Blood has no central
-  registry, so packages come from git and local paths. TypeScript extensions are listed as not loadable. `pi config` in a project
-  that is not trusted yet does not ask; `-a` shows the project's part. Git's own output is not passed on. Packages for one
-  run with `-e git:…` are not fetched.
+  registry, so packages come from git and local paths. TypeScript extensions are listed as not loadable. Extensions in Blood
+  are listed too, and run once there is a loader. Git's own output is not passed on. Packages for one run with `-e git:…` are
+  not fetched.
 - **Codemode.** Scripts are Blood, so those that Pi's documents show do not run. They start slower, as they are compiled, and
   none run without the `blood` toolchain. The functions have Blood's names, so a call to a model shows as
   `models.generate_images` where Pi has `models.generateImages`.
-
 - **SDK.** The public functions of the packages, in Blood ([docs/sdk.md](docs/sdk.md)). There is no JavaScript client.
 
 ## Verified on 2026-12-24 with Blood 0.0.22
