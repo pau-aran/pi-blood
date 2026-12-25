@@ -5,7 +5,6 @@ priv const MAX_EDITOR_ROWS: u64 = 8
 priv const WHEEL_ROWS: u64 = 3
 /// Ctrl-C twice within this exits.
 priv const TWICE_WITHIN_MS: u64 = 500
-priv const TOOL_RESULT_ROWS: u64 = 8
 
 /// What the worker task reports to the view.
 priv enum Update {
@@ -50,8 +49,15 @@ priv enum EntryKind { User, Thinking, Assistant, ToolRunning, ToolOk, ToolFailed
 priv struct Entry {
     priv kind: EntryKind,
     priv text: str,
-    priv call_id: str = "",
-    priv title: str = "",
+    /// The tool call that the entry is about, if it is about one, and its tool's data on the result.
+    priv call: Option<pi_blood.ai.message.ToolCall> = .None,
+    priv details: Option<std.json.Value> = .None,
+    /// When the view first heard that the tool runs.
+    priv started_ns: Option<u64> = .None,
+    /// For how many whole seconds it ran when `rows` was made.
+    priv second: u64 = 0,
+    /// What to say in place of each image where the terminal shows none.
+    priv image_notes: Vec<str> = [],
     priv rows: Vec<Vec<pi_blood.tui.StyledText>> = [],
     /// The width `rows` was wrapped at; 0 when `rows` is out of date.
     priv wrapped_at: u64 = 0,
@@ -121,6 +127,8 @@ priv struct ViewState {
     /// Rows above the last full screen, and rows on one screen, as last drawn.
     priv last_top: u64 = 0,
     priv page: u64 = 0,
+    /// The time of the last frame.
+    priv now_ns: u64 = 0,
 }
 
 priv fn new_view_state(cwd: str, model: str) -> ViewState {
@@ -260,14 +268,17 @@ priv fn finish_assistant(mut s: ViewState, message: pi_blood.ai.message.Assistan
     }
 }
 
+priv fn Entry.is_about(e: Entry, id: str) -> bool { e.call is .Some(call) && call.id == id }
+
 priv fn start_tool(mut s: ViewState, call: pi_blood.ai.message.ToolCall) {
-    s.transcript.push(Entry { kind: .ToolRunning, text: "", call_id: call.id.clone(), title: tool_title(call) })
+    s.transcript.push(Entry { kind: .ToolRunning, text: "", call: .Some(call.clone()), started_ns: .Some(s.now_ns) })
 }
 
 priv fn update_tool(mut s: ViewState, id: str, partial: pi_blood.ai.message.ToolResult) {
     for entry in mut s.transcript {
-        if entry.kind == .ToolRunning && entry.call_id == id {
-            entry.text = pi_blood.ai.message.text_of(partial.content)
+        if entry.kind == .ToolRunning && entry.is_about(id) {
+            entry.text = written_part(partial.content)
+            entry.details = partial.details.clone()
             entry.wrapped_at = 0
         }
     }
@@ -276,24 +287,16 @@ priv fn update_tool(mut s: ViewState, id: str, partial: pi_blood.ai.message.Tool
 priv fn finish_tool(mut s: ViewState, result: pi_blood.ai.message.ToolResult) {
     let pictures = pictures_in(mut s.pictures, result.content)
     for entry in mut s.transcript {
-        if entry.kind == .ToolRunning && entry.call_id == result.call_id {
+        if entry.kind == .ToolRunning && entry.is_about(result.call_id) {
             entry.kind = if result.is_error { .ToolFailed } else { .ToolOk }
-            entry.text = pi_blood.ai.message.text_of(result.content)
+            entry.text = written_part(result.content)
+            entry.details = result.details.clone()
+            entry.image_notes = image_notes(result.content)
             entry.pictures = std.mem.take(mut pictures)
             entry.took = result.duration_ms
             entry.wrapped_at = 0
         }
     }
-}
-
-/// The tool's name and its main argument: a command or a path.
-priv fn tool_title(call: pi_blood.ai.message.ToolCall) -> str {
-    for key in ["command", "path"] {
-        if call.arguments.get_view(key) is .Some(value) && value.as_str() is .Some(text) {
-            return "${call.name} $text"
-        }
-    }
-    call.name.clone()
 }
 
 /// `input` holds the bytes a paste event points into.
@@ -469,6 +472,7 @@ priv fn scroll_to_prompt(mut s: ViewState, below: bool) {
 }
 
 priv fn draw_view(mut s: ViewState, mut v: tui.View<Update>) {
+    s.now_ns = v.now()
     let theme = s.theme.widgets(v.color_depth())
     v.with_theme(theme) { mut v => draw_screen(mut s, mut v) }
 }
@@ -532,7 +536,12 @@ priv fn wrap_transcript(mut s: ViewState, width: u64) -> u64 {
     let display = display_of(s)
     let pictures = s.pictures.settings
     let cell = s.pictures.cell
+    let now = s.now_ns
     for entry in mut s.transcript {
+        if entry.kind == .ToolRunning && entry.started_ns is .Some(start) && (now - start) / 1_000_000_000 != entry.second {
+            entry.second = (now - start) / 1_000_000_000
+            entry.wrapped_at = 0
+        }
         if entry.wrapped_at != width {
             entry.rows = entry_rows(entry, width, theme, display)
             make_room(mut entry, width, pictures, cell)
@@ -554,61 +563,9 @@ priv fn entry_rows(entry: Entry, width: u64, theme: pi_blood.coding_agent.theme.
         .Thinking if display.hide_thinking => pi_blood.tui.push_cut(mut r, "Thinking…${in_brackets(display.thinking_key, "shows it")}", theme.style("thinkingText")),
         .Thinking => pi_blood.tui.push_plain(mut r, entry.text, tui.Style { italic: true, ..theme.style("thinkingText") }),
         .Assistant => pi_blood.tui.push_markdown(mut r, entry.text, theme.markdown()),
-        .ToolRunning | .ToolOk | .ToolFailed => push_tool(mut r, entry, theme, display),
+        .ToolRunning | .ToolOk | .ToolFailed => push_tool(mut r, entry, width, theme, display),
     }
     r.rows
-}
-
-/// Keeps the last rows, where a command reports how it ended. Long lines are cut, not wrapped.
-priv fn push_tool_result(mut r: pi_blood.tui.StyledRows, text: str, style: tui.Style, key: str = "") {
-    let lines = pi_blood.tui.printable(text).lines()
-    let hidden = lines.len().saturating_sub(TOOL_RESULT_ROWS)
-    if hidden > 0 { pi_blood.tui.push_cut(mut r, "… $hidden earlier lines${in_brackets(key, "shows all")}", style) }
-    for i in hidden..lines.len() { pi_blood.tui.push_cut(mut r, lines[i], style) }
-}
-
-/// A tool call: its title, then what it returned unless that is folded away, then how long a command took.
-priv fn push_tool(mut r: pi_blood.tui.StyledRows, entry: Entry, theme: pi_blood.coding_agent.theme.Theme, display: Display) {
-    if display.full_output {
-        pi_blood.tui.push_plain(mut r, shown_title(entry.title), tui.Style { bold: true, ..theme.style("toolTitle") })
-    } else {
-        push_tool_title(mut r, shown_title(entry.title), theme.style("toolTitle"))
-    }
-    color_argument(mut r, entry.title, theme.style("accent"))
-    let output = if entry.kind == .ToolFailed { theme.style("error") } else { theme.style("toolOutput") }
-    // A file that was read is shown only when asked for.
-    let is_folded = !display.full_output && entry.kind == .ToolOk && entry.title.starts_with("read ")
-    if !is_folded && !entry.text.trim().is_empty() {
-        r.rows.push([])
-        if display.full_output { pi_blood.tui.push_plain(mut r, entry.text, output) } else { push_tool_result(mut r, entry.text, output, display.output_key) }
-    }
-    if entry.title.starts_with("bash ") && entry.took is .Some(ms) {
-        r.rows.push([])
-        pi_blood.tui.push_plain(mut r, "Took ${ms / 1000}.${ms % 1000 / 100}s", theme.style("toolOutput"))
-    }
-}
-
-/// A command is shown as it would be typed at a prompt; any other tool by its name and its argument.
-priv fn shown_title(title: str) -> str {
-    match (try std.text.strip_prefix(title, "bash ")).ok() {
-        .Some(command) => "$$ $command",
-        .None => title.clone(),
-    }
-}
-
-/// Gives the argument of a tool other than a command the color of a link, where the title is one row.
-priv fn color_argument(mut r: pi_blood.tui.StyledRows, title: str, style: tui.Style) {
-    let n = r.rows.len()
-    if title.starts_with("bash ") || title.starts_with("!") || n == 0 || r.rows[n - 1].len() != 1 { return }
-    let text = r.rows[n - 1][0].text.clone()
-    let .Some(at) = (try text.find(" ")).ok() else { return }
-    let name = pi_blood.tui.StyledText { text: text[0..at].clone(), style: r.rows[n - 1][0].style }
-    let argument = pi_blood.tui.StyledText { text: text[at..text.len()].clone(), style }
-    r.rows[n - 1] = [name, argument]
-}
-
-priv fn push_tool_title(mut r: pi_blood.tui.StyledRows, title: str, style: tui.Style) {
-    pi_blood.tui.push_cut(mut r, pi_blood.tui.printable(title).replace("\n", " "), tui.Style { bold: true, ..style })
 }
 
 /// A prompt and a tool sit on a tinted panel, which has an empty row above and below its text.
