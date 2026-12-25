@@ -17,10 +17,13 @@ pub struct PromptTemplates {
 pub struct LoadOptions {
     pub trust_project: bool = false,
     pub discover: bool = true,
+    /// The `prompts` setting, with absolute paths.
+    pub configured: Vec<str> = [],
     pub extra_paths: Vec<str> = [],
 }
 
-/// Loads prompt templates from `<cwd>/.pi/prompts`, `<agent-dir>/prompts`, and explicit `extra_paths`.
+/// Loads prompt templates from `<cwd>/.pi/prompts`, `<agent-dir>/prompts`, the paths of the `prompts`
+/// setting, whose rules also leave out files of the first two, and explicit `extra_paths`.
 /// Project templates require `trust_project`; when `discover` is false (`--no-prompt-templates`),
 /// only `extra_paths` are loaded. On a name collision the first template wins with a warning.
 pub fn load_templates(agent_dir: str, cwd: str, options: LoadOptions = LoadOptions {}) -> PromptTemplates needs { std.sys.Fs } {
@@ -31,12 +34,16 @@ pub fn load_templates(agent_dir: str, cwd: str, options: LoadOptions = LoadOptio
         let project_dir = std.path.join(cwd, ".pi/prompts")
         if exists(project_dir) && resolved(project_dir) != resolved(user_dir) {
             if options.trust_project {
-                load_dir(project_dir, mut seen, mut found)
+                load_dir(project_dir, options.configured, mut seen, mut found)
             } else {
                 found.warnings.push("project prompt templates not loaded from $project_dir: the project is not trusted")
             }
         }
-        if exists(user_dir) { load_dir(user_dir, mut seen, mut found) }
+        if exists(user_dir) { load_dir(user_dir, options.configured, mut seen, mut found) }
+        for path in options.configured {
+            if path.starts_with("!") || path.starts_with("-") { continue }
+            load_configured((try std.text.strip_prefix(path, "+")).ok() ?? path.clone(), options.configured, mut seen, mut found)
+        }
     }
     for raw in options.extra_paths {
         load_extra(resolve_from(cwd, raw), mut seen, mut found)
@@ -67,14 +74,33 @@ priv fn load_extra(path: str, mut seen: Set<str>, mut found: PromptTemplates) ne
         return
     }
     if meta.kind is .Dir {
-        load_dir(path, mut seen, mut found)
+        load_dir(path, [], mut seen, mut found)
     } else {
         add_template(path, mut found)
     }
 }
 
-/// Loads direct `.md` children of `dir` only.
-priv fn load_dir(dir: str, mut seen: Set<str>, mut found: PromptTemplates) needs { std.sys.Fs } {
+/// Loads a file or, unlike the usual directories, a directory with everything below it.
+priv fn load_configured(path: str, rules: Vec<str>, mut seen: Set<str>, mut found: PromptTemplates) needs { std.sys.Fs } {
+    let .Ok(meta) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) else {
+        found.warnings.push("prompt template path not found: $path")
+        return
+    }
+    if !(meta.kind is .Dir) {
+        if pi_blood.coding_agent.skills.included(path, rules) && seen.insert(resolved(path)) { add_template(path, mut found) }
+        return
+    }
+    load_dir(path, rules, mut seen, mut found)
+    let names: Vec<str> = []
+    for entry in (try std.sys.Fs.list(path)).ok() ?? [] {
+        if entry.kind is .Dir && !entry.name.starts_with(".") && entry.name != "node_modules" { names.push(entry.name.clone()) }
+    }
+    names.sort()
+    for name in names { load_configured(std.path.join(path, name), rules, mut seen, mut found) }
+}
+
+/// Loads direct `.md` children of `dir` only, except what `rules` leave out.
+priv fn load_dir(dir: str, rules: Vec<str>, mut seen: Set<str>, mut found: PromptTemplates) needs { std.sys.Fs } {
     if !seen.insert(resolved(dir)) { return }
     let entries = (try std.sys.Fs.list(dir)).ok().unwrap_or([])
     let names: Vec<str> = []
@@ -86,7 +112,7 @@ priv fn load_dir(dir: str, mut seen: Set<str>, mut found: PromptTemplates) needs
     names.sort()
     for name in names {
         let path = std.path.join(dir, name)
-        if !is_dir(path) { add_template(path, mut found) }
+        if !is_dir(path) && pi_blood.coding_agent.skills.included(path, rules) && seen.insert(resolved(path)) { add_template(path, mut found) }
     }
 }
 

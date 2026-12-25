@@ -40,7 +40,7 @@ Keys can also be in a file, and other models added: see [Models and keys](#model
 Blood's TLS is unaudited, so use a separate key with a low spending limit.
 
 The model can use `read`, `bash`, `edit` and `write` in the current directory, without asking first.
-`grep`, `find` and `ls` are off until a tool option turns them on; they skip what `.gitignore` names.
+`grep`, `find` and `ls` are off until a tool option or `defaultTools` in `settings.json` turns them on; they skip what `.gitignore` names.
 
 In a terminal, `pi_blood` opens the interactive view and asks the prompt, if there is one, at once.
 
@@ -138,7 +138,8 @@ do queries for entries when the session is not saved. Closing stdin, or SIGTERM,
 what is running, kills its processes and exits. A second signal exits at once.
 
 A prompt that starts with `/name` is replaced by the prompt template `name.md` from `.pi/prompts` in a trusted
-project or `prompts` in the agent directory, with its arguments filled in. `SYSTEM.md` in the same two
+project or `prompts` in the agent directory, with its arguments filled in. The `prompts` setting lists more files
+and directories. `SYSTEM.md` in the same two
 directories replaces the default system prompt, and `APPEND_SYSTEM.md` adds to it.
 
 `AGENTS.md` files and skills are read from the places Pi reads them, and a prompt that starts with
