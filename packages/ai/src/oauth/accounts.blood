@@ -1,0 +1,234 @@
+/// What is special about signing in to Anthropic, OpenAI, OpenRouter, Meta and Kimi.
+namespace pi_blood.ai.oauth
+
+priv const COPIED_CODE_URI: str = "https://platform.claude.com/oauth/code/callback"
+
+priv fn anthropic_url(s: SignIn, own: Secrets, uri: str) -> str {
+    let query = usual_query(s, own, uri)
+    query.push(("code", "true"))
+    page_url(s.authorize_url, query)
+}
+
+/// Anthropic wants the verifier as the state.
+priv fn anthropic_secrets() -> Secrets needs { std.sys.Random } fails { SignInError } {
+    let own = new_secrets()?
+    Secrets { state: own.verifier.clone(), ..own }
+}
+
+priv fn anthropic_browser(s: SignIn) -> std.json.Value
+    needs { http.Client, Dialog, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Random, std.tasks.Tasks }
+    fails { SignInError }
+{
+    let own = anthropic_secrets()?
+    with_browser(s, Expected { state: own.state.clone() }, { uri => anthropic_url(s, own, uri) }, { found, uri => try anthropic_token(s, own, found, uri) })?
+}
+
+priv fn anthropic_copy_code(s: SignIn) -> std.json.Value
+    needs { http.Client, Dialog, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { SignInError }
+{
+    let own = anthropic_secrets()?
+    Dialog.show(.Page { url: anthropic_url(s, own, COPIED_CODE_URI), hint: "Complete login in your browser, then copy the code Anthropic shows and paste it here." })
+    let text = ask(.Ask { message: "Paste the code Anthropic shows after you sign in:", example: "code#state" })?
+    anthropic_token(s, own, read_pasted(s, Expected { state: own.state.clone() }, text)?, COPIED_CODE_URI)?
+}
+
+priv fn anthropic_token(s: SignIn, own: Secrets, found: Answer, uri: str) -> std.json.Value needs { http.Client, Dialog, std.sys.Clock } fails { SignInError } {
+    if found.code.is_empty() { fail sign_in_error("There is no authorization code in the answer") }
+    Dialog.show(.Progress("Exchanging authorization code for tokens..."))
+    let body = object([
+        ("grant_type", .Str("authorization_code")), ("client_id", .Str(s.client_id.clone())), ("code", .Str(found.code.clone())),
+        ("state", .Str(own.state.clone())), ("redirect_uri", .Str(uri.clone())), ("code_verifier", .Str(own.verifier.clone())),
+    ])
+    credential_from(s, good_body(post_json(s.token_url, body)?, "Signing in to ${s.name}")?, "", RENEW_BEFORE_MS)?
+}
+
+priv fn anthropic_renewal(s: SignIn, refresh: str) -> std.json.Value needs { http.Client, std.sys.Clock } fails { SignInError } {
+    let body = object([("grant_type", .Str("refresh_token")), ("client_id", .Str(s.client_id.clone())), ("refresh_token", .Str(refresh.clone()))])
+    credential_from(s, good_body(post_json(s.token_url, body)?, "Renewing the sign-in to ${s.name}")?, refresh, RENEW_BEFORE_MS)?
+}
+
+/// Trades `proof`, a code and its verifier, in a flow that has the usual form fields.
+priv fn redeem(s: SignIn, client_id: str, proof: (str, str), uri: str, more: Vec<(str, str)> = []) -> std.json.Value needs { http.Client, Dialog } fails { SignInError } {
+    Dialog.show(.Progress("Exchanging authorization code for tokens..."))
+    let fields: Vec<(str, str)> = [
+        ("grant_type", "authorization_code"), ("client_id", client_id.clone()), ("code", proof.0.clone()), ("code_verifier", proof.1.clone()),
+        ("redirect_uri", uri.clone()),
+    ]
+    for field in more { fields.push(field.clone()) }
+    if !s.client_secret.is_empty() { fields.push(("client_secret", s.client_secret.clone())) }
+    good_body(post_form(s.token_url, fields)?, "Signing in to ${s.name}")?
+}
+
+/// OpenAI's name for a client that it registers during the sign-in. The answer has the client's own id.
+/// https://auth.openai.com is the issuer.
+priv const NEW_CLIENT_ID: str = "dynamic_agent_client"
+priv const OPENAI_RESOURCE: str = "https://api.openai.com/v1"
+priv const DIRECT_SCOPE: str = "chatgpt.tokens.use.direct"
+priv const CHATGPT_MARGIN_MS: u64 = 180_000
+
+priv fn chatgpt_login(s: SignIn, device_id: str) -> std.json.Value
+    needs { http.Client, Dialog, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Random, std.tasks.Tasks }
+    fails { SignInError }
+{
+    let own = new_secrets()?
+    let asked = SignIn { client_id: non_empty(s.client_id) ?? NEW_CLIENT_ID.clone(), ..s.clone() }
+    let more: Vec<(str, str)> = [
+        ("agent_name_hint", AGENT_NAME.clone()), ("ext_agent_host_id", "urn:uuid:$device_id"), ("resource", OPENAI_RESOURCE.clone()), ("nonce", own.nonce.clone()),
+    ]
+    let expected = Expected {
+        state: own.state.clone(), whole_address: true, message: "Complete login in your browser, or paste the final redirect URL here:",
+        hint: "Complete sign-in in your browser. If the callback does not complete, paste the final redirect URL here.",
+    }
+    with_browser(s, expected, { uri => page_url(s.authorize_url, joined(usual_query(asked, own, uri), more)) }) { found, uri =>
+        try {
+            let client = non_empty(found.client_id) ?? s.client_id.clone()
+            if client.is_empty() { fail sign_in_error("OpenAI has registered no client for this sign-in") }
+            let reply = redeem(s, client, (found.code.clone(), own.verifier.clone()), uri, [("resource", OPENAI_RESOURCE.clone())])?
+            if text_field(reply, "id_token").is_empty() { fail sign_in_error("OpenAI sent no ID token") }
+            chatgpt_credential(s, reply, client, "")?
+        }
+    }?
+}
+
+priv fn joined(first: Vec<(str, str)>, second: Vec<(str, str)>) -> Vec<(str, str)> {
+    let all = first.clone()
+    for pair in second { all.push(pair.clone()) }
+    all
+}
+
+priv fn chatgpt_credential(s: SignIn, reply: std.json.Value, client: str, refresh: str) -> std.json.Value needs { std.sys.Clock } fails { SignInError } {
+    let scopes: Vec<str> = []
+    let is_direct = false
+    for scope in text_field(reply, "scope").split(" ") {
+        if scope.is_empty() { continue }
+        is_direct = is_direct || scope == DIRECT_SCOPE
+        scopes.push(scope.clone())
+    }
+    if !is_direct { fail sign_in_error("OpenAI did not allow requests with this sign-in ($DIRECT_SCOPE is missing)") }
+    let entry = credential_from(s, reply, refresh, CHATGPT_MARGIN_MS)?
+    pi_blood.ai.provider.merged(entry, object([("clientId", .Str(client.clone())), ("scopes", texts(scopes))]))
+}
+
+priv fn chatgpt_renewal(s: SignIn, old: std.json.Value) -> std.json.Value needs { http.Client, std.sys.Clock } fails { SignInError } {
+    let client = text_field(old, "clientId")
+    if client.is_empty() { fail SignInError { message: "The sign-in to ${s.name} does not say for which client it is; sign in again", is_final: true } }
+    let fields: Vec<(str, str)> = [
+        ("grant_type", "refresh_token"), ("client_id", client.clone()), ("refresh_token", text_field(old, "refresh")), ("resource", OPENAI_RESOURCE.clone()),
+    ]
+    chatgpt_credential(s, good_body(post_form(s.token_url, fields)?, "Renewing the sign-in to ${s.name}")?, client, "")?
+}
+
+priv fn codex_browser(s: SignIn) -> std.json.Value
+    needs { http.Client, Dialog, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Random, std.tasks.Tasks }
+    fails { SignInError }
+{
+    let own = new_secrets()?
+    let more: Vec<(str, str)> = [("id_token_add_organizations", "true"), ("originator", AGENT_NAME.clone())]
+    let expected = Expected { state: own.state.clone(), hint: "A browser window should open. Complete login to finish." }
+    with_browser(s, expected, { uri => page_url(s.authorize_url, joined(usual_query(s, own, uri), more)) }) { found, uri =>
+        try {
+            codex_credential(credential_from(s, redeem(s, s.client_id, (found.code.clone(), own.verifier.clone()), uri)?, "", 0)?)?
+        }
+    }?
+}
+
+/// OpenAI's own device flow: the server makes up the verifier and brings a code to redeem.
+priv fn codex_device(s: SignIn) -> std.json.Value
+    needs { http.Client, Dialog, std.sys.Clock, std.tasks.Tasks }
+    fails { SignInError }
+{
+    let asked = post_json("${s.device_url}/usercode", object([("client_id", .Str(s.client_id.clone()))]))?
+    if asked.status == 404 { fail sign_in_error("OpenAI has no device codes for this client; use the browser") }
+    let started = good_body(asked, "Asking ${s.name} for a device code")?
+    let (id, user_code) = (text_field(started, "device_auth_id"), text_field(started, "user_code"))
+    if id.is_empty() || user_code.is_empty() { fail sign_in_error("OpenAI sent no usable device code") }
+    let url = std.url.parse(s.device_url) catch { std.Malformed { .. } => fail sign_in_error("${s.device_url} is not a URL") }
+    Dialog.show(.Code { url: "${url.origin()}/codex/device", code: user_code.clone() })
+    // The interval can be a text.
+    let interval = std.num.max(number_field(started, "interval"), std.num.parse_f64(text_field(started, "interval").trim()) ?? 0.0)
+    let device = DeviceCode { code: id.clone(), interval_ms: (interval * 1000.0).to_u64(), expires_ms: 900_000, wait_first: false }
+    let found = poll_device(device) { => try ask_for_codex_code(s, id, user_code) }?
+    let reply = redeem(s, s.client_id, (text_field(found, "authorization_code"), text_field(found, "code_verifier")), "${url.origin()}/deviceauth/callback")?
+    codex_credential(credential_from(s, reply, "", 0)?)?
+}
+
+priv fn ask_for_codex_code(s: SignIn, id: str, user_code: str) -> Poll needs { http.Client } fails { SignInError } {
+    let reply = post_json("${s.device_url}/token", object([("device_auth_id", .Str(id.clone())), ("user_code", .Str(user_code.clone()))]))?
+    match error_code(reply.body) {
+        _ if reply.status == 200 => .Done(reply.body.clone()),
+        "slow_down" => .SlowDown(0.0),
+        _ if reply.status is 403 | 404 => .Pending,
+        "deviceauth_authorization_pending" => .Pending,
+        _ => fail refusal(reply, "Signing in to ${s.name}"),
+    }
+}
+
+/// The ChatGPT account that `token` is for, or nothing.
+pub fn chat_gpt_account(token: str) -> str { text_field(token_claims(token).get("https://api.openai.com/auth") ?? .Null, "chatgpt_account_id") }
+
+/// Requests need the account that the token is for.
+priv fn codex_credential(entry: std.json.Value) -> std.json.Value fails { SignInError } {
+    let account = chat_gpt_account(text_field(entry, "access"))
+    if account.is_empty() { fail sign_in_error("OpenAI's token does not say for which ChatGPT account it is") }
+    pi_blood.ai.provider.merged(entry, object([("accountId", .Str(account))]))
+}
+
+/// The key stays good until the user deletes it at OpenRouter.
+priv const NEVER_MS: u64 = 9_007_199_254_740_991
+
+priv fn open_router_login(s: SignIn) -> std.json.Value
+    needs { http.Client, Dialog, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Random, std.tasks.Tasks }
+    fails { SignInError }
+{
+    let own = new_secrets()?
+    // OpenRouter passes no state on, so the path is what nobody else can know.
+    let secret = SignIn { redirect_uri: "${s.redirect_uri}/${own.nonce}", ..s.clone() }
+    let expected = Expected { state: "", limit_ms: 300_000 }
+    with_browser(secret, expected, { uri => page_url(s.authorize_url, [("callback_url", uri.clone()), ("code_challenge", challenge_of(own)), ("code_challenge_method", "S256")]) }) { found, _ =>
+        try {
+            Dialog.show(.Progress("Exchanging authorization code for an API key..."))
+            let body = object([("code", .Str(found.code.clone())), ("code_verifier", .Str(own.verifier.clone())), ("code_challenge_method", .Str("S256"))])
+            let key = text_field(good_body(post_json(s.token_url, body)?, "Signing in to OpenRouter")?, "key")
+            if key.is_empty() { fail sign_in_error("OpenRouter sent no key") }
+            credential(key, "", NEVER_MS)
+        }
+    }?
+}
+
+priv const META_KEY_URL: str = "https://api.meta.ai/muse-code/key"
+priv const DAY_MS: u64 = 86_400_000
+
+priv fn meta_login(s: SignIn) -> std.json.Value
+    needs { http.Client, Dialog, std.sys.Clock, std.tasks.Tasks }
+    fails { SignInError }
+{
+    let reply = device_token(s, start_device(s, .None)?)?
+    Dialog.show(.Progress("Enabling Meta Model API access..."))
+    meta_key(text_field(reply, "access_token"))?
+}
+
+/// A key for a day. What brings it is kept as the refresh token.
+priv fn meta_key(identity: str) -> std.json.Value needs { http.Client, std.sys.Clock } fails { SignInError } {
+    let reply = post_json(META_KEY_URL, object([]), [("Authorization", "Bearer $identity"), ("x-api-version", "1.0.0")])?
+    if reply.status is 401 | 403 { fail SignInError { message: "The sign-in to Meta has expired; sign in again with /login meta", is_final: true } }
+    let body = good_body(reply, "Getting a key from Meta")?
+    let key = text_field(body, "api_key")
+    if key.is_empty() {
+        let page = text_field(body, "action_url")
+        fail sign_in_error("Meta gave out no key${if page.starts_with("https://") { ". Finish the setup at $page" } else { "" }}")
+    }
+    credential(key, identity, now_ms() + DAY_MS)
+}
+
+/// Kimi's server is asked again when it is busy.
+priv fn kimi_renewal(s: SignIn, refresh: str) -> std.json.Value needs { http.Client, std.tasks.Tasks } fails { SignInError } {
+    let fields: Vec<(str, str)> = [("client_id", s.client_id.clone()), ("grant_type", "refresh_token"), ("refresh_token", refresh.clone())]
+    let wait: u64 = 1_000
+    loop {
+        let reply = post_form(s.token_url, fields)?
+        if !(reply.status == 429 || reply.status >= 500) || wait > 4_000 { return good_body(reply, "Renewing the sign-in to ${s.name}")? }
+        pause(wait)?
+        wait *= 2
+    }
+}

@@ -1,0 +1,82 @@
+/// What scripts and the model are told of tools, without running any.
+namespace pi_blood.coding_agent.codemode
+
+priv fn tool(name: str, description: str, space: Option<str>, exposure: Exposure) -> Callable {
+    let input = std.json.Value.parse(r#"{"type":"object","properties":{"path":{"type":"string"},"all":{"type":"boolean"}},"required":["path"]}"#) ?? .Null
+    Callable { name: name.clone(), description: description.clone(), input, space: space.clone(), exposure }
+}
+
+priv fn catalog() -> Catalog {
+    Catalog {
+        tools: [
+            tool("read", "Read a file. It has to exist.", .None, .Direct),
+            tool("mcp__hub__list-issues", "List the open issues.", .Some("mcp__hub"), .Codemode),
+            tool("mcp__hub__close", "Close an issue.", .Some("mcp__hub"), .Deferred),
+        ],
+        spaces: [
+            Space { name: "mcp__hub", description: "Issues and\nmore", instructions: "Be kind.", alias: "hub", is_pending: false },
+            Space { name: "mcp__slow", description: "", instructions: "", alias: "slow", is_pending: true },
+        ],
+    }
+}
+
+priv fn refusal(code: str) -> str {
+    let _ = parse_source(code) catch { BadSource { reason } => return reason }
+    ""
+}
+
+test "options and functions are told from the statements, and lines keep their numbers" {
+    let source = parse_source("// @options: {\"max_output_tokens\": 5, \"timeout_ms\": 9}\ntext(\"a\")\n\n// Twice.\nfn twice() {}")?
+    assert source.body == "\ntext(\"a\")\n" && source.items == "// Twice.\nfn twice() {}"
+    assert source.max_output_tokens == .Some(5) && source.timeout_ms == .Some(9)
+    assert refusal(" \n").starts_with("The script is empty")
+    assert refusal("text(1i64)\n// @options: {}").ends_with("not on line 2")
+    assert refusal("// @options: {\"x\": 1}\ntext(1i64)") == "@options has no `x`, only max_output_tokens and timeout_ms"
+    assert refusal("// @options: {\"timeout_ms\": 0}\ntext(1i64)").starts_with("timeout_ms has to be")
+    assert refusal("// @options: {}\n") == "There is no script after the options"
+    assert used_tools("tools.read(path: \"a\")? + tools.mcp__hub__close() tools.read") == ["read", "mcp__hub__close"]
+}
+
+test "api shows tools by name, namespaces under each of their names, and a search for anything else" {
+    let c = catalog()
+    let one = c.api(Lookup { names: ["read"] })
+    assert one == "// Read a file. It has to exist.\ntools.read(path: str, all: Option<bool> = .None) -> str"
+    let hub = c.api(Lookup { names: ["hub"] })
+    assert hub.starts_with("// mcp__hub\n// Be kind.\n// List the open issues.\ntools.mcp__hub__list_issues(") && hub.contains("mcp__hub__close")
+    assert c.api(Lookup { names: ["mcp__hub"] }) == hub
+    assert c.api(Lookup { names: ["issues"] }).starts_with("// there is no namespace or tool \"issues\"; this is a search for it\n\n// best matches for \"issues\"")
+    assert c.api(Lookup { query: "issues" }).contains("not searched, because they are still connecting: mcp__slow")
+    assert c.api(Lookup { query: "zebra", space: "nope" }) == "// there is no namespace \"nope\""
+    assert c.api(Lookup {}).starts_with("// api takes")
+    assert c.awaited("mcp__slow__anything") == ["mcp__slow"] && c.awaited("mcp__hub__close").is_empty()
+    assert c.describe_space("hub").encode() == r#"{"name":"mcp__hub","description":"Issues and\nmore","instructions":"Be kind.","tools":["mcp__hub__list_issues","mcp__hub__close"]}"#
+}
+
+test "the prompt names what only scripts reach, with signatures as far as the budget goes" {
+    let c = catalog()
+    let brief = c.section(0, [])
+    assert !brief.contains("tools.read") && !brief.contains("list_issues")
+    assert brief.contains("\n- mcp__hub: Issues and more\n- mcp__slow (connecting: ")
+    let whole = c.section(1000, [])
+    assert whole.contains("### `mcp__hub__list_issues`\n") && !whole.contains("mcp__hub__close")
+    assert c.section(0, ["read"]).contains("### `read`\nRead a file.")
+    assert Catalog { tools: [tool("read", "", .None, .Direct)], spaces: [] }.section(0, []).is_empty()
+}
+
+test "stored values are those of all entries, the later over the earlier" {
+    let entries = [std.json.Value.parse(text)? for text in [r#"{"set":{"a":1,"b":2},"delete":[]}"#, r#"{"set":{"c":3},"delete":["a"]}"#, r#"{"set":{"b":4},"delete":[]}"#]]
+    assert stored(entries).encode() == r#"{"c":3,"b":4}"#
+}
+
+test "an image is told by its bytes, and a URL is not loaded" {
+    let shown = Shown {}
+    shown.add_image(.Str("data:image/jpeg;base64,iVBORw0KGgo="))?
+    assert shown.parts[0] is .Image { mime_type: "image/png", .. }
+    shown.add_image(.Str("https://x.test/a.png")) catch {
+        BadSource { reason } => {
+            assert reason.starts_with("image does not load URLs")
+            return
+        },
+    }
+    assert false
+}

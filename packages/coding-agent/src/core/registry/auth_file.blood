@@ -1,45 +1,53 @@
 /// Writes `auth.json`, which only its owner may read.
 namespace pi_blood.coding_agent.registry
 
-/// Puts `key` in place of the credential of `provider`, whose variables stay. Returns the file.
-/// The key is taken as it is: one that starts with `!` is a command, and `$` names a variable.
-pub fn save_key(agent_dir: str, provider: str, key: str) -> str
-    needs { std.sys.Fs }
+/// Puts `entry` in place of the credential of `provider`. Returns the file.
+pub fn save_credential(agent_dir: str, provider: str, entry: std.json.Value) -> str
+    needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
     fails { pi_blood.coding_agent.settings.InvalidSetting, std.sys.IoError }
 {
     let path = std.path.join(agent_dir, "auth.json")
-    let old = pi_blood.coding_agent.settings.read_object(path)?
-    let entry = std.json.object()
-    entry.push("type", .Str("api_key"))
-    entry.push("key", .Str(key.clone()))
-    let env = member(member(old, provider), "env")
-    if env.is_object() { entry.push("env", env) }
-    let added = std.json.object()
-    added.push(provider, entry.finish())
-    std.sys.Fs.make_dir_all(agent_dir)?
-    write_auth(path, pi_blood.ai.provider.merged(old, added.finish()))?
+    with_auth_lock(agent_dir) { write_auth(path, with_entry(pi_blood.coding_agent.settings.read_object(path)?, provider, .Some(entry.clone())))? }?
     path
 }
 
-/// The providers that auth.json holds something for, in alphabetical order.
-pub fn stored_names(agent_dir: str) -> Vec<str> needs { std.sys.Fs } fails { pi_blood.coding_agent.settings.InvalidSetting, std.sys.IoError } {
-    let names: Vec<str> = []
-    if pi_blood.coding_agent.settings.read_object(std.path.join(agent_dir, "auth.json"))? is .Object { keys, .. } { for i in 0..keys.len() { names.push(keys[i].clone()) } }
-    names.sort()
-    names
+/// `file` with `entry` for `provider`, or without one.
+priv fn with_entry(file: std.json.Value, provider: str, entry: Option<std.json.Value>) -> std.json.Value {
+    let out = std.json.object()
+    let is_new = true
+    if file is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != provider { out.push(keys[i], values[i]) } else {
+                is_new = false
+                if entry is .Some(value) { out.push(provider, value) }
+            }
+        }
+    }
+    if is_new && entry is .Some(value) { out.push(provider, value) }
+    out.finish()
 }
 
-/// Returns whether there was one, of any kind.
-pub fn remove_credential(agent_dir: str, provider: str) -> bool needs { std.sys.Fs } fails { pi_blood.coding_agent.settings.InvalidSetting, std.sys.IoError } {
-    let path = std.path.join(agent_dir, "auth.json")
-    let old = pi_blood.coding_agent.settings.read_object(path)?
-    if old.get_view(provider).is_none() { return false }
-    let left = std.json.object()
-    if old is .Object { keys, values } {
-        for i in 0..keys.len() { if keys[i] != provider { left.push(keys[i], values[i]) } }
+/// The kinds of credential in the file, such as `oauth`, by provider.
+pub fn stored_kinds(agent_dir: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { pi_blood.coding_agent.settings.InvalidSetting } {
+    let kinds: Vec<(str, str)> = []
+    if pi_blood.coding_agent.settings.read_object(std.path.join(agent_dir, "auth.json"))? is .Object { keys, values } {
+        for i in 0..keys.len() { kinds.push((keys[i].clone(), text_at(values[i], "type") ?? "")) }
     }
-    write_auth(path, left.finish())?
-    true
+    kinds
+}
+
+/// Returns what kind of credential there was.
+pub fn remove_credential(agent_dir: str, provider: str) -> Option<str>
+    needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { pi_blood.coding_agent.settings.InvalidSetting, std.sys.IoError }
+{
+    let path = std.path.join(agent_dir, "auth.json")
+    if pi_blood.coding_agent.settings.read_object(path)?.get_view(provider).is_none() { return .None }
+    with_auth_lock(agent_dir) {
+        let old = pi_blood.coding_agent.settings.read_object(path)?
+        write_auth(path, with_entry(old, provider, .None))?
+        .Some(text_at(member(old, provider), "type") ?? "")
+    }?
 }
 
 priv fn write_auth(path: str, value: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError } {

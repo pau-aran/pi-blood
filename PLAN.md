@@ -59,16 +59,18 @@ milestone is done when every documented item in its pages has a test or is liste
 12. **Prompts, JSON and RPC modes.** Prompt templates, `@file`, system prompt files, `--mode json`,
     the remaining RPC commands.
 13. **MCP.** Servers over stdio and HTTP, `mcp.json`, exposure, OAuth, `pi_blood mcp`.
-14. **Extensions, packages and codemode.** Needs the decision below.
+14. **Extensions, packages and codemode.** All three are in Blood where Pi has TypeScript and JavaScript: packages from git and
+    local paths, and `codemode` scripts that are compiled when they run.
 
 ### Left out of milestone 8
 
-- `auth.json`: OAuth credentials are passed over until the decision on subscription sign-in. With them go
-  `auth print-bearer-token`, `--no-browser`, `ANTHROPIC_OAUTH_TOKEN`, Anthropic's workload identity federation and Radius.
+- Sign-ins: Radius, which is Pi's own service. Pi's OAuth clients
+  are its own, so most providers need a client that the user registers (see `oauth` in README.md).
 - `models.json`: image and decision models and their overrides, which only `codemode` can call; `oauth`; `inputLimits`, which changes no request in Pi either;
   `promptCache`, as caches are not kept warm; and `cost.imageOutput`.
-- Providers that only sign in with a subscription: GitHub Copilot, OpenAI Codex, Google AI Ultra and Radius; and TypeSafe, which has
-  no chat models. OpenRouter's list of the models that a key may use is not fetched.
+- TypeSafe, which has no chat models, and GitHub Copilot's models for decisions. ChatGPT plans are asked over HTTP and not over a
+  WebSocket, which Pi tries first. Requests with a sign-in say that pi_blood asks: Pi names GitHub's editor to Copilot and Anthropic's own
+  program to Anthropic, and a provider may refuse a request that does not. OpenRouter's list of the models that a key may use is not fetched.
 - Models: `rank` and `label`, which only extensions set, and catalog updates from pi.dev (`pi update --models`): the
   list of built-in models is part of the program (`tools/catalog.py` writes it), and other ids of a provider work without being on it.
 - Environment: `PI_OFFLINE`, `PI_SKIP_VERSION_CHECK`, `PI_SELF_UPDATE_COMMAND`, `PI_PACKAGE_DIR` and `PI_RADIUS_GATEWAY` are
@@ -76,10 +78,9 @@ milestone is done when every documented item in its pages has a test or is liste
   tunnels through `http://` proxies are written (`http_proxy.blood`). The clipboard and `trash` programs do not get the markers.
 - The llama.cpp router with its `/llama` command, whose models `models.json` can name one by one.
 - Virtual models, `refreshModels` and custom streaming, which extensions register.
-- Vertex AI with a service account, workload identity or the metadata server. A service account signs with
-  RSA, and Blood has no RSA signing. An API key and a `gcloud` sign-in work.
-- Bedrock with AWS profiles that sign in with SSO, a role or a process, and with the metadata server of EC2. Each
-  is a sign-in flow of its own, and `aws configure export-credentials` turns the first three into keys.
+- Clouds: AWS profiles that sign in with `aws login` or need a code from a device, and Google's workload identity with a program
+  or a certificate, for which Blood's HTTP client would need to present one. Pi's libraries would also ask EC2's metadata service
+  when `AWS_PROFILE` names a profile that is not there.
 - What only tells a provider about Pi's own libraries: the headers `x-stainless-*`, `x-goog-api-client`, `sec-fetch-mode` and
   `accept-language`. The `user-agent`, and the names that OpenRouter, NVIDIA and OpenCode are given, are ours.
 - Changing the tools or the system prompt in the middle of a conversation, with `defer_loading` and the placeholder tool
@@ -100,8 +101,7 @@ milestone is done when every documented item in its pages has a test or is liste
 
 ### Left out of milestone 11
 
-- **Commands.** `/share` and `/bug` upload to Pi's own services or a GitHub account. `/login` and `/logout`:
-  subscription sign-in is an open decision. `/changelog` and `/llama`: Pi's release notes, and a provider that is
+- **Commands.** `/share` and `/bug` upload to Pi's own services or a GitHub account. `/changelog` and `/llama`: Pi's release notes, and a provider that is
   out of scope. `/debug` writes a file for Pi's developers. `!` commands typed during a turn wait for its end,
   where Pi runs them beside it.
 - **Keys.** The Windows and WSL defaults: Windows is out of scope, and WSL is not told apart. The actions
@@ -138,14 +138,21 @@ milestone is done when every documented item in its pages has a test or is liste
 - **Client ID Metadata Documents.** Pi identifies itself with a document on pi.dev. That document is Pi's and
   names Pi; we have not published one, so we register instead.
 - **`/mcp` over RPC and `--mode json`.** Pi's documents name no record for what it prints there.
-- **What codemode adds:** `codemode` scripts, `api()`, `describeNamespace()` and the raw `CallToolResult`. There is no
-  codemode, so `codemode` tools are found with `tool_search`.
 - **Servers from extensions, tool annotations for permission extensions, and replacing the MCP support by an
   extension.** They wait for extensions.
 - **Prompts, sampling and elicitation.** Pi's MCP page describes no use of server prompts, and Pi refuses the
   other two as well.
 - **`2026-07-28` extensions and servers started elsewhere (`PipeTransport`).** Pi's package has them for other
   programs; `pi` itself does not use them with `mcp.json`.
+
+### Left out of milestone 14
+
+- **Packages.** npm sources and the npm dependencies of a git package: there is no JavaScript here, and Blood has no central
+  registry, so packages come from git and local paths. TypeScript extensions are listed as not loadable. `pi config` in a project
+  that is not trusted yet does not ask; `-a` shows the project's part. Git's own output is not passed on. Packages for one
+  run with `-e git:…` are not fetched.
+- **Codemode.** Scripts are Blood, so those that Pi's documents show do not run. They start slower, as they are compiled, and
+  none run without the `blood` toolchain.
 
 ## Verified on 2026-12-24 with Blood 0.0.22
 
@@ -166,6 +173,5 @@ milestone is done when every documented item in its pages has a test or is liste
 
 ## Open decisions
 
-- **Extensions, packages and codemode.** All three run TypeScript or JavaScript, which Blood cannot.
-  Either a Node or Bun helper process runs them, which keeps Pi's extensions working, or we leave them out.
-- **Subscription sign-in.** It needs an OAuth client registered with each provider. Pi's are its own.
+- **Subscription sign-in.** Settled: it is in scope, with clients that the owner registers. Until then only OpenAI,
+  which registers a client during the sign-in, and OpenRouter work out of the box.

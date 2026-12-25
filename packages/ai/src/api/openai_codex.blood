@@ -1,0 +1,85 @@
+/// The Responses API as ChatGPT serves it to the subscribers of its plans.
+namespace pi_blood.ai.openai
+
+priv fn is_codex(model: pi_blood.ai.provider.Model) -> bool { model.api == "openai-codex-responses" }
+
+priv fn codex_path(base_url: str) -> str {
+    if base_url.ends_with("/codex/responses") { "" } else if base_url.ends_with("/codex") { "/responses" } else { "/codex/responses" }
+}
+
+/// A request has to name a program, and this one gives its own name.
+priv fn codex_headers(request: pi_blood.ai.provider.Request) -> Vec<(str, str)> {
+    let headers: Vec<(str, str)> = [
+        ("authorization", "Bearer ${request.api_key}"), ("chatgpt-account-id", pi_blood.ai.oauth.chat_gpt_account(request.api_key)),
+        ("originator", "pi_blood"), ("openai-beta", "responses=experimental"), ("accept", "text/event-stream"),
+    ]
+    let session = codex_session(request)
+    if !session.is_empty() {
+        headers.push(("session-id", session.clone()))
+        headers.push(("x-client-request-id", session))
+    }
+    headers
+}
+
+priv fn codex_session(request: pi_blood.ai.provider.Request) -> str {
+    if request.cache == .No { "" } else { request.session_id[..std.num.min(request.session_id.len(), MAX_ID)].clone() }
+}
+
+/// The JSON body. Fails when a tool schema is not JSON.
+priv fn encode_codex_request(request: pi_blood.ai.provider.Request) -> str fails { std.json.Bad } {
+    let model = request.model
+    let tools = encode_tools(request)?
+    let (input, first_effort) = pin_effort(encode_input(request, tools))
+    let body = std.json.object()
+    body.push("model", string(model.wire_name()))
+    body.push("store", .Bool(false))
+    body.push("stream", .Bool(true))
+    body.push("input", list(input))
+    body.push("text", object([("verbosity", string("low"))]))
+    body.push("include", list([string("reasoning.encrypted_content")]))
+    if !codex_session(request).is_empty() { body.push("prompt_cache_key", string(codex_session(request))) }
+    body.push("tool_choice", string("auto"))
+    body.push("parallel_tool_calls", .Bool(true))
+    if model.flag("supportsMaxOutputTokens", true) { body.push("max_output_tokens", std.json.Value.from_u64(std.num.max(request.reply_limit(), LEAST_OUTPUT))) }
+    if !has_inline_tools(model) && !tools.is_empty() { body.push("tools", list(tools)) }
+    if model.effort(request.thinking) is .Some(effort) {
+        let now = if effort.value.is_empty() { if effort.level is .Off { "none" } else { effort.level.name() } } else { effort.value.clone() }
+        let fields: Vec<(str, std.json.Value)> = [("effort", string(first_effort ?? now)), ("summary", string("auto"))]
+        body.push("reasoning", object(fields))
+    }
+    request.with_sampling(body.finish()).encode()
+}
+
+/// Here the effort for the whole request is that of the first reply, and the input tells only of
+/// changes: ChatGPT thinks less after a change from a middle effort than with the effort it began with.
+priv fn pin_effort(input: Vec<std.json.Value>) -> (Vec<std.json.Value>, Option<str>) {
+    let out: Vec<std.json.Value> = []
+    let first: Option<str> = .None
+    let last = ""
+    for item in input {
+        if string_at(item, "type") != "configuration_update" { out.push(item.clone()); continue }
+        let effort = string_at(item.get("reasoning") ?? .Null, "effort")
+        if effort == last { continue }
+        last = effort.clone()
+        if first.is_none() { first = .Some(effort) } else { out.push(item.clone()) }
+    }
+    (out, first)
+}
+
+/// What to tell when a plan's limit is reached, or `.None` for another refusal.
+pub fn codex_limit(status: u16, body: str) -> Option<pi_blood.ai.provider.Failure> needs { std.sys.Clock } {
+    let error = (std.json.Value.parse(body) ?? .Null).get("error") ?? .Null
+    if !error.is_object() { return .None }
+    let code = string_at(error, "code")
+    if code.is_empty() { code = string_at(error, "type") }
+    let kind = std.text.ascii_lower_str(code)
+    if status != 429 && !["usage_limit_reached", "usage_not_included", "rate_limit_exceeded"].any({ name => kind.contains(name) }) { return .None }
+    let plan = string_at(error, "plan_type")
+    let of_plan = if plan.is_empty() { "" } else { " of the ${std.text.ascii_lower_str(plan)} plan" }
+    let when = ""
+    if (error.get("resets_at") ?? .Null).as_f64() is .Some(at) {
+        let left = std.num.max(at - (std.sys.Clock.wall().ns / 1_000_000_000).to_f64(), 0.0)
+        when = ". It ends in about ${std.f64.round(left / 60.0).to_u64()} min"
+    }
+    .Some(pi_blood.ai.provider.Failure { stop: .Error, error: "You have reached the ChatGPT usage limit$of_plan$when" })
+}

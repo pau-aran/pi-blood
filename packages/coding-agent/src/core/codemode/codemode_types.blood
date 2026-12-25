@@ -1,0 +1,252 @@
+/// Tools as Blood functions: how they look to the model, and the code that scripts are built with.
+namespace pi_blood.coding_agent.codemode
+
+/// How often one schema may follow a `$ref`, since they can go in circles.
+priv const MAX_REFERENCES: u64 = 32
+/// How long a note on a parameter may be in a summary.
+priv const NOTE_CHARS: u64 = 120
+
+/// `Summary` has short notes, and the results two levels deep.
+@derive(Copy, Eq)
+pub enum Detail { Summary, Hit, Full }
+
+/// Follows a schema. `structs` is the code of what it has met.
+priv struct Types { root: std.json.Value, structs: Vec<str>, references: u64, notes: Detail, has_notes: bool, depth_limit: u64 }
+
+/// Where scripts find the types of tools.
+priv const TYPES: str = "tools."
+
+/// `code` is the type's name, and `shown` says what is in it as well. `values` are the texts it can be.
+priv struct Typed { code: str, shown: str, values: Vec<str> = [] }
+
+priv fn plain(code: str) -> Typed { Typed { code: code.clone(), shown: code.clone() } }
+
+priv const ANY: str = "std.json.Value"
+
+/// The type for `schema`, called `name` if it needs one.
+priv fn Types.type_of(mut t: Types, schema: std.json.Value, name: str, depth: u64) -> Typed {
+    if schema.get_view("$$ref") is .Some(target) {
+        t.references += 1
+        let .Some(found) = follow(t.root, target.as_str() ?? "") else { return plain(ANY) }
+        if t.references > MAX_REFERENCES || depth > 8 { return plain(ANY) }
+        return t.type_of(found, name, depth)
+    }
+    if schema.get_view("const") is .Some(only) { return if only.as_str() is .Some(text) { Typed { values: ["\"$text\""], ..plain("str") } } else { plain(ANY) } }
+    if schema.get_view("enum") is .Some(.List(items)) {
+        let values: Vec<str> = []
+        for i in 0..items.len() { if items[i].is_str() { values.push(items[i].encode()) } }
+        return if values.len() == items.len() { Typed { values, ..plain("str") } } else { plain(ANY) }
+    }
+    for key in ["anyOf", "oneOf"] {
+        if schema.get_view(key) is .Some(.List(items)) { return t.union_of([items[i].clone() for i in 0..items.len()], name, depth) }
+    }
+    if schema.get_view("type") is .Some(.List(items)) {
+        return t.union_of([with_type(schema, items[i]) for i in 0..items.len()], name, depth)
+    }
+    match pi_blood.mcp.text_field(schema, "type") {
+        "string" => plain("str"),
+        "integer" => plain("i64"),
+        "number" => plain("f64"),
+        "boolean" => plain("bool"),
+        "array" => {
+            let item = if schema.get_view("items") is .Some(items) && items.is_object() { t.type_of(items.to_owned(), name, depth) } else { plain(ANY) }
+            Typed { code: "Vec<${item.code}>", shown: "Vec<${item.shown}>", values: item.values }
+        },
+        "object" => t.object_of(schema, name, depth),
+        _ => if schema.get_view("properties").is_some() { t.object_of(schema, name, depth) } else { plain(ANY) },
+    }
+}
+
+priv fn with_type(schema: std.json.Value, kind: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    if schema is .Object { keys, values } {
+        for i in 0..keys.len() { o.push(keys[i], if keys[i] == "type" { kind } else { values[i] }) }
+    }
+    o.finish()
+}
+
+/// What can be null is an `Option`. Any other choice of types is left to the script.
+priv fn Types.union_of(mut t: Types, variants: Vec<std.json.Value>, name: str, depth: u64) -> Typed {
+    let some = [variant.clone() for variant in variants if pi_blood.mcp.text_field(variant, "type") != "null"]
+    if some.is_empty() { return plain(ANY) }
+    let found = t.type_of(some[0], name, depth)
+    for other in some[1..] {
+        let next = t.type_of(other, "${name}_", depth)
+        if next.code != found.code || found.code.starts_with("Vec") || found.shown != found.code { return plain(ANY) }
+        found.values.append_cloned(next.values)
+        if next.values.is_empty() { found.values = [] }
+    }
+    if some.len() == variants.len() || found.code == ANY || found.code.starts_with("Option<") { return found }
+    Typed { code: "Option<${found.code}>", shown: "Option<${found.shown}>", values: found.values }
+}
+
+priv struct Field { key: str, name: str, code: str, shown: str, is_optional: bool }
+
+priv fn Types.object_of(mut t: Types, schema: std.json.Value, name: str, depth: u64) -> Typed {
+    if properties_of(schema).is_empty() { return plain(ANY) }
+    let fields = t.fields_of(schema, name, depth)
+    t.structs.push(struct_code(name, fields))
+    if depth >= t.depth_limit { return Typed { shown: "$TYPES$name {…}", ..plain(name) } }
+    Typed { code: name.clone(), shown: "$TYPES$name { ${std.text.join([field.shown.clone() for field in fields], ", ")} }" }
+}
+
+fn Types.fields_of(mut t: Types, schema: std.json.Value, name: str, depth: u64) -> Vec<Field> {
+    let required: Vec<str> = []
+    if schema.get_view("required") is .Some(.List(items)) {
+        for i in 0..items.len() { required.push(items[i].as_str() ?? "") }
+    }
+    let fields: Vec<Field> = []
+    let properties = properties_of(schema)
+    for (key, property) in move properties {
+        let field = identifier(key)
+        while fields.any({ other => other.name == field }) { field.push("_") }
+        let found = t.type_of(property, "${capital(name)}_$field", depth + 1)
+        let is_optional = !required.contains(key)
+        let wrap = is_optional && !found.code.starts_with("Option<")
+        let default = if is_optional { " = .None" } else { "" }
+        let code = if wrap { "Option<${found.code}>" } else { found.code }
+        let shown = if wrap { "Option<${found.shown}>" } else { found.shown }
+        fields.push(Field { code: "$code$default", shown: "$field: $shown$default${t.note_on(property, found.values)}", key, name: field, is_optional })
+    }
+    fields
+}
+
+/// The description of a property, and the texts that it can be.
+priv fn Types.note_on(t: Types, property: std.json.Value, values: Vec<str>) -> str {
+    let note = std.text.join(values, " | ")
+    if t.has_notes {
+        let text = one_line(pi_blood.mcp.text_field(property, "description"))
+        if text.ends_with(".") { text = text[..text.len() - 1].clone() }
+        if t.notes != .Full { text = cut(text, NOTE_CHARS) }
+        if !note.is_empty() && !text.is_empty() { note.push("; ") }
+        note.push(text)
+    }
+    if note.is_empty() { "" } else { " /* ${note.replace("*/", "* /")} */" }
+}
+
+priv fn struct_code(name: str, fields: Vec<Field>) -> str {
+    let code = "@derive(std.Json)\npub struct $name {\n"
+    for field in fields {
+        let options: Vec<str> = []
+        if field.key != field.name { options.push("rename: ${literal(field.key)}") }
+        if field.is_optional { options.push("omit_empty: true") }
+        if !options.is_empty() { code.push("    @std.Json(${std.text.join(options, ", ")})\n") }
+        code.push("    pub r#${field.name}: ${field.code},\n")
+    }
+    code.push("}\n")
+    code
+}
+
+/// `text` as a literal in Blood.
+priv fn literal(text: str) -> str { std.json.encode(text).replace("$$", "$$$$").replace("\\/", "/") }
+
+fn capital(name: str) -> str {
+    if name.is_empty() { return "" }
+    let first = std.text.ascii_upper_str(name[..1].clone())
+    let rest = name[1..].clone()
+    "$first$rest"
+}
+
+priv fn one_line(text: str) -> str { std.text.join([word.clone() for word in text.replace("\n", " ").replace("\t", " ").split(" ") if !word.is_empty()], " ") }
+
+/// `text` with at most `limit` characters.
+priv fn cut(text: str, limit: u64) -> str {
+    let end: u64 = 0
+    let count: u64 = 0
+    while end < text.len() {
+        if count + 1 == limit && end + char_size(text, end) < text.len() { return "${text[..end].trim_end()}…" }
+        end += char_size(text, end)
+        count += 1
+    }
+    text.clone()
+}
+
+priv fn char_size(text: str, at: u64) -> u64 {
+    let end = at + 1
+    while end < text.len() && text.byte(end) >= 0x80 && text.byte(end) < 0xC0 { end += 1 }
+    end - at
+}
+
+priv fn properties_of(schema: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    if schema.get_view("properties") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() { out.push((keys[i].clone(), values[i].clone())) }
+    }
+    out
+}
+
+/// The schema that the local reference `target` names in `root`.
+priv fn follow(root: std.json.Value, target: str) -> Option<std.json.Value> {
+    if !target.starts_with("#") { return .None }
+    let at = root.clone()
+    for step in target.split("/") {
+        if step == "#" || step.is_empty() { continue }
+        at = (try at.get(step.replace("~1", "/").replace("~0", "~"))).ok()?
+    }
+    .Some(at)
+}
+
+/// Whether the arguments of `tool` have names of their own. If not, a script passes them as JSON.
+priv fn has_parameters(tool: Callable) -> bool { !properties_of(tool.input).is_empty() }
+
+priv fn takes_nothing(tool: Callable) -> bool {
+    !has_parameters(tool) && !(tool.input.get_view("additionalProperties") is .Some(more) && (more.is_object() || more.as_bool() == .Some(true)))
+}
+
+priv fn types_for(schema: std.json.Value, detail: Detail, is_input: bool) -> Types {
+    Types {
+        root: schema.clone(), structs: [], references: 0, notes: detail, has_notes: is_input || detail == .Full,
+        depth_limit: if is_input || detail == .Full { 100 } else { 2 },
+    }
+}
+
+fn fields_of_input(tool: Callable) -> Vec<Field> {
+    let types = types_for(tool.input, .Summary, true)
+    types.fields_of(tool.input, "T", 0)
+}
+
+/// `tools.name(…) -> …`
+priv fn signature(tool: Callable, detail: Detail) -> str {
+    let id = identifier(tool.name)
+    let input = types_for(tool.input, detail, true)
+    let parameters = if has_parameters(tool) {
+        std.text.join([field.shown.clone() for field in input.fields_of(tool.input, capital(id), 0)], ", ")
+    } else if takes_nothing(tool) { "" } else { "arguments: $ANY" }
+    let output = types_for(tool.output.clone() ?? .Null, detail, false)
+    let result = if tool.output is .Some(schema) { output.type_of(schema, "${capital(id)}Result", 0).shown } else { "str" }
+    "tools.$id($parameters) -> $result"
+}
+
+/// What a call gives, in one line, or `.None` if that is the text of the result.
+pub fn result_line(tool: Callable) -> Option<str> {
+    let .Some(schema) = tool.output else { return .None }
+    let names = [name.clone() for (name, _) in properties_of(schema)]
+    if names.is_empty() { return .None }
+    .Some("`{ ${std.text.join(names, ", ")} }`")
+}
+
+/// The types of the arguments and the result of `tool`.
+fn types_code(tool: Callable) -> str {
+    let id = capital(identifier(tool.name))
+    let input = types_for(tool.input, .Summary, true)
+    let fields = if has_parameters(tool) { input.fields_of(tool.input, id, 0) } else { [] }
+    let output = types_for(tool.output.clone() ?? .Null, .Full, false)
+    if tool.output is .Some(schema) { let _ = output.type_of(schema, "${id}Result", 0) }
+    let own = if fields.is_empty() { "" } else { struct_code("${id}Args", fields) }
+    "${std.text.join(input.structs, "")}$own${std.text.join(output.structs, "")}"
+}
+
+/// `tool` as the function `written`, which is how a script spells its name.
+fn function_code(tool: Callable, written: str) -> str {
+    let id = capital(identifier(tool.name))
+    let input = types_for(tool.input, .Summary, true)
+    let fields = if has_parameters(tool) { input.fields_of(tool.input, id, 0) } else { [] }
+    let output = types_for(tool.output.clone() ?? .Null, .Full, false)
+    let result = if tool.output is .Some(schema) { output.type_of(schema, "${id}Result", 0).code } else { "str" }
+    let default = if fields.all({ field => field.is_optional }) { " = ${id}Args {}" } else { "" }
+    let (parameter, sent) = if !fields.is_empty() { ("args: ${id}Args$default", "std.json.encode(args)") } else if takes_nothing(tool) { ("", "\"{}\"") } else { ("args: $ANY", "args.encode()") }
+    let code = "pub fn r#$written($parameter) -> $result needs { codemode.Host } fails { codemode.Failed } {\n"
+    code.push("    let answer = codemode.Host.ask(\"call\", ${literal(tool.name)}, $sent)?\n")
+    code.push("    std.json.decode<$result>(answer) catch { std.json.Bad { .. } => fail codemode.Failed { message: \"The result of ${identifier(tool.name)} is not what its description says\" } }\n}\n")
+    code
+}

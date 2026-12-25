@@ -1,0 +1,178 @@
+/// Signing in on a page that sends the browser back to a port on this machine.
+namespace pi_blood.ai.oauth
+
+/// What the provider has to say about a sign-in, in the address that it sends the browser to.
+priv struct Answer { code: str, state: str, client_id: str }
+
+/// Our side of a sign-in. The verifier proves later that the code is ours (RFC 7636).
+priv struct Secrets { state: str, verifier: str, nonce: str }
+
+priv fn new_secrets() -> Secrets needs { std.sys.Random } fails { SignInError } {
+    Secrets { state: random_text()?, verifier: random_text()?, nonce: random_text()? }
+}
+
+priv fn challenge_of(own: Secrets) -> str { std.enc.base64_str(std.crypto.sha256(own.verifier), .UrlNoPad) }
+
+priv const PASTE_MESSAGE: str = "Complete login in your browser, or paste the authorization code / redirect URL here:"
+priv const PAGE_HINT: str = "Complete login in your browser. If the browser is on another machine, paste the final redirect URL here."
+
+/// `url` with `query` behind it.
+priv fn page_url(url: str, query: Vec<(str, str)>) -> str {
+    "$url${if url.contains("?") { "&" } else { "?" }}${encode_query(query)}"
+}
+
+/// The query that all pages take.
+priv fn usual_query(s: SignIn, own: Secrets, redirect_uri: str) -> Vec<(str, str)> {
+    [
+        ("response_type", "code"), ("client_id", s.client_id.clone()), ("redirect_uri", redirect_uri.clone()), ("scope", s.scope.clone()),
+        ("code_challenge", challenge_of(own)), ("code_challenge_method", "S256"), ("state", own.state.clone()),
+    ]
+}
+
+/// What the sign-in under way expects of an answer. Without a `state`, there is none to compare.
+priv struct Expected {
+    state: str,
+    /// Whether only the whole address will do, and not the code alone.
+    whole_address: bool = false,
+    limit_ms: u64 = 0,
+    hint: str = PAGE_HINT,
+    message: str = PASTE_MESSAGE,
+}
+
+/// Opens the page that `url_for` has for a redirect address, and passes on what comes back. The browser
+/// is told how `finish` went.
+priv fn with_browser(s: SignIn, expected: Expected, url_for: str -> str, finish: (Answer, str) -> Result<std.json.Value, SignInError>) -> std.json.Value
+    needs { Dialog, std.sys.Clock, std.sys.Env, std.sys.Net, std.tasks.Tasks }
+    fails { SignInError }
+{
+    // On a fixed port, the address can still be pasted when another program has it.
+    let door = open_door(s)?
+    defer close_door(move door)
+    let uri = door.uri.clone()
+    Dialog.show(.Page { url: url_for(uri), hint: expected.hint.clone() })
+    Dialog.show(.Paste { message: expected.message.clone(), example: uri.clone() })
+    let end = now_ms() + expected.limit_ms
+    loop {
+        if Dialog.answer() is .Some(text) && !text.trim().is_empty() { return finish(read_pasted(s, expected, text)?, uri)? }
+        if expected.limit_ms > 0 && now_ms() > end { fail sign_in_error("The sign-in to ${s.name} has timed out") }
+        if door.listener is .Some(listener) && (try std.sys.Net.accept_nonblocking(listener)) is .Ok(browser) {
+            defer std.sys.Net.close_quiet(move browser)
+            if receive(browser, s, expected, uri, finish)? is .Some(value) { return value }
+        } else {
+            pause(50)?
+        }
+    }
+}
+
+/// Where the browser returns to.
+priv linear struct Door { listener: Option<std.os.Fd>, uri: str }
+
+priv fn close_door(move door: Door) needs { std.sys.Net } {
+    let Door { listener, uri: _ } = move door
+    if move listener is .Some(open) { std.sys.Net.close_quiet(move open) }
+}
+
+/// Listens where `redirect_uri` says, or where `PI_OAUTH_CALLBACK_HOST` does, for a browser outside of
+/// the container we are in.
+priv fn open_door(s: SignIn) -> Door needs { std.sys.Env, std.sys.Net } fails { SignInError } {
+    let url = std.url.parse(s.redirect_uri) catch { std.Malformed { .. } => fail sign_in_error("${s.redirect_uri} is not a URL") }
+    let host = std.sys.Env.var_non_empty("PI_OAUTH_CALLBACK_HOST") ?? if url.host == "[::1]" { "::1" } else { "127.0.0.1" }
+    let port = url.port ?? 0
+    // Anthropic takes any port on this machine.
+    let listener = match try listen_on(host, port) {
+        .Ok(open) => open,
+        .Err(e) => if port != 0 && s.provider == "anthropic" { listen_on(host, 0)? } else if port != 0 && s.provider == "openai-codex" { return Door { listener: .None, uri: s.redirect_uri.clone() } } else { fail e },
+    }
+    errdefer std.sys.Net.close_quiet(move listener)
+    let used = std.sys.Net.local_port(listener) catch { std.sys.IoError { kind, .. } => fail sign_in_error("Cannot listen on $host: ${kind.message()}") }
+    Door { listener: .Some(listener), uri: "http://${url.host}:$used${url.path}" }
+}
+
+priv fn listen_on(host: str, port: u16) -> std.os.Fd needs { std.sys.Net } fails { SignInError } {
+    let place = if host.contains(":") { "[$host]:$port" } else { "${if host == "localhost" { "127.0.0.1" } else { host.clone() }}:$port" }
+    let address = std.sys.SocketAddr.parse_bytes(place) catch { std.Malformed { .. } => fail sign_in_error("PI_OAUTH_CALLBACK_HOST has to be an IP address, not $host") }
+    try {
+        let listener = std.sys.Net.listen(address, std.sys.ListenOptions {})?
+        errdefer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        listener
+    } catch {
+        std.sys.IoError { kind, .. } => fail sign_in_error("Cannot listen on $place for the browser: ${kind.message()}. Another sign-in may be under way"),
+    }
+}
+
+/// Reads one request. `.None` if it is not what we wait for.
+priv fn receive(browser: std.os.Fd, s: SignIn, expected: Expected, uri: str, finish: (Answer, str) -> Result<std.json.Value, SignInError>) -> Option<std.json.Value>
+    needs { std.sys.Net, std.tasks.Tasks }
+    fails { SignInError }
+{
+    let target = read_target(browser)
+    let end = target.find("?") ?? target.len()
+    if target.is_empty() || !uri.ends_with(target[..end]) || end == target.len() {
+        answer(browser, "404 Not Found", "This is not the page of a sign-in that is under way.")
+        return .None
+    }
+    let query = target[end + 1..].clone()
+    if !expected.state.is_empty() && parameter(query, "state") != expected.state {
+        answer(browser, "400 Bad Request", "This page belongs to another sign-in.")
+        return .None
+    }
+    let result: Result<std.json.Value, SignInError> = match try read_answer(s, expected, query) {
+        .Ok(found) => finish(found, uri),
+        .Err(e) => .Err(e),
+    }
+    match result {
+        .Ok(_) => answer(browser, "200 OK", "You are signed in to ${s.name}. You can close this page."),
+        .Err(e) => answer(browser, "400 Bad Request", e.message),
+    }
+    .Some(result?)
+}
+
+/// The answer in the query of an address.
+priv fn read_answer(s: SignIn, expected: Expected, query: str) -> Answer fails { SignInError } {
+    let state = parameter(query, "state")
+    if !expected.state.is_empty() && state != expected.state && (expected.whole_address || !state.is_empty()) { fail sign_in_error("That address belongs to another sign-in") }
+    let error = parameter(query, "error")
+    if !error.is_empty() { fail sign_in_error("${s.name} has refused the sign-in: ${non_empty(parameter(query, "error_description")) ?? error}") }
+    let code = parameter(query, "code")
+    if code.is_empty() { fail sign_in_error("There is no authorization code in the answer") }
+    Answer { code, state, client_id: parameter(query, "client_id") }
+}
+
+/// What the user pasted: the address that the browser ended at, its query, `code#state` or the code.
+priv fn read_pasted(s: SignIn, expected: Expected, text: str) -> Answer fails { SignInError } {
+    let value = text.trim()
+    if value.contains("://") {
+        let start = value.find("?") ?? value.len() - 1
+        let query = value[start + 1..].clone()
+        return read_answer(s, expected, query[..query.find("#") ?? query.len()])?
+    }
+    if expected.whole_address { fail sign_in_error("Paste the whole address that the browser ended at") }
+    if value.contains("code=") { return read_answer(s, expected, value)? }
+    let at = value.find("#") ?? value.len()
+    let state = if at < value.len() { value[at + 1..].clone() } else { "" }
+    if !state.is_empty() && !expected.state.is_empty() && state != expected.state { fail sign_in_error("That code belongs to another sign-in") }
+    Answer { code: value[..at].clone(), state, client_id: "" }
+}
+
+priv fn parameter(query: str, name: str) -> str { std.url.query_param(query, name) ?? "" }
+
+priv fn answer(browser: std.os.Fd, status: str, text: str) needs { std.sys.Net } {
+    let shown = text.replace("&", "&amp;").replace("<", "&lt;")
+    let page = "<!doctype html><meta charset=\"utf-8\"><title>pi_blood</title><p>$shown</p>"
+    let head = "HTTP/1.1 $status\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: ${page.len()}\r\nConnection: close\r\n\r\n"
+    std.sys.Net.send(browser, std.bytes.of_str("$head$page")) ?? ()
+    std.sys.Net.shutdown_write(browser) ?? ()
+}
+
+/// The path and query of a GET request, or an empty text. A browser that says nothing is not waited for.
+priv fn read_target(browser: std.os.Fd) -> str needs { std.sys.Net, std.tasks.Tasks } {
+    let head = std.bytes.Bytes.new()
+    for _ in 0..200 {
+        if (try std.sys.Net.recv_upto(browser, mut head, 16_384)) is .Ok(0) { break }
+        if std.text.from_utf8_lossy(head).contains("\r\n\r\n") || head.len() > 65_536 { break }
+        std.tasks.sleep(std.time.millis(10)) ?? break
+    }
+    let words = std.text.from_utf8_lossy(head).split(" ")
+    if words.len() < 3 || words[0] != "GET" { "" } else { words[1].clone() }
+}

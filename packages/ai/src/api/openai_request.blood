@@ -38,14 +38,13 @@ priv fn reply_effort(request: pi_blood.ai.provider.Request) -> Option<str> {
     effort_of(request)
 }
 
-/// The JSON body for `POST /v1/responses`. Fails when a tool schema is not JSON.
-priv fn encode_request(request: pi_blood.ai.provider.Request) -> str fails { std.json.Bad } {
+/// Tools among the input can change later without making the cache of what comes before useless.
+priv fn has_inline_tools(model: pi_blood.ai.provider.Model) -> bool { model.flag("supportsMidConvoSystemMessages") && model.flag("supportsAdditionalTools") }
+
+priv fn encode_input(request: pi_blood.ai.provider.Request, tools: Vec<std.json.Value>) -> Vec<std.json.Value> {
     let model = request.model
-    let tools = encode_tools(request)?
-    // Tools among the input can change later without making the cache of what comes before useless.
-    let inline = model.flag("supportsMidConvoSystemMessages") && model.flag("supportsAdditionalTools")
     let input: Vec<std.json.Value> = []
-    if inline && !tools.is_empty() {
+    if has_inline_tools(model) && !tools.is_empty() {
         input.push(object([("type", string("additional_tools")), ("role", string("developer")), ("tools", list(tools))]))
     }
     // Models since GPT-6.2 put `instructions` behind the input, where they are never cached.
@@ -54,17 +53,23 @@ priv fn encode_request(request: pi_blood.ai.provider.Request) -> str fails { std
         input.push(object([("role", string(role)), ("content", string(request.system))]))
     }
     push_messages(mut input, request)
+    input
+}
 
+/// The JSON body for `POST /v1/responses`. Fails when a tool schema is not JSON.
+priv fn encode_request(request: pi_blood.ai.provider.Request) -> str fails { std.json.Bad } {
+    let model = request.model
+    let tools = encode_tools(request)?
     let body = std.json.object()
     body.push("model", string(model.wire_name()))
-    body.push("input", list(input))
+    body.push("input", list(encode_input(request, tools)))
     body.push("stream", .Bool(true))
     push_cache_fields(mut body, request)
     body.push("store", .Bool(false))
     if is_azure(model) || model.flag("supportsMaxOutputTokens", true) {
         body.push("max_output_tokens", std.json.Value.from_u64(std.num.max(request.reply_limit(), LEAST_OUTPUT)))
     }
-    if !inline && !tools.is_empty() { body.push("tools", list(tools)) }
+    if !has_inline_tools(model) && !tools.is_empty() { body.push("tools", list(tools)) }
     push_reasoning(mut body, request)
     request.with_sampling(body.finish()).encode()
 }
@@ -93,7 +98,7 @@ priv fn push_reasoning(mut body: std.json.ObjectBuilder, request: pi_blood.ai.pr
         let shown = if reply_effort(request).is_some() { FIXED_EFFORT } else { value.clone() }
         body.push("reasoning", object([("effort", string(shown)), ("summary", string("auto"))]))
         body.push("include", list(encrypted))
-    } else {
+    } else if request.model.provider != "github-copilot" {
         body.push("reasoning", object([("effort", string(if effort.value.is_empty() { "none" } else { effort.value.clone() }))]))
         if request.model.provider == "xai" { body.push("include", list(encrypted)) }
     }
@@ -101,7 +106,7 @@ priv fn push_reasoning(mut body: std.json.ObjectBuilder, request: pi_blood.ai.pr
 
 priv fn encode_tools(request: pi_blood.ai.provider.Request) -> Vec<std.json.Value> fails { std.json.Bad } {
     let out: Vec<std.json.Value> = []
-    let can_be_strict = request.model.flag("supportsStrictMode", is_azure(request.model))
+    let can_be_strict = request.model.flag("supportsStrictMode", is_azure(request.model) || is_codex(request.model))
     for tool in request.tools {
         let schema = std.json.Value.parse(tool.parameters)?
         let strict = if can_be_strict && tool.strict { pi_blood.ai.strict_schema.of(schema) } else { Option<std.json.Value>.None }
@@ -109,7 +114,7 @@ priv fn encode_tools(request: pi_blood.ai.provider.Request) -> Vec<std.json.Valu
             ("type", string("function")), ("name", string(tool.name)), ("description", string(tool.description)),
             ("parameters", if strict is .Some(exact) { exact.clone() } else { schema }),
         ]
-        if can_be_strict { fields.push(("strict", .Bool(strict.is_some()))) }
+        if can_be_strict { fields.push(("strict", if strict.is_none() && is_codex(request.model) { .Null } else { .Bool(strict.is_some()) })) }
         out.push(object(fields))
     }
     out

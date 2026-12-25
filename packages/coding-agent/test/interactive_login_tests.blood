@@ -1,0 +1,149 @@
+namespace pi_blood.coding_agent.interactive
+
+/// Runs `/login` with `argument`. Whenever the text of the next of `steps` is on screen, its keys are
+/// typed. Returns the prompts that this submitted; the screen is as it was in the end.
+priv fn log_in(
+    mut screen: Screen,
+    conversation: std.sync.Mutex<pi_blood.coding_agent.conversation.Conversation>,
+    argument: str,
+    steps: Vec<(str, str)>,
+) -> Vec<Request>
+    needs {
+        http.Client, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks,
+        terminal.TermWakeCtlSys, terminal.TermWakeSys,
+    }
+{
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let waker = wake.waker()
+    let updates = std.sync.Channel.new<Update>(16)
+    defer std.sync.Channel.release(move updates)
+    let queue = std.sync.Mutex.new(Queue {})
+    defer { let _ = std.sync.Mutex.into_inner(move queue) }
+    let cancel = std.tasks.CancelSource.new()
+    defer cancel.close()
+    let requests: Vec<Request> = []
+    let next: u64 = 0
+    screen.state.running = true
+    scope {
+        let worker = fork {
+            let reporter = Reporter { updates: updates.sink(), waker }
+            defer close_reporter(move reporter)
+            run_login_command(conversation, queue, argument, cancel, reporter)
+            send_update(reporter, .TurnDone)
+        }
+        while screen.state.running && (try updates.recv()).ok() is .Some(update) {
+            apply_update(mut screen.state, move update)
+            redraw(mut screen)
+            while next < steps.len() && screen.app.contains(steps[next].0) {
+                for request in send_keys(mut screen, steps[next].1) {
+                    if request is .Reply(text) { queue.with { mut q => q.replies.push(text.clone()) } }
+                    if request is .Cancel { cancel.cancel() }
+                    requests.push(request.clone())
+                }
+                next += 1
+            }
+        }
+        std.tasks.Task.join_ok(move worker)
+    }
+    requests
+}
+
+/// A conversation in `dir` that has no key for any provider.
+priv fn start_keyless(dir: str) -> pi_blood.coding_agent.conversation.Conversation
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { std.Malformed, pi_blood.ai.provider.SetupError, pi_blood.coding_agent.conversation.ConversationError }
+{
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", dir.clone()), ("PI_CODING_AGENT_DIR", dir.clone())])?) } {
+        let settings = pi_blood.coding_agent.settings.load_settings(dir, dir, dir, .Some(false))
+        let options = pi_blood.coding_agent.conversation.StartOptions { may_lack_key: true }
+        pi_blood.coding_agent.conversation.start(.None, dir, .Unsaved, move settings, pi_blood.coding_agent.registry.load(dir, std.sys.Env.snapshot()), options)?
+    }
+}
+
+test "without a key the view opens, and /login saves one and takes up the provider's model" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let temp = std.r#test.TempDir.with_prefix("login")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let conversation = std.sync.Mutex.new(start_keyless(temp.path())?)
+        defer { let _ = std.sync.Mutex.into_inner(move conversation) }
+        assert conversation.with({ c => c.model().provider == "unknown" && c.warnings.any({ text => text.contains("Use /login") }) })
+        // Wide enough for the path of the file, which is as long as the place for temporary files makes it.
+        let screen = open_screen(200, 34)
+
+        assert log_in(mut screen, conversation, "", []) == []
+        assert screen.app.contains("Select authentication method:") && screen.app.contains("→ Sign in with an account")
+        assert send_keys(mut screen, "\u{1b}[B\r") == [Request.Submit("/login --key")]
+        let _ = log_in(mut screen, conversation, "--key", [])
+        assert screen.app.contains("Select provider to configure:") && screen.app.contains("→ OpenRouter ✦ • not configured") && screen.app.contains("(1/")
+        assert send_keys(mut screen, "groq\r") == [Request.Submit("/login --key groq\n--key")]
+
+        assert log_in(mut screen, conversation, "--key groq\n--key", [("Enter Groq API key", "gsk-test\r")]) == [Request.Reply("gsk-test")]
+        assert screen.app.contains("Saved API key for Groq. Selected ") && screen.app.contains("auth.json")
+        assert std.sys.Fs.read_text(temp.join("auth.json")?)?.contains("gsk-test")
+        assert conversation.with({ c => c.model().provider == "groq" })
+    }
+}
+
+test "giving up a sign-in goes back to where it was chosen" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let temp = std.r#test.TempDir.with_prefix("login")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let conversation = std.sync.Mutex.new(start_keyless(temp.path())?)
+        defer { let _ = std.sync.Mutex.into_inner(move conversation) }
+        let screen = open_screen(90, 34)
+        assert log_in(mut screen, conversation, "--key groq\n--key", [("Enter Groq API key", "\u{3}")]) == [Request.Cancel]
+        assert screen.app.contains("Select provider to configure:") && !std.sys.Fs.exists(temp.join("auth.json")?)?
+        // Escape leaves the list for the question before it.
+        assert send_keys(mut screen, "\u{3}") == [Request.Submit("/login")]
+
+        // A name that is both an account and a key asks which, and a part of a name searches.
+        let _ = log_in(mut screen, conversation, "xai", [])
+        assert screen.app.contains("Select authentication method for xAI") && screen.app.contains("Sign in with SuperGrok or X Premium")
+        let _ = log_in(mut screen, conversation, "mist", [])
+        assert screen.app.contains("Mistral") && !screen.app.contains("Groq")
+
+        // Without a client of the user's own there is no signing in to xAI.
+        let _ = log_in(mut screen, conversation, "--account xai", [])
+        assert screen.app.contains("Failed to login to xAI") && screen.app.contains("oauth.xai.clientId")
+    }
+}
+
+test "/logout removes what is saved" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let temp = std.r#test.TempDir.with_prefix("logout")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        std.sys.write_text(temp.join("auth.json")?, r#"{"groq":{"type":"api_key","key":"k"},"anthropic":{"type":"oauth","access":"a","refresh":"r","expires":9007199254740991}}"#)?
+        let c = start_keyless(temp.path())?
+        let screen = open_screen(90, 34)
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let updates = std.sync.Channel.new<Update>(16)
+        defer std.sync.Channel.release(move updates)
+        let reporter = Reporter { updates: updates.sink(), waker: wake.waker() }
+        defer close_reporter(move reporter)
+        assert run_logout_command(mut c, "", reporter)? == ""
+        while updates.try_recv() is .Ok(update) { apply_update(mut screen.state, update) }
+        redraw(mut screen)
+        assert screen.app.contains("Select provider to logout:") && screen.app.contains("→ Anthropic [subscription] ✓ configured") && screen.app.contains("Groq [API key] ✓ configured")
+        assert send_keys(mut screen, "groq\r") == [Request.Submit("/logout groq")]
+        assert run_logout_command(mut c, "groq", reporter)?.starts_with("Removed stored API key for Groq")
+        assert run_logout_command(mut c, "Anthropic", reporter)? == "Logged out of Anthropic"
+        assert std.sys.Fs.read_text(temp.join("auth.json")?)?.trim() == "{}"
+        assert run_logout_command(mut c, "", reporter)?.starts_with("There are no saved credentials")
+    }
+}
+
+test "a code to type in is copied once, and its page can be copied" {
+    let screen = open_screen(90, 34)
+    screen.state.running = true
+    apply_update(mut screen.state, .Open(sign_in_dialog("Sign in with SuperGrok or X Premium", [])))
+    apply_update(mut screen.state, .SignIn(.Some(.Code { url: "https://x.test/device", code: "AB-12" })))
+    redraw(mut screen)
+    assert screen.app.contains("Enter code: AB-12") && screen.app.contains("to open browser and copy code") && screen.app.contains("Waiting for authentication...")
+    assert send_keys(mut screen, "\r") == [Request.Visit { url: "https://x.test/device", code: "AB-12" }]
+    assert screen.app.contains("Code copied to clipboard") && send_keys(mut screen, "\r") == []
+    apply_update(mut screen.state, .SignIn(.None))
+    redraw(mut screen)
+    assert !screen.app.contains("Waiting for authentication")
+}
