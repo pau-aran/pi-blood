@@ -1,0 +1,125 @@
+namespace pi_blood.coding_agent.interactive
+
+/// Draws a frame `ms` after the last one.
+priv fn wait_for(mut screen: Screen, ms: u64) {
+    screen.app.tick(ms * 1_000_000)
+    redraw(mut screen)
+}
+
+priv fn rule(screen: Screen) -> str { screen.app.row(screen.state.page) }
+
+priv fn retry_wait(attempt: u64, delay_ms: u64) -> pi_blood.ai.retry.Wait { pi_blood.ai.retry.Wait { attempt, max_attempts: 3, delay_ms, error: "busy" } }
+
+test "a sign turns on the upper rule while the model has its turn" {
+    let screen = open_screen(40, 12)
+    assert rule(screen) == "─".repeat(40) && !moves(screen.state)
+    begin(mut screen.state, .Working)
+    redraw(mut screen)
+    assert rule(screen) == "── ⠋ Working ${"─".repeat(27)}" && moves(screen.state)
+    wait_for(mut screen, 80)
+    assert rule(screen).starts_with("── ⠙ Working ─")
+    wait_for(mut screen, 720)
+    assert rule(screen).starts_with("── ⠋ Working ─")
+    // Cancelling takes a moment, in which nothing else is said.
+    screen.state.running = true
+    assert send_keys(mut screen, "\u{1b}[27u") == [Request.Cancel] && rule(screen).starts_with("── ⠋ Working ─")
+    end_turn(mut screen)
+    assert rule(screen) == "─".repeat(40) && !moves(screen.state)
+}
+
+test "the activity is in the color of the rule and leaves only its sign on a narrow screen" {
+    let screen = open_screen(40, 12)
+    screen.state.themes.setting = "dark"
+    apply_theme(mut screen.state)
+    screen.state.status.thinking = .High
+    begin(mut screen.state, .Working)
+    let .Some(line) = activity_line(screen.state) else { fail std.NotFound {} }
+    assert line.text_color == screen.state.theme.color("thinkingHigh") && line.sign_color == line.text_color
+    for (width, shown) in [(14u16, "── ⠋ Working ─"), (13, "───⠋─────────"), (3, "──⠋")] {
+        let narrow = open_screen(width, 12)
+        begin(mut narrow.state, .Working)
+        redraw(mut narrow)
+        assert rule(narrow) == shown
+    }
+}
+
+test "a retry counts down and then the model works again" {
+    let screen = open_screen(80, 20)
+    let _ = send_keys(mut screen, "go\r")
+    receive(mut screen, assistant_end(.Error, .Some("busy")))
+    apply_update(mut screen.state, .RetryWait(retry_wait(1, 1500)))
+    redraw(mut screen)
+    assert rule(screen).starts_with("── ⠋ Retrying (1/3) in 2s... (escape to cancel) ─")
+    let .Some(line) = activity_line(screen.state) else { fail std.NotFound {} }
+    assert line.sign_color == screen.state.theme.color("warning") && line.text_color == screen.state.theme.color("muted")
+    wait_for(mut screen, 1000)
+    assert rule(screen).contains("in 1s...")
+    wait_for(mut screen, 500)
+    assert rule(screen).contains("Working")
+    receive(mut screen, assistant_end(.Error, .Some("busy")))
+    apply_update(mut screen.state, .RetryFailed { attempts: 1, error: "busy" })
+    end_turn(mut screen)
+    assert screen.app.contains(" Error: busy\n\n Error: busy\n\n Error: Retry failed after 1 attempts: busy\n")
+}
+
+test "cancelling a retry says so once" {
+    let screen = open_screen(80, 20)
+    let _ = send_keys(mut screen, "go\r")
+    apply_update(mut screen.state, .RetryWait(retry_wait(2, 4000)))
+    assert send_keys(mut screen, "\u{1b}[27u") == [Request.Cancel]
+    apply_update(mut screen.state, .RetryFailed { attempts: 2, error: "busy" })
+    end_turn(mut screen)
+    assert screen.app.contains("Error: Retry failed after 2 attempts: Retry cancelled") && !screen.app.contains("Operation aborted")
+
+    let _ = send_keys(mut screen, "go\r")
+    apply_update(mut screen.state, .RetryWait(retry_wait(2, 4000)))
+    assert send_keys(mut screen, "\u{1b}[27u") == [Request.Cancel]
+    receive(mut screen, assistant_end(.Aborted, .Some("cancelled")))
+    apply_update(mut screen.state, .RetryFailed { attempts: 2, error: "cancelled" })
+    end_turn(mut screen)
+    assert screen.app.contains(" Aborted after 2 retry attempts\n") && !screen.app.contains("Operation aborted")
+}
+
+test "a compaction and a branch summary have their own words, also when they are cancelled" {
+    for (activity, words, ending) in [
+        (Activity.Compacting(.None), "Compacting context...", "Error: Compaction cancelled"),
+        (Activity.Compacting(.Some(.Threshold)), "Auto-compacting...", "Auto-compaction cancelled"),
+        (Activity.Compacting(.Some(.Overflow)), "The context is too long for the model, auto-compacting...", "Auto-compaction cancelled"),
+        (Activity.Summarizing, "Summarizing branch...", "Branch summarization cancelled"),
+    ] {
+        let screen = open_screen(100, 12)
+        screen.state.running = true
+        apply_update(mut screen.state, .Began(activity))
+        redraw(mut screen)
+        assert rule(screen).starts_with("── ⠋ $words (escape to cancel) ─")
+        assert send_keys(mut screen, "\u{1b}[27u") == [Request.Cancel]
+        if activity is .Compacting(.Some(_)) { apply_update(mut screen.state, .NotCompacted("cancelled")) }
+        end_turn(mut screen)
+        assert screen.app.contains(ending) && !screen.app.contains("Operation aborted")
+    }
+}
+
+test "a status takes the place of the one before it, warnings and errors do not" {
+    let screen = open_screen(80, 20)
+    let _ = send_keys(mut screen, "\u{f}\u{f}\u{14}")
+    assert [entry.text.clone() for entry in screen.state.transcript] == ["Thinking blocks: hidden"]
+    show_warnings(mut screen.state, ["one", "two"])
+    apply_update(mut screen.state, .Answer("first"))
+    apply_update(mut screen.state, .Answer("second"))
+    apply_update(mut screen.state, .Answer("a\nb"))
+    apply_update(mut screen.state, .TurnFailed("no"))
+    assert [entry.text.clone() for entry in screen.state.transcript] == ["Thinking blocks: hidden", "Warning: one", "Warning: two", "second", "a\nb", "Error: no"]
+}
+
+test "while something moves, the view is asked for new frames" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let wake = terminal.WakeChannel.open()
+        let updates = std.sync.Channel.new<Update>(8)
+        let watched = std.sync.Mutex.new(Watched { moves: true })
+        let status = ticking(watched, updates, wake) { if (try updates.recv()).ok() is .Some(.Tick) { 1 } else { 0 } }
+        assert status == 1
+        let _ = std.sync.Mutex.into_inner(move watched)
+        std.sync.Channel.release(move updates)
+        terminal.WakeChannel.close(move wake)
+    }
+}
