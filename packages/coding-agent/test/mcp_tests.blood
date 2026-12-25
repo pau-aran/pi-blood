@@ -9,7 +9,7 @@ fn scripted(log: str, mode: str = "", more: str = "") -> str {
 priv fn open(entries: str, dir: str) -> Servers needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     std.sys.write_text(std.path.join(dir, "mcp.json"), "{\"mcpServers\":{$entries}}")?
     let servers = open_servers(load_config(dir, dir, false), std.sys.Fs.resolve(".")?, dir)
-    servers.place.temp_dir = dir.clone()
+    servers.place.with_mutex { mut place => place.temp_dir = dir.clone() }
     servers
 }
 
@@ -20,6 +20,9 @@ priv fn ask(name: str, arguments: str, cancel: std.tasks.CancelSource) -> str ne
 }
 
 priv fn names(offer: Offer) -> Vec<str> { [tool.name.clone() for tool in offer.tools] }
+
+/// Leaves out the search and the resource tools.
+priv fn server_tools(offer: Offer) -> Vec<str> { [name.clone() for name in names(offer) if name.starts_with("mcp__")] }
 
 /// Runs `body` beside the task that connects `servers`, and closes them.
 @inline
@@ -82,7 +85,7 @@ test "without the automatic search, codemode tools stay out of reach" {
         let dir = std.r#test.TempDir.with_prefix("mcp")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let servers = open("\"a\":${scripted(dir.join("log")?)}", dir.path())?
-        servers.auto_enable_search = false
+        servers.place.with_mutex { mut place => place.auto_enable_search = false }
         while_connected(move servers) { servers, cancel =>
             provide { Mcp.Connected(servers) } {
                 let offer = Mcp.offer([], cancel)
@@ -128,7 +131,7 @@ test "a dropped connection is made again by the next call" {
         while_connected(move servers) { servers, cancel =>
             let params = pi_blood.mcp.object([("name", .Str("die"))])
             wait_for(servers, { _ => true }, 5000, cancel)
-            assert (try request(servers.list[0], "tools/call", params, servers.place, cancel)) is .Err(.Closed(_))
+            assert (try request(servers.list[0], "tools/call", params, servers.place(), cancel)) is .Err(.Closed(_))
             assert state_of(servers.list[0]) is .Disconnected(_)
             provide { Mcp.Connected(servers) } { assert ask("mcp__a__echo", "{}", cancel)? == "done" }
             assert state_of(servers.list[0]) is .Connected
@@ -143,7 +146,7 @@ test "announced tools are taken up, and log messages go to a file" {
         let log = dir.join("log")?
         while_connected(open("\"a\":${scripted(log)}", dir.path())?) { servers, cancel =>
             wait_for(servers, { _ => true }, 5000, cancel)
-            let _ = request(servers.list[0], "tools/call", pi_blood.mcp.object([("name", .Str("announce"))]), servers.place, cancel)?
+            let _ = request(servers.list[0], "tools/call", pi_blood.mcp.object([("name", .Str("announce"))]), servers.place(), cancel)?
             provide { Mcp.Connected(servers) } {
                 let _ = offer_until(cancel, { _ => (std.sys.Fs.read_text(log) ?? "").split("\"tools/list\"").len() > 3 })
             }
@@ -218,5 +221,37 @@ test "a server that wants a sign-in is reported" {
         while_connected(open(r#""web":{"url":"http://localhost/locked"}"#, dir.path())?) { servers, cancel =>
             provide { Mcp.Connected(servers) } { assert offer_until(cancel, { offer => !offer.problems.is_empty() }).problems[0].contains("\"web\": needs a sign-in") }
         }
+    }
+}
+
+test "going on in another directory replaces the servers with those of its project" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("mcp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let project = dir.join("project")?
+        std.sys.Fs.make_dir_all(std.path.join(project, ".pi"))?
+        let server = std.sys.Fs.resolve("packages/mcp/test/testdata/server.sh")?
+        let log = dir.join("log")?
+        let entry = "{\"command\":\"bash\",\"args\":[\"$server\"],\"env\":{\"LOG\":\"$log\"},\"exposure\":\"direct\"}"
+        std.sys.write_text(std.path.join(project, ".pi/mcp.json"), "{\"mcpServers\":{\"there\":$entry,\"wrong\":{}}}")?
+        while_connected(open("\"here\":$entry", dir.path())?) { servers, cancel =>
+            provide { Mcp.Connected(servers) } {
+                assert server_tools(Mcp.offer([], cancel)) == ["mcp__here__echo", "mcp__here__second"]
+                Mcp.enter(project, true)
+                let offer = Mcp.offer([], cancel)
+                assert server_tools(offer) == ["mcp__here__echo", "mcp__here__second", "mcp__there__echo", "mcp__there__second"]
+                assert offer.problems.len() == 1 && offer.problems[0].contains("wrong")
+                assert ask("mcp__there__echo", "{}", cancel)? == "done"
+                // Without trust the project gets no servers of its own, and nothing stays from the last one.
+                Mcp.enter(dir.path(), false)
+                Mcp.enter(project, false)
+                assert server_tools(Mcp.offer([], cancel)) == ["mcp__here__echo", "mcp__here__second"]
+                assert ask("mcp__there__echo", "{}", cancel)? == "error: There is no tool mcp__there__echo"
+            }
+        }
+        let off = open_servers(Config { servers: [], errors: [], auto_enable_search: false, is_off: true }, dir.path(), dir.path())
+        defer close(move off)
+        off.enter(project, true)
+        assert off.len() == 0
     }
 }
