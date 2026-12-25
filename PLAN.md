@@ -61,6 +61,14 @@ milestone is done when every documented item in its pages has a test or is liste
 13. **MCP.** Servers over stdio and HTTP, `mcp.json`, exposure, OAuth, `pi_blood mcp`.
 14. **Extensions, packages and codemode.** Needs the decision below.
 
+### Left out of milestone 11
+
+- `/share`, `/bug`: they upload to Pi's own services or a GitHub account.
+- `/login`, `/logout`: subscription sign-in is an open decision; API keys come from the environment.
+- `/changelog`, `/llama`: Pi's release notes, and a provider that is out of scope.
+- `/reload`: settings, skills and context files are read when a session starts.
+- `/debug`: writes the terminal's contents and the messages to a file for Pi's developers.
+
 ## Verified on 2026-12-24 with Blood 0.0.22
 
 - `http` over Blood's TLS completes requests to `api.anthropic.com` and `api.openai.com`.

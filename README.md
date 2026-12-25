@@ -35,7 +35,29 @@ In a terminal, `pi_blood` opens the interactive view and asks the prompt, if the
 | Escape | Cancel the turn and kill the running command |
 | Ctrl-C | The same; twice in a row exits |
 | Ctrl-D | Exit when the editor is empty |
+| Ctrl-X | Copy the last reply |
 | Page Up, Page Down, mouse wheel | Scroll |
+
+A line that starts with `/` is a command:
+
+| Command | Action |
+|---|---|
+| `/model <provider/model>` | Switch to a model |
+| `/new` | Start a new session, cancelling the turn |
+| `/name [name]` | Name the session, or show its name |
+| `/session` | Show the session's file, id, messages, tokens and cost |
+| `/clone` | Go on in a copy of the session |
+| `/compact [instructions]` | Replace older messages with a summary, cancelling the turn |
+| `/import <path>` | Copy a session file to where sessions are kept and continue it |
+| `/export [path]` | Write the session as HTML, or as JSONL when the path ends in `.jsonl` |
+| `/copy` | Copy the last reply |
+| `/trust` | Decide whether to trust the project from the next run on |
+| `/hotkeys` | Show the keyboard shortcuts |
+| `/quit` | Exit |
+| `/skill:name [text]` | Send the skill's instructions and the text |
+
+The other commands wait for a running turn to end. Copying uses `pbcopy`, `wl-copy`, `xclip` or `xsel`. Over SSH,
+with `PI_CLIPBOARD_OSC52=1` and where those are missing, it also asks the terminal, by OSC 52.
 
 With `-p`, the reply streams to stdout; tool calls and errors go to stderr. Ctrl-C aborts the turn
 and kills the running command. In both modes SIGTERM, SIGHUP and closing the terminal do that too,

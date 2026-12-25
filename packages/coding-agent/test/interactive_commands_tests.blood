@@ -1,0 +1,168 @@
+namespace pi_blood.coding_agent.interactive
+
+/// Types each line and waits until its turn or command has ended.
+priv fn run_lines(move script: Vec<http.StubReply>, lines: Vec<str>, cwd: str) -> str
+    needs {
+        std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks, std.os.Libc,
+        terminal.TermWakeCtlSys, terminal.TermWakeSys,
+    }
+    fails { std.Malformed, pi_blood.ai.provider.SetupError, pi_blood.coding_agent.conversation.ConversationError }
+{
+    let exit = std.tasks.CancelSource.new()
+    defer exit.close()
+    with_conversation(exit, move script, { mut screen, prompts, latest_cancel, updates =>
+        for line in lines {
+            for request in send_keys(mut screen, "$line\r") { let _ = perform(request, prompts, latest_cancel) }
+            while screen.state.running && (try updates.recv()).ok() is .Some(update) { apply_update(mut screen.state, update) }
+            redraw(mut screen)
+        }
+    }, cwd)?
+}
+
+test "only a first word without another slash is a command" {
+    let typed = read_command("  /compact keep the plan \n")
+    assert typed is .Some(_)
+    if typed is .Some(command) { assert command.name == "compact" && command.argument == "keep the plan" }
+    for text in ["/", "/ new", "/etc/hosts is empty", "new", "a /new", ""] { assert read_command(text).is_none() }
+}
+
+test "an unknown command is reported and stays in the editor" {
+    let screen = open_screen(80, 24)
+    assert send_keys(mut screen, "/nonsense now\r") == []
+    assert screen.app.contains("Unknown command: /nonsense")
+    assert screen.state.editor.text() == "/nonsense now" && !screen.state.running
+}
+
+test "a skill command is sent as a prompt" {
+    let screen = open_screen(80, 24)
+    screen.state.commands = [CommandInfo { name: "skill:review", description: "Review" }]
+    assert send_keys(mut screen, "/skill:review this\r") == [Request.Submit("/skill:review this")]
+    assert screen.app.contains("▌ /skill:review this")
+}
+
+test "/quit exits, during a turn too" {
+    let screen = open_screen(80, 24)
+    assert send_keys(mut screen, "/quit\r") == [Request.Exit]
+    let _ = send_keys(mut screen, "wait\r")
+    assert send_keys(mut screen, "/quit\r") == [Request.Exit]
+}
+
+test "/hotkeys lists the shortcuts" {
+    let screen = open_screen(80, 40)
+    assert send_keys(mut screen, "/hotkeys\r") == []
+    assert screen.app.contains("  Ctrl+X                   Copy the last reply")
+    assert !screen.state.running
+}
+
+test "/copy and Ctrl-X copy the last reply that has text" {
+    let screen = open_screen(80, 24)
+    assert send_keys(mut screen, "/copy\r") == []
+    assert screen.app.contains("There is no reply to copy yet")
+    receive(mut screen, .AssistantEnd(pi_blood.ai.message.Assistant {
+        content: [.Text { text: "**One** " }, .Text { text: "two" }], api: "", provider: "", model: "",
+        usage: pi_blood.ai.message.Usage {}, stop: .Stop, error: .None, timestamp: 0,
+    }))
+    receive(mut screen, assistant_end(.ToolUse, .None))
+    assert send_keys(mut screen, "/copy\r") == [Request.Copy("**One** two")]
+    assert send_keys(mut screen, "\u{18}") == [Request.Copy("**One** two")]
+}
+
+test "copying falls back to the terminal, and uses it as well when asked" {
+    provide { std.sys.Host } {
+        assert !(pipe_to(["/nonexistent/pi-blood-copy"], "x") ?? false)
+        assert !pipe_to(["false"], "x")?
+        let dir = std.r#test.TempDir.new_in("/tmp", "copy")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("copied")?
+        assert pipe_to(["tee", file.clone()], "héllo\n")?
+        assert std.sys.Fs.read_text(file)? == "héllo\n"
+        if !(pipe_to(["pbcopy"], "hi") ?? false) {
+            provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("TERM", "xterm")])?), std.sys.Stdio.Capture } {
+                copy_text("hi")
+                assert std.sys.Stdio.Capture.stdout_text()? == "\u{1b}]52;c;aGk=\u{7}"
+            }
+        }
+    }
+}
+
+test "a command typed during a turn runs after it" {
+    let screen = open_screen(80, 24)
+    let _ = send_keys(mut screen, "wait\r")
+    assert send_keys(mut screen, "/name later\r") == []
+    assert screen.app.contains("/name runs when the turn has ended")
+    assert next_command(mut screen.state) == .None
+    end_turn(mut screen)
+    assert next_command(mut screen.state) == .Submit("/name later")
+    assert screen.state.running
+    end_turn(mut screen)
+    assert next_command(mut screen.state) == .None
+}
+
+test "/new ends the running turn first" {
+    let screen = open_screen(80, 24)
+    let _ = send_keys(mut screen, "wait\r")
+    assert send_keys(mut screen, "/new\r") == [Request.Cancel]
+    end_turn(mut screen)
+    assert next_command(mut screen.state) == .Submit("/new")
+}
+
+test "/new clears the screen and the conversation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let shown = run_lines([pi_blood.coding_agent.conversation.says("Hello")], ["one", "/new", "/session"], "/")?
+        assert !shown.contains("Hello") && !shown.contains("▌ one")
+        assert shown.contains("Started a new session")
+        assert shown.contains("  File      not saved\n") && shown.contains("Messages  0: 0 from you, 0 replies, 0 tool results")
+    }
+}
+
+test "/name, /session and /model" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let shown = run_lines([pi_blood.coding_agent.conversation.says("Hello")], ["/name", "/name My work", "one", "/name", "/session"], "/")?
+        assert shown.contains("The session has no name")
+        assert shown.contains("The session is now named \"My work\"") && shown.contains("The session is named \"My work\"")
+        assert shown.contains("Name      My work\n") && shown.contains("Messages  2: 1 from you, 1 replies, 0 tool results")
+        assert shown.contains("Cost      $$0.")
+
+        let switched = run_lines([], ["/model", "/model nonsense", "/model anthropic/claude-sonnet-5-6"], "/")?
+        assert switched.contains("Use it as /model <provider/model>")
+        assert switched.contains("The model is now anthropic/claude-sonnet-5-6")
+        assert switched.contains("▌ ") && switched.contains("claude-sonnet-5-6 ·")
+    }
+}
+
+test "/compact passes its instructions on, and says when there is nothing to do" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        assert run_lines([], ["/compact"], "/")?.contains("▌ There is nothing to compact")
+    }
+}
+
+test "/export writes HTML or JSONL, and /import continues what it wrote" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let dir = std.r#test.TempDir.with_prefix("export")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cwd = std.sys.Fs.resolve(dir.path())?
+        let says: Vec<http.StubReply> = [pi_blood.coding_agent.conversation.says("Hello"), pi_blood.coding_agent.conversation.says("Forgotten")]
+        let shown = run_lines(says, [
+            "one", "/export", "/export page.html", "/export out.jsonl", "two", "/import", "/import missing.jsonl", "/import out.jsonl",
+        ], cwd)?
+        assert std.sys.Fs.read_text(std.path.join(cwd, "page.html"))?.contains("Hello")
+        assert [item.name.clone() for item in std.sys.Fs.list(cwd)? if item.name.starts_with("pi-session-")].len() == 1
+        assert shown.contains("▌ one\n\n  Hello") && !shown.contains("Forgotten")
+        assert shown.contains("Continuing the imported session")
+    }
+}
+
+test "/clone goes on in a session of its own" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let shown = run_lines([pi_blood.coding_agent.conversation.says("Hello")], ["one", "/clone"], "/")?
+        assert shown.contains("  Hello\n\n  This is a copy of the session")
+    }
+}
+
+test "/trust asks, and takes the next line as its answer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let shown = run_lines([], ["/trust", "maybe"], "/")?
+        assert shown.contains("Trust project settings and resources in \"/\"?")
+        assert shown.contains("Trust decision cancelled")
+    }
+}
