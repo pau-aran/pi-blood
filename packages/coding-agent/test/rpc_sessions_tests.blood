@@ -102,7 +102,7 @@ test "a switched session brings its directory to bash" {
     }
 }
 
-test "during a run the entries come from the file, and a fork that cannot work does not end it" {
+test "during a run the entries can be read, and a fork that cannot work does not end it" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         provide { std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
             let dir = std.r#test.TempDir.with_prefix("rpc")?
@@ -119,6 +119,50 @@ test "during a run the entries come from the file, and a fork that cannot work d
             assert answer(records, "e").contains(r#""text":"start""#)
             assert answer(records, "f").contains("Not a user message") && answer(records, "s").contains(r#""success":false"#)
             assert records.contains("{\"type\":\"agent_settled\",\"aborted\":false}\n")
+        }
+    }
+}
+
+/// The entries that a client gets during a run and after it, in a session that `storage` keeps.
+priv fn entries_of_a_run(dir: str, move storage: pi_blood.coding_agent.conversation.Storage) -> (std.json.Value, std.json.Value, Vec<str>)
+    needs {
+        http.Client, http.ClientStubCtrl, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals,
+        std.sys.Stdio, std.sys.Stdio.CaptureControl, std.tasks.Tasks,
+    }
+    fails { std.Malformed, std.NotFound, std.json.Bad, std.sys.IoError, pi_blood.ai.provider.SetupError, pi_blood.coding_agent.conversation.ConversationError }
+{
+    let waiting = r#"{"command":"until [ -e go ]; do sleep 0.02; done; rm go"}"#
+    let records = serve(dir, move storage, [pi_blood.coding_agent.conversation.calls("bash", waiting), pi_blood.coding_agent.conversation.says("Done")], [
+        ("", r#"{"type":"prompt","message":"start"}"#),
+        ("tool_execution_start", r#"{"id":"m","type":"set_model","provider":"anthropic","modelId":"claude-opus-5"}"#),
+        ("", r#"{"id":"n","type":"set_session_name","name":"work"}"#),
+        ("", r#"{"id":"e","type":"get_entries"}"#),
+        ("", r#"{"id":"t","type":"get_tree"}"#),
+        ("", r#"{"id":"f","type":"get_fork_messages"}"#),
+        // Only once all of them are answered.
+        (r#""id":"f","type":"response""#, r#"{"type":"bash","command":"touch go"}"#),
+        ("agent_settled", r#"{"id":"e2","type":"get_entries"}"#),
+        (r#""id":"e2","type":"response""#, ""),
+    ])?
+    (std.json.Value.parse(answer(records, "e"))?.get("data")?, std.json.Value.parse(answer(records, "e2"))?.get("data")?, move records)
+}
+
+test "a change during a run is in the entries at once, and stays the entry that it is" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        for is_saved in [true, false] {
+            provide { std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
+                let dir = std.r#test.TempDir.with_prefix("rpc")?
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let (during, after, records) = entries_of_a_run(dir.path(), if is_saved { .New(dir.path()) } else { .Unsaved })?
+                let early = during.get("entries")?
+                let late = after.get("entries")?
+                let n = early.len()
+                assert early.at(n - 1)?.get("name")? == .Str("work") && during.get("leafId")? == early.at(n - 1)?.get("id")?
+                assert early.at(n - 2)?.get("type")? == .Str("model_change") || early.at(n - 2)?.get("type")? == .Str("thinking_level_change")
+                for i in 0..n { assert early.at(i)? == late.at(i)? }
+                assert late.len() > n + 1 && late.at(n)?.get("parentId")? == during.get("leafId")?
+                assert answer(records, "t").contains(r#""name":"work""#) && answer(records, "f").contains(r#""text":"start""#)
+            }
         }
     }
 }

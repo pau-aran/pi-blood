@@ -73,17 +73,14 @@ Not yet compared with the real Pi, so assume differences:
 
 From comparing `pi --help` and Pi's `slash-commands.md` with ours, and the lists in `PLAN.md`:
 
-- **Slash commands:** `/login`, `/logout`, `/share`, `/bug`, `/changelog`, `/llama`.
+- **Slash commands:** `/share`, `/bug`, `/changelog`, `/llama`.
 - **Milestone 14:** done, with extensions written in Blood. What Pi's extensions can do and ours
   cannot is in `packages/extension/README.md`: mostly components, overlays and editors of their own.
-- **Subscription sign-in** (OAuth) with `auth print-bearer-token`: also an open decision.
-- **Providers without a module:** Cloudflare, GitHub Copilot, OpenCode, Kimi, Meta, MiniMax, Qwen,
-  Xiaomi, Moonshot China, Ant Ling, TypeSafe, llama.cpp router.
-- **Settings read by nothing:** cache warming; the list in `PLAN.md` has the others.
+- **OAuth clients:** most sign-ins need a client that the owner registers; `oauth` in `README.md` says how to name it.
+- **Settings read by nothing:** the list in `PLAN.md` has them.
 - **Interactive:** `!` commands beside a running turn, `/resume` switching between this directory and
   all, `trash` on delete.
-- Everything under "Left out of milestone N" in `PLAN.md`. Each entry there has its reason;
-  several reasons are limits of Blood (such as no RSA signing).
+- Everything under "Left out of milestone N" in `PLAN.md`. Each entry there has its reason.
 
 ## Not verified
 

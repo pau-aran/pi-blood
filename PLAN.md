@@ -65,12 +65,18 @@ milestone is done when every documented item in its pages has a test or is liste
 ### Left out of milestone 8
 
 - Sign-ins: Radius, which is Pi's own service. Pi's OAuth clients
-  are its own, so most providers need a client that the user registers (see `oauth` in README.md).
-- `models.json`: `oauth`; `inputLimits`, which changes no request in Pi either;
-  `promptCache`, as caches are not kept warm; and the APIs `pi-decision` and `pi-image`, which are Pi's own service.
+  are its own, so most providers need a client that the user registers (see `oauth` in README.md). Until then only OpenAI,
+  which registers a client during the sign-in, and OpenRouter work out of the box.
+- `models.json`: `oauth`; the APIs `pi-decision` and `pi-image`, which are Pi's own service; and
+  the parts of `inputLimits` that change no chat request in Pi either, such as `maxPerMessage`. `jpegQuality` is not heeded, as the
+  image package chooses the quality.
+- Keeping the cache warm (`cache_warming.blood`): what earlier requests for it cost is not shown again when a session is resumed,
+  and extensions are not told.
 - ChatGPT plans are asked over HTTP and not over a
   WebSocket, which Pi tries first. Requests with a sign-in say that pi_blood asks: Pi names GitHub's editor to Copilot and Anthropic's own
-  program to Anthropic, and a provider may refuse a request that does not. OpenRouter's list of the models that a key may use is not fetched.
+  program to Anthropic, and a provider may refuse a request that does not.
+- OpenRouter's list of the models that a key may use is kept in `models-store-blood.json`, next to Pi's `models-store.json`, which is
+  only read. An open `/model` list does not change when the answer comes; the next one has it.
 - Models: `rank` and `label` of those that extensions register, and catalog updates from pi.dev (`pi update --models`): the
   list of built-in models is part of the program (`tools/catalog.py` writes it), and other ids of a provider work without being on it.
 - Environment: `PI_OFFLINE`, `PI_SKIP_VERSION_CHECK`, `PI_SELF_UPDATE_COMMAND`, `PI_PACKAGE_DIR` and `PI_RADIUS_GATEWAY` are
@@ -96,9 +102,8 @@ milestone is done when every documented item in its pages has a test or is liste
 ### Left out of milestone 9
 
 - **`powershell`.** It is for Windows.
-- **Images.** `inputLimits.images.resize` of `models.json`: every model gets Pi's default limits. As in Pi, only the first picture
-  of an animation survives making it smaller. Unlike Pi, an image is decoded also when `images.autoResize` is off, so that a damaged one
-  is left out and does not make the provider refuse the conversation.
+- **Images.** As in Pi, only the first picture of an animation survives making it smaller. Unlike Pi, an image is decoded also
+  when `images.autoResize` is off, so that a damaged one is left out and does not make the provider refuse the conversation.
 
 - **Parallel calls.** Pi's `toolExecution` option and a tool's `executionMode: "sequential"` have their counterpart in
   `agent.Order`, but no built-in tool needs it, and Pi has no setting for it. Results with `terminate`, which end the run
@@ -124,8 +129,8 @@ milestone is done when every documented item in its pages has a test or is liste
 
 ### Left out of milestone 12
 
-- **Queries during a run.** `get_entries`, `get_tree` and `get_fork_messages` wait for the end of the run if the session is
-  not saved. For a saved one a change of model, level or name is answered at once but shows there only with the next message.
+- **Changes during a run.** `get_entries` and its like show a change of model, level or name at once, but the session's file
+  gets it only with the next message.
 - **RPC without a key.** Without a key for any model pi_blood does not start; Pi starts with a model named `unknown`.
 - **Models in RPC.** `promptCache` and `inputLimits` are not sent, and `thinkingLevelMap` leaves out a level that the
   provider calls by its own name.
@@ -175,8 +180,3 @@ milestone is done when every documented item in its pages has a test or is liste
 - **Blood is pre-alpha.** No compatibility before 1.0, and known ownership-checker gaps.
   Upgrade the toolchain in its own commit.
 - **The HTTP client dials IPv4 only.**
-
-## Open decisions
-
-- **Subscription sign-in.** Settled: it is in scope, with clients that the owner registers. Until then only OpenAI,
-  which registers a client during the sign-in, and OpenRouter work out of the box.

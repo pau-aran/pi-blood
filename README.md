@@ -68,6 +68,7 @@ The first provider in this table with a key is the one to start with. Without an
 | `typesafe` | `TYPESAFE_API_KEY`, for [decisions in scripts](docs/codemode.md#models) only |
 
 A provider also takes ids that are not in the list, as in `openrouter/<vendor>/<model>`; they are taken to be like its usual model.
+With a key for OpenRouter the list is what that key may use, asked for when a session starts, with `/model` and after `/login`.
 [`models.json`](#models-and-keys) can say more about them. The Cloudflare providers also need `CLOUDFLARE_ACCOUNT_ID`, and the gateway
 `CLOUDFLARE_GATEWAY_ID`.
 
@@ -101,7 +102,8 @@ Blood's TLS is unaudited, so use a separate key with a low spending limit.
 The model can use `read`, `bash`, `edit` and `write` in the current directory, without asking first.
 The output of a command shows while it runs; what is too long for the model is kept in a temporary file.
 `read` also shows PNG, JPEG, GIF, WebP and BMP images to models that see them. Images over 2000 by 2000 pixels or 4.5 MiB
-are made smaller first, and photos turned the right way up, unless `images.autoResize` is false; `images.blockImages` keeps all images from the models.
+are made smaller first, or to what `inputLimits.images.resize` in `models.json` says for the model, and photos are turned the
+right way up for that, unless `images.autoResize` is false; `images.blockImages` keeps all images from the models.
 A path that names nothing is also tried with the look-alike spaces, apostrophes and accents that file names may have;
 only `write` takes it literally.
 `grep`, `find` and `ls` are off until a tool option or `defaultTools` in `settings.json` turns them on; they skip what `.gitignore` names.
@@ -141,7 +143,7 @@ With `"notices": {"cacheMisses": true}` the conversation says when much of a pro
 again, and with `"compactionCosts": true` what the summaries of compactions and branches cost.
 
 Below the editor are the directory, the git branch and the session's name, then the tokens sent (`↑`), received (`↓`),
-read from the cache (`R`) and written to it (`W`), the share of the last request that the cache had (`CH`), the cost, and
+read from the cache (`R`) and written to it (`W`), the share of the last request that the cache had (`CH`), the cost, with `(sub)` if a subscription pays, and
 how full the context is: a warning color above 70%, an error color above 90%, and `?` after a compaction until the next
 reply. On the right are the model and its thinking level, and its provider if there are models of several.
 
@@ -185,7 +187,7 @@ A line that starts with `/` is a command:
 | `/scoped-models` | Choose and order the models that Ctrl-P goes through, at once for this session; Ctrl-S saves them as `enabledModels` |
 | `/settings` | Change settings in the settings file of the agent directory. Enter goes through the values, and typing searches |
 | `/name [name]` | Name the session, or show its name |
-| `/session` | Show the session's file, id, messages, tokens and cost |
+| `/session` | Show the session's file, id, messages, tokens and cost, and whether its prompt is kept in the provider's cache |
 | `/clone` | Go on in a copy of the session |
 | `/compact [instructions]` | Replace older messages with a summary, cancelling the turn |
 | `/import <path>` | Copy a session file to where sessions are kept and continue it |
@@ -284,10 +286,8 @@ and answers any other with an error:
 After an `abort`, queued messages stay queued until the next `prompt`; `clear_queue` removes them. Messages can have
 `images`. A new model or thinking level goes for the next request, also during a run; `compact` ends the run first. The
 queue modes and the two `set_auto` commands are kept in `settings.json`, as in Pi. Up to eight `bash` commands run
-beside each other, and `abort_bash` ends them all. Only queries for the entries of a session that is not saved wait for the
-end of a run. Closing stdin, or SIGTERM, cancels
-what is running, kills its processes and exits; a second signal
-only kills the processes and exits.
+beside each other, and `abort_bash` ends them all. Queries are answered at once, also during a run. Closing stdin, or SIGTERM,
+cancels what is running, kills its processes and exits; a second signal only kills the processes and exits.
 
 A prompt that starts with `/name` is replaced by the prompt template `name.md` from `.pi/prompts` in a trusted
 project or `prompts` in the agent directory, with its arguments filled in. The `prompts` setting lists more files
@@ -311,6 +311,11 @@ A request that fails for a reason that may pass, such as an overloaded provider,
 times, after two, four and eight seconds. The `retry` settings change that, and with `retry.provider.maxRetries`
 the request itself is opened again first, as soon as the provider's `retry-after` allows. A reply that failed stays
 in the session, but the model does not see it.
+
+Anthropic forgets a cached prompt after five minutes. As in Pi, the last request is sent again for a single token shortly before
+that, for up to an hour in a run and half an hour after it, when it is likely to save at least 5 cents. `"cacheWarming"` in the
+agent directory's settings can be `"idle"`, the default, `"streaming"` for only while a run goes on, or `"off"`;
+`notices.cacheWarming` shows what it costs, and `promptCache` in `models.json` says how long another provider keeps prompts.
 
 When the context is nearly full, a summary replaces its older messages. That also happens, once, when the
 provider finds a request too long or cuts the reply short, and the model is then asked again.
