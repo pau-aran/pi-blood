@@ -1,0 +1,113 @@
+/// The `ls` built-in tool: lists one directory's entries sorted alphabetically.
+namespace pi_blood.coding_agent.ls_tool
+
+const DEFAULT_LIMIT: u64 = 500
+const MAX_BYTES: u64 = 50 * 1024
+
+pub fn spec() -> pi_blood.ai.message.ToolSpec {
+    pi_blood.ai.message.ToolSpec {
+        name: "ls",
+        description: "List directory contents sorted alphabetically, adding '/' to directories and including dotfiles. Output stops at 500 entries or 50KB.",
+        parameters: r#"{"type":"object","properties":{"path":{"type":"string","description":"Directory to list (default: current directory)"},"limit":{"type":"integer","description":"Maximum number of entries to return (default: 500)"}},"required":[]}"#,
+    }
+}
+
+pub fn run(cwd: str, arguments: std.json.Value) -> str needs { std.sys.Fs } fails { pi_blood.coding_agent.file_tools.ToolError } {
+    let dir = resolve_dir(cwd, arguments)?
+    let limit = count_argument(arguments, "limit", DEFAULT_LIMIT)?
+    let entries = read_entries(dir)?
+    if entries.is_empty() { return "(empty directory)" }
+    format_entries(dir, mut entries, limit)
+}
+
+priv fn resolve_dir(cwd: str, arguments: std.json.Value) -> str fails { pi_blood.coding_agent.file_tools.ToolError } {
+    let .Some(value) = arguments.get_view("path") else { return cwd.clone() }
+    if value.is_null() { return cwd.clone() }
+    let .Some(path) = value.as_str() else {
+        fail pi_blood.coding_agent.file_tools.ToolError { message: "path must be a string." }
+    }
+    if path.is_empty() { return cwd.clone() }
+    std.path.join(cwd, path)
+}
+
+priv fn count_argument(arguments: std.json.Value, key: str, fallback: u64) -> u64 fails { pi_blood.coding_agent.file_tools.ToolError } {
+    let .Some(value) = arguments.get_view(key) else { return fallback }
+    if value.is_null() { return fallback }
+    let count = value.as_u64() ?? 0
+    if count == 0 { fail pi_blood.coding_agent.file_tools.ToolError { message: "$key must be a positive integer." } }
+    count
+}
+
+priv fn read_entries(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { pi_blood.coding_agent.file_tools.ToolError } {
+    let stat = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dir))? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail pi_blood.coding_agent.file_tools.ToolError { message: "Path not found: $dir" },
+        std.sys.IoError { kind, path } => fail pi_blood.coding_agent.file_tools.ToolError { message: "$path: ${kind.message()}" },
+    }
+    if !(stat.kind is .Dir) {
+        fail pi_blood.coding_agent.file_tools.ToolError { message: "Not a directory: $dir" }
+    }
+    try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { kind, path } => fail pi_blood.coding_agent.file_tools.ToolError { message: "$path: ${kind.message()}" },
+    }
+}
+
+priv fn format_entries(dir: str, mut entries: Vec<std.sys.DirEntry>, limit: u64) -> str needs { std.sys.Fs } {
+    entries.sort_by { a, b => cmp_ascii_ci(a.name, b.name) }
+    let out = ""
+    let shown: u64 = 0
+    let hit_limit = false
+    let hit_bytes = false
+    for entry in entries {
+        if shown >= limit {
+            hit_limit = true
+            break
+        }
+        let line = format_entry(dir, entry)
+        let gap = if shown > 0 { "\n" } else { "" }
+        if out.len() + gap.len() + line.len() > MAX_BYTES {
+            hit_bytes = true
+            break
+        }
+        out.push(gap)
+        out.push(line)
+        shown += 1
+    }
+    append_notice(mut out, shown, entries.len(), limit, hit_limit, hit_bytes)
+    out
+}
+
+priv fn format_entry(dir: str, entry: std.sys.DirEntry) -> str needs { std.sys.Fs } {
+    let is_dir = entry.kind is .Dir || (entry.kind is .Symlink && symlink_is_dir(dir, entry.name))
+    if is_dir { "${entry.name}/" } else { entry.name.clone() }
+}
+
+priv fn symlink_is_dir(dir: str, name: str) -> bool needs { std.sys.Fs } {
+    let target = std.path.join(dir, name)
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(target)) {
+        .Ok(stat) => stat.kind is .Dir,
+        .Err(_) => false,
+    }
+}
+
+priv fn append_notice(mut out: str, shown: u64, total: u64, limit: u64, hit_limit: bool, hit_bytes: bool) {
+    if hit_limit {
+        out.push("\n\n[$limit entries limit reached. Use limit=${limit * 2} for more]")
+    } else if hit_bytes {
+        out.push("\n\n[50KB limit reached. Showing $shown of $total entries]")
+    }
+}
+
+priv fn cmp_ascii_ci(a: str, b: str) -> std.Ordering {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        let la = ascii_lower(a.byte(i))
+        let lb = ascii_lower(b.byte(i))
+        if la != lb { return la.cmp(lb) }
+    }
+    if a.len() != b.len() { return a.len().cmp(b.len()) }
+    a.cmp(b)
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
