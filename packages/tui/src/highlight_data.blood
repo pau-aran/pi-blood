@@ -1,0 +1,279 @@
+/// Reads JSON, YAML, TOML and SQL.
+namespace pi_blood.tui
+
+/// The end of a plain number such as `-1.5e3` or `0x1F`, or `at`.
+priv fn plain_number_end(text: str, at: u64, end: u64) -> u64 { number_end(text, at, end, .Go) }
+
+priv fn read_json(text: str, mut tokens: Vec<Token>) {
+    let end = text.len()
+    let at: u64 = 0
+    // The brackets that are open; a key can only be in a brace.
+    let open: Vec<u8> = []
+    while at < end {
+        let c = text.byte(at)
+        let next = std.num.max(at + 1, comment_end(text, at, end, .Go))
+        if next > at + 1 {
+            paint(mut tokens, at, next, .Comment)
+        } else if c == '"' {
+            next = quote_end(text, at, end, "\"")
+            let is_key = !open.is_empty() && open[open.len() - 1] == '{' && byte_at(text, skip_blank(text, next, end)) == ':'
+            paint(mut tokens, at, next, if is_key { .Variable } else { .Quoted })
+        } else if c is '{' | '[' {
+            open.push(c)
+        } else if c is '}' | ']' {
+            let _ = open.pop() ?? 0
+        } else if plain_number_end(text, at, end) > at {
+            next = plain_number_end(text, at, end)
+            paint(mut tokens, at, next, .Number)
+        } else if is_word(c) {
+            next = skip_word(text, at, end)
+            if text[at..next] is "true" | "false" | "null" { paint(mut tokens, at, next, .Number) }
+        }
+        at = next
+    }
+}
+
+/// The end of the key at `at` with its colon, or `at` if there is none before `end`.
+priv fn yaml_key_end(text: str, at: u64, end: u64) -> u64 {
+    if at >= end { return at }
+    let c = text.byte(at)
+    if c is '"' | '\'' {
+        let close = quote_end(text, at, end, if c == '"' { "\"" } else { "'" })
+        return if byte_at(text, close) == ':' && close < end { close + 1 } else { at }
+    }
+    if !is_word(c) { return at }
+    let i = at
+    let found = at
+    while i < end && (is_word(text.byte(i)) || text.byte(i) is ' ' | ':' | '/' | '.' | '-') {
+        i += 1
+        if text.byte(i - 1) == ':' && (i == end || text.byte(i) is ' ' | '\t') { found = i }
+    }
+    found
+}
+
+priv fn read_yaml(text: str, mut tokens: Vec<Token>) {
+    let at: u64 = 0
+    while at < text.len() {
+        let end = line_end(text, at, text.len())
+        let indent = indent_of(text[at..end])
+        let i = at + indent
+        if text[at..end].trim_end() == "---" {
+            paint(mut tokens, at, at + 3, .Meta)
+            at = end + 1
+            continue
+        }
+        while i + 1 < end && text.byte(i) == '-' && text.byte(i + 1) == ' ' { i = skip_blank(text, i, end) + 1 + indent_of(text[i + 1..end]) }
+        let key = yaml_key_end(text, i, end)
+        paint(mut tokens, i, key, .Variable)
+        i = skip_blank(text, key, end)
+        at = read_yaml_value(text, mut tokens, i, end, indent) + 1
+    }
+}
+
+/// Marks the value at `at`, whose line ends at `end`, and returns where it ends: below for a text of several lines.
+priv fn read_yaml_value(text: str, mut tokens: Vec<Token>, from: u64, first_end: u64, indent: u64) -> u64 {
+    let at = from
+    let end = first_end
+    if at < end && text.byte(at) is '|' | '>' && text[at..end].trim_end().len() <= 3 {
+        // The lines that are further in belong to it.
+        let stop = end
+        while stop < text.len() {
+            let next = line_end(text, stop + 1, text.len())
+            let line = text[stop + 1..next].clone()
+            if !is_empty_line(line) && indent_of(line) <= indent { break }
+            stop = next
+        }
+        paint(mut tokens, at, stop, .Quoted)
+        return stop
+    }
+    let depth: u64 = 0
+    while at < end {
+        let c = text.byte(at)
+        let next = at + 1
+        if c == ' ' {
+            at = next
+            continue
+        }
+        if c == '#' && (at == 0 || text.byte(at - 1) is ' ' | '\n') {
+            paint(mut tokens, at, end, .Comment)
+            return end
+        }
+        if c is '"' | '\'' {
+            next = quote_end(text, at, text.len(), if c == '"' { "\"" } else { "'" })
+            let is_key = depth > 0 && byte_at(text, next) == ':'
+            if is_key { next += 1 }
+            paint(mut tokens, at, next, if is_key { .Variable } else { .Quoted })
+            if next > end { end = line_end(text, next, text.len()) }
+        } else if c is '[' | '{' {
+            depth += 1
+        } else if c is ']' | '}' | ',' && (depth > 0 || at == from) {
+            if c != ',' { depth = depth.saturating_sub(1) }
+        } else if c is '&' | '*' && at == from && is_word(byte_at(text, at + 1)) && !is_digit(byte_at(text, at + 1)) && is_empty_line(text[skip_word(text, at + 1, end)..end]) {
+            next = skip_word(text, at + 1, end)
+            paint(mut tokens, at, next, .Meta)
+        } else if c == '!' && at == from {
+            while next < end && text.byte(next) != ' ' { next += 1 }
+            paint(mut tokens, at, next, .Kind)
+            next += indent_of(text[next..end])
+            if next < end && text.byte(next) is '|' | '>' { return read_yaml_value(text, mut tokens, next, end, indent) }
+        } else {
+            let key = if depth > 0 { flow_key_end(text, at, end) } else { at }
+            if key > at {
+                next = key
+                paint(mut tokens, at, next, .Variable)
+            } else {
+                next = scalar_end(text, at, end, depth > 0)
+                read_scalar(text, mut tokens, at, next)
+            }
+        }
+        at = next
+        // A list or a map may go on below.
+        if at >= end && depth > 0 && end < text.len() {
+            at = end + 1
+            end = line_end(text, at, text.len())
+        }
+    }
+    end
+}
+
+/// The key of a map in braces, which ends at its first colon.
+priv fn flow_key_end(text: str, at: u64, end: u64) -> u64 {
+    let i = at
+    while i < end && (is_word(text.byte(i)) || text.byte(i) is ' ' | '/' | '.' | '-') { i += 1 }
+    if i > at && byte_at(text, i) == ':' && (i + 1 >= end || text.byte(i + 1) == ' ') { i + 1 } else { at }
+}
+
+/// Where a text without quotes ends: before a comment, or in a list before the next mark.
+priv fn scalar_end(text: str, at: u64, end: u64, is_in_list: bool) -> u64 {
+    let i = at + 1
+    while i < end && !(is_in_list && text.byte(i) is ',' | ']' | '}' | '[' | '{') && !(text.byte(i) == '#' && text.byte(i - 1) == ' ') { i += 1 }
+    i
+}
+
+priv fn read_scalar(text: str, mut tokens: Vec<Token>, at: u64, end: u64) {
+    paint(mut tokens, at, end, .Quoted)
+    let word = text[at..end].trim()
+    if word is "true" | "false" | "yes" | "no" | "null" | "True" | "False" | "Yes" | "No" | "Null" | "TRUE" | "FALSE" | "YES" | "NO" | "NULL" {
+        paint(mut tokens, at, end, .Number)
+        return
+    }
+    if word.starts_with("<<:") {
+        // What a map takes over from another.
+        let name = skip_blank(text, at + 3, end)
+        if byte_at(text, name) == '*' { paint(mut tokens, name, end, .Meta) }
+        return
+    }
+    let i = at
+    while i < end {
+        let next = plain_number_end(text, i, end)
+        if next > i && !is_word(byte_at(text, next)) { paint(mut tokens, i, next, .Number) }
+        let start = i
+        while i < end && text.byte(i) != ' ' { i += 1 }
+        if text.byte(start) == '!' { paint(mut tokens, start, i, .Kind) }
+        while i < end && text.byte(i) == ' ' { i += 1 }
+    }
+    let next = plain_number_end(text, at, end)
+    // A date, with or without a time.
+    if next == at + 4 && byte_at(text, next) == '-' && is_digit(byte_at(text, next + 1)) {
+        while next < end && text.byte(next) != ' ' { next += 1 }
+        paint(mut tokens, at, next, .Number)
+    }
+}
+
+priv fn read_toml(text: str, mut tokens: Vec<Token>) {
+    let end = text.len()
+    let at: u64 = 0
+    // How many lists are open: a line in one is not a key or a section.
+    let depth: u64 = 0
+    while at < end {
+        if depth == 0 && is_first_on_line(text, at) {
+            at = skip_blank(text, at, end)
+            if at >= end { break }
+            let line = line_end(text, at, end)
+            if text.byte(at) == '[' {
+                at = past(text, at, line, "]")
+                continue
+            }
+            let key = if text.byte(at) is '"' | '\'' { quote_end(text, at, line, if text.byte(at) == '"' { "\"" } else { "'" }) } else { at }
+            while key < line && (is_word(text.byte(key)) || text.byte(key) is '-' | '.' | '"' | '\'') { key += 1 }
+            if key > at && byte_at(text, skip_blank(text, key, line)) == '=' {
+                paint(mut tokens, at, key, .Variable)
+                at = key
+                continue
+            }
+        }
+        let c = text.byte(at)
+        let next = at + 1
+        if c is '#' | ';' {
+            next = line_end(text, at, end)
+            paint(mut tokens, at, next, .Comment)
+        } else if c is '"' | '\'' {
+            let mark = if c == '"' { "\"" } else { "'" }
+            next = quote_end(text, at, end, if has_at(text, at, mark.repeat(3)) { mark.repeat(3) } else { mark })
+            paint(mut tokens, at, next, .Quoted)
+        } else if c is '[' | '{' {
+            depth += 1
+        } else if c is ']' | '}' {
+            depth = depth.saturating_sub(1)
+        } else if c == '$' {
+            next = if byte_at(text, at + 1) == '{' { past(text, at, end, "}") } else { skip_word(text, at + 1, end) }
+            paint(mut tokens, at, next, .Variable)
+        } else if is_digit(c) {
+            next = skip_digits(text, at, end, true)
+            if byte_at(text, next) == '.' && is_digit(byte_at(text, next + 1)) { next = skip_digits(text, next + 1, end, true) }
+            paint(mut tokens, at, next, .Number)
+            next = skip_word(text, next, end)
+        } else if is_word(c) {
+            next = skip_word(text, at, end)
+            if text[at..next] is "true" | "false" | "yes" | "no" | "on" | "off" { paint(mut tokens, at, next, .Number) }
+        }
+        at = next
+    }
+}
+
+priv fn read_sql(text: str, mut tokens: Vec<Token>) {
+    let end = text.len()
+    let at: u64 = 0
+    while at < end {
+        let c = text.byte(at)
+        let next = at + 1
+        if has_at(text, at, "--") {
+            next = line_end(text, at, end)
+            paint(mut tokens, at, next, .Comment)
+        } else if has_at(text, at, "/*") {
+            next = past(text, at, end, "*/")
+            paint(mut tokens, at, next, .Comment)
+        } else if c == '\'' {
+            next = past(text, at + 1, end, "'")
+            paint(mut tokens, at, next, .Quoted)
+        } else if c is '"' | '`' {
+            next = past(text, at + 1, end, if c == '"' { "\"" } else { "`" })
+        } else if c == '@' && is_word(byte_at(text, at + 1)) {
+            next = skip_word(text, at + 1, end)
+            paint(mut tokens, at, next, .Variable)
+        } else if plain_number_end(text, at, end) > at {
+            next = plain_number_end(text, at, end)
+            if byte_at(text, next - 1) == 'i' { next -= 1 }
+            paint(mut tokens, at, next, .Number)
+            next = skip_word(text, next, end)
+        } else if is_word(c) {
+            next = skip_word(text, at, end)
+            let word = lowered(text[at..next].clone())
+            let after = skip_blank(text, next, end)
+            let second = lowered(text[after..skip_word(text, after, end)].clone())
+            if (word == "double" && second == "precision") || (word == "character" && second == "varying") {
+                next = after + second.len()
+                paint(mut tokens, at, next, .Kind)
+            } else if is_listed(SQL_KINDS, word) || (is_listed(SQL_CALLS, word) && byte_at(text, after) == '(') {
+                paint(mut tokens, at, next, .Kind)
+            } else if word is "true" | "false" | "unknown" {
+                paint(mut tokens, at, next, .Number)
+            } else if is_listed(SQL_WORDS, word) && !(byte_at(text, next) == '.') {
+                paint(mut tokens, at, next, .Keyword)
+            }
+        } else if c is '-' | '+' | '*' | '/' | '=' | '%' | '^' | '~' | '|' | '&' | '<' | '>' | '!' {
+            paint(mut tokens, at, next, .Operator)
+        }
+        at = next
+    }
+}

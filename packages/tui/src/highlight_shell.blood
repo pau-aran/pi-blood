@@ -1,0 +1,178 @@
+/// Reads shell scripts and what a terminal shows.
+namespace pi_blood.tui
+
+priv fn read_shell(text: str, mut tokens: Vec<Token>, from: u64, end: u64) {
+    let at = from
+    if from == 0 && has_at(text, 0, "#!") {
+        at = line_end(text, 0, end)
+        paint(mut tokens, 0, at, .Meta)
+    }
+    while at < end {
+        let c = text.byte(at)
+        let next = at + 1
+        if c == '\\' {
+            next = at + 2
+        } else if c == '#' {
+            next = line_end(text, at, end)
+            paint(mut tokens, at, next, .Comment)
+        } else if c == '\'' {
+            next = past(text, at + 1, end, "'")
+            paint(mut tokens, at, next, .Quoted)
+        } else if c == '"' {
+            next = read_shell_quote(text, mut tokens, at, end)
+        } else if c == '$' {
+            next = read_dollar(text, mut tokens, at, end)
+        } else if has_at(text, at, "<<") && byte_at(text, at + 2) != '<' {
+            next = read_here(text, mut tokens, at, end)
+        } else if is_word(c) {
+            next = read_shell_word(text, mut tokens, at, end)
+        }
+        at = next
+    }
+}
+
+priv fn read_shell_word(text: str, mut tokens: Vec<Token>, at: u64, end: u64) -> u64 {
+    let next = at
+    while next < end && (is_word(text.byte(next)) || text.byte(next) is '.' | '-') { next += 1 }
+    while text.byte(next - 1) is '.' | '-' { next -= 1 }
+    // `name() {` declares a function.
+    let open = skip_blank(text, next, end)
+    if byte_at(text, open) == '(' && open < end {
+        let close = skip_blank(text, open + 1, end)
+        if byte_at(text, close) == ')' && byte_at(text, skip_blank(text, close + 1, end)) == '{' {
+            let name = next
+            while name > at && is_word(text.byte(name - 1)) { name -= 1 }
+            paint(mut tokens, name, next, .Function)
+            return next
+        }
+    }
+    let word = text[at..next].clone()
+    let token: Token = if is_listed(SHELL_WORDS, word) { .Keyword } else if word is "true" | "false" { .Number } else if is_listed(SHELL_KINDS, word) { .Kind } else { .Plain }
+    if token != .Plain { paint(mut tokens, at, next, token) }
+    next
+}
+
+/// Text in `"`, with the variables and commands in it.
+priv fn read_shell_quote(text: str, mut tokens: Vec<Token>, at: u64, end: u64) -> u64 {
+    paint(mut tokens, at, at + 1, .Quoted)
+    let i = at + 1
+    while i < end {
+        let c = text.byte(i)
+        let next = i + 1
+        if c == '$' {
+            next = if byte_at(text, i + 1) == '(' { read_quoted_command(text, mut tokens, i, end) } else { read_dollar(text, mut tokens, i, end) }
+            if next > i + 1 {
+                i = next
+                continue
+            }
+        }
+        if c == '\\' { next = std.num.min(i + 2, end) }
+        paint(mut tokens, i, next, .Quoted)
+        i = next
+        if c == '"' { break }
+    }
+    i
+}
+
+/// A command in quotes, where only the texts and variables in it stand out.
+priv fn read_quoted_command(text: str, mut tokens: Vec<Token>, at: u64, end: u64) -> u64 {
+    if byte_at(text, at + 2) == '(' { return read_dollar(text, mut tokens, at, end) }
+    let i = at
+    while i < end {
+        let c = text.byte(i)
+        let next = i + 1
+        if c == '\\' {
+            next = std.num.min(i + 2, end)
+        } else if c == '"' {
+            i = read_shell_quote(text, mut tokens, i, end)
+            continue
+        }
+        paint(mut tokens, i, next, .Plain)
+        i = next
+        if c == ')' { break }
+    }
+    i
+}
+
+/// `$name`, `${name}`, `$(command)` or `$((sum))`; one byte if it is none of them.
+priv fn read_dollar(text: str, mut tokens: Vec<Token>, at: u64, end: u64) -> u64 {
+    let c = byte_at(text, at + 1)
+    if at + 1 >= end { return end }
+    if c == '{' {
+        let next = closing_end(text, at + 1, end) ?? end
+        paint(mut tokens, at, next, .Variable)
+        return next
+    }
+    if c == '(' {
+        let next = command_end(text, at + 1, end)
+        paint(mut tokens, at, next, .Plain)
+        if byte_at(text, at + 2) != '(' {
+            read_shell(text, mut tokens, at + 2, if text.byte(next - 1) == ')' { next - 1 } else { next })
+            return next
+        }
+        let i = at + 3
+        while i < next {
+            let stop = std.num.max(i + 1, skip_word(text, i, next))
+            if is_digit(text.byte(i)) { paint(mut tokens, i, stop, .Number) }
+            i = stop
+        }
+        return next
+    }
+    if !(is_word(c) || c is '#' | '@') { return at + 1 }
+    let next = skip_word(text, at + 2, end)
+    if byte_at(text, next) != '$' || next >= end { paint(mut tokens, at, next, .Variable) }
+    next
+}
+
+/// The byte after the `)` of the command that opens at `at`.
+priv fn command_end(text: str, at: u64, end: u64) -> u64 {
+    let depth: u64 = 0
+    let i = at
+    while i < end {
+        let c = text.byte(i)
+        if c == '\'' {
+            i = past(text, i + 1, end, "'")
+            continue
+        }
+        if c == '(' { depth += 1 }
+        if c == ')' {
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        }
+        i += if c == '\\' { 2 } else { 1 }
+    }
+    end
+}
+
+/// Text given to a command up to a line with its name. With the name in quotes it is read as more commands.
+priv fn read_here(text: str, mut tokens: Vec<Token>, at: u64, end: u64) -> u64 {
+    let name = if byte_at(text, at + 2) == '-' { at + 3 } else { at + 2 }
+    while name < end && text.byte(name) == ' ' { name += 1 }
+    let name_end = skip_word(text, name, end)
+    if name_end == name || is_digit(text.byte(name)) { return name }
+    let tag = text[name..name_end].clone()
+    let i = line_end(text, name_end, end)
+    while i < end {
+        let next = line_end(text, i + 1, end)
+        i = next
+        if next > 0 && text[..next].ends_with(tag) && is_first_on_line(text, next - tag.len()) { break }
+    }
+    paint(mut tokens, name, i, .Quoted)
+    i
+}
+
+/// Lines that start with a prompt are commands; the rest is what they printed.
+priv fn read_console(text: str, mut tokens: Vec<Token>) {
+    let at: u64 = 0
+    while at < text.len() {
+        let end = line_end(text, at, text.len())
+        let i = at
+        while i < end && i < at + 3 && text.byte(i) == ' ' { i += 1 }
+        while i < end && (is_word(text.byte(i)) || text.byte(i) is '@' | '-' | '[' | ']' | '(' | ')' | '/' | '~' | '.' | ':') { i += 1 }
+        if i < end && text.byte(i) is '$' | '>' | '%' | '#' {
+            paint(mut tokens, at, i + 1, .Meta)
+            read_shell(text, mut tokens, i + 1, end)
+        }
+        at = end + 1
+    }
+}

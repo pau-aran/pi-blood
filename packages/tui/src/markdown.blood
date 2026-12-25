@@ -1,0 +1,291 @@
+/// Lays Markdown out as rows, the way Pi does: marks of headings from the third level on, fences and
+/// list markers stay visible, links show their address, and a table has a frame.
+namespace pi_blood.tui
+
+/// How each part of a Markdown text looks. The syntax styles are for code in a known language.
+pub struct MarkdownStyles {
+    pub heading: tui.Style = tui.Style {},
+    pub link: tui.Style = tui.Style {},
+    pub link_url: tui.Style = tui.Style {},
+    pub code: tui.Style = tui.Style {},
+    pub code_block: tui.Style = tui.Style {},
+    pub fence: tui.Style = tui.Style {},
+    pub quote: tui.Style = tui.Style {},
+    pub quote_border: tui.Style = tui.Style {},
+    pub rule: tui.Style = tui.Style {},
+    pub list_bullet: tui.Style = tui.Style {},
+    pub syntax: SyntaxStyles = SyntaxStyles {},
+}
+
+/// Whose text it is.
+@derive(Copy)
+pub enum MarkdownVoice {
+    /// The model's, in the terminal's own color.
+    Reply,
+    /// The user's: list markers and backslashes stay as typed.
+    Prompt { style: tui.Style },
+    /// The model's thinking, in italics.
+    Thinking { style: tui.Style },
+}
+
+priv const QUOTE_BAR: str = "│ "
+priv const MAX_RULE: u64 = 80
+priv const MAX_WORD: u64 = 30
+priv const CODE_INDENT: str = "  "
+
+/// What marks around a text add to it.
+@derive(Copy)
+priv struct Emphasis { priv bold: bool = false, priv italic: bool = false, priv underline: bool = false, priv strike: bool = false }
+
+/// How to write the text of a block.
+@derive(Copy)
+priv struct Voice {
+    /// The color and the marks of plain text, if it has its own.
+    priv ink: tui.Style = tui.Style {},
+    /// Whether every piece of plain text takes `ink`, or only what follows a mark.
+    priv is_applied: bool = false,
+    priv is_restored: bool = false,
+    /// What a row starts with.
+    priv start: tui.Style = tui.Style {},
+    priv around: Emphasis = Emphasis {},
+}
+
+/// A line being written, with the style that the next text gets.
+priv struct Pen { priv lines: Vec<Vec<StyledText>>, priv style: tui.Style, priv around: Emphasis }
+
+priv struct Page { priv styles: MarkdownStyles, priv definitions: Vec<Definition>, priv keeps_marks: bool }
+
+/// Adds `text` as rows.
+pub fn push_markdown(mut r: StyledRows, text: str, styles: MarkdownStyles = MarkdownStyles {}, spoken: MarkdownVoice = .Reply) {
+    let clean = printable_lines(text)
+    if clean.trim().is_empty() { return }
+    let (voice, keeps_marks) = match spoken {
+        .Reply => (Voice {}, false),
+        .Prompt(style) => (Voice { ink: style, is_applied: true, is_restored: true }, true),
+        .Thinking(style) => (Voice { ink: tui.Style { italic: true, ..style }, is_applied: true, is_restored: true }, false),
+    }
+    let state = BlockState {}
+    let blocks: Vec<Block> = []
+    read_blocks(clean.split("\n"), mut state, mut blocks)
+    drop_comments(mut blocks)
+    let page = Page { styles: styles.clone(), definitions: state.definitions, keeps_marks }
+    for line in blocks_lines(page, blocks, r.width, voice) {
+        r.rows.append_move(wrap_styled(line, r.width))
+    }
+}
+
+priv fn blocks_lines(page: Page, blocks: Vec<Block>, width: u64, voice: Voice) -> Vec<Vec<StyledText>> {
+    let out: Vec<Vec<StyledText>> = []
+    for i in 0..blocks.len() {
+        let next: Option<BlockKind> = if i + 1 < blocks.len() { .Some(blocks[i + 1].kind) } else { .None }
+        out.append_move(block_lines(page, blocks[i], width, next, voice))
+    }
+    out
+}
+
+/// The lines of a block, with an empty one below it where the text has none but one belongs.
+priv fn block_lines(page: Page, block: Block, width: u64, next: Option<BlockKind>, voice: Voice) -> Vec<Vec<StyledText>> {
+    let styles = page.styles
+    let has_gap = next is .Some(kind) && kind != .Blank
+    let out: Vec<Vec<StyledText>> = match block.kind {
+        .Blank => [[]],
+        .Definition => [],
+        .Heading => heading_lines(page, block, voice),
+        .Paragraph | .Line => inline_lines(page, block.text, voice),
+        .Html => {
+            let pen = new_pen(voice)
+            write_text(mut pen, without_comments(block.text).trim(), voice)
+            pen.lines
+        },
+        .Rule => [[styled("─".repeat(std.num.min(width, MAX_RULE)), over(voice.start, styles.rule))]],
+        .Code => code_lines(styles, block, voice),
+        .List => list_lines(page, block, 0, width, voice),
+        .Quote => quote_lines(page, block, width, voice),
+        .Table => table_lines(page, block, width, voice),
+    }
+    let adds_gap = match block.kind {
+        .Heading | .Code | .Quote | .Rule | .Table => has_gap,
+        .Paragraph => has_gap && next != .Some(.List),
+        .Blank | .Definition | .Line | .Html | .List => false,
+    }
+    if adds_gap { out.push([]) }
+    out
+}
+
+priv fn styled(text: str, style: tui.Style) -> StyledText { StyledText { text: text.clone(), style } }
+
+/// `style` with the color of `ink`, and nothing else of it.
+priv fn over(style: tui.Style, ink: tui.Style) -> tui.Style { tui.Style { foreground: ink.foreground, dim: ink.dim, ..style } }
+
+priv fn new_pen(voice: Voice) -> Pen { Pen { lines: [[]], style: voice.start, around: voice.around } }
+
+/// Writes `text` in the style of the pen.
+priv fn write_raw(mut pen: Pen, text: str) {
+    let parts = text.split("\n")
+    for i in 0..parts.len() {
+        if i > 0 { pen.lines.push([]) }
+        let last = pen.lines.len() - 1
+        // An empty line of a text is not the same as a gap between two blocks: a quote may not drop it.
+        if !parts[i].is_empty() || i > 0 { pen.lines[last].push(styled(parts[i], pen.style)) }
+    }
+}
+
+/// Writes plain text, which can have an ink of its own; the pen has the terminal's color after it.
+priv fn write_text(mut pen: Pen, text: str, voice: Voice) {
+    if !voice.is_applied { write_raw(mut pen, text); return }
+    take_ink(mut pen, voice.ink)
+    write_raw(mut pen, text)
+    pen.style = tui.Style { bold: pen.around.bold, italic: pen.around.italic, underline: pen.around.underline, strike: pen.style.strike }
+}
+
+priv fn take_ink(mut pen: Pen, ink: tui.Style) {
+    pen.style = tui.Style {
+        bold: pen.style.bold || ink.bold, italic: pen.style.italic || ink.italic, underline: pen.style.underline || ink.underline, ..over(pen.style, ink)
+    }
+}
+
+priv fn inline_lines(page: Page, text: str, voice: Voice) -> Vec<Vec<StyledText>> {
+    let pen = new_pen(voice)
+    write_spans(mut pen, page, parse_inline(text, page.definitions), voice)
+    pen.lines
+}
+
+priv fn write_spans(mut pen: Pen, page: Page, spans: Vec<Span>, voice: Voice) {
+    // A comment between two spaces leaves only one of them.
+    let drops_space = false
+    for i in 0..spans.len() {
+        let was_dropping = std.mem.replace(mut drops_space, false)
+        let is_mark = !(spans[i] is .Text(_) | .Escaped(_) | .Html(_) | .Comment(_) | .Break)
+        match spans[i] {
+            .Text(text) => write_text(mut pen, if was_dropping { text.trim_start() } else { text.clone() }, voice),
+            .Escaped(text) => write_text(mut pen, if page.keeps_marks { "\\$text" } else { text.clone() }, voice),
+            .Html(text) => write_text(mut pen, text, voice),
+            .Comment(after_space) => drops_space = after_space,
+            .Break => pen.lines.push([]),
+            .Code(text) => {
+                pen.style = over(pen.style, page.styles.code)
+                write_raw(mut pen, text)
+                pen.style = over(pen.style, tui.Style {})
+            },
+            .Strong(inner) => {
+                let was = pen.around.bold
+                pen.around.bold = true
+                pen.style.bold = true
+                write_spans(mut pen, page, inner, voice)
+                pen.around.bold = was
+                pen.style.bold = was
+            },
+            .Emphasis(inner) => {
+                let was = pen.around.italic
+                pen.around.italic = true
+                pen.style.italic = true
+                write_spans(mut pen, page, inner, voice)
+                pen.around.italic = was
+                pen.style.italic = was
+            },
+            .Strike(inner) => {
+                let was = pen.around.strike
+                pen.around.strike = true
+                pen.style.strike = true
+                write_spans(mut pen, page, inner, voice)
+                pen.around.strike = was
+                pen.style.strike = was
+            },
+            .Link { spans: inner, name, address } => write_link(mut pen, page, inner, name, address, voice),
+        }
+        // The text after a mark takes up the ink of the text before it.
+        if is_mark && voice.is_restored && i + 1 < spans.len() { take_ink(mut pen, voice.ink) }
+    }
+}
+
+/// Only an address that a terminal can open looks like a link.
+priv fn write_link(mut pen: Pen, page: Page, inner: Vec<Span>, name: str, address: str, voice: Voice) {
+    let lower = std.text.ascii_lower_str(address)
+    let opens = lower.starts_with("http:") || lower.starts_with("https:") || lower.starts_with("mailto:") || lower.starts_with("file:")
+    let was = pen.around.underline
+    if opens {
+        pen.style = tui.Style { underline: true, ..over(pen.style, page.styles.link) }
+        pen.around.underline = true
+    }
+    write_spans(mut pen, page, inner, voice)
+    if opens {
+        pen.around.underline = was
+        pen.style = tui.Style { underline: was, ..over(pen.style, tui.Style {}) }
+    }
+    if name != address && "mailto:$name" != address {
+        pen.style = over(pen.style, page.styles.link_url)
+        write_raw(mut pen, " ($address)")
+        pen.style = over(pen.style, tui.Style {})
+    }
+}
+
+priv fn heading_lines(page: Page, block: Block, voice: Voice) -> Vec<Vec<StyledText>> {
+    let ink = tui.Style { bold: true, underline: block.level == 1, ..page.styles.heading }
+    let own = Voice { ink, is_applied: true, is_restored: true, ..voice }
+    let pen = new_pen(own)
+    if block.level >= 3 { write_text(mut pen, "${"#".repeat(block.level)} ", own) }
+    write_spans(mut pen, page, parse_inline(block.text, page.definitions), own)
+    pen.lines
+}
+
+/// Code between its fences, each line indented.
+priv fn code_lines(styles: MarkdownStyles, block: Block, voice: Voice) -> Vec<Vec<StyledText>> {
+    let fence = over(voice.start, styles.fence)
+    let out: Vec<Vec<StyledText>> = [[styled("```${block.language}", fence)]]
+    for parts in highlight_code(block.lines, block.language, styles.code_block, styles.syntax) {
+        let line: Vec<StyledText> = [styled(CODE_INDENT, voice.start)]
+        for part in parts { line.push(styled(part.text, tui.Style { italic: part.style.italic || voice.start.italic, bold: part.style.bold, underline: part.style.underline, ..over(voice.start, part.style) })) }
+        out.push(move line)
+    }
+    out.push([styled("```", fence)])
+    out
+}
+
+priv fn list_lines(page: Page, block: Block, depth: u64, width: u64, voice: Voice) -> Vec<Vec<StyledText>> {
+    let out: Vec<Vec<StyledText>> = []
+    let indent = "    ".repeat(depth)
+    for i in 0..block.items.len() {
+        let item = block.items[i]
+        let marker = if page.keeps_marks && !item.marker.is_empty() { "${item.marker} " } else if block.first is .Some(first) { "${first + i}. " } else { "- " }
+        if item.task is .Some(done) { marker.push(if done { "[x] " } else { "[ ] " }) }
+        let lead = columns_of(indent) + columns_of(marker)
+        let room = std.num.max(width.saturating_sub(lead), 1)
+        let head: Vec<StyledText> = [styled(indent, voice.start), styled(marker, over(voice.start, page.styles.list_bullet))]
+        let is_first = true
+        for part in item.blocks {
+            if part.kind == .List {
+                out.append_move(list_lines(page, part, depth + 1, width, voice))
+                is_first = false
+                continue
+            }
+            for line in block_lines(page, part, room, .None, voice) {
+                for row in wrap_styled(line, room) {
+                    let lined: Vec<StyledText> = if is_first { head.clone() } else { [styled(" ".repeat(lead), voice.start)].to_vec() }
+                    lined.append_move(row.clone())
+                    out.push(move lined)
+                    is_first = false
+                }
+            }
+        }
+        if is_first { out.push(head) }
+        if block.is_loose && i + 1 < block.items.len() { out.push([]) }
+    }
+    out
+}
+
+priv fn quote_lines(page: Page, block: Block, width: u64, voice: Voice) -> Vec<Vec<StyledText>> {
+    if width < 3 { return blocks_lines(page, block.blocks, width, voice) }
+    let ink = tui.Style { italic: true, ..page.styles.quote }
+    let inner = Voice { ink, is_restored: true, start: ink, around: Emphasis { italic: true } }
+    let lines = blocks_lines(page, block.blocks, width - 2, inner)
+    while lines.len() > 0 && lines[lines.len() - 1].is_empty() { lines.truncate(lines.len() - 1) }
+    let out: Vec<Vec<StyledText>> = []
+    for line in lines {
+        for row in wrap_styled(line, width - 2) {
+            let barred: Vec<StyledText> = [styled(QUOTE_BAR, over(voice.start, page.styles.quote_border))]
+            barred.append_move(row.clone())
+            out.push(move barred)
+        }
+    }
+    out
+}
