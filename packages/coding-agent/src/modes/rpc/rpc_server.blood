@@ -38,7 +38,7 @@ priv linear struct Job { request: pi_blood.coding_agent.rpc.Request, cancel: std
 /// runs is cancelled and its processes are killed first. A signal abandons unread output and
 /// exits with its usual status. Further signals never bypass command cleanup.
 /// Call this before starting any task, as `Signals` asks.
-pub fn run(move conversation: pi_blood.coding_agent.conversation.Conversation, cwd: str)
+pub fn run(move conversation: pi_blood.coding_agent.conversation.Conversation)
     needs {
         http.Client, pi_blood.coding_agent.mcp.Mcp, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio,
         std.tasks.Tasks,
@@ -53,7 +53,7 @@ pub fn run(move conversation: pi_blood.coding_agent.conversation.Conversation, c
     let messages = [message.clone() for message in conversation.messages()]
     let state = std.sync.Mutex.new(pi_blood.coding_agent.rpc.State.new(conversation.model().to_owned(), move session, messages))
     let cancels = std.sync.Mutex.new(new_cancels())
-    let config = conversation.settings.shell.clone()
+    let place = std.sync.Mutex.new(place_of(conversation))
     let shared = std.sync.Mutex.new(move conversation)
     let work_jobs = std.sync.Channel.unbounded<Job>()
     let bash_jobs = std.sync.Channel.unbounded<Job>()
@@ -65,15 +65,15 @@ pub fn run(move conversation: pi_blood.coding_agent.conversation.Conversation, c
     provide { pi_blood.coding_agent.print_mode.InterruptibleOutput(output) } {
         scope {
             let worker = fork {
-                while (try work_jobs.recv()).ok() is .Some(job) { do_work(state, shared, session_ready, move job) }
+                while (try work_jobs.recv()).ok() is .Some(job) { do_work(state, shared, place, session_ready, move job) }
                 running_tasks.count_down()
             }
             let shell = fork {
-                while (try bash_jobs.recv()).ok() is .Some(job) { run_bash(cancels, state, shared, cwd, env, config, move job) }
+                while (try bash_jobs.recv()).ok() is .Some(job) { run_bash(cancels, state, shared, place, env, move job) }
                 running_tasks.count_down()
             }
             let reader = fork {
-                read_commands(state, cancels, work_jobs, bash_jobs, session_ready, output)
+                read_commands(state, shared, place, cancels, work_jobs, bash_jobs, session_ready, output)
                 stop(cancels)
                 std.sync.Channel.close(work_jobs)
                 std.sync.Channel.close(bash_jobs)
@@ -90,10 +90,18 @@ pub fn run(move conversation: pi_blood.coding_agent.conversation.Conversation, c
     for execution in final_state.take_pending_bash() {
         let _ = save_bash_execution(mut final_conversation, execution)
     }
+    let _ = std.sync.Mutex.into_inner(move place)
     close_cancels(std.sync.Mutex.into_inner(move cancels))
     std.sync.Channel.close_drain(move work_jobs) { move job => close_job(move job) }
     std.sync.Channel.close_drain(move bash_jobs) { move job => close_job(move job) }
     std.sync.Channel.release(move session_ready)
+}
+
+/// Where and how `bash` commands run.
+priv struct Place { cwd: str, shell: pi_blood.coding_agent.settings.Shell }
+
+priv fn place_of(conversation: pi_blood.coding_agent.conversation.Conversation) -> Place {
+    Place { cwd: conversation.cwd(), shell: conversation.settings.shell.clone() }
 }
 
 /// A conversation that is not saved has an id too: clients rely on `sessionId`.
@@ -148,22 +156,27 @@ priv fn write(records: Vec<str>) needs { std.sys.Stdio } {
 
 priv fn read_commands(
     state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>,
+    conversation: std.sync.Mutex<pi_blood.coding_agent.conversation.Conversation>,
+    place: std.sync.Mutex<Place>,
     cancels: std.sync.Mutex<Cancels>,
     work_jobs: std.sync.Channel<Job>,
     bash_jobs: std.sync.Channel<Job>,
     session_ready: std.sync.Channel<()>,
     output: std.tasks.CancelSource,
-) needs { std.sys.Stdio } {
+) needs { std.sys.Fs, std.sys.Stdio } {
     let lines = std.io.StdinLineReader.new(std.io.Options { max_line_bytes: 1 << 30 })
     while (lines.next_line_bytes() ?? .None) is .Some(line) {
         try {
             let request = pi_blood.coding_agent.rpc.decode(line)?
+            if answer_early(state, conversation, place, request) is .Some(record) {
+                state.with { _ => write([record.clone()]) }
+                continue
+            }
             let accepted = state.with { mut s =>
                 !output.is_cancelled() && accept(mut s, cancels, request, work_jobs, bash_jobs)
             }
             if output.is_cancelled() { return }
-            // What follows is for the new session.
-            if accepted && request.command is .NewSession { session_ready.recv() ?? () }
+            if accepted && request.command.changes_session() { session_ready.recv() ?? () }
         } catch {
             pi_blood.coding_agent.rpc.Rejected { record } => state.with { _ => write([record.clone()]) },
         }
@@ -193,7 +206,7 @@ priv fn accept(
             enqueue(bash_jobs, Job { request: request.clone(), cancel })
         },
         command => {
-            if command is .NewSession { stop(cancels) }
+            if command.changes_session() { stop(cancels) }
             enqueue(work_jobs, Job { request: request.clone(), cancel: cancels.with { mut c => usable(mut c.work) } })
         },
     }
@@ -226,9 +239,8 @@ priv fn run_bash(
     cancels: std.sync.Mutex<Cancels>,
     state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>,
     conversation: std.sync.Mutex<pi_blood.coding_agent.conversation.Conversation>,
-    cwd: str,
+    place: std.sync.Mutex<Place>,
     env: std.sys.EnvMap,
-    config: pi_blood.coding_agent.settings.Shell,
     move job: Job,
 )
     needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio }
@@ -237,9 +249,10 @@ priv fn run_bash(
         let arguments = std.json.object()
         arguments.push("command", .Str(command.clone()))
         let call = pi_blood.ai.message.ToolCall { id: "", name: "bash", arguments: arguments.finish() }
+        let Place { cwd, shell } = place.with { p => Place { cwd: p.cwd.clone(), shell: p.shell.clone() } }
         let active = cancels.with { c => c.bash.share() }
         if job.cancel.is_cancelled() { active.cancel() }
-        let outcome = provide { std.sys.Env.Fixed(env.clone()) } { pi_blood.coding_agent.bash_tool.run_outcome(call, cwd, active, config) }
+        let outcome = provide { std.sys.Env.Fixed(env.clone()) } { pi_blood.coding_agent.bash_tool.run_outcome(call, cwd, active, shell) }
         active.close()
         cancels.with { mut c =>
             c.pending -= 1
@@ -305,6 +318,7 @@ priv fn save_bash_execution(mut c: pi_blood.coding_agent.conversation.Conversati
 priv fn do_work(
     state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>,
     conversation: std.sync.Mutex<pi_blood.coding_agent.conversation.Conversation>,
+    place: std.sync.Mutex<Place>,
     session_ready: std.sync.Channel<()>,
     move job: Job,
 )
@@ -316,9 +330,14 @@ priv fn do_work(
             .Compact { instructions } => compact(state, mut c, job.request, instructions, job.cancel),
             .SetModel { provider, model_id } => set_model(state, mut c, job.request, "$provider/$model_id"),
             .SetSessionName { name } => set_session_name(state, mut c, job.request, name),
-            .NewSession => {
-                new_session(state, mut c, job.request)
+            .NewSession { .. } | .SwitchSession { .. } | .Fork { .. } | .Clone => {
+                change_session(state, mut c, job.request)
+                place.with { mut p => p = place_of(c) }
                 let _ = session_ready.send(())
+            },
+            .GetForkMessages | .GetEntries { .. } | .GetTree | .ExportHtml { .. } => {
+                let record = session_answer(c.history(), job.request, c.cwd())
+                state.with { _ => write([record.clone()]) }
             },
             _ => while run_agent(state, mut c, job.cancel) {},
         }
@@ -396,26 +415,5 @@ priv fn set_session_name(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>,
     }
     state.with { mut s =>
         write(if problem is .Some(reason) { [request.failed(reason)] } else { s.session_named(request) })
-    }
-}
-
-/// `accept` has cancelled whatever was running.
-priv fn new_session(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, mut c: pi_blood.coding_agent.conversation.Conversation, request: pi_blood.coding_agent.rpc.Request)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio }
-{
-    // The run before it has ended by now, but a `bash` command runs beside this task.
-    wait_until_idle(state)
-    flush_bash(state, mut c)
-    let outcome: Result<pi_blood.coding_agent.rpc.SessionInfo, str> = try {
-        c.new_session()?
-        .Ok(session_info(c))
-    } catch {
-        pi_blood.coding_agent.conversation.ConversationError { message } => .Err(message),
-    }
-    state.with { mut s =>
-        write([match move outcome {
-            .Ok(session) => s.new_session(request, session),
-            .Err(reason) => request.failed(reason),
-        }])
     }
 }

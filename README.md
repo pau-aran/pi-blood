@@ -117,10 +117,18 @@ and events come out as JSON lines on stdout, in the format of
 (echo '{"type":"prompt","message":"Hello"}'; sleep 20) | ./pi_blood --mode rpc --no-session
 ```
 
-It serves `prompt`, `steer`, `follow_up`, `abort`, `new_session`, `compact`, `set_model`,
-`set_session_name`, `get_state`, `get_messages`, `get_last_assistant_text`, `get_session_stats`, `bash` and
-`abort_bash`. Any other command is answered with an error, and so is a prompt with images. During a run,
-`set_model` and `set_session_name` take effect when it ends. Closing stdin, or SIGTERM, cancels
+It serves these commands of [Pi's list](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/rpc-commands.md),
+and answers any other with an error:
+
+- `prompt`, `steer`, `follow_up`, `abort`, `clear_queue`, `compact`
+- `set_model`
+- `get_state`, `get_messages`, `get_last_assistant_text`, `get_session_stats`
+- `new_session`, `switch_session`, `fork`, `clone`, `set_session_name`
+- `get_fork_messages`, `get_entries`, `get_tree`, `export_html`
+- `bash`, `abort_bash`
+
+A prompt with images is refused. During a run, `set_model` and `set_session_name` take effect when it ends, and so
+do queries for entries when the session is not saved. Closing stdin, or SIGTERM, cancels
 what is running, kills its processes and exits. A second signal exits at once.
 
 A prompt that starts with `/name` is replaced by the prompt template `name.md` from `.pi/prompts` in a trusted
