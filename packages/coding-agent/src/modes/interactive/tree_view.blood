@@ -1,0 +1,213 @@
+/// The session's entries as a tree on screen: what is shown of it, and how to move in it.
+namespace pi_blood.coding_agent.interactive
+
+@derive(Copy, Eq)
+priv enum TreeFilter { Default, NoTools, UserOnly, LabeledOnly, All }
+
+/// In the order of the cycle, with the key that switches each on and its name in the settings.
+priv const TREE_FILTERS: [(TreeFilter, str, str); 5] = [
+    (.Default, "app.tree.filter.default", "default"), (.NoTools, "app.tree.filter.noTools", "no-tools"),
+    (.UserOnly, "app.tree.filter.userOnly", "user-only"), (.LabeledOnly, "app.tree.filter.labeledOnly", "labeled-only"),
+    (.All, "app.tree.filter.all", "all"),
+]
+
+priv struct TreeNode {
+    priv id: str,
+    /// Always an earlier node.
+    priv parent: Option<u64>,
+    priv role: pi_blood.coding_agent.session.OutlineRole,
+    priv text: str,
+    priv label: str = "",
+    priv labelled_at: str = "",
+    priv folded: bool = false,
+}
+
+priv struct TreeView {
+    priv nodes: Vec<TreeNode> = [],
+    /// Where the conversation is.
+    priv leaf: Option<u64> = .None,
+    priv filter: TreeFilter = .Default,
+    priv with_times: bool = false,
+}
+
+/// The tree without the nodes that the filter hides: the children of a hidden node are its parent's.
+priv struct Shape { priv up: Vec<Option<u64>>, priv kids: Vec<Vec<u64>>, priv roots: Vec<u64> }
+
+priv fn is_shown(node: TreeNode, filter: TreeFilter) -> bool {
+    match filter {
+        .Default => node.role != .Setting || !node.label.is_empty(),
+        .NoTools => (node.role != .Setting && node.role != .Tool) || !node.label.is_empty(),
+        .UserOnly => node.role == .User,
+        .LabeledOnly => !node.label.is_empty(),
+        .All => true,
+    }
+}
+
+priv fn shape(t: TreeView) -> Shape {
+    let x = Shape { up: [], kids: [[] for _ in t.nodes], roots: [] }
+    for i in 0..t.nodes.len() {
+        x.up.push(if t.nodes[i].parent is .Some(p) { shown_at(t, x, p) } else { .None })
+        if !is_shown(t.nodes[i], t.filter) { continue }
+        if x.up[i] is .Some(p) { x.kids[p].push(i) } else { x.roots.push(i) }
+    }
+    x
+}
+
+/// `node`, or the closest above it that is shown.
+priv fn shown_at(t: TreeView, x: Shape, node: u64) -> Option<u64> {
+    if is_shown(t.nodes[node], t.filter) { .Some(node) } else { x.up[node] }
+}
+
+priv struct TreeStep { node: u64, lead: str, below: str }
+
+/// The items from top to bottom, and the node of each. Only where a branch starts does the tree indent.
+priv fn tree_items(t: TreeView) -> (Vec<pi_blood.tui.PickerItem>, Vec<u64>) {
+    let x = shape(t)
+    let items: Vec<pi_blood.tui.PickerItem> = []
+    let nodes: Vec<u64> = []
+    let current = if t.leaf is .Some(leaf) { shown_at(t, x, leaf) } else { Option<u64>.None }
+    let steps: Vec<TreeStep> = []
+    push_steps(mut steps, x.roots, "")
+    while (try steps.pop()).ok() is .Some(step) {
+        let node = t.nodes[step.node]
+        let mark = if node.folded && !x.kids[step.node].is_empty() { "⊞ " } else { "" }
+        let label = if node.label.is_empty() { "" } else if t.with_times { "[${node.label} ${node.labelled_at}] " } else { "[${node.label}] " }
+        items.push(pi_blood.tui.PickerItem {
+            text: "$label${role_name(node.role)}${node.text}", lead: "${step.lead}$mark", current: current == .Some(step.node),
+        })
+        nodes.push(step.node)
+        if !node.folded { push_steps(mut steps, x.kids[step.node], step.below) }
+    }
+    (items, nodes)
+}
+
+priv fn push_steps(mut steps: Vec<TreeStep>, nodes: Vec<u64>, below: str) {
+    let last = nodes.len().saturating_sub(1)
+    for back in 0..nodes.len() {
+        let i = last - back
+        if nodes.len() == 1 {
+            steps.push(TreeStep { node: nodes[i], lead: below.clone(), below: below.clone() })
+        } else {
+            steps.push(TreeStep { node: nodes[i], lead: "$below${if i == last { "└ " } else { "├ " }}", below: "$below${if i == last { "  " } else { "│ " }}" })
+        }
+    }
+}
+
+priv fn role_name(role: pi_blood.coding_agent.session.OutlineRole) -> str {
+    match role {
+        .User => "you: ",
+        .Assistant | .Tool | .Summary | .Setting => "",
+    }
+}
+
+/// The first node of the unbranched stretch that `node` is in.
+priv fn stretch_start(x: Shape, node: u64) -> u64 {
+    let at = node
+    while x.up[at] is .Some(p) {
+        if x.kids[p].len() != 1 { break }
+        at = p
+    }
+    at
+}
+
+/// Folds the stretch if `node` starts it, or returns the start to go to: its own, or else the one before.
+priv fn fold_or_up(mut t: TreeView, node: u64) -> u64 {
+    let x = shape(t)
+    let start = stretch_start(x, node)
+    if start != node { return start }
+    if !t.nodes[node].folded && !x.kids[node].is_empty() {
+        t.nodes[node].folded = true
+        return node
+    }
+    if x.up[node] is .Some(p) { stretch_start(x, p) } else { node }
+}
+
+/// Unfolds `node`, or returns the start of the next branch or the end of this one.
+priv fn unfold_or_down(mut t: TreeView, node: u64) -> u64 {
+    if t.nodes[node].folded {
+        t.nodes[node].folded = false
+        return node
+    }
+    let x = shape(t)
+    let at = node
+    while x.kids[at].len() == 1 { at = x.kids[at][0] }
+    if x.kids[at].is_empty() { at } else { x.kids[at][0] }
+}
+
+priv fn refresh_tree(mut d: Dialog, selected: Option<u64>) {
+    let (items, nodes) = tree_items(d.tree)
+    d.values = [d.tree.nodes[node].id.clone() for node in nodes]
+    d.picker.title = "Session tree${if d.tree.filter == .Default { "" } else { ", ${filter_name(d.tree.filter)}" }}"
+    let x = shape(d.tree)
+    let target = if selected is .Some(node) { shown_at(d.tree, x, node) } else { Option<u64>.None }
+    d.picker.replace(items, nodes.find_index({ node => target == .Some(node) }))
+}
+
+priv fn filter_name(filter: TreeFilter) -> str {
+    for (known, _, name) in TREE_FILTERS { if known == filter { return name.clone() } }
+    ""
+}
+
+priv fn filter_named(name: str) -> TreeFilter {
+    for (filter, _, known) in TREE_FILTERS { if known == name { return filter } }
+    .Default
+}
+
+priv fn selected_node(d: Dialog) -> Option<u64> {
+    let id = chosen_value(d)?
+    d.tree.nodes.find_index({ node => node.id == id })
+}
+
+/// Returns whether `event` is a key for the tree.
+priv fn tree_key(mut s: ViewState, mut d: Dialog, event: terminal.Event, mut request: Request) -> bool {
+    let selected = selected_node(d)
+    for i in 0..TREE_FILTERS.len() {
+        let (filter, action, _) = TREE_FILTERS[i]
+        if is_key(s.keys, action, event) {
+            // The key of the filter in use switches it off.
+            d.tree.filter = if d.tree.filter == filter { .Default } else { filter }
+            refresh_tree(mut d, selected)
+            return true
+        }
+    }
+    for (action, step) in [("app.tree.filter.cycleForward", 1u64), ("app.tree.filter.cycleBackward", TREE_FILTERS.len() - 1)] {
+        if is_key(s.keys, action, event) {
+            let at: u64 = 0
+            for i in 0..TREE_FILTERS.len() { if TREE_FILTERS[i].0 == d.tree.filter { at = i } }
+            d.tree.filter = TREE_FILTERS[(at + step) % TREE_FILTERS.len()].0
+            refresh_tree(mut d, selected)
+            return true
+        }
+    }
+    if is_key(s.keys, "app.tree.toggleLabelTimestamp", event) {
+        d.tree.with_times = !d.tree.with_times
+        refresh_tree(mut d, selected)
+        return true
+    }
+    let .Some(node) = selected else { return false }
+    if is_key(s.keys, "app.tree.foldOrUp", event) {
+        let target = fold_or_up(mut d.tree, node)
+        refresh_tree(mut d, .Some(target))
+    } else if is_key(s.keys, "app.tree.unfoldOrDown", event) {
+        let target = unfold_or_down(mut d.tree, node)
+        refresh_tree(mut d, .Some(target))
+    } else if is_key(s.keys, "app.tree.editLabel", event) {
+        let input = tui.TextInputState.single_line()
+        let _ = input.insert(d.tree.nodes[node].label)
+        d.picker.question = .Some(pi_blood.tui.Question { label: "Label", input })
+    } else if is_key(s.keys, "app.message.copy", event) {
+        request = .Copy(d.tree.nodes[node].text.clone())
+    } else {
+        return false
+    }
+    true
+}
+
+/// The worker does the same to the session. An empty label removes it.
+priv fn label_node(mut s: ViewState, mut d: Dialog, label: str, mut request: Request) {
+    let .Some(node) = selected_node(d) else { return }
+    d.tree.nodes[node].label = label.clone()
+    d.tree.nodes[node].labelled_at = "now"
+    refresh_tree(mut d, .Some(node))
+    request = run_or_wait(mut s, "/tree $LABEL ${d.tree.nodes[node].id}\n$label")
+}

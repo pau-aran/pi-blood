@@ -536,6 +536,12 @@ priv fn event(mut s: State, event: pi_blood.ai.message.Event) -> Vec<str> {
             ("toolName", .Str(call.name.clone())),
             ("args", call.arguments.clone()),
         ])),
+        .ToolUpdate { call, partial } => out.push(record("tool_execution_update", [
+            ("toolCallId", .Str(call.id.clone())),
+            ("toolName", .Str(call.name.clone())),
+            ("args", call.arguments.clone()),
+            ("partialResult", result_value(partial)),
+        ])),
         .ToolEnd { result } => tool_end(mut s, mut out, result),
     }
     out
@@ -630,16 +636,22 @@ priv fn tool_call_count(message: pi_blood.ai.message.Assistant) -> u64 {
     calls
 }
 
+priv fn result_value(result: pi_blood.ai.message.ToolResult) -> std.json.Value {
+    let value = pi_blood.coding_agent.message_json.to_value(.ToolResult { result: result.clone() })
+    let content = value.get_view("content").map({ move found => found.to_owned() }) ?? .Null
+    object([("content", content), ("details", result.details.clone() ?? object([]))])
+}
+
 priv fn tool_end(mut s: State, mut out: Vec<str>, result: pi_blood.ai.message.ToolResult) {
     let message: pi_blood.ai.message.Message = .ToolResult { result: result.clone() }
-    let value = pi_blood.coding_agent.message_json.to_value(message)
-    let content = value.get_view("content").map({ move found => found.to_owned() }) ?? .Null
-    out.push(record("tool_execution_end", [
+    let fields: Vec<(str, std.json.Value)> = [
         ("toolCallId", .Str(result.call_id.clone())),
         ("toolName", .Str(result.tool_name.clone())),
-        ("result", object([("content", content), ("details", result.details.clone() ?? object([]))])),
+        ("result", result_value(result)),
         ("isError", .Bool(result.is_error)),
-    ]))
+    ]
+    if result.duration_ms is .Some(ms) { fields.push(("durationMs", std.json.Value.from_u64(ms))) }
+    out.push(record("tool_execution_end", move fields))
     push_whole(mut s, mut out, message)
     let at = turn_reply(s)
     if s.messages[at] is .Assistant { message: reply } && s.messages.len() - at - 1 == tool_call_count(reply) {
@@ -839,18 +851,19 @@ pub fn bash_execution(r: Request, outcome: pi_blood.coding_agent.bash_tool.Outco
     .Some(outcome.execution(command, exclude))
 }
 
+/// The next piece of output of the running `bash` command `r`.
+pub fn bash_update(r: Request, delta: str) -> str {
+    let fields: Vec<(str, std.json.Value)> = []
+    if r.id is .Some(id) { fields.push(("id", id.clone())) }
+    fields.push(("delta", .Str(delta.clone())))
+    record("bash_execution_update", move fields)
+}
+
 /// Answers `bash` with what `bash_tool.run_outcome` returned. Unless `saved` is true, keeps the
-/// execution until the conversation is free to save it. The output is streamed as one update.
+/// execution until the conversation is free to save it.
 pub fn State.bash_ended(mut s: State, r: Request, outcome: pi_blood.coding_agent.bash_tool.Outcome, saved: bool = false) -> Vec<str> {
     s.bash_count -= 1
-    let output = outcome.output.clone()
     let out: Vec<str> = []
-    if !output.is_empty() {
-        let fields: Vec<(str, std.json.Value)> = []
-        if r.id is .Some(id) { fields.push(("id", id.clone())) }
-        fields.push(("delta", .Str(output.clone())))
-        out.push(record("bash_execution_update", move fields))
-    }
     // Only the text for the model says why a command did not start or what killed it.
     let unexplained = outcome.exit_code.is_none() && !outcome.cancelled
     out.push(if unexplained { r.failed(pi_blood.ai.message.text_of(outcome.result.content)) } else { r.ok(.Some(bash_data(outcome))) })
@@ -874,6 +887,7 @@ priv fn bash_data(outcome: pi_blood.coding_agent.bash_tool.Outcome) -> std.json.
     fields.push(("cancelled", .Bool(outcome.cancelled)))
     fields.push(("truncated", .Bool(outcome.truncated)))
     if outcome.full_output_path is .Some(path) { fields.push(("fullOutputPath", .Str(path.clone()))) }
+    if outcome.full_output_error is .Some(reason) { fields.push(("fullOutputError", .Str(reason.clone()))) }
     object(move fields)
 }
 

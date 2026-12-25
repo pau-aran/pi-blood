@@ -1,0 +1,84 @@
+/// Images on their way to a model: which files are images, and how large one may be.
+namespace pi_blood.coding_agent.images
+
+/// Pi's defaults (docs/models.md): the longest side, and the most bytes once encoded as base64.
+const MAX_SIDE: u32 = 2000
+const MAX_BASE64: u64 = 4_718_592
+/// Larger ones are not decoded.
+const MAX_PIXELS: u64 = 64_000_000
+
+/// The `images.autoResize` setting, and whether the model in use sees images at all.
+@derive(Copy)
+pub struct Rules { pub resize: bool = true, pub visible: bool = true }
+
+/// `original` is set when `width` and `height` are not those of the file.
+pub struct Prepared {
+    pub part: pi_blood.ai.message.Part,
+    pub width: u32,
+    pub height: u32,
+    pub original: Option<(u32, u32)>,
+}
+
+/// Why an image cannot be sent, as the end of a sentence about it.
+pub struct BadImage { pub reason: str }
+
+/// Whether `bytes` start like a PNG, JPEG, GIF or WebP file, the formats that providers take.
+pub fn is_image(bytes: [u8]) -> bool {
+    starts_with(bytes, b"\x89PNG\r\n\x1a\n") || starts_with(bytes, b"\xff\xd8\xff") || starts_with(bytes, b"GIF87a") || starts_with(bytes, b"GIF89a")
+        || bytes.len() >= 12 && starts_with(bytes, b"RIFF") && starts_with(bytes[8..], b"WEBP")
+}
+
+priv fn starts_with(bytes: [u8], prefix: [u8]) -> bool {
+    bytes.len() >= prefix.len() && std.bytes.eq(bytes[..prefix.len()], prefix)
+}
+
+/// Encodes `bytes`, an image by `is_image`. One over the limits is made smaller, unless `resize` is off.
+/// It is decoded either way, because a provider refuses the whole conversation over one broken image.
+pub fn prepare(bytes: [u8], resize: bool) -> Prepared fails { BadImage } {
+    let caps = image.Caps { max_pixels: MAX_PIXELS }
+    let header = image.inspect(bytes, caps) catch { e => fail BadImage { reason: describe(e) } }
+    let fits = header.w <= MAX_SIDE && header.h <= MAX_SIDE && image.base64_len(bytes.len()) <= MAX_BASE64
+    if fits || !resize {
+        let _ = image.decode(bytes, caps) catch { e => fail BadImage { reason: describe(e) } }
+        return Prepared { part: encoded(bytes, header.format.mime()), width: header.w, height: header.h, original: .None }
+    }
+    let limits = image.Limits { max_width: MAX_SIDE, max_height: MAX_SIDE, max_base64_bytes: MAX_BASE64, max_pixels: MAX_PIXELS }
+    match image.normalize(bytes, limits) {
+        .Content { bytes: smaller, mime } => {
+            let shown = image.inspect(smaller, caps) catch { e => fail BadImage { reason: describe(e) } }
+            Prepared { part: encoded(smaller, mime), width: shown.w, height: shown.h, original: .Some((header.w, header.h)) }
+        },
+        .Unchanged => Prepared { part: encoded(bytes, header.format.mime()), width: header.w, height: header.h, original: .None },
+        .SizeError { .. } => fail BadImage { reason: "it cannot be made small enough" },
+        .DecodeError => fail BadImage { reason: describe(.Malformed) },
+        .Unsupported => fail BadImage { reason: describe(.Unsupported) },
+    }
+}
+
+priv fn encoded(bytes: [u8], mime: str) -> pi_blood.ai.message.Part {
+    .Image { data: std.enc.base64_str(bytes, .Standard), mime_type: mime.clone() }
+}
+
+priv fn describe(e: image.Error) -> str {
+    match e {
+        .Malformed => "the file is damaged",
+        .Unsupported => "this kind of image is not supported",
+        .PixelLimit { w, h } => "$w×$h pixels are too many",
+    }
+}
+
+/// Makes the images of a tool's result small enough. One that cannot be read becomes a note.
+pub fn fit_parts(mut content: Vec<pi_blood.ai.message.Part>, resize: bool) {
+    for part in mut content {
+        let .Image { data, .. } = part else { continue }
+        let fitted: pi_blood.ai.message.Part = try {
+            let bytes = std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard)?
+            if !is_image(bytes) { fail BadImage { reason: describe(.Unsupported) } }
+            prepare(bytes, resize)?.part
+        } catch {
+            BadImage { reason } => .Text { text: "[image left out: $reason]" },
+            std.Malformed { .. } => .Text { text: "[image left out: ${describe(.Malformed)}]" },
+        }
+        part = fitted
+    }
+}
