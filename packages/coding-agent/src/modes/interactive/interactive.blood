@@ -1,7 +1,6 @@
 /// The interactive view: what is on screen, how keys and agent events change it, how it is drawn.
 namespace pi_blood.coding_agent.interactive
 
-priv const MAX_EDITOR_ROWS: u64 = 8
 priv const WHEEL_ROWS: u64 = 3
 priv const MIN_PAGE: u64 = 3
 /// Ctrl-C twice within this exits.
@@ -19,6 +18,8 @@ priv enum Update {
     /// What a command has done, which the next one's answer replaces if it is one line.
     Answer { text: str },
     Warning { text: str },
+    /// Anything else that a command leaves in the transcript.
+    Show { kind: EntryKind, text: str },
     /// Time has passed, which something on screen shows.
     Tick,
     Began { activity: Activity },
@@ -50,6 +51,8 @@ priv enum Update {
     Edit { text: str },
     /// What has become of the file of a session.
     Deleted { path: str, is_trashed: bool, problem: str },
+    /// Text for the editor, unless something is written there.
+    Offer { text: str },
     /// Something to choose from.
     Open { dialog: Dialog },
     /// The settings and files of the user have been read again.
@@ -76,7 +79,7 @@ priv enum Update {
 priv enum Request { None, Submit { prompt: str }, RunShell { line: str }, StopShell, Queue { text: str, delivery: Delivery }, Dequeue, ListFiles { listing: Listing }, Copy { text: str }, Reply { text: str }, Visit { url: str, code: str }, Save { key: str, value: bool }, PasteClipboard, EditOutside, Suspend, Aside { aside: Aside }, Cancel, Exit }
 
 @derive(Copy, Eq)
-priv enum EntryKind { User, Skill, Shell, Kept, Compaction, Branch, Thinking, Assistant, ToolRunning, ToolOk, ToolFailed, Error, Warning, Notice, Own }
+priv enum EntryKind { User, Skill, Shell, Kept, Compaction, Branch, Thinking, Assistant, ToolRunning, ToolOk, ToolFailed, Error, Warning, Notice, Facts, Hotkeys, Begun, Own }
 
 priv struct Entry {
     priv kind: EntryKind,
@@ -120,14 +123,15 @@ priv struct ViewState {
     priv status: Status,
     /// The git branch, or empty.
     priv branch: str = "",
-    priv editor: tui.TextInputState,
+    priv editor: pi_blood.tui.Editor,
     /// What is shown in place of the editor.
     priv dialog: Option<Dialog> = .None,
-    /// The long pastes that have a marker in the editor.
-    priv pastes: Vec<Pasted> = [],
+    priv editor_look: EditorLook = EditorLook {},
+    priv editor_place: EditorPlace = EditorPlace {},
+    /// Whether the terminal has been told not to show its own cursor.
+    priv cursor_is_hidden: bool = false,
     /// Until a session is chosen, closing a dialog ends the program.
     priv exit_on_close: bool = false,
-    priv memory: pi_blood.tui.EditMemory,
     priv keys: Keybindings,
     priv themes: pi_blood.coding_agent.theme.Themes,
     /// The theme in place of the one in the settings, unless empty.
@@ -194,7 +198,6 @@ priv struct ViewState {
     /// The first transcript row on screen, or none to follow the end.
     priv top: Option<u64> = .None,
     /// Free columns on either side of the editor.
-    priv editor_padding: u64 = 0,
     /// How far a step of the mouse wheel goes.
     priv wheel_rows: u64 = WHEEL_ROWS,
     priv progress: Progress = Progress {},
@@ -229,8 +232,8 @@ priv fn new_view_state(cwd: str, model: str) -> ViewState {
     let themes = pi_blood.coding_agent.theme.built_in()
     ViewState {
         theme: themes.current(), themes,
-        cwd: pi_blood.tui.printable(cwd), dir: cwd.clone(), status: Status { model: pi_blood.tui.printable(model) }, editor: tui.TextInputState.multiline(),
-        memory: pi_blood.tui.new_edit_memory(), keys: default_keybindings(),
+        cwd: pi_blood.tui.printable(cwd), dir: cwd.clone(), status: Status { model: pi_blood.tui.printable(model) }, editor: pi_blood.tui.new_editor(),
+        keys: default_keybindings(),
     }
 }
 
@@ -279,6 +282,7 @@ priv fn apply_update(mut s: ViewState, move update: Update) {
         .Compacted { shown, extras } => show_compacted(mut s, shown, extras),
         .ShellDone(run) => finish_shell(mut s, run),
         .Warning(text) => show_warning(mut s, text),
+        .Show { kind, text } => s.transcript.push(Entry { kind, text }),
         .Tick => (),
         .Began(activity) => begin(mut s, activity),
         .RetryWait(wait) => begin_retry(mut s, wait),
@@ -313,14 +317,17 @@ priv fn apply_update(mut s: ViewState, move update: Update) {
         .Settle => s.pictures.is_settling = false,
         .ShowPictures => (),
         .Edit(text) => if !text.is_empty() {
-            clear_editor(mut s)
-            let _ = s.editor.paste(text)
+            s.editor.clear()
+            s.editor.paste(text)
         },
+        .Offer(text) => if s.editor.text().trim().is_empty() { s.editor.set_text(text) },
         .Preferences(preferences) => apply_preferences(mut s, preferences),
         .SignIn(event) => show_sign_in(mut s, event),
         .Open(dialog) => {
             if asked_wish(s) is .Some(wish) { s.added.waiting.insert(0, wish) ?? () }
-            s.dialog = .Some(if dialog.kind == .Settings && s.pictures.settings.protocol.is_none() { without_images(dialog) } else { dialog })
+            let d = if dialog.kind == .Settings && s.pictures.settings.protocol.is_none() { without_images(dialog) } else { dialog }
+            if d.kind == .Tree { d.picker.size = tree_size(s.pictures.screen_rows) }
+            s.dialog = .Some(d)
         },
         .Wish(wish) => apply_wish(mut s, wish),
         .News => s.added.has_news = true,
@@ -444,6 +451,7 @@ priv fn update_tool(mut s: ViewState, id: str, partial: pi_blood.ai.message.Tool
 
 priv fn finish_tool(mut s: ViewState, result: pi_blood.ai.message.ToolResult) {
     let pictures = pictures_in(mut s.pictures, result.content)
+    if result.usage is .Some(usage) { s.status.usage.add(usage) }
     for entry in mut s.transcript {
         if entry.kind == .ToolRunning && entry.is_about(result.call_id) {
             entry.kind = if result.is_error { .ToolFailed } else { .ToolOk }
@@ -481,13 +489,17 @@ priv fn handle_input(mut s: ViewState, event: terminal.Event, input: [u8]) -> Re
                 s.dialog = .Some(d)
                 return .None
             }
-            paste_text(mut s, text)
+            s.editor.paste(text)
             s.completion = Completion {}
             .None
         },
         .Background { light, .. } => {
             s.themes.light = light
             apply_theme(mut s)
+            .None
+        },
+        .Mouse { kind, button, col, row, .. } if kind == terminal.MOUSE_PRESS && button == 0 => {
+            click_editor(mut s, col.to_u64(), row.to_u64())
             .None
         },
         .Mouse { kind, .. } if kind == terminal.MOUSE_SCROLL_UP => scroll_up(mut s, s.wheel_rows),
@@ -506,9 +518,9 @@ priv fn is_deletion(command: Option<pi_blood.tui.Edit>) -> bool {
 priv fn press_key(mut s: ViewState, event: terminal.Event, key: tui.KeyEvent) -> Request {
     if s.dialog.is_some() { return press_dialog_key(mut s, event, key) }
     let escape_armed = std.mem.replace(mut s.escape_armed, false)
-    if s.memory.is_jumping() {
+    if s.editor.is_jumping() {
         let typed = is_text(key)
-        s.memory.finish_jump(mut s.editor, if typed { .Some(key.code) } else { .None })
+        s.editor.finish_jump(if typed { .Some(key.code) } else { .None })
         if typed { return .None }
     }
     if added_key(mut s, event) is .Some(request) { return request }
@@ -516,7 +528,7 @@ priv fn press_key(mut s: ViewState, event: terminal.Event, key: tui.KeyEvent) ->
     if is_key(s.keys, "app.clear", event) {
         if s.cleared_at.map({ move before => s.now_ms - before < TWICE_WITHIN_MS }) ?? false { return .Exit }
         s.cleared_at = .Some(s.now_ms)
-        clear_editor(mut s)
+        s.editor.clear()
         return .None
     }
     if is_key(s.keys, "app.exit", event) && s.editor.is_empty() { return .Exit }
@@ -524,7 +536,7 @@ priv fn press_key(mut s: ViewState, event: terminal.Event, key: tui.KeyEvent) ->
         if !s.running {
             if shell_runs(s) { return .StopShell }
             if s.editor.text().trim_start().starts_with("!") {
-                clear_editor(mut s)
+                s.editor.clear()
                 return .None
             }
         }
@@ -542,15 +554,32 @@ priv fn press_key(mut s: ViewState, event: terminal.Event, key: tui.KeyEvent) ->
         if is_key(s.keys, action, event) { return run_builtin(mut s, command) }
     }
     if edit_for(s.keys, event) is .Some(command) {
-        edit_prompt_text(mut s, command)
+        // With Enter for a new line and Shift-Enter to send, a backslash makes Enter send.
+        if command == .NewLine && ends_in_backslash(s) && is_enter(event) && (s.keys.names.get_cloned("tui.input.submit") ?? []).contains("shift+enter") {
+            s.editor.edit(.DeleteCharBackward)
+            return submit_prompt(mut s)
+        }
+        s.editor.edit(command)
         return .None
     }
-    if is_key(s.keys, "tui.input.submit", event) { return submit_prompt(mut s) }
+    if is_key(s.keys, "tui.input.submit", event) {
+        // For terminals that do not tell Shift-Enter from Enter.
+        if ends_in_backslash(s) {
+            s.editor.edit(.DeleteCharBackward)
+            s.editor.edit(.NewLine)
+            return .None
+        }
+        return submit_prompt(mut s)
+    }
     if is_key(s.keys, "app.message.followUp", event) { return submit_prompt(mut s, .FollowUp) }
     if is_key(s.keys, "app.message.dequeue", event) { return .Dequeue }
-    if is_text(key) { let _ = s.editor.insert(std.text.from_scalar(key.code)) }
+    if is_text(key) { s.editor.type_text(std.text.from_scalar(key.code)) }
     .None
 }
+
+priv fn ends_in_backslash(s: ViewState) -> bool { s.editor.text()[..s.editor.caret()].ends_with("\\") }
+
+priv fn is_enter(event: terminal.Event) -> bool { event is .Key { code, mods, .. } && code == terminal.KEY_ENTER && mods == 0 }
 
 /// Keys that run a command.
 priv const COMMAND_KEYS: [(str, str); 8] = [
@@ -577,8 +606,8 @@ priv fn submit_text(mut s: ViewState, delivery: Delivery) -> Request {
     if s.running { return queue_prompt(mut s, delivery) }
     let prompt = prompt_text(s).trim()
     if prompt.is_empty() { return .None }
-    clear_editor(mut s)
-    s.memory.remember(prompt)
+    s.editor.finish()
+    s.editor.remember(prompt)
     start_prompt(mut s, prompt)
 }
 
@@ -649,7 +678,7 @@ priv fn draw_view(mut s: ViewState, mut v: tui.View<Update>) {
 
 /// What is below the conversation, and how many rows that takes.
 priv struct Lower {
-    priv editor_rows: u64,
+    priv editor: pi_blood.tui.EditorPage,
     /// How many rows what runs beside the turn has, and how many of them are shown.
     priv beside: u64,
     priv aside_rows: u64,
@@ -670,12 +699,17 @@ priv fn arrange(mut s: ViewState, cols: u64, height: u64) -> Lower {
     let display = display_of(s)
     let beside = wrap_entries(mut s.aside, width, theme, display, s.pictures.settings, s.pictures.cell)
     let l = Lower {
-        beside, aside_rows: 0, editor_rows: std.num.clamp(s.editor.line_count(), 1, MAX_EDITOR_ROWS), waiting: queue_rows(s, width),
+        beside, aside_rows: 0, editor: lay_out_editor(mut s, cols, height), waiting: queue_rows(s, width),
         menu: if s.dialog.is_some() { [] } else { completion_rows(s, cols) }, panel: [], below: 0,
         above: widget_rows(s, false, cols), under: widget_rows(s, true, cols), footer: whole_footer(s, cols),
     }
     if s.dialog is .Some(d) { l.panel = dialog_panel(d, Page { keys: s.keys.clone(), theme: s.theme.clone(), width: cols, height, now_ns: s.now_ns }, !s.exit_on_close) }
-    l.below = (if s.dialog.is_some() { l.panel.len() } else { l.editor_rows + 2 }) + l.footer.len() + l.waiting.len() + l.menu.len() + l.above.len() + l.under.len()
+    if s.activity == .Reloading {
+        let p = Page { keys: s.keys.clone(), theme: s.theme.clone(), width: cols, height, now_ns: s.now_ns }
+        reload_panel(mut p)
+        l.panel = p.rows
+    }
+    l.below = (if !l.panel.is_empty() { l.panel.len() } else { l.editor.rows.len() + 2 }) + l.footer.len() + l.waiting.len() + l.menu.len() + l.above.len() + l.under.len()
     // What runs beside the turn leaves the turn some rows.
     let room = height.saturating_sub(l.below)
     l.aside_rows = std.num.min(beside, room.saturating_sub(MIN_PAGE))
@@ -692,15 +726,14 @@ priv fn draw_screen(mut s: ViewState, mut v: tui.View<Update>) {
         v.col(tui.Box.fill()) { mut v => draw_transcript(mut s, top, mut v) }
         return
     }
-    let Lower { editor_rows, beside, aside_rows, waiting, menu, panel, above, under, footer, below } = arrange(mut s, v.width().to_u64(), if s.regular { s.screen_rows } else { height })
+    let Lower { editor, beside, aside_rows, waiting, menu, panel, above, under, footer, below } = arrange(mut s, v.width().to_u64(), if s.regular { s.screen_rows } else { height })
     if s.pictures.screen_cols != width || s.pictures.screen_rows != height {
         s.pictures.screen_cols = width
         s.pictures.screen_rows = height
         s.pictures.on_screen = []
     }
     s.page = height.saturating_sub(below)
-    let padding = std.num.min(s.editor_padding, v.width().to_u64().saturating_sub(1) / 2)
-    s.editor.sync_scroll(v.width() - (2 * padding).to_u16(), editor_rows.to_u16())
+    s.editor_place.is_shown = false
     s.header = header_rows(s, width)
     let total = wrap_transcript(mut s, width)
     s.last_top = if s.regular { s.printed.len() } else { total.saturating_sub(s.page) }
@@ -714,12 +747,10 @@ priv fn draw_screen(mut s: ViewState, mut v: tui.View<Update>) {
         for entry in s.aside { draw_entry(entry, s.theme, beside - aside_rows, aside_rows, mut at, mut v) }
         draw_rows(waiting, mut v)
         for row in above { draw_header_row(row, mut v) }
-        if s.dialog.is_some() {
+        if !panel.is_empty() {
             for row in panel { draw_header_row(row, mut v) }
         } else {
-            draw_rule(s, activity_line(s), mut v)
-            tui.text_input_themed(mut v, "editor", mut s.editor, "", tui.TextInputOptions { height: .fixed(editor_rows.to_u16()), padding: .x(padding.to_u8()) })
-            draw_rule(s, .None, mut v)
+            draw_editor(mut s, editor, s.page + aside_rows + waiting.len(), mut v)
         }
         for row in under { draw_header_row(row, mut v) }
         for row in menu { draw_header_row(row, mut v) }
@@ -729,7 +760,7 @@ priv fn draw_screen(mut s: ViewState, mut v: tui.View<Update>) {
 
 /// Shows how much the model thinks, and tells a `!` command from a prompt.
 priv fn editor_border(s: ViewState) -> tui.Color {
-    if s.editor.text().starts_with("!") { return s.theme.color("bashMode") }
+    if s.editor.text().trim_start().starts_with("!") { return s.theme.color("bashMode") }
     s.theme.color(match s.status.thinking {
         .Off => "thinkingOff",
         .Minimal => "thinkingMinimal",
@@ -786,6 +817,9 @@ priv fn entry_rows(entry: Entry, width: u64, theme: pi_blood.coding_agent.theme.
         .Error => pi_blood.tui.push_plain(mut r, entry.text, theme.style("error")),
         .Warning => pi_blood.tui.push_plain(mut r, entry.text, theme.style("warning")),
         .Notice => pi_blood.tui.push_plain(mut r, entry.text, theme.style("dim")),
+        .Facts => return fact_rows(entry.text, width, theme),
+        .Hotkeys => return hotkey_rows(entry.text, width, theme),
+        .Begun => return [[], [part(entry.text, theme.style("accent"))], []],
         .Thinking if display.hide_thinking => pi_blood.tui.push_cut(mut r, if display.thinking_label.is_empty() { "Thinking..." } else { display.thinking_label }, tui.Style { italic: true, ..theme.style("thinkingText") }),
         .Thinking => pi_blood.tui.push_markdown(mut r, entry.text.trim(), markdown, .Styled(tui.Style { italic: true, ..theme.style("thinkingText") })),
         .Assistant => pi_blood.tui.push_markdown(mut r, entry.text.trim(), markdown),
@@ -834,7 +868,7 @@ priv fn background_role(kind: EntryKind) -> str {
         .ToolRunning => "toolPendingBg",
         .ToolOk => "toolSuccessBg",
         .ToolFailed => "toolErrorBg",
-        .Assistant | .Thinking | .Notice | .Warning | .Error | .Shell => "",
+        .Assistant | .Thinking | .Notice | .Facts | .Hotkeys | .Begun | .Warning | .Error | .Shell => "",
     }
 }
 
@@ -844,7 +878,7 @@ priv fn draw_row(entry: Entry, i: u64, theme: pi_blood.coding_agent.theme.Theme,
     let color = if is_gap || is_picture_row(entry, i) { tui.Color {} } else { theme.color(background_role(entry.kind)) }
     v.rich(tui.TextOptions { width: .Fill, height: .fixed(1), background: color }) { mut v =>
         if !is_gap {
-            if entry.kind != .Shell { v.span(" ", tui.Style { background: color }) }
+            if entry.kind != .Shell && entry.kind != .Hotkeys { v.span(" ", tui.Style { background: color }) }
             for part in entry.rows[i] { v.span(part.text, tui.Style { background: color, ..part.style }) }
         }
     }

@@ -59,16 +59,16 @@ milestone is done when every documented item in its pages has a test or is liste
 12. **Prompts, JSON and RPC modes.** Prompt templates, `@file`, system prompt files, `--mode json`,
     the remaining RPC commands.
 13. **MCP.** Servers over stdio and HTTP, `mcp.json`, exposure, OAuth, `pi_blood mcp`.
-14. **Extensions, packages and codemode.** All three are in Blood where Pi has TypeScript and JavaScript: packages from git and
+14. **Extensions, packages, codemode and the SDK.** All are in Blood where Pi has TypeScript and JavaScript: packages from git and
     local paths, and `codemode` scripts that are compiled when they run.
 
 ### Left out of milestone 8
 
 - Sign-ins: Radius, which is Pi's own service. Pi's OAuth clients
   are its own, so most providers need a client that the user registers (see `oauth` in README.md).
-- `models.json`: image and decision models and their overrides, which only `codemode` can call; `oauth`; `inputLimits`, which changes no request in Pi either;
-  `promptCache`, as caches are not kept warm; and `cost.imageOutput`.
-- TypeSafe, which has no chat models, and GitHub Copilot's models for decisions. ChatGPT plans are asked over HTTP and not over a
+- `models.json`: `oauth`; `inputLimits`, which changes no request in Pi either;
+  `promptCache`, as caches are not kept warm; and the APIs `pi-decision` and `pi-image`, which are Pi's own service.
+- ChatGPT plans are asked over HTTP and not over a
   WebSocket, which Pi tries first. Requests with a sign-in say that pi_blood asks: Pi names GitHub's editor to Copilot and Anthropic's own
   program to Anthropic, and a provider may refuse a request that does not. OpenRouter's list of the models that a key may use is not fetched.
 - Models: `rank` and `label` of those that extensions register, and catalog updates from pi.dev (`pi update --models`): the
@@ -105,14 +105,15 @@ milestone is done when every documented item in its pages has a test or is liste
   out of scope. `/debug` writes a file for Pi's developers. `!` commands typed during a turn wait for its end,
   where Pi runs them beside it.
 - **Keys.** The Windows and WSL defaults: Windows is out of scope, and WSL is not told apart. The actions
-  `tui.input.copy` and `tui.altScreen.search*`: the view has no selection or search of its own. Ctrl-V pastes no
+  `tui.input.copy` and `tui.altScreen.search*`: the view has no selection or search of its own. Words of Chinese and
+  Japanese are not told apart by a dictionary: the keys for words take a run of such characters as one. Ctrl-V pastes no
   images or files on macOS, which has no command for them, and takes only the formats that models do.
 - **Themes.** `system` uses the terminal's 16 colors by their numbers, as Pi does for a terminal that
   answers no queries, instead of building colors from the palette. `scrollbar*`, `searchMatch*` and `export.*` are checked
   but have nothing to color yet: exported pages keep their own style.
 - **Markdown.** Formulas and mermaid diagrams stay as they were written.
   Languages without rules of their own have the one color of a code block.
-- **Settings.** `/settings` has only settings that something here reads. Missing are `showHardwareCursor`, `outputPad`, `terminal.clearOnShrink`,
+- **Settings.** `/settings` has only settings that something here reads. Missing are `outputPad`, `terminal.clearOnShrink`,
   `transport`, `sessionShareDestination`, `cacheWarming`, `markdown.mermaid`, `collapseChangelog`, `warnings`, `notices` and
   the `fullscreen*` ones but for what is printed at the end and the mouse wheel, whose `auto` is 3 lines without getting faster. A change during a turn counts from its end on.
 - **Images.** None in regular mode, where the view does not know its place on the screen. None inside tmux, screen or Zellij, unless forced: they do not pass them on. iTerm2 cannot show part of an
@@ -152,7 +153,10 @@ milestone is done when every documented item in its pages has a test or is liste
   that is not trusted yet does not ask; `-a` shows the project's part. Git's own output is not passed on. Packages for one
   run with `-e git:…` are not fetched.
 - **Codemode.** Scripts are Blood, so those that Pi's documents show do not run. They start slower, as they are compiled, and
-  none run without the `blood` toolchain.
+  none run without the `blood` toolchain. The functions have Blood's names, so a call to a model shows as
+  `models.generate_images` where Pi has `models.generateImages`.
+
+- **SDK.** The public functions of the packages, in Blood ([docs/sdk.md](docs/sdk.md)). There is no JavaScript client.
 
 ## Verified on 2026-12-24 with Blood 0.0.22
 
