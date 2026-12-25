@@ -17,7 +17,10 @@ priv fn bytes_of(part: pi_blood.ai.message.Part) -> Vec<u8> fails { std.Malforme
 
 test "images are told by how they start" {
     assert is_image(picture(1, 1)?) && is_image(b"GIF89a") && is_image(b"\xff\xd8\xff\xe0") && is_image(b"RIFF\0\0\0\0WEBPVP8 ")
-    for other in ["", "GIF", "GIF90a", "BM", "RIFF1234WAVE", "text"] { assert !is_image(std.bytes.of_str(other)) }
+    assert mime_of(image.bmp_encode(image.Image { w: 1, h: 1, pixels: [1, 2, 3, 255] })?) == .Some("image/bmp")
+    for other in ["", "GIF", "GIF90a", "BM", "BMW is the name of a maker of cars", "RIFF1234WAVE", "text"] { assert !is_image(std.bytes.of_str(other)) }
+    let moving = b"\x89PNG\r\n\x1a\n\0\0\0\x01abcd-1234\0\0\0\x08acTL"
+    assert !is_image(moving) && !is_image(b"\xff\xd8\xff\xf7")
 }
 
 test "an image within the limits is sent as it is" {
@@ -39,6 +42,76 @@ test "a large image is made smaller unless that is off" {
     assert whole.width == 2500 && whole.original.is_none() && bytes_of(whole.part)? == bytes
 }
 
+/// A gray JPEG file whose left half is dark, with `exif` in it.
+priv fn photo(width: u32, height: u32, exif: [u8]) -> Vec<u8> fails { image.Error } {
+    let pixels: Vec<u8> = []
+    for _ in 0..height {
+        for x in 0..width { for shade in [if x < width / 2 { 20u8 } else { 230u8 }, 128, 128, 255] { pixels.push(shade) } }
+    }
+    let plain = image.jpeg_encode(image.Image { w: width, h: height, pixels }, 90)?
+    let file = plain.slice(0, 2)
+    file.push_bytes(b"\xff\xe1")
+    let size = exif.len() + 8
+    file.push_bytes([(size / 256).to_u8(), (size % 256).to_u8()])
+    file.push_bytes(b"Exif\0\0")
+    file.push_bytes(exif)
+    file.push_bytes(plain[2..])
+    file
+}
+
+/// A TIFF header with a directory that has nothing but the orientation.
+priv fn turned(orientation: u8) -> Vec<u8> {
+    let tiff: Vec<u8> = []
+    tiff.push_bytes(b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0")
+    tiff.push_bytes([orientation, 0, 0, 0])
+    tiff
+}
+
+test "a photo that is made smaller is turned as its EXIF data says" {
+    let small = photo(40, 20, turned(6))?
+    assert bytes_of(prepare(small, true)?.part)? == small
+    let ready = prepare(photo(2400, 40, turned(6))?, true)?
+    assert ready.original == .Some((40, 2400)) && ready.width == 33 && ready.height == 2000
+    // What was on the left is at the top.
+    let shown = image.decode(bytes_of(ready.part)?, image.Caps.default())?
+    assert shown.w == 33 && shown.pixels[0] < 60 && shown.pixels[(1990 * 33) * 4] > 200
+}
+
+test "each orientation moves the corners to their places" {
+    // Two columns and three rows, numbered from the top left.
+    let numbers: Vec<u8> = []
+    for n in 1u8..=6 { for _ in 0..4 { numbers.push(n) } }
+    for (turn, width, expected) in [
+        (1u8, 2u32, "123456"), (2, 2, "214365"), (3, 2, "654321"), (4, 2, "563412"), (5, 3, "135246"), (6, 3, "531642"), (7, 3, "642531"), (8, 3, "246135"), (9, 2, "123456"),
+    ] {
+        let file: Vec<u8> = []
+        file.push_bytes(b"\xff\xd8\xff\xe1\0\x22Exif\0\0")
+        file.push_bytes(turned(turn))
+        let shown = upright(image.Image { w: 2, h: 3, pixels: numbers.clone() }, file)
+        assert shown.w == width && std.text.join(["${shown.pixels[i * 4]}" for i in 0u64..6], "") == expected
+    }
+    // Large numbers first, in a WebP file.
+    let webp: Vec<u8> = []
+    webp.push_bytes(b"RIFF\0\0\0\0WEBPVP8 \x01\0\0\0-\0EXIF\x1a\0\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x03\0\0\0\0\0\0")
+    assert orientation(webp) == 3
+    assert orientation(webp[..webp.len() - 10]) == 1 && orientation(b"\xff\xd8\xff\xe1\0") == 1 && orientation(b"text") == 1
+}
+
+test "a bitmap is converted, and a prompt says what was done to its images" {
+    let bitmap = image.bmp_encode(image.Image { w: 1, h: 1, pixels: [1, 2, 3, 255] })?
+    let ready = prepare(bitmap, false)?
+    assert ready.converted && ready.part is .Image { mime_type, .. } && mime_type == "image/png"
+    let wide = std.enc.base64_str(picture(2500, 100)?, .Standard)
+    let parts: Vec<pi_blood.ai.message.Part> = [
+        .Image { data: std.enc.base64_str(bitmap, .Standard), mime_type: "image/bmp" }, .Image { data: "????", mime_type: "image/png" }, .Image { data: wide, mime_type: "image/png" },
+    ]
+    let (images, notes) = fit_prompt(parts, true)
+    assert images.len() == 2 && notes == [
+        CONVERTED.clone(), "[image left out: the file is damaged]",
+        "[The image is 2500×100 pixels, shown at 2000×80. Multiply coordinates by 1.25 for the original.]",
+    ]
+}
+
 test "a damaged image is refused" {
     let bytes = picture(30, 20)?
     bytes.truncate(bytes.len() / 2)
@@ -56,5 +129,5 @@ test "images in tool results are fitted, and broken ones are left out" {
     ]
     fit_parts(mut parts, true)
     assert image.inspect(bytes_of(parts[1])?, image.Caps.default())?.w == 2000
-    assert pi_blood.ai.message.text_of(parts[2..]) == "[image left out: the file is damaged]\n[image left out: this kind of image is not supported]"
+    assert pi_blood.ai.message.text_of(parts[2..]) == "[The image is 2100×10 pixels, shown at 2000×10. Multiply coordinates by 1.05 for the original.]\n[image left out: the file is damaged]\n[image left out: this kind of image is not supported]"
 }

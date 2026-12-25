@@ -1,0 +1,76 @@
+/// The orientation that a camera notes in the EXIF data of a photo.
+namespace pi_blood.coding_agent.images
+
+/// The tag of the orientation in a TIFF directory.
+priv const ORIENTATION: u64 = 0x0112
+
+/// Turns and mirrors `picture`, decoded from `file`, so that it stands as it was seen.
+pub fn upright(move picture: image.Image, file: [u8]) -> image.Image {
+    let turn = orientation(file)
+    if turn == 1 { return picture }
+    let (w, h) = (picture.w.to_u64(), picture.h.to_u64())
+    let is_on_side = turn >= 5
+    let (cols, rows) = if is_on_side { (h, w) } else { (w, h) }
+    let pixels: Vec<u8> = Vec.with_capacity(picture.pixels.len())
+    for row in 0..rows {
+        for col in 0..cols {
+            let (x, y) = match turn {
+                2 => (w - 1 - col, row),
+                3 => (w - 1 - col, h - 1 - row),
+                4 => (col, h - 1 - row),
+                5 => (row, col),
+                6 => (row, h - 1 - col),
+                7 => (w - 1 - row, h - 1 - col),
+                _ => (w - 1 - row, col),
+            }
+            let at = (y * w + x) * 4
+            pixels.push_bytes(picture.pixels[at..at + 4])
+        }
+    }
+    image.Image { w: cols.to_u32(), h: rows.to_u32(), pixels }
+}
+
+/// From 1, which leaves the picture as it is, to 8.
+priv fn orientation(file: [u8]) -> u64 {
+    let .Some(tiff) = tiff_of(file) else { return 1 }
+    let is_little = starts_with(tiff, b"II")
+    let directory = number(tiff, 4, 4, is_little)
+    for i in 0..number(tiff, directory, 2, is_little) {
+        let entry = directory + 2 + i * 12
+        if entry + 12 > tiff.len() { return 1 }
+        if number(tiff, entry, 2, is_little) != ORIENTATION { continue }
+        let value = number(tiff, entry + 8, 2, is_little)
+        return if value >= 1 && value <= 8 { value } else { 1 }
+    }
+    1
+}
+
+/// The EXIF data of a JPEG or WebP file, which is laid out as a TIFF file.
+priv fn tiff_of(file: [u8]) -> Option<Vec<u8>> {
+    if starts_with(file, b"\xff\xd8") {
+        let at: u64 = 2
+        while at + 4 <= file.len() && file[at] == 0xff {
+            if file[at + 1] == 0xff {
+                at += 1
+                continue
+            }
+            let segment = at + 4
+            if file[at + 1] == 0xe1 && starts_with(file[segment..], b"Exif\0\0") { return .Some(file[segment + 6..].to_vec()) }
+            at += 2 + number(file, at + 2, 2, false)
+        }
+        return .None
+    }
+    if file.len() < 12 || !starts_with(file, b"RIFF") || !starts_with(file[8..], b"WEBP") { return .None }
+    let at: u64 = 12
+    while at + 8 <= file.len() {
+        let size = number(file, at + 4, 4, true)
+        let start = at + 8
+        if starts_with(file[at..], b"EXIF") {
+            if start + size > file.len() { return .None }
+            // Some programs put the JPEG header in front here too.
+            return .Some(file[if starts_with(file[start..], b"Exif\0\0") { start + 6 } else { start }..].to_vec())
+        }
+        at = start + size + size % 2
+    }
+    .None
+}

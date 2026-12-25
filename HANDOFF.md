@@ -81,7 +81,7 @@ From comparing `pi --help` and Pi's `slash-commands.md` with ours, and the lists
   Xiaomi, Moonshot China, Ant Ling, TypeSafe, llama.cpp router.
 - **Settings read by nothing:** cache warming; the list in `PLAN.md` has the others.
 - **Interactive:** `!` commands beside a running turn, `/resume` switching between this directory and
-  all, `trash` on delete, `@image` arguments in interactive mode.
+  all, `trash` on delete.
 - Everything under "Left out of milestone N" in `PLAN.md`. Each entry there has its reason;
   several reasons are limits of Blood (such as no RSA signing).
 
