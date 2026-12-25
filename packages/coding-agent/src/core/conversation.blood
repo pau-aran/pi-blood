@@ -7,6 +7,8 @@ pub struct Conversation {
     priv model: pi_blood.ai.provider.Model,
     pub settings: pi_blood.coding_agent.settings.Settings,
     priv budget: pi_blood.coding_agent.settings.Compaction,
+    /// What was asked for. The model may not have it.
+    priv thinking: pi_blood.ai.message.ThinkingLevel,
     pub registry: pi_blood.coding_agent.registry.Registry,
     priv cwd: str,
     priv system: str,
@@ -40,6 +42,8 @@ pub struct StartOptions {
     pub prompt_template_paths: Vec<str> = [],
     pub system_prompt: Option<str> = .None,
     pub append_system_prompt: Vec<str> = [],
+    /// Goes before the level in the session and in the settings.
+    pub thinking: Option<pi_blood.ai.message.ThinkingLevel> = .None,
 }
 
 /// Where a conversation is kept. `New` holds the directory for the session file. `Copy` continues a
@@ -113,8 +117,8 @@ priv fn budget_for(settings: pi_blood.coding_agent.settings.Settings, model: pi_
 }
 
 /// Tools work in `cwd`, an absolute path. Context files, skills and prompt templates are read once,
-/// here. `model_name` is anything `Registry.model` reads; without one a resumed session keeps
-/// its model. A new session file is created only once the model and its key are known. Unless
+/// here. `model_name` is anything `Registry.model` reads, with an optional `:level` to think at;
+/// without one a resumed session keeps its model. A new session file is created only once the model and its key are known. Unless
 /// `settings.trusted`, project-local resources are skipped with warnings.
 pub fn start(
     model_name: Option<str>,
@@ -132,11 +136,21 @@ pub fn start(
         .Copy { session, .. } => session.model(),
         _ => .None,
     }
-    let model = registry.model(model_name.clone() ?? recorded.clone() ?? default_model(settings))?
+    let recorded_thinking: Option<pi_blood.ai.message.ThinkingLevel> = match storage {
+        .Resume(session) => session.thinking(),
+        .Copy { session, .. } => session.thinking(),
+        _ => .None,
+    }
+    let (given, suffix) = split_level(registry, model_name.clone() ?? "")
+    let model = registry.model(if given.is_empty() { recorded.clone() ?? default_model(settings) } else { given })?
     let budget = budget_for(settings, model)?
     registry.unlock(model.provider)?
     let (session, messages, summary) = open_storage(move storage, cwd, model, recorded)?
     let kept = options.clone()
+    // It is for this session, not for others opened later.
+    kept.thinking = .None
+    let thinking = options.thinking ?? suffix ?? recorded_thinking ?? startup_thinking(settings, model)
+    if recorded_thinking.is_some() && recorded_thinking != .Some(thinking) { save(mut session, .Thinking(thinking))? }
     kept.skill_paths = [pi_blood.coding_agent.settings.resolve_path(home(), cwd, path) for path in options.skill_paths]
     kept.prompt_template_paths = [pi_blood.coding_agent.settings.resolve_path(home(), cwd, path) for path in options.prompt_template_paths]
     let pi_blood.coding_agent.context.Context { files, warnings } = if options.no_context_files {
@@ -185,7 +199,7 @@ pub fn start(
     let system = pi_blood.coding_agent.context.system_prompt(enabled, files, skills, today(), cwd, overrides.replace, overrides.append)
     if !settings.enable_skill_commands { skills = [] }
     Conversation {
-        model, settings, budget, registry, cwd: cwd.clone(), system, skills, tools: enabled, templates, env: std.sys.Env.snapshot(), messages, summary,
+        model, settings, budget, thinking, registry, cwd: cwd.clone(), system, skills, tools: enabled, templates, env: std.sys.Env.snapshot(), messages, summary,
         session, session_dir: .None, approval: .None, warnings, options: kept,
     }
 }
@@ -520,6 +534,7 @@ priv enum Record {
     RawMessage { message: std.json.Value },
     Compaction { summary: str, first_kept: str, tokens_before: u64 },
     Model { provider: str, id: str },
+    Thinking { level: pi_blood.ai.message.ThinkingLevel },
     Name { name: str },
     Label { target: str, label: Option<str> },
     BranchSummary { from: str, summary: str, details: std.json.Value, usage: std.json.Value },
@@ -535,6 +550,7 @@ priv fn save(mut session: pi_blood.coding_agent.session.Session, record: Record)
             .RawMessage(message) => session.append_message_value(message)?,
             .Compaction { summary, first_kept, tokens_before } => session.append_compaction(summary, first_kept, tokens_before)?,
             .Model { provider, id } => session.append_model_change(provider, id)?,
+            .Thinking(level) => session.append_thinking_change(level)?,
             .Name(name) => session.append_session_info(name)?,
             .Label { target, label } => session.append_label(target, label)?,
             .BranchSummary { from, summary, details, usage } => session.append_branch_summary(from, summary, details, usage)?,
@@ -569,6 +585,7 @@ priv fn ask(
             defer std.tasks.Task.cancel(move watcher)
             let question = pi_blood.ai.provider.Request {
                 model: ready.model.clone(), api_key: ready.api_key.clone(), system: system.clone(), messages: messages.clone(), tools: tools.clone(),
+                thinking: c.thinking, budgets: c.settings.thinking_budgets,
                 long_cache: c.env.get("PI_CACHE_RETENTION") == .Some("long"),
             }
             pi_blood.ai.provider.stream(question, emit)

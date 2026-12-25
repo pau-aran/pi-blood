@@ -1,0 +1,55 @@
+namespace pi_blood.coding_agent.interactive
+
+test "/model opens a list, and choosing from it switches" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let screens = run_keys([], ["/model\r", "sonnet 5-6", "\r"], "/")?
+        assert screens[0].contains("▸ anthropic/claude-opus-5-6 ✓") && !screens[0].contains("Ask for a change")
+        assert !screens[0].contains("openai/")
+        assert screens[1].contains("› sonnet 5-6▏") && screens[1].contains("▸ anthropic/claude-sonnet-5-6") && screens[1].contains("1 of 1")
+        assert screens[2].contains("The model is now anthropic/claude-sonnet-5-6") && screens[2].contains("Ask for a change")
+    }
+}
+
+test "the model keys cycle, and thinking has its own list" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let screens = run_keys([], ["\u{10}", "\u{1b}[112;6u", "\u{1b}[Z", "/thinking\r", "\u{1b}[A\r", "/thinking nope\r"], "/")?
+        assert screens[0].contains("The model is now anthropic/claude-fable-5-2")
+        assert screens[1].contains("The model is now anthropic/claude-opus-5-6")
+        assert screens[2].contains("The thinking level is now high")
+        assert screens[3].contains("▸ high ✓")
+        assert screens[4].contains("The thinking level is now medium")
+        assert screens[5].contains("There is no thinking level \"nope\": use minimal, low, medium, high, xhigh, max")
+    }
+}
+
+test "a dialog takes the keys, and Escape gives them back" {
+    let screen = open_screen(60, 20)
+    let items: Vec<pi_blood.tui.PickerItem> = [pi_blood.tui.PickerItem { text: "one" }, pi_blood.tui.PickerItem { text: "two" }]
+    apply_update(mut screen.state, .Open(new_dialog(.Model, pi_blood.tui.new_picker("Model", items), ["a/one", "a/two"])))
+    redraw(mut screen)
+    assert send_keys(mut screen, "tw") == []
+    assert screen.app.contains("› tw▏") && !screen.app.contains("one")
+    let _ = send_keys(mut screen, "\u{17}\u{1b}[200~o\nn\u{1b}[201~")
+    assert screen.app.contains("› o n▏")
+    let _ = send_keys(mut screen, "\u{1b}[27u")
+    assert screen.app.contains("Ask for a change") && screen.state.editor.is_empty()
+}
+
+test "saving a choice writes it to the settings of the agent directory" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let dir = std.r#test.TempDir.with_prefix("dialog")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = pi_blood.coding_agent.conversation.start_with(dir.path(), "/")?
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let updates = std.sync.Channel.new<Update>(16)
+        defer std.sync.Channel.release(move updates)
+        let reporter = Reporter { updates: updates.sink(), waker: wake.waker() }
+        defer close_reporter(move reporter)
+        assert run_model_command(mut c, "--save anthropic/claude-sonnet-5-6", reporter)?.ends_with(", also in new sessions")
+        let _ = run_thinking_command(mut c, "--save low", reporter)?
+        let saved = std.sys.Fs.read_text(dir.join("settings.json")?)?
+        assert saved.contains("\"defaultModel\": \"claude-sonnet-5-6\"") && saved.contains("\"defaultProvider\": \"anthropic\"")
+        assert saved.contains("\"defaultThinkingLevel\": \"low\"")
+    }
+}

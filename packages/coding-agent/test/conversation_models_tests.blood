@@ -1,0 +1,72 @@
+namespace pi_blood.coding_agent.conversation
+
+test "the thinking level is sent, saved and restored" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([says("A")]) } {
+        let c = start_test("/")?
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        assert c.thinking() == .Medium
+        c.set_thinking(.XHigh)?
+        let _ = c.run_turn("one", cancel) { _ => () }?
+        assert http.ClientStubCtrl.requests()[0].body is .Json(data) && data.contains("\"effort\":\"xhigh\"")
+        let again = start_test("/", .Resume(c.history().to_owned()))?
+        assert again.thinking() == .XHigh
+        c.new_session()?
+        assert c.thinking() == .XHigh && c.history().thinking() == .Some(.XHigh)
+    }
+}
+
+test "a level the model does not have becomes the closest it has" {
+    provide { std.sys.Host } {
+        let c = start_test("/")?
+        c.set_thinking(.Off)?
+        assert c.thinking() == .Minimal
+        let count = c.history().entries.len()
+        c.set_thinking(.Minimal)?
+        assert c.history().entries.len() == count
+        c.set_thinking(.Max)?
+        c.cycle_thinking()?
+        assert c.thinking() == .Minimal
+        c.set_model("anthropic/claude-haiku-4-5")?
+        c.set_thinking(.Max)?
+        assert c.thinking() == .High
+    }
+}
+
+/// A conversation in `cwd` with its own agent directory and the settings in it.
+fn start_with(agent_dir: str, cwd: str, model: Option<str> = .None, options: StartOptions = StartOptions {}, move storage: Storage = .Unsaved) -> Conversation
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { std.Malformed, pi_blood.ai.provider.SetupError, ConversationError }
+{
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", agent_dir.clone()), ("PI_CODING_AGENT_DIR", agent_dir.clone()), ("ANTHROPIC_API_KEY", "k")])?) } {
+        let settings = pi_blood.coding_agent.settings.load_settings(agent_dir, agent_dir, cwd, .Some(false))
+        start(model, cwd, move storage, move settings, pi_blood.coding_agent.registry.load(agent_dir, std.sys.Env.snapshot()), options)?
+    }
+}
+
+test "flags, a model's suffix and the settings give the first thinking level" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("thinking")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.write_text(dir.join("settings.json")?, r#"{"defaultThinkingLevel": "low", "modelThinkingLevels": {"anthropic/claude-sonnet-5-6": "max"}, "thinkingBudgets": {"low": 99}}"#)?
+        for (model, flag, want) in [
+            ("claude-opus-5-6", "", "low"), ("claude-sonnet-5-6", "", "max"), ("claude-opus-5-6:high", "", "high"), ("claude-opus-5-6:high", "xhigh", "xhigh"),
+        ] {
+            let c = start_with(dir.path(), "/", .Some(model.clone()), StartOptions { thinking: pi_blood.ai.message.thinking_level(flag) })?
+            assert c.thinking().name() == want
+            assert c.settings.thinking_budgets.low == 99 && c.settings.thinking_budgets.high == 16_384
+        }
+    }
+}
+
+test "a colon in a model's id is not a level" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("colon")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.write_text(dir.join("models.json")?, r#"{"providers": {"near": {"baseUrl": "http://localhost:1/v1", "api": "openai-completions", "models": [{"id": "qwen:high"}]}}}"#)?
+        let registry = pi_blood.coding_agent.registry.load(dir.path(), std.sys.Env.snapshot())
+        assert split_level(registry, "a/b:7b") == ("a/b:7b", .None)
+        assert split_level(registry, "a/b:7b:low") == ("a/b:7b", .Some(.Low))
+        assert split_level(registry, "near/qwen:high") == ("near/qwen:high", .None)
+    }
+}
