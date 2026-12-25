@@ -1,4 +1,4 @@
-/// Signs requests to AWS, and finds the credentials that its own tools would.
+/// Signs requests to AWS.
 namespace pi_blood.ai.aws
 
 pub struct Keys { pub id: str, pub secret: str, pub token: str = "" }
@@ -6,26 +6,41 @@ pub struct Keys { pub id: str, pub secret: str, pub token: str = "" }
 /// The headers that sign a POST of `body` to `url`, whose path is encoded already:
 /// https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_sigv-create-signed-request.html
 pub fn sign(keys: Keys, place: str, service: str, url: str, body: str, now: std.time.Timestamp) -> Vec<(str, str)> {
+    [header.clone() for header in sign_all(keys, place, service, url, body, now, []) if header.0 != "host"]
+}
+
+/// The headers that sign a question to AWS about whose `keys` these are, for the reader that `audience`
+/// names. The first is the signature.
+pub fn sign_identity(keys: Keys, place: str, url: str, audience: str, now: std.time.Timestamp) -> Vec<(str, str)> {
+    sign_all(keys, place, "sts", url, "", now, [("x-goog-cloud-target-resource", audience.clone())])
+}
+
+/// `more` has headers whose names come after AWS's own.
+priv fn sign_all(keys: Keys, place: str, service: str, url: str, body: str, now: std.time.Timestamp, more: Vec<(str, str)>) -> Vec<(str, str)> {
     let whole = std.time.format_rfc3339(std.time.Timestamp { ns: now.ns - now.ns % 1_000_000_000 })
     let time = whole.replace("-", "").replace(":", "")
     let day = time[..8].clone()
     let bare = if (try url.find("://")) is .Ok(at) { url[at + 3..].clone() } else { url.clone() }
+    let asked_at = bare.find("?") ?? bare.len()
+    let query = if asked_at == bare.len() { "" } else { bare[asked_at + 1..].clone() }
+    bare = bare[..asked_at].clone()
     let end = bare.find("/") ?? bare.len()
     let path = if end == bare.len() { "/" } else { bare[end..].clone() }
     let headers: Vec<(str, str)> = [("host", bare[..end].clone()), ("x-amz-date", time.clone())]
     if !keys.token.is_empty() { headers.push(("x-amz-security-token", keys.token.clone())) }
+    headers.append_cloned(more)
     let names = std.text.join([header.0.clone() for header in headers], ";")
     let lines = std.text.join(["${header.0}:${header.1}\n" for header in headers], "")
     // AWS encodes the encoded path once more, all but its slashes.
     let twice = std.text.join([encoded(part) for part in path.split("/")], "/")
-    let asked = "POST\n$twice\n\n$lines\n$names\n${std.enc.hex_str(std.crypto.sha256(body))}"
+    let asked = "POST\n$twice\n$query\n$lines\n$names\n${std.enc.hex_str(std.crypto.sha256(body))}"
     let scope = "$day/$place/$service/aws4_request"
     let text = "AWS4-HMAC-SHA256\n$time\n$scope\n${std.enc.hex_str(std.crypto.sha256(asked))}"
     let key = std.crypto.hmac_sha256("AWS4${keys.secret}", day)
     for part in [place.clone(), service.clone(), "aws4_request"] { key = std.crypto.hmac_sha256(key, part) }
     let signature = std.enc.hex_str(std.crypto.hmac_sha256(key, text))
     let signed: Vec<(str, str)> = [("authorization", "AWS4-HMAC-SHA256 Credential=${keys.id}/$scope, SignedHeaders=$names, Signature=$signature")]
-    for header in headers { if header.0 != "host" { signed.push(header.clone()) } }
+    signed.append_cloned(headers)
     signed
 }
 
@@ -44,119 +59,9 @@ pub fn chosen_region() -> Option<str> needs { std.sys.Env } {
     if name.is_some() { name } else { std.sys.Env.var_non_empty("AWS_DEFAULT_REGION") }
 }
 
-/// What to sign with: a profile that `AWS_PROFILE` names, keys in the environment, the default profile,
-/// a web identity as EKS gives, or the address of a container's credentials. The last two become
-/// keys only when a request asks AWS for them.
-pub fn credential() -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { pi_blood.ai.provider.SetupError } {
-    let chosen = std.sys.Env.var_non_empty("AWS_PROFILE")
-    let name = chosen.clone() ?? "default"
-    let shared = section(settings_file("AWS_SHARED_CREDENTIALS_FILE", "credentials"), [name.clone()])
-    let config = section(settings_file("AWS_CONFIG_FILE", "config"), ["profile $name", if name == "default" { name.clone() } else { "" }])
-    let place = chosen_region() ?? value_of(config, "region") ?? value_of(shared, "region") ?? "us-east-1"
-    if chosen.is_none() && std.sys.Env.var_non_empty("AWS_ACCESS_KEY_ID") is .Some(id) && std.sys.Env.var_non_empty("AWS_SECRET_ACCESS_KEY") is .Some(secret) {
-        return .Some(credential_text(place, [("id", id), ("secret", secret), ("token", std.sys.Env.var_non_empty("AWS_SESSION_TOKEN") ?? "")]))
-    }
-    for found in [shared, config] {
-        if value_of(found, "aws_access_key_id") is .Some(id) && value_of(found, "aws_secret_access_key") is .Some(secret) {
-            return .Some(credential_text(place, [("id", id), ("secret", secret), ("token", value_of(found, "aws_session_token") ?? "")]))
-        }
-    }
-    if chosen.is_some() {
-        fail pi_blood.ai.provider.SetupError { message: "the AWS profile $name has no access key; profiles that sign in with SSO, a role or a process are not supported" }
-    }
-    if std.sys.Env.var_non_empty("AWS_WEB_IDENTITY_TOKEN_FILE") is .Some(file) && std.sys.Env.var_non_empty("AWS_ROLE_ARN") is .Some(role) {
-        let session = std.sys.Env.var_non_empty("AWS_ROLE_SESSION_NAME") ?? "pi-blood"
-        return .Some(credential_text(place, [("role", role), ("identity", secret_file(file)?), ("session", session)]))
-    }
-    let url = if std.sys.Env.var_non_empty("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI") is .Some(path) {
-        "http://169.254.170.2$path"
-    } else {
-        std.sys.Env.var_non_empty("AWS_CONTAINER_CREDENTIALS_FULL_URI") ?? ""
-    }
-    if url.is_empty() { return .None }
-    let token = if std.sys.Env.var_non_empty("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE") is .Some(file) {
-        secret_file(file)?
-    } else {
-        std.sys.Env.var_non_empty("AWS_CONTAINER_AUTHORIZATION_TOKEN") ?? ""
-    }
-    .Some(credential_text(place, [("url", url), ("token", token)]))
-}
-
-priv fn credential_text(place: str, fields: Vec<(str, str)>) -> str {
-    let out = std.json.object()
-    out.push("region", .Str(place.clone()))
-    for (name, value) in fields { out.push(name, .Str(value.clone())) }
-    out.finish().encode()
-}
-
-priv fn secret_file(path: str) -> str needs { std.sys.Fs } fails { pi_blood.ai.provider.SetupError } {
-    let text = std.sys.Fs.read_text(path) catch { _ => fail pi_blood.ai.provider.SetupError { message: "$path, which the AWS variables name, cannot be read" } }
-    text.trim().clone()
-}
-
-priv fn settings_file(variable: str, name: str) -> str needs { std.sys.Env, std.sys.Fs } {
-    let path = std.sys.Env.var_non_empty(variable) ?? "${std.sys.Env.var_non_empty("HOME") ?? ""}/.aws/$name"
-    std.sys.Fs.read_text(path) ?? ""
-}
-
-/// The settings under a heading with one of these names.
-priv fn section(file: str, names: Vec<str>) -> Vec<(str, str)> {
-    let out: Vec<(str, str)> = []
-    let inside = false
-    for written in std.text.lines(file) {
-        let line = written.trim().clone()
-        if line.is_empty() || line.starts_with("#") || line.starts_with(";") { continue }
-        if line.starts_with("[") {
-            let heading = line.replace("[", "").replace("]", "").trim().clone()
-            inside = names.any { name => name == heading }
-        } else if inside && (try line.find("=")) is .Ok(at) {
-            out.push((line[..at].trim().clone(), line[at + 1..].trim().clone()))
-        }
-    }
-    out
-}
-
-priv fn value_of(settings: Vec<(str, str)>, name: str) -> Option<str> {
-    for (key, value) in settings { if key == name && !value.is_empty() { return .Some(value.clone()) } }
-    .None
-}
-
-/// The keys that a credential has or leads to. Those from AWS last for an hour or so, and are asked for
-/// before every request.
-pub fn keys_of(request: pi_blood.ai.provider.Request, credential: std.json.Cursor) -> Keys needs { http.Client } fails { pi_blood.ai.provider.Failure, std.json.Bad } {
-    if credential.opt_str("role")? is .Some(role) {
-        let form = "Action=AssumeRoleWithWebIdentity&Version=2011-06-15"
-        form.push("&RoleArn=${encoded(role)}&RoleSessionName=${encoded(credential.str_or("session", "")?)}")
-        form.push("&WebIdentityToken=${encoded(credential.str_or("identity", "")?)}")
-        let place = credential.field("region")?.as_str()?
-        let url = "https://sts.$place.${domain(place)}/"
-        let ask = http.ClientRequest.post(url).with_bytes_body(std.bytes.of_str(form))
-        let (status, body) = pi_blood.ai.provider.fetch(request, ask, [("content-type", "application/x-www-form-urlencoded")])?
-        if status != 200 { fail refused("role", status, element(body, "Message")) }
-        return Keys { id: element(body, "AccessKeyId"), secret: element(body, "SecretAccessKey"), token: element(body, "SessionToken") }
-    }
-    if credential.opt_str("url")? is .Some(url) {
-        let token = credential.str_or("token", "")?
-        let headers: Vec<(str, str)> = if token.is_empty() { [] } else { [("authorization", token)] }
-        let (status, body) = pi_blood.ai.provider.fetch(request, http.ClientRequest.get(url), headers)?
-        if status != 200 { fail refused("container", status, "") }
-        let found = std.json.Cursor.new(body)
-        return Keys { id: found.field("AccessKeyId")?.as_str()?, secret: found.field("SecretAccessKey")?.as_str()?, token: found.str_or("Token", "")? }
-    }
+/// The keys in a credential that has some.
+pub fn keys_in(credential: std.json.Cursor) -> Keys fails { std.json.Bad } {
     Keys { id: credential.field("id")?.as_str()?, secret: credential.field("secret")?.as_str()?, token: credential.str_or("token", "")? }
-}
-
-priv fn refused(kind: str, status: u16, reason: str) -> pi_blood.ai.provider.Failure {
-    let detail = if reason.is_empty() { "HTTP status $status" } else { reason.clone() }
-    pi_blood.ai.provider.Failure { stop: .Error, error: "AWS gave no credentials for the $kind: $detail", retryable: status >= 500 }
-}
-
-/// The text of the first XML element with this name.
-priv fn element(xml: str, name: str) -> str {
-    let .Ok(from) = try xml.find("<$name>") else { return "" }
-    let rest = xml[from + name.len() + 2..].clone()
-    let .Ok(end) = try rest.find("</$name>") else { return "" }
-    rest[..end].clone()
 }
 
 pub fn domain(place: str) -> str { if place.starts_with("cn-") { "amazonaws.com.cn" } else { "amazonaws.com" } }

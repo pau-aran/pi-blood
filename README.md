@@ -34,7 +34,7 @@ The first provider in this table with a key is the one to start with. Without an
 | `nvidia` | `NVIDIA_API_KEY` |
 | `deepseek` | `DEEPSEEK_API_KEY` |
 | `google` | `GEMINI_API_KEY` |
-| `google-vertex` | `GOOGLE_CLOUD_API_KEY`, or a `gcloud` sign-in |
+| `google-vertex` | `GOOGLE_CLOUD_API_KEY`, or Google Cloud credentials |
 | `openrouter` | `OPENROUTER_API_KEY` |
 | `vercel-ai-gateway` | `AI_GATEWAY_API_KEY` |
 | `xai` | `XAI_API_KEY` |
@@ -75,12 +75,21 @@ Azure also needs `AZURE_OPENAI_BASE_URL`, such as `https://<resource>.openai.azu
 are not named after their model, and `AZURE_OPENAI_API_VERSION` replaces the API version `v1`.
 
 Without a key, `google-vertex` uses what `gcloud auth application-default login` saved, or the file that
-`GOOGLE_APPLICATION_CREDENTIALS` names, and needs `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION`. Service
-account files do not work.
+`GOOGLE_APPLICATION_CREDENTIALS` names, and needs `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION`. The file can also be of a
+service account, of workload identity federation (with a token from a file, an address or AWS), or of a service account to
+act as. On a machine of Google's, `GCE_METADATA_HOST=metadata.google.internal` takes the machine's own account.
 
-Without a token, `amazon-bedrock` signs with the access keys of `AWS_PROFILE`, of the environment or of the
-default profile, or with the credentials of an EKS or ECS role. The region is `AWS_REGION`, then
-`AWS_DEFAULT_REGION`, then the profile's, then `us-east-1`.
+Without a token, `amazon-bedrock` signs with the profile that `AWS_PROFILE` names, the access keys of the environment, the default
+profile, or the credentials of an EKS or ECS role. A profile can have access keys, a role to assume, a web identity, a
+`credential_process`, or a sign-in of `aws sso login`, which is renewed when it can be. On a machine of EC2,
+`AWS_EC2_METADATA_SERVICE_ENDPOINT=http://169.254.169.254` takes the machine's own role, and so does a profile with
+`credential_source = Ec2InstanceMetadata`. The region is `AWS_REGION`, then `AWS_DEFAULT_REGION`, then the profile's, then `us-east-1`.
+
+Without a key, `anthropic` exchanges the token of a workload for one of Anthropic's if `ANTHROPIC_FEDERATION_RULE_ID`,
+`ANTHROPIC_ORGANIZATION_ID` and `ANTHROPIC_IDENTITY_TOKEN_FILE` are set; `ANTHROPIC_SERVICE_ACCOUNT_ID` and `ANTHROPIC_WORKSPACE_ID`
+are optional.
+
+What a cloud lends is used until five minutes before it ends, and then asked for again.
 
 Keys can also be in a file, and other models added: see [Models and keys](#models-and-keys).
 

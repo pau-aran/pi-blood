@@ -1,0 +1,51 @@
+/// Workload identity federation: Anthropic takes the token of another identity provider for one of its own.
+namespace pi_blood.ai.cloud
+
+const RULE: str = "ANTHROPIC_FEDERATION_RULE_ID"
+const ORGANIZATION: str = "ANTHROPIC_ORGANIZATION_ID"
+const TOKEN_FILE: str = "ANTHROPIC_IDENTITY_TOKEN_FILE"
+/// Anthropic refuses longer ones.
+const LONGEST_IDENTITY: u64 = 16_384
+
+/// The recipe, if the environment has all that it takes.
+pub fn anthropic_recipe() -> Option<str> needs { std.sys.Env } {
+    for name in [RULE, ORGANIZATION, TOKEN_FILE] { if std.sys.Env.var_non_empty(name).is_none() { return .None } }
+    .Some(recipe("anthropic-federation", []))
+}
+
+/// The identity is read every time, as whoever writes the file replaces it before it ends.
+priv fn anthropic_lease(url: str) -> Lease
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+    fails { pi_blood.ai.provider.SetupError }
+{
+    if !is_private(url) { fail problem("The identity token does not go to $url, which is not https") }
+    let file = std.sys.Env.var_non_empty(TOKEN_FILE) ?? ""
+    let identity = read(file, "$TOKEN_FILE names")?.trim().clone()
+    if identity.is_empty() { fail problem("$file, which $TOKEN_FILE names, is empty") }
+    if identity.len() > LONGEST_IDENTITY { fail problem("The identity token in $file is longer than the 16 KiB that Anthropic takes") }
+    let o = std.json.object()
+    o.push("grant_type", .Str("urn:ietf:params:oauth:grant-type:jwt-bearer"))
+    o.push("assertion", .Str(identity))
+    for (field, name) in [
+        ("federation_rule_id", RULE), ("organization_id", ORGANIZATION), ("service_account_id", "ANTHROPIC_SERVICE_ACCOUNT_ID"), ("workspace_id", "ANTHROPIC_WORKSPACE_ID"),
+    ] { if std.sys.Env.var_non_empty(name) is .Some(value) { o.push(field, .Str(value)) } }
+    let headers: Vec<(str, str)> = [("content-type", "application/json"), ("anthropic-beta", "oauth-2025-04-20,oidc-federation-2026-04-01")]
+    let answer = ask("Anthropic", Question { url: "$url/v1/oauth/token", method: .Post, headers, body: o.finish().encode() })?
+    let what = "Anthropic gave no token for the workload's identity"
+    if answer.status == 401 {
+        let hint = if std.sys.Env.var_non_empty("ANTHROPIC_WORKSPACE_ID").is_some() { "" } else { ", and ANTHROPIC_WORKSPACE_ID is needed for a rule with several workspaces" }
+        fail problem("$what: ${reason_of(answer)}. The federation rule has to match the token$hint")
+    }
+    let data = good(answer, what)?
+    let token = text_at(data, "access_token")
+    if token.is_empty() { fail problem("$what: the answer has none") }
+    let out = std.json.object()
+    out.push("access_token", .Str(token))
+    Lease { key: out.finish().encode(), expires_ms: lasts_until(data, "expires_in") }
+}
+
+/// Whether what is sent there is not for others to read.
+pub fn is_private(url: str) -> bool {
+    let place = std.url.parse(url) ?? return false
+    place.scheme == "https" || (place.scheme == "http" && place.host is "localhost" | "127.0.0.1" | "[::1]")
+}

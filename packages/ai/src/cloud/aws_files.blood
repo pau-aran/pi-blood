@@ -1,0 +1,113 @@
+/// What AWS's own tools keep in `~/.aws`, and which of their ways to sign in there is.
+namespace pi_blood.ai.aws
+
+/// The settings of one name, in both files together. The credentials file comes first.
+struct Settings { pairs: Vec<(str, str)> }
+
+fn Settings.text(s: Settings, name: str) -> Option<str> {
+    for (key, value) in s.pairs { if key == name && !value.is_empty() { return .Some(value.clone()) } }
+    .None
+}
+
+fn profile(name: str) -> Settings needs { std.sys.Env, std.sys.Fs } {
+    let pairs = section(settings_file("AWS_SHARED_CREDENTIALS_FILE", "credentials"), [name.clone()])
+    pairs.append_move(section(settings_file("AWS_CONFIG_FILE", "config"), ["profile $name", if name == "default" { name.clone() } else { "" }]))
+    Settings { pairs }
+}
+
+fn sso_session(name: str) -> Settings needs { std.sys.Env, std.sys.Fs } {
+    Settings { pairs: section(settings_file("AWS_CONFIG_FILE", "config"), ["sso-session $name"]) }
+}
+
+/// How a profile signs in, in the order that AWS's tools look.
+@derive(Eq)
+enum Way { Role, Keys, WebIdentity, Process, Sso, Login, Unknown }
+
+fn Settings.has(s: Settings, name: str) -> bool { s.text(name).is_some() }
+
+fn Settings.way(s: Settings) -> Way {
+    if s.has("role_arn") && s.has("source_profile") != s.has("credential_source") { return .Role }
+    if s.has("aws_access_key_id") && s.has("aws_secret_access_key") { return .Keys }
+    if s.has("role_arn") && s.has("web_identity_token_file") { return .WebIdentity }
+    if s.has("credential_process") { return .Process }
+    if s.has("sso_session") || s.has("sso_start_url") || s.has("sso_account_id") { return .Sso }
+    if s.has("login_session") { .Login } else { .Unknown }
+}
+
+pub fn environment_keys() -> Option<Keys> needs { std.sys.Env } {
+    let id = std.sys.Env.var_non_empty("AWS_ACCESS_KEY_ID")?
+    let secret = std.sys.Env.var_non_empty("AWS_SECRET_ACCESS_KEY")?
+    .Some(Keys { id, secret, token: std.sys.Env.var_non_empty("AWS_SESSION_TOKEN") ?? "" })
+}
+
+/// What to sign with, or a recipe for it: a profile that `AWS_PROFILE` names, keys in the environment, the
+/// default profile, a web identity as EKS gives, a container's service, or a machine's if
+/// `AWS_EC2_METADATA_SERVICE_ENDPOINT` says where it is.
+pub fn credential() -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { pi_blood.ai.provider.SetupError } {
+    let chosen = std.sys.Env.var_non_empty("AWS_PROFILE")
+    let name = chosen.clone() ?? "default"
+    let own = profile(name)
+    let place = chosen_region() ?? own.text("region") ?? "us-east-1"
+    if chosen.is_none() && environment_keys() is .Some(keys) { return .Some(credential_text(keys, place)) }
+    match own.way() {
+        .Unknown => {},
+        .Keys => return .Some(credential_text(own.keys(), place)),
+        _ => return .Some(pi_blood.ai.cloud.recipe("aws-profile", [("region", place), ("name", name)])),
+    }
+    if chosen.is_some() { fail pi_blood.ai.cloud.problem("the AWS profile $name does not say how to sign in; aws configure sets it up") }
+    let kind = if std.sys.Env.var_non_empty("AWS_WEB_IDENTITY_TOKEN_FILE").is_some() && std.sys.Env.var_non_empty("AWS_ROLE_ARN").is_some() {
+        "aws-web-identity"
+    } else if std.sys.Env.var_non_empty("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI").is_some() || std.sys.Env.var_non_empty("AWS_CONTAINER_CREDENTIALS_FULL_URI").is_some() {
+        "aws-container"
+    } else if std.sys.Env.var_non_empty("AWS_EC2_METADATA_SERVICE_ENDPOINT").is_some() { "aws-metadata" } else { return .None }
+    .Some(pi_blood.ai.cloud.recipe(kind, [("region", place)]))
+}
+
+fn Settings.keys(s: Settings) -> Keys {
+    Keys { id: s.text("aws_access_key_id") ?? "", secret: s.text("aws_secret_access_key") ?? "", token: s.text("aws_session_token") ?? "" }
+}
+
+fn credential_text(keys: Keys, place: str) -> str {
+    let out = std.json.object()
+    for (name, value) in [("region", place.clone()), ("id", keys.id.clone()), ("secret", keys.secret.clone()), ("token", keys.token.clone())] { out.push(name, .Str(value.clone())) }
+    out.finish().encode()
+}
+
+priv fn settings_file(variable: str, name: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var_non_empty(variable) ?? "${std.sys.Env.var_non_empty("HOME") ?? ""}/.aws/$name"
+    std.sys.Fs.read_text(path) ?? ""
+}
+
+/// The settings under a heading with one of these names.
+priv fn section(file: str, names: Vec<str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let inside = false
+    // A setting without a value can have settings of its own below it, which are of no use here.
+    let has_group = false
+    for written in std.text.lines(file) {
+        let line = without_note(written)
+        if line.trim().is_empty() { continue }
+        if line.starts_with("[") {
+            let heading = std.text.join([part.clone() for part in line.replace("[", "").replace("]", "").split(" ") if !part.is_empty()], " ")
+            inside = names.any { name => name == heading }
+            has_group = false
+        } else if inside && (try line.find("=")) is .Ok(at) {
+            if has_group && line.starts_with(" ") { continue }
+            let value = line[at + 1..].trim().clone()
+            has_group = value.is_empty()
+            out.push((line[..at].trim().clone(), value))
+        }
+    }
+    out
+}
+
+/// A line without the note after a `#` or `;` that starts it or follows a space.
+priv fn without_note(line: str) -> str {
+    let flat = line.replace("\t", " ")
+    let end = flat.len()
+    for mark in ["#", ";"] {
+        if flat.trim().starts_with(mark) { return "" }
+        if (try flat.find(" $mark")) is .Ok(at) { end = std.num.min(end, at) }
+    }
+    flat[..end].clone()
+}
