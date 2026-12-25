@@ -83,6 +83,11 @@ milestone is done when every documented item in its pages has a test or is liste
   running. `mdCodeBlockBorder`, `syntax*`, `toolDiff*`, `scrollbar*`, `searchMatch*` and `export.*` are checked
   but have nothing to color yet: code is not highlighted, and exported pages keep their own style.
 
+### Left out of milestone 13
+
+- **Client ID Metadata Documents.** Pi identifies itself with a document on pi.dev. That document is Pi's and
+  names Pi; we have not published one, so we register instead.
+
 ## Verified on 2026-12-24 with Blood 0.0.22
 
 - `http` over Blood's TLS completes requests to `api.anthropic.com` and `api.openai.com`.
