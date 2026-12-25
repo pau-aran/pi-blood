@@ -255,3 +255,54 @@ test "going on in another directory replaces the servers with those of its proje
         assert off.len() == 0
     }
 }
+
+/// What `/mcp` answers, with a refusal behind `no: `.
+priv fn manage(argument: str, cancel: std.tasks.CancelSource) -> str needs { Mcp } {
+    run_command(argument, { _ => () }, { => "" }, 10_000, cancel) catch { Refused { message } => "no: $message" }
+}
+
+test "/mcp shows the servers and changes how they are used, in the file that says so" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("mcp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let project = dir.join("project")?
+        std.sys.Fs.make_dir_all(std.path.join(project, ".pi"))?
+        let server = std.sys.Fs.resolve("packages/mcp/test/testdata/server.sh")?
+        let log = dir.join("log")?
+        let entry = "{\"command\":\"bash\",\"args\":[\"$server\"],\"env\":{\"LOG\":\"$log\"},\"toolExposure\":{\"second\":\"direct\"}}"
+        let user_file = dir.join("mcp.json")?
+        let project_file = std.path.join(project, ".pi/mcp.json")
+        std.sys.write_text(user_file, "{\"mcpServers\":{\"here\":$entry,\"lost\":{\"command\":\"/no/such/program\"}},\"other\":1}")?
+        while_connected(open_servers(load_config(dir.path(), project, true), project, dir.path())) { servers, cancel =>
+            provide { Mcp.Connected(servers) } {
+                let all = manage("", cancel)
+                assert all.starts_with("lost: failed (codemode, user)\n  /no/such/program\n") && all.contains("\nhere: connected (codemode, user)\n  bash $server\n  tools: echo, second (direct)\n")
+                assert manage(" here ", cancel).starts_with("here: connected")
+                assert manage("tools here", cancel) == "echo (codemode): Says it back\nsecond (direct)"
+                assert summarize(report_of("here", 0, cancel)?) == "codemode, user, 2 tools, connected"
+                assert manage("expose here deferred", cancel) == "The tools of MCP server \"here\" are now deferred"
+                assert manage("tools here", cancel).starts_with("echo (deferred)")
+                let saved = std.sys.Fs.read_text(user_file)?
+                assert saved.contains("\"exposure\": \"deferred\"") && saved.contains("\"other\": 1") && saved.contains("\"second\": \"direct\"")
+
+                // The project gets a choice of its own, and later choices go there too.
+                assert report_of("here", 0, cancel)?.config.may_override(project, true)
+                assert manage("disable here --project", cancel) == "MCP server \"here\" is disabled in this project"
+                assert ask("mcp__here__echo", "{}", cancel)? == "error: MCP server \"here\" disabled"
+                assert manage("reconnect here", cancel) == "no: MCP server \"here\" is disabled"
+                assert manage("disable here --project", cancel).starts_with("no: Only a trusted project")
+                assert manage("enable here", cancel) == "MCP server \"here\": connected"
+                assert manage("expose here direct", cancel).ends_with("now direct")
+                assert std.json.Value.parse(std.sys.Fs.read_text(project_file)?)?.encode() == r#"{"mcpServers":{"here":{"enabled":true,"exposure":"direct"}}}"#
+                assert std.sys.Fs.read_text(user_file)? == saved
+                assert names(Mcp.offer([], cancel)).contains("mcp__here__echo")
+
+                assert manage("reconnect lost", cancel).starts_with("MCP server \"lost\": failed: ")
+                assert manage("login here", cancel).ends_with("runs on this machine and needs no sign-in")
+                assert manage("none", cancel) == "no: There is no MCP server \"none\""
+                for wrong in ["expose here loud", "grow here", "login here now", "disable here --here"] { assert manage(wrong, cancel).starts_with("no: Use it as /mcp") }
+            }
+        }
+    }
+    assert read_command(" /mcp login x ") == .Some("login x") && read_command("/mcp") == .Some("") && read_command("/mcpx").is_none()
+}
