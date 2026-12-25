@@ -49,9 +49,7 @@ pub fn run(move conversation: pi_blood.coding_agent.conversation.Conversation)
     for warning in conversation.warnings { std.sys.Stdio.eprintln(warning) }
     let signals = pi_blood.coding_agent.bash_tool.watch_signals()?
     defer std.sys.Signals.close(move signals)?
-    let session = session_info(conversation)
-    let messages = [message.clone() for message in conversation.messages()]
-    let state = std.sync.Mutex.new(pi_blood.coding_agent.rpc.State.new(conversation.model().to_owned(), move session, messages))
+    let state = std.sync.Mutex.new(pi_blood.coding_agent.rpc.state_of(conversation))
     let cancels = std.sync.Mutex.new(new_cancels())
     let place = std.sync.Mutex.new(place_of(conversation))
     let shared = std.sync.Mutex.new(move conversation)
@@ -102,12 +100,6 @@ priv struct Place { cwd: str, shell: pi_blood.coding_agent.settings.Shell }
 
 priv fn place_of(conversation: pi_blood.coding_agent.conversation.Conversation) -> Place {
     Place { cwd: conversation.cwd(), shell: conversation.settings.shell.clone() }
-}
-
-/// A conversation that is not saved has an id too: clients rely on `sessionId`.
-priv fn session_info(conversation: pi_blood.coding_agent.conversation.Conversation) -> pi_blood.coding_agent.rpc.SessionInfo {
-    let session = conversation.history()
-    pi_blood.coding_agent.rpc.SessionInfo { id: session.id.clone(), file: session.file(), name: session.name() }
 }
 
 /// Until the tasks have ended. After a signal it exits instead, because the reader is blocked on stdin.
@@ -328,7 +320,7 @@ priv fn do_work(
         flush_bash(state, mut c)
         match job.request.command {
             .Compact { instructions } => compact(state, mut c, job.request, instructions, job.cancel),
-            .SetModel { provider, model_id } => set_model(state, mut c, job.request, "$provider/$model_id"),
+            .SetModel { .. } | .CycleModel | .SetThinkingLevel { .. } | .CycleThinkingLevel => change_model(state, mut c, job.request),
             .SetSessionName { name } => set_session_name(state, mut c, job.request, name),
             .NewSession { .. } | .SwitchSession { .. } | .Fork { .. } | .Clone => {
                 change_session(state, mut c, job.request)
@@ -396,14 +388,23 @@ priv fn compact(
     state.with { mut s => write(s.compaction_ended(request, outcome, cancel.is_cancelled())) }
 }
 
-priv fn set_model(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, mut c: pi_blood.coding_agent.conversation.Conversation, request: pi_blood.coding_agent.rpc.Request, name: str)
+priv fn change_model(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, mut c: pi_blood.coding_agent.conversation.Conversation, request: pi_blood.coding_agent.rpc.Request)
     needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio }
 {
-    let problem: Option<str> = try { c.set_model(name)?; .None } catch {
+    let thinks = !c.model().efforts.is_empty()
+    let problem: Option<str> = try {
+        match request.command {
+            .SetModel { provider, model_id } => c.set_model("$provider/$model_id")?,
+            .CycleModel => if c.has_other_model() { c.cycle_model(true)? },
+            .SetThinkingLevel(level) => if thinks { c.set_thinking(level)? },
+            _ => if thinks { c.cycle_thinking()? },
+        }
+        .None
+    } catch {
         pi_blood.ai.provider.SetupError { message } | pi_blood.coding_agent.conversation.ConversationError { message } => .Some(message),
     }
     state.with { mut s =>
-        write([if problem is .Some(reason) { request.failed(reason) } else { s.model_set(request, c.model().to_owned()) }])
+        write(if problem is .Some(reason) { [request.failed(reason)] } else { s.model_changed(request, c.model().to_owned(), c.thinking()) })
     }
 }
 
