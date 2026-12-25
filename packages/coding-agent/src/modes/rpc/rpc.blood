@@ -42,8 +42,8 @@ pub enum Command {
     ExportHtml { output: Option<str> },
     Bash { command: str, exclude: bool },
     AbortBash,
-    /// For an extension, of which there are none.
-    AnswerExtension,
+    /// What the user of the client says to the question `to`, or `.None` if they do not want to.
+    AnswerQuestion { to: str, value: Option<str> },
 }
 
 pub struct Request { pub id: Option<std.json.Value>, pub name: str, pub command: Command }
@@ -162,7 +162,7 @@ priv fn command_from(name: str, v: std.json.Value) -> Command fails { BadCommand
         "get_entries" => .GetEntries { since: opt_str(v, "since") },
         "export_html" => .ExportHtml { output: opt_str(v, "outputPath") },
         "bash" => .Bash { command: required(v, "command")?, exclude: opt_bool(v, "excludeFromContext") },
-        "extension_ui_response" => .AnswerExtension,
+        "extension_ui_response" => .AnswerQuestion { to: opt_str(v, "id") ?? "", value: if opt_bool(v, "cancelled") { .None } else { opt_str(v, "value") } },
         _ => fail BadCommand { error: "Unknown command: $name" },
     }
 }
@@ -298,6 +298,9 @@ pub struct State {
     priv retries: u64,
     /// Accepted `bash` commands that have not ended.
     priv bash_count: u64,
+    /// Accepted `/mcp` commands that have not ended, and what they have asked.
+    priv command_count: u64,
+    priv questions: Vec<Question>,
     /// `agent_start` was written and `agent_end` was not.
     priv open: bool,
     /// `turn_start` was written and `turn_end` was not.
@@ -345,6 +348,8 @@ pub fn State.new(move model: pi_blood.ai.provider.Model, move session: SessionIn
         retry_aborted: false,
         retries: 0,
         bash_count: 0,
+        command_count: 0,
+        questions: [],
         open: false,
         turn_open: false,
         run_messages: [],
@@ -386,9 +391,9 @@ pub fn state_of(c: pi_blood.coding_agent.conversation.Conversation) -> State {
 /// Whether the client has said something that is still to reach the model.
 pub fn State.has_queued(s: State) -> bool { pending_count(s) > 0 }
 
-/// Whether a run, a compaction or a `bash` command has yet to end.
+/// Whether a run, a compaction, a `bash` command or `/mcp` has yet to end.
 pub fn State.is_busy(s: State) -> bool {
-    s.is_working() || s.bash_count > 0
+    s.is_working() || s.bash_count > 0 || s.command_count > 0
 }
 
 /// Whether the conversation is taken by a run or a compaction.
@@ -429,7 +434,10 @@ pub fn State.handle(mut s: State, r: Request) -> Step {
             execute([])
         },
         .AbortBash => execute([r.ok(.None)]),
-        .AnswerExtension => Step { records: [], execute: false },
+        .AnswerQuestion { to, value } => {
+            s.keep_answer(to, value)
+            Step { records: [], execute: false }
+        },
         _ => execute([]),
     }
 }
@@ -513,6 +521,10 @@ pub fn State.begin_compaction(mut s: State) -> Vec<str> {
 }
 
 priv fn prompt(mut s: State, r: Request, input: pi_blood.coding_agent.conversation.Input, behavior: Option<Behavior>) -> Step {
+    if r.mcp_argument().is_some() {
+        s.command_count += 1
+        return execute([])
+    }
     if !s.running {
         if s.is_working() { return answered(r.failed("Cannot prompt: a compaction is running")) }
         s.running = true
@@ -527,6 +539,7 @@ priv fn prompt(mut s: State, r: Request, input: pi_blood.coding_agent.conversati
 
 /// A message queued while the agent is idle waits for the next prompt's run.
 priv fn queue(mut s: State, r: Request, input: pi_blood.coding_agent.conversation.Input, behavior: Behavior) -> Step {
+    if pi_blood.coding_agent.mcp.read_command(input.text).is_some() { return answered(r.failed("/mcp does not wait in a queue. Send it as a prompt")) }
     match behavior {
         .Steer => s.steering.push(input.clone()),
         .FollowUp => s.follow_up.push(input.clone()),
@@ -596,12 +609,14 @@ pub fn ui_request(wish: pi_blood.coding_agent.extensions.Wish) -> Option<str> {
     .Some(record("extension_ui_request", fields))
 }
 
-/// The dialog that `line` answers and what it says, if that is what `line` does. `Null` is a dialog that was closed.
+/// The dialog of an extension that `line` answers and what it says, if that is what `line` does. `Null` is a dialog that was closed.
 pub fn ui_response(line: [u8]) -> Option<(u64, std.json.Value)> {
     let value: std.json.Value = (try std.json.Value.parse_bytes(line)).ok()?
     if opt_str(value, "type") != .Some("extension_ui_response") { return .None }
     let id = opt_str(value, "id") ?? ""
-    let number: Option<u64> = if id.starts_with("ui-") { try std.num.parse_u64(id[3..]) } else { .None }
+    // Others are for commands of the program.
+    if !id.starts_with("ui-") { return .None }
+    let number: Option<u64> = try std.num.parse_u64(id[3..])
     let given: std.json.Value = if opt_bool(value, "cancelled") { .Null } else if value.get_view("confirmed") is .Some(yes) { yes.to_owned() } else if value.get_view("value") is .Some(text) { text.to_owned() } else { .Null }
     .Some((number ?? 0, given))
 }

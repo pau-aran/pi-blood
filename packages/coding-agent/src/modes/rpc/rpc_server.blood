@@ -2,7 +2,7 @@
 /// module connects them to a conversation.
 ///
 /// Three tasks share the protocol's `State`: one reads commands, so that `abort`, `steer` and queries
-/// work at any time, one owns the conversation, and one runs `bash` commands beside it.
+/// work at any time, one owns the conversation, and one runs `bash` commands and `/mcp` beside it.
 namespace pi_blood.coding_agent.rpc_server
 
 /// Apart from the state, whose lock is held for as long as the client leaves a record unread.
@@ -11,6 +11,8 @@ priv linear struct Cancels {
     work: std.tasks.CancelSource,
     /// Cancels the accepted `bash` commands.
     bash: std.tasks.CancelSource,
+    /// Cancels the accepted `/mcp` commands.
+    commands: std.tasks.CancelSource,
     /// Everything ends, so queued messages are not to start another run.
     leaving: bool,
     /// Whether an extension has asked for the end of the program.
@@ -25,6 +27,7 @@ priv fn new_cancels() -> Cancels {
     Cancels {
         work: std.tasks.CancelSource.new(),
         bash: std.tasks.CancelSource.new(),
+        commands: std.tasks.CancelSource.new(),
         leaving: false,
         exits: false,
         ended: false,
@@ -33,9 +36,10 @@ priv fn new_cancels() -> Cancels {
 }
 
 priv fn close_cancels(move c: Cancels) {
-    let Cancels { work, bash, .. } = move c
+    let Cancels { work, bash, commands, .. } = move c
     work.close()
     bash.close()
+    commands.close()
 }
 
 /// `Accepted`: the state knows about it. `Unseen`: extensions have yet to see it. `Wake`: there is no request.
@@ -126,10 +130,10 @@ pub fn run(move conversation: pi_blood.coding_agent.conversation.Conversation)
 }
 
 /// Where and how `bash` commands run, and where settings are kept.
-priv struct Place { cwd: str, shell: pi_blood.coding_agent.settings.Shell, agent_dir: str }
+priv struct Place { cwd: str, trusted: bool, shell: pi_blood.coding_agent.settings.Shell, agent_dir: str }
 
 priv fn place_of(conversation: pi_blood.coding_agent.conversation.Conversation) -> Place {
-    Place { cwd: conversation.cwd(), shell: conversation.settings.shell.clone(), agent_dir: conversation.store().agent_dir }
+    Place { cwd: conversation.cwd(), trusted: conversation.settings.trusted, shell: conversation.settings.shell.clone(), agent_dir: conversation.store().agent_dir }
 }
 
 /// Until the tasks have ended. After a signal it exits instead, because the reader is blocked on stdin.
@@ -171,6 +175,7 @@ priv fn stop(cancels: std.sync.Mutex<Cancels>) {
         c.leaving = true
         c.work.cancel()
         c.bash.cancel()
+        c.commands.cancel()
     }
 }
 
@@ -237,7 +242,7 @@ priv fn accept(
     bash_jobs: std.sync.Channel<Job>,
     asides: std.sync.Channel<Job>,
 ) -> bool needs { pi_blood.coding_agent.extensions.Extensions, std.sys.Stdio } {
-    if request.command.said().is_some() && !pi_blood.coding_agent.extensions.Extensions.cards().is_empty() {
+    if request.command.said().is_some() && request.mcp_argument().is_none() && !pi_blood.coding_agent.extensions.Extensions.cards().is_empty() {
         let job = Job { request: request.clone(), cancel: cancels.with { mut c => usable(mut c.work) }, stage: .Unseen }
         if s.is_working() { enqueue(asides, move job) } else { enqueue(work_jobs, move job) }
         return true
@@ -250,6 +255,9 @@ priv fn accept(
         .AbortBash => cancels.with { c => c.bash.cancel() },
         .Bash { .. } => {
             enqueue(bash_jobs, Job { request: request.clone(), cancel: cancels.with { mut c => usable(mut c.bash) } })
+        },
+        .Prompt { .. } if request.mcp_argument().is_some() => {
+            enqueue(bash_jobs, Job { request: request.clone(), cancel: cancels.with { mut c => usable(mut c.commands) } })
         },
         .Compact { .. } if s.interrupts_run() => {
             // The compaction itself gets a new way to cancel once the run is over.
@@ -293,10 +301,12 @@ priv fn run_shells(
     env: std.sys.EnvMap,
     jobs: std.sync.Channel<Job>,
 )
-    needs { pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    needs { pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
 {
     let _ = std.tasks.for_n_bounded(8, 8) { _ =>
-        while (try jobs.recv()).ok() is .Some(job) { run_bash(state, conversation, place, env, move job) }
+        while (try jobs.recv()).ok() is .Some(job) {
+            if job.request.mcp_argument() is .Some(argument) { run_mcp_command(state, place, argument, move job) } else { run_bash(state, conversation, place, env, move job) }
+        }
     }
 }
 
@@ -310,7 +320,7 @@ priv fn run_bash(
     needs { pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio }
 {
     if job.request.command is .Bash { command, .. } {
-        let Place { cwd, shell, agent_dir: _ } = place.with { p => Place { cwd: p.cwd.clone(), shell: p.shell.clone(), agent_dir: "" } }
+        let (cwd, shell) = place.with { p => (p.cwd.clone(), p.shell.clone()) }
         let decided = pi_blood.coding_agent.conversation.offer_bash(command, job.request.command.is_excluded(), cwd, job.cancel)
         let arguments = std.json.object()
         arguments.push("command", .Str(decided.command.clone()))
@@ -612,8 +622,8 @@ priv fn begin_turn(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>) -> Ve
     }
 }
 
-priv fn report(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, progress: pi_blood.coding_agent.conversation.Progress, cancel: std.tasks.CancelSource) needs { std.sys.Stdio } {
-    if progress is .Problem(message) { std.sys.Stdio.eprintln(message) }
+priv fn report(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, progress: pi_blood.coding_agent.conversation.Progress, cancel: std.tasks.CancelSource) needs { std.sys.Random, std.sys.Stdio } {
+    if progress is .Problem(message) { tell(state, message, "warning") }
     state.with { mut s => write(s.progress(progress, cancel.is_cancelled())) }
 }
 

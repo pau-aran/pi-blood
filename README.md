@@ -269,8 +269,8 @@ and answers any other with an error:
 - `get_state`, `get_messages`, `get_last_assistant_text`, `get_session_stats`
 - `new_session`, `switch_session`, `fork`, `clone`, `set_session_name`
 - `get_fork_messages`, `get_entries`, `get_tree`, `export_html`
-- `get_commands`, for the prompt templates and skills
-- `extension_ui_response`, which is passed over because there are no extensions
+- `get_commands`, for `/mcp`, the prompt templates and the skills
+- `extension_ui_response`, for what `/mcp` asks
 - `bash`, `abort_bash`
 
 After an `abort`, queued messages stay queued until the next `prompt`; `clear_queue` removes them. Messages can have
@@ -336,7 +336,9 @@ earlier ones.
 out, change its exposure, or enable and disable it. Each choice is also a command, such as `/mcp login sentry`,
 `/mcp expose docs direct` or `/mcp disable docs --project`, and is saved in the file that defines the server.
 With `--project` it goes to the project's `.pi/mcp.json`, and later choices for that server too.
-`pi_blood -p /mcp` prints the list.
+`login`, `logout` and `reconnect` need no name if it is clear which server is meant, and ask otherwise.
+`pi_blood -p /mcp` prints the list. In RPC mode the answer to a prompt with `/mcp` is a `notify` of `extension_ui_request`, and
+what it asks a `select` or an `input`, as in Pi. With `--mode json` it goes to stderr.
 
 A server over HTTP that wants a sign-in needs nothing in `mcp.json`. `login` opens its page in the browser and
 waits for the answer on this machine; if the browser runs elsewhere, paste the address it ends at. Tokens are
