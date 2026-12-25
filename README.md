@@ -422,7 +422,8 @@ cp examples/extensions/hello.blood ~/.pi/agent/extensions/
 
 The first start builds it, which needs the [`blood` toolchain](https://github.com/anomalyco/blood) on `PATH`; without extensions the toolchain
 is not needed. An extension runs with your rights and can do what you can, so read one before you use it.
-`/reload` builds and starts extensions again, and `--no-extensions` leaves them out. They work in interactive, print, JSON and RPC mode.
+`/reload` builds and starts extensions again, and `--no-extensions` leaves them out, with the parts of pi_blood that `pi_blood config` lists beside
+them: MCP, `codemode`, `tool_search` and llama.cpp. They work in interactive, print, JSON and RPC mode.
 
 [packages/extension/README.md](packages/extension/README.md) describes the API, where extensions are looked for, the protocol, and what is
 different from Pi. [examples/extensions](examples/extensions) has a tool, commands, hooks, a provider, a virtual model, widgets, dialogs and drawings.

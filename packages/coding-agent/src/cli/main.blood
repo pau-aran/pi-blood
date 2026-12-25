@@ -271,8 +271,23 @@ priv fn list_models(args: Args) -> u8 needs { std.sys.Clock, std.sys.Env, std.sy
 
 /// The keys and models. Those of a llama.cpp router come with a built-in extension, which can be turned off.
 priv fn read_registry(args: Args, offer: Option<pi_blood.coding_agent.conversation.Offer>) -> pi_blood.coding_agent.registry.Registry needs { std.sys.Env, std.sys.Fs } {
-    let is_on = if offer is .Some(found) { found.packages.has_builtin("builtin:llama.cpp") } else { true }
-    pi_blood.coding_agent.registry.load(pi_blood.coding_agent.conversation.agent_dir(), std.sys.Env.snapshot(), is_on && !args.no_extensions)
+    let is_on = if offer is .Some(found) { has_builtin(args, found.packages, "builtin:llama.cpp") } else { !args.no_extensions }
+    pi_blood.coding_agent.registry.load(pi_blood.coding_agent.conversation.agent_dir(), std.sys.Env.snapshot(), is_on)
+}
+
+/// Whether a part of this program is on, which the settings and `--no-extensions` can turn off.
+priv fn has_builtin(args: Args, packages: pi_blood.coding_agent.packages.Resources, path: str) -> bool {
+    !args.no_extensions && packages.has_builtin(path)
+}
+
+/// The tool flags, without the tools of the parts that are off.
+priv fn tools_left(args: Args, packages: pi_blood.coding_agent.packages.Resources) -> pi_blood.coding_agent.tool_selection.Selection {
+    let flags = tool_flags(args)
+    for (path, tool) in [("builtin:tool-search", "tool_search"), ("builtin:codemode", "codemode")] {
+        if has_builtin(args, packages, path) { continue }
+        flags.exclude_tools = .Some(if flags.exclude_tools is .Some(list) { "$list,$tool" } else { tool.clone() })
+    }
+    flags
 }
 
 priv fn given_level(args: Args) -> Option<pi_blood.ai.message.ThinkingLevel> {
@@ -372,21 +387,18 @@ priv fn converse(
     let options = start_options(args)?
     let offer = pi_blood.coding_agent.conversation.read_offer(settings, place.cwd)
     options.additions = start_extensions(args, offer, place.cwd, options, hub)?
+    options.tools = tools_left(args, offer.packages)
     options.offer = .Some(offer)
     let conversation = open_conversation(args, move place, move settings, move options)?
     defer farewell(hub)
     let cwd = conversation.cwd()
     let agent_dir = pi_blood.coding_agent.conversation.agent_dir()
-    let has_mcp = !args.no_mcp && conversation.packages.has_builtin("builtin:mcp")
+    let has_mcp = !args.no_mcp && has_builtin(args, conversation.packages, "builtin:mcp")
     let config = if !has_mcp { pi_blood.coding_agent.mcp.Config { servers: [], errors: [], auto_enable_search: false, is_off: true } } else {
         pi_blood.coding_agent.mcp.load_config(agent_dir, cwd, conversation.settings.trusted)
     }
-    let flags = tool_flags(args)
+    let flags = tools_left(args, conversation.packages)
     flags.search_by_default = conversation.settings.default_tools.contains("tool_search")
-    for (path, tool) in [("builtin:tool-search", "tool_search"), ("builtin:codemode", "codemode")] {
-        if conversation.packages.has_builtin(path) { continue }
-        flags.exclude_tools = .Some(if flags.exclude_tools is .Some(list) { "$list,$tool" } else { tool.clone() })
-    }
     config.select_tools(flags)
     conversation.warnings.append_cloned(config.errors)
     // The modes ask to be called before any task starts, because a running thread would take their
