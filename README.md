@@ -55,6 +55,8 @@ In a terminal, `pi_blood` opens the interactive view and asks the prompt, if the
 | Ctrl-C | Clear the editor, or cancel if it is empty; twice in a row exits |
 | Ctrl-D | Exit when the editor is empty |
 | Ctrl-X | Copy the last reply |
+| Ctrl-L | Choose a model; Ctrl-P and Ctrl-Shift-P go to the next and the previous one |
+| Shift-Tab | Next thinking level, which the color of the editor's border shows |
 | Page Up, Page Down, mouse wheel | Scroll; Ctrl-Home and Ctrl-End go to the ends, Ctrl-Up and Ctrl-Down to a prompt |
 
 The keys, their action names and `keybindings.json` in the agent directory follow
@@ -66,7 +68,8 @@ A line that starts with `/` is a command:
 
 | Command | Action |
 |---|---|
-| `/model <provider/model>` | Switch to a model |
+| `/model [provider/model]` | Switch to a model, or choose from those that have a key |
+| `/thinking [level]` | Set how much the model thinks, or choose from the levels it has |
 | `/new` | Start a new session, cancelling the turn |
 | `/name [name]` | Name the session, or show its name |
 | `/session` | Show the session's file, id, messages, tokens and cost |
@@ -79,6 +82,9 @@ A line that starts with `/` is a command:
 | `/hotkeys` | Show the keyboard shortcuts |
 | `/quit` | Exit |
 | `/skill:name [text]`, `/template [text]` | Send the skill's or the prompt template's text |
+
+In a list, typing narrows it down, Enter chooses and Escape closes it. In the lists of models and thinking levels
+Ctrl-S also makes the choice the default of new sessions.
 
 The other commands wait for a running turn to end. A line that starts with `!` is a shell command, whose output the
 model gets to see; with `!!` it does not. Copying uses `pbcopy`, `wl-copy`, `xclip` or `xsel`. Over SSH,
@@ -176,6 +182,7 @@ signing in with OAuth, `auth`, and `/mcp`.
 | `-xt`, `--exclude-tools <list>` | Turn these tools off; `*` works here too |
 | `-nbt`, `--no-builtin-tools` | Start from no built-in tools; `--tools` can add some |
 | `-nt`, `--no-tools` | No tools, except those `--tools` names |
+| `--thinking <level>` | Think at `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`, or the closest the model has; `--model name:high` does it too |
 | `--use-theme <name>` | Theme of the interactive view for this run, or `light/dark` with the names of two |
 | `--skill <path>` | Also load this skill file or directory. Repeatable |
 | `-ns`, `--no-skills` | Load only the skills of `--skill` |
