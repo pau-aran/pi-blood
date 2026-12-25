@@ -80,7 +80,8 @@ account files do not work.
 
 Without a token, `amazon-bedrock` signs with the access keys of `AWS_PROFILE`, of the environment or of the
 default profile, or with the credentials of an EKS or ECS role. The region is `AWS_REGION`, then
-`AWS_DEFAULT_REGION`, then the profile's, then `us-east-1`.
+`AWS_DEFAULT_REGION`, then the profile's, then `us-east-1`. `AWS_BEDROCK_FORCE_CACHE=1` caches the prompt of a model
+that is not recognised as Claude, and `AWS_BEDROCK_SKIP_AUTH=1` is for a proxy that signs by itself.
 
 Keys can also be in a file, and other models added: see [Models and keys](#models-and-keys).
 
