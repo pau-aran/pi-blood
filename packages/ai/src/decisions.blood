@@ -1,0 +1,160 @@
+/// The APIs of decision models.
+namespace pi_blood.ai.special
+
+/// TypeSafe's System One, which other services have too. Images go into its request in one of three ways.
+/// https://docs.typesafe.ai and https://developers.cloudflare.com/workers-ai/models/clef/
+fn ask_system_one(task: Task, context: std.json.Value, mut outcome: Outcome) needs { http.Client, std.tasks.Tasks } fails { pi_blood.ai.provider.Failure } {
+    let is_cloudflare = task.model.api == "cloudflare-workers-ai-system-one"
+    let questions: Vec<(str, std.json.Value)> = []
+    for (id, question) in pairs_of(member(context, "questions")) {
+        questions.push((id.clone(), if text_of(question, "type") == "bool" { pi_blood.ai.provider.merged(question, object([("type", .Str("noul"))])) } else { question.clone() }))
+    }
+    let state = member(context, "state")
+    let more: Vec<(str, std.json.Value)> = []
+    let headers: Vec<(str, str)> = []
+    let images = items_of(member(context, "images"))
+    if !images.is_empty() {
+        check_images(task, images)?
+        let way = text_of(task.model.compat, "imageInput")
+        if way.is_empty() { way = usual_way(task.model) }
+        for image in images {
+            let is_known = text_of(image, "mimeType") is "image/png" | "image/jpeg" || way != "assets" && text_of(image, "mimeType") == "image/webp" || way == "state-image-urls"
+            if !is_known { fail trouble("${task.model.id} does not take ${text_of(image, "mimeType")} images") }
+        }
+        match way {
+            "images" => more.push(("images", list([.Str(data_url(image)) for image in images]))),
+            "state-image-urls" => {
+                let parts = [object([("type", .Str("image_url")), ("image_url", object([("url", .Str(data_url(image)))]))]) for image in images]
+                parts.push(state.clone())
+                state = list(parts)
+            },
+            _ => {
+                let assets: Vec<(str, std.json.Value)> = []
+                for i in 0..images.len() {
+                    let format = if text_of(images[i], "mimeType") == "image/png" { "png" } else { "jpeg" }
+                    assets.push(("<image-${i + 1}>", object([("type", .Str("image")), ("format", .Str(format)), ("data_base64", member(images[i], "data"))])))
+                }
+                // Each has to be named in the state.
+                let parts: Vec<std.json.Value> = [.Str(name.clone()) for (name, _) in assets]
+                parts.push(state.clone())
+                state = list(parts)
+                more.push(("assets", object(assets)))
+            },
+        }
+        if task.model.flag("sendImageOptInHeader", !is_cloudflare && way == "assets") { headers.push(("TypeSafe-Danger-Zone-Images", "true")) }
+    }
+    let wanted: Vec<(str, std.json.Value)> = [("state", state), ("questions", object(questions))]
+    wanted.append_move(more)
+    let reply = if is_cloudflare {
+        let whole = post(task, "run", object([("model", .Str(task.model.id.clone())), ("input", object(wanted))]), headers, CLASSIFY_RETRIES)?
+        if member(whole, "success").as_bool() == .Some(false) { fail trouble("Cloudflare refused it: ${error_text(whole)}") }
+        let result = member(whole, "result")
+        // Models of other companies come with a record of the run around their answer.
+        if result.get_view("answers").is_none() && !result.is_null() {
+            if text_of(result, "state") != "Completed" { fail trouble("the run at Cloudflare did not complete: ${text_of(result, "state")}") }
+            member(result, "result")
+        } else { result }
+    } else {
+        let fields: Vec<(str, std.json.Value)> = [("model", .Str(task.model.id.clone()))]
+        fields.append_move(wanted)
+        post(task, "systemone", object(fields), headers, CLASSIFY_RETRIES)?
+    }
+    outcome.usage = decision_usage(task, member(reply, "usage"))
+    let answers: Vec<(str, std.json.Value)> = []
+    for (id, question) in pairs_of(member(context, "questions")) {
+        let kind = text_of(question, "type")
+        let answer = member(member(reply, "answers"), id)
+        if text_of(answer, "type") != (if kind == "bool" { "noul" } else { kind.clone() }) { fail trouble("there is no $kind answer for $id") }
+        answers.push((id.clone(), match kind {
+            "choice" => {
+                for (_, probability) in pairs_of(member(answer, "probabilities")) { if probability.as_f64().is_none() { fail trouble("the probabilities for $id are not numbers") } }
+                object([("type", .Str("choice")), ("choice", .Str(text_of(answer, "choice"))), ("probabilities", member(answer, "probabilities")), ("confidence", number(answer, "confidence", id)?)])
+            },
+            "score" => object([("type", .Str("score")), ("score", number(answer, "score", id)?), ("confidence", number(answer, "confidence", id)?)]),
+            _ => object([("type", .Str("bool")), ("probability", number(answer, "noul", id)?)]),
+        }))
+    }
+    outcome.fields.push(("answers", object(answers)))
+    outcome.id = text_of(reply, "id")
+}
+
+/// How a service takes images if `imageInput` does not say. OpenRouter drops `assets` without a word.
+priv fn usual_way(model: pi_blood.ai.provider.Model) -> str {
+    if model.api == "cloudflare-workers-ai-system-one" { return if model.id.starts_with("@cf/cloudflare/clef") { "images" } else { "assets" } }
+    if pi_blood.ai.provider.is_open_router(model) { "state-image-urls" } else { "assets" }
+}
+
+/// They are large, so what will be refused is not sent.
+priv fn check_images(task: Task, images: Vec<std.json.Value>) fails { pi_blood.ai.provider.Failure } {
+    if !sees_images(task) { fail trouble("${task.model.id} does not take images") }
+    let most = member(member(member(task.entry, "inputLimits"), "images"), "maxPerRequest").as_u64()
+    if most is .Some(limit) && images.len() > limit { fail trouble("${task.model.id} takes at most $limit images, not ${images.len()}") }
+}
+
+priv fn number(answer: std.json.Value, key: str, id: str) -> std.json.Value fails { pi_blood.ai.provider.Failure } {
+    let value = member(answer, key)
+    if value.as_f64().is_none() { fail trouble("the $key for $id is not a number") }
+    value
+}
+
+/// https://developers.openai.com/api/docs/guides/decisions
+fn ask_decisions(task: Task, context: std.json.Value, mut outcome: Outcome) needs { http.Client, std.tasks.Tasks } fails { pi_blood.ai.provider.Failure } {
+    let state = member(context, "state").encode()
+    let images = items_of(member(context, "images"))
+    let input: std.json.Value = .Str(state.clone())
+    if !images.is_empty() {
+        if images.len() > 128 { fail trouble("a request takes at most 128 images, not ${images.len()}") }
+        let parts: Vec<std.json.Value> = [object([("type", .Str("input_text")), ("text", .Str(state))])]
+        for image in images { parts.push(object([("type", .Str("input_image")), ("image_url", .Str(data_url(image)))])) }
+        input = list([object([("role", .Str("user")), ("content", list(parts))])])
+    }
+    let questions = [decision_question(id, question) for (id, question) in pairs_of(member(context, "questions"))]
+    let reply = post(task, "decisions", object([("model", .Str(task.model.id.clone())), ("input", input), ("questions", list(questions))]), [], CLASSIFY_RETRIES)?
+    outcome.usage = decision_usage(task, member(reply, "usage"))
+    let given = items_of(member(reply, "answers"))
+    let answers: Vec<(str, std.json.Value)> = []
+    for (id, question) in pairs_of(member(context, "questions")) {
+        let at = given.find_index({ answer => text_of(answer, "name") == id }) ?? fail trouble("there is no answer for $id")
+        let answer = given[at].clone()
+        let kind = text_of(question, "type")
+        if text_of(answer, "type") == "refusal" { fail trouble("the model refused to answer $id") }
+        if text_of(answer, "type") != (if kind == "bool" { "predicate" } else { kind.clone() }) { fail trouble("there is no $kind answer for $id") }
+        answers.push((id.clone(), match kind {
+            "choice" => {
+                let all: Vec<(str, std.json.Value)> = []
+                for entry in items_of(member(answer, "probabilities")) { all.push((text_of(entry, "value"), number(entry, "probability", id)?)) }
+                object([("type", .Str("choice")), ("choice", .Str(text_of(answer, "choice"))), ("probabilities", object(all)), ("confidence", number(answer, "confidence", id)?)])
+            },
+            "score" => object([("type", .Str("score")), ("score", number(answer, "score", id)?), ("confidence", number(answer, "confidence", id)?)]),
+            _ => object([("type", .Str("bool")), ("probability", number(answer, "probability", id)?)]),
+        }))
+    }
+    outcome.fields.push(("answers", object(answers)))
+}
+
+/// Questions for yes or no have no place for what those mean, so it goes behind the instructions.
+priv fn decision_question(id: str, question: std.json.Value) -> std.json.Value {
+    let criteria = member(question, "criteria")
+    let instructions = text_of(question, "instructions")
+    match text_of(question, "type") {
+        "choice" => {
+            let choices: Vec<std.json.Value> = []
+            for (label, meaning) in pairs_of(criteria) {
+                let fields: Vec<(str, std.json.Value)> = [("value", .Str(label.clone()))]
+                if meaning.as_str() != .Some("") { fields.push(("description", meaning.clone())) }
+                choices.push(object(fields))
+            }
+            object([("type", .Str("choice")), ("name", .Str(id.clone())), ("instructions", .Str(instructions)), ("choices", list(choices))])
+        },
+        "score" => {
+            let levels = [object([("label", level.clone())]) for level in items_of(criteria)]
+            object([("type", .Str("score")), ("name", .Str(id.clone())), ("instructions", .Str(instructions)), ("levels", list(levels))])
+        },
+        _ => {
+            let meanings: Vec<str> = []
+            for (key, word) in [("true", "True"), ("false", "False")] { if !text_of(criteria, key).is_empty() { meanings.push("$word means: ${text_of(criteria, key)}") } }
+            let all = if meanings.is_empty() { instructions } else { "$instructions\n\n${std.text.join(meanings, "\n")}" }
+            object([("type", .Str("predicate")), ("name", .Str(id.clone())), ("instructions", .Str(all))])
+        },
+    }
+}

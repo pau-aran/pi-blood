@@ -82,38 +82,6 @@ priv fn takes_argument(name: str) -> bool { name is "model" | "thinking" | "expo
 /// In front of a prompt that reads like a command to the worker.
 priv const AS_PROMPT: str = "\u{1}"
 
-/// The actions that `/hotkeys` lists: those that work in the editor and the transcript.
-priv fn hotkey_actions() -> Vec<str> {
-    [
-        "tui.input.submit", "tui.input.newLine", "app.interrupt", "app.clear", "app.exit", "app.suspend", "app.editor.external", "app.clipboard.pasteImage", "app.message.copy",
-        "app.model.select", "app.model.cycleForward", "app.model.cycleBackward", "app.thinking.cycle",
-        "app.tools.expand", "app.thinking.toggle", "app.message.followUp", "app.message.dequeue", "tui.input.tab",
-        "tui.editor.cursorUp", "tui.editor.cursorDown", "tui.editor.historyPrevious", "tui.editor.historyNext",
-        "tui.editor.cursorLeft", "tui.editor.cursorRight", "tui.editor.cursorWordLeft", "tui.editor.cursorWordRight",
-        "tui.editor.cursorLineStart", "tui.editor.cursorLineEnd", "tui.editor.jumpForward", "tui.editor.jumpBackward", "tui.editor.pageUp", "tui.editor.pageDown",
-        "tui.editor.deleteCharBackward", "tui.editor.deleteCharForward", "tui.editor.deleteWordBackward",
-        "tui.editor.deleteWordForward", "tui.editor.deleteToLineStart", "tui.editor.deleteToLineEnd", "tui.editor.yank",
-        "tui.editor.yankPop", "tui.editor.undo", "tui.altScreen.pageUp", "tui.altScreen.pageDown",
-        "tui.altScreen.halfPageUp", "tui.altScreen.halfPageDown", "tui.altScreen.lineUp", "tui.altScreen.lineDown",
-        "tui.altScreen.previousPrompt", "tui.altScreen.nextPrompt", "tui.altScreen.top",
-        "tui.altScreen.bottom",
-    ]
-}
-
-/// The active keys, one action to a line. Actions without a key are left out.
-priv fn hotkeys(keys: Keybindings) -> str {
-    let lines: Vec<(str, str)> = []
-    let listed = hotkey_actions()
-    let width: u64 = 0
-    for (action, _, meaning) in ACTIONS {
-        let label = keys_label(keys, action)
-        if label.is_empty() || !listed.contains(action) { continue }
-        width = std.num.max(width, label.len())
-        lines.push((label, meaning.clone()))
-    }
-    std.text.join(["$label${" ".repeat(width + 2 - label.len())}$meaning" for (label, meaning) in lines], "\n")
-}
-
 /// Handles a submitted command in the view, which passes on those that need the conversation.
 /// During a turn those wait until it has ended; a new or compacted session does not let it finish.
 priv fn submit_command(mut s: ViewState, typed: Typed, delivery: Delivery) -> Request {
@@ -124,7 +92,11 @@ priv fn submit_command(mut s: ViewState, typed: Typed, delivery: Delivery) -> Re
         "quit" => .Exit,
         "copy" => copy_reply(mut s),
         "hotkeys" => {
-            s.transcript.push(Entry { kind: .Notice, text: hotkeys(s.keys) })
+            s.transcript.push(Entry { kind: .Hotkeys, text: hotkeys(s.keys) })
+            .None
+        },
+        "reload" if s.running => {
+            show_warning(mut s, "Wait until the turn has ended before you reload")
             .None
         },
         _ => run_builtin(mut s, text),
@@ -143,8 +115,8 @@ priv fn run_builtin(mut s: ViewState, text: str) -> Request {
 /// Takes the text out of the editor.
 priv fn take_line(mut s: ViewState) -> str {
     let text = prompt_text(s).trim()
-    clear_editor(mut s)
-    s.memory.remember(text)
+    s.editor.finish()
+    s.editor.remember(text)
     s.top = .None
     text
 }
@@ -195,11 +167,10 @@ priv fn next_submission(mut s: ViewState) -> Request {
     .Submit(text)
 }
 
-/// Runs what was submitted on the worker task: an answer to `/trust`, a command or a
-/// prompt. Then runs what has been queued meanwhile.
+/// Runs what was submitted on the worker task: a command or a prompt.
+/// Then runs what has been queued meanwhile.
 priv fn run_submission(
     conversation: std.sync.Mutex<pi_blood.coding_agent.conversation.Conversation>,
-    pending_trust: std.sync.Mutex<bool>,
     queue: std.sync.Mutex<Queue>,
     text: str,
     cancel: std.tasks.CancelSource,
@@ -207,13 +178,7 @@ priv fn run_submission(
 )
     needs { http.Client, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks, terminal.TermWakeSys }
 {
-    let trust = conversation.with { c =>
-        let agent = c.store().agent_dir
-        pending_trust.with { mut pending => pi_blood.coding_agent.trust.handle_command(mut pending, agent, c.cwd(), text) }
-    }
-    if trust is .Some(answer) {
-        send_update(reporter, .Answer(answer))
-    } else if pi_blood.coding_agent.mcp.read_command(text) is .Some(argument) {
+    if pi_blood.coding_agent.mcp.read_command(text) is .Some(argument) {
         run_mcp_command(conversation, queue, argument, cancel, reporter)
     } else if read_builtin(text) is .Some(typed) && typed.name == "login" {
         run_login_command(conversation, queue, typed.argument, cancel, reporter)
@@ -269,7 +234,8 @@ priv fn execute_command(
         "new" => {
             c.new_session()?
             show_session(c, reporter)
-            "Started a new session"
+            send_update(reporter, .Show { kind: .Begun, text: "✓ Started a new session" })
+            ""
         },
         "clone" => {
             c.clone_session()?
@@ -289,10 +255,14 @@ priv fn execute_command(
         "resume" => run_resume_command(mut c, argument, reporter)?,
         "scoped-models" => run_scope_command(mut c, argument, reporter)?,
         "settings" => run_settings_command(mut c, argument, reporter)?,
+        "trust" => run_trust_command(c, argument, reporter)?,
         "tree" => run_tree_command(mut c, argument, cancel, reporter)?,
         "logout" => run_logout_command(mut c, argument, reporter)?,
         "fork" => run_fork_command(mut c, argument, reporter)?,
-        "name" => name_session(mut c, argument.replace("\n", " "))?,
+        "name" => {
+            name_session(mut c, argument.replace("\n", " "), reporter)?
+            ""
+        },
         "compact" => {
             send_update(reporter, .Began(.Compacting(.None)))
             let done = c.compact(if argument.is_empty() { .None } else { .Some(argument.clone()) }, cancel) { progress =>
@@ -302,8 +272,12 @@ priv fn execute_command(
             ""
         },
         "export" => "Wrote the session to ${export_session(c, argument)?}",
-        "session" => describe_session(c),
+        "session" => {
+            send_update(reporter, .Show { kind: .Facts, text: describe_session(c) })
+            ""
+        },
         "reload" => {
+            send_update(reporter, .Began(.Reloading))
             c.reload()?
             pi_blood.coding_agent.mcp.Mcp.reload(c.cwd(), c.settings.trusted)
             send_update(reporter, .Preferences(preferences_now(c)))
@@ -343,15 +317,19 @@ priv fn show_session(c: pi_blood.coding_agent.conversation.Conversation, reporte
     })
 }
 
-priv fn name_session(mut c: pi_blood.coding_agent.conversation.Conversation, name: str) -> str
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+/// Without a name it shows the one there is.
+priv fn name_session(mut c: pi_blood.coding_agent.conversation.Conversation, name: str, reporter: Reporter)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random, terminal.TermWakeSys }
     fails { pi_blood.coding_agent.conversation.ConversationError }
 {
     if !name.is_empty() {
         c.set_session_name(name)?
-        return "The session is now named \"$name\""
+        send_update(reporter, .Notice("The session is now named \"$name\""))
+    } else if c.history().name() is .Some(current) {
+        send_update(reporter, .Notice("The session is named \"$current\""))
+    } else {
+        send_update(reporter, .Warning("The session has no name; give it one with /name <name>"))
     }
-    if c.history().name() is .Some(current) { "The session is named \"$current\"" } else { "The session has no name; give it one with /name <name>" }
 }
 
 /// Returns where the export is.
@@ -366,26 +344,4 @@ priv fn export_session(c: pi_blood.coding_agent.conversation.Conversation, argum
         return path
     }
     pi_blood.coding_agent.session.export_html(c.history(), .Some(path))?
-}
-
-priv fn describe_session(c: pi_blood.coding_agent.conversation.Conversation) -> str needs { std.sys.Clock } {
-    let session = c.history()
-    let t = pi_blood.coding_agent.conversation.tally_of(session)
-    let u = session.usage()
-    let lines: Vec<str> = []
-    if session.name() is .Some(name) { lines.push("Name      $name") }
-    lines.push("File      ${session.file() ?? "not saved"}")
-    lines.push("ID        ${session.id}")
-    lines.push("Messages  ${t.total}: ${t.users} from you, ${t.assistants} replies, ${t.results} tool results")
-    lines.push("Tokens    ${u.total_tokens()}: ${u.input} in, ${u.output} out, ${u.cache_read} read from cache, ${u.cache_write} written to it")
-    lines.append_move(c.warming())
-    lines.push("Cost      ${dollars(u.cost.total)}")
-    std.text.join(lines, "\n")
-}
-
-/// `amount` with four decimals.
-priv fn dollars(amount: f64) -> str {
-    let units = (amount * 10_000.0 + 0.5).to_u64()
-    let decimals = "0000${units % 10_000}"
-    "$$${units / 10_000}.${decimals[decimals.len() - 4..]}"
 }
