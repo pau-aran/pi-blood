@@ -1,0 +1,157 @@
+/// What `api()` and the other lookups of a script answer.
+namespace pi_blood.coding_agent.codemode
+
+/// How many tools a search shows unless it says so, and how many of them in full.
+priv const API_MATCHES: u64 = 6
+priv const FULL_MATCHES: u64 = 2
+priv const SEARCH_MATCHES: u64 = 8
+/// A space that takes more characters is only an index of its tools.
+priv const SPACE_CHARS: u64 = 6000
+/// Longer instructions of a space are left to `describe_namespace`.
+priv const INSTRUCTIONS_CHARS: u64 = 400
+/// A description up to this length is whole in the answer to a search.
+priv const MATCH_CHARS: u64 = 600
+
+pub const CONNECTING: str = "connecting: its tools are not known yet; a call to one by its name waits for it"
+
+/// What is said of a lookup before it answers. `names` are spaces and tools, and `query` is words to search for,
+/// in `space` if that is not empty.
+@derive(std.Json)
+pub struct Lookup {
+    pub names: Vec<str> = [],
+    pub query: str = "",
+    pub space: str = "",
+    pub limit: u64 = 0,
+}
+
+/// The answer to one lookup, so far. Each space has its heading once.
+priv struct Answer { blocks: Vec<str>, headed: Vec<str> }
+
+pub fn Catalog.api(c: Catalog, asked: Lookup) -> str {
+    let answer = Answer { blocks: [], headed: [] }
+    for name in asked.names {
+        let spaces = c.spaces_named(name)
+        for space in spaces { answer.show_space(c, space) }
+        if !spaces.is_empty() { continue }
+        let tools = c.tools_named(name)
+        if tools.is_empty() {
+            answer.blocks.push("// there is no namespace or tool \"$name\"; this is a search for it")
+            answer.show_matches(c, name, "", API_MATCHES)
+        } else {
+            let lines: Vec<str> = []
+            for tool in tools { lines.push("${answer.heading(c, tool.space)}${tool_text(tool, .Full)}") }
+            answer.blocks.push(std.text.join(lines, "\n"))
+        }
+    }
+    if !asked.query.trim().is_empty() {
+        answer.show_matches(c, asked.query.trim(), asked.space, if asked.limit == 0 { API_MATCHES } else { asked.limit })
+    } else if !asked.space.is_empty() {
+        let spaces = c.spaces_named(asked.space)
+        for space in spaces { answer.show_space(c, space) }
+        if spaces.is_empty() { answer.blocks.push("// there is no namespace \"${asked.space}\"") }
+    } else if asked.names.is_empty() {
+        answer.blocks.push("// api takes names of tools and namespaces, a query, or a namespace")
+    }
+    std.text.join(answer.blocks, "\n\n")
+}
+
+/// The name of a space and what it says of itself, the first time.
+priv fn Answer.heading(mut a: Answer, c: Catalog, wanted: Option<str>) -> str {
+    let .Some(name) = wanted else { return "" }
+    if a.headed.contains(name) { return "" }
+    a.headed.push(name.clone())
+    let title = "// $name"
+    for space in c.spaces {
+        if space.name != name { continue }
+        if c.is_connecting(space) { title.push(" ($CONNECTING)") }
+        let text = one_line(space.instructions)
+        if text.len() > INSTRUCTIONS_CHARS { title.push(" (instructions: describe_namespace(\"$name\"))") } else if !text.is_empty() { title.push("\n// $text") }
+    }
+    "$title\n"
+}
+
+/// Everything about the tools of a space if that fits, or else less.
+priv fn Answer.show_space(mut a: Answer, c: Catalog, space: Space) {
+    let tools = c.tools_of(space)
+    let heading = a.heading(c, .Some(space.name.clone()))
+    for detail in [Detail.Full, Detail.Summary] {
+        let text = "$heading${std.text.join([tool_text(tool, detail) for tool in tools], "\n")}"
+        if text.len() <= SPACE_CHARS {
+            a.blocks.push(text.trim_end())
+            return
+        }
+    }
+    let prefix = "${space.name}__"
+    let names = [if tool.name.starts_with(prefix) { tool.name[prefix.len()..].clone() } else { tool.name.clone() } for tool in tools]
+    let called = if tools.all({ tool => tool.name.starts_with(prefix) }) { ", called tools.${identifier(prefix)}<name>(…)" } else { "" }
+    let examples = std.text.join(["\"$name\"" for name in names[..std.num.min(names.len(), 2)]], ", ")
+    a.blocks.push("$heading// ${tools.len()} tools$called. For how to call them: api(names: [$examples]). To search: api(query: \"what you want to do\", space: \"${space.name}\").\n${std.text.join(names, ", ")}")
+}
+
+/// The best matches: the first of them in full, and the others in a line each. A space that fits is shown whole.
+priv fn Answer.show_matches(mut a: Answer, c: Catalog, query: str, name: str, limit: u64) {
+    let within: Option<Vec<Space>> = .None
+    let place = ""
+    if !name.is_empty() {
+        let spaces = c.spaces_named(name)
+        if spaces.is_empty() { a.blocks.push("// there is no namespace \"$name\""); return }
+        if spaces.all({ space => std.text.join([tool_text(tool, .Full) for tool in c.tools_of(space)], "\n").len() <= SPACE_CHARS && !c.is_connecting(space) }) {
+            for space in spaces { a.show_space(c, space) }
+            return
+        }
+        within = .Some(spaces)
+        place = " in $name"
+    }
+    let found = c.search(query, limit, within)
+    let lines: Vec<str> = [if found.is_empty() { "// nothing fits \"$query\"$place" } else { "// best matches for \"$query\"$place" }]
+    for i in 0..found.len() {
+        if i < FULL_MATCHES { lines.push("${a.heading(c, found[i].space)}${tool_text(found[i], .Hit)}") } else { lines.push(in_short(found[i])) }
+    }
+    if found.len() > FULL_MATCHES { lines.push("// how to call one: api(names: [\"<name>\"])") }
+    a.blocks.push(std.text.join(lines, "\n"))
+    let missing = [space.name.clone() for space in within ?? c.spaces.clone() if c.is_connecting(space)]
+    if !missing.is_empty() { a.blocks.push("// not searched, because they are still connecting: ${std.text.join(missing, ", ")}. Look again in a later script, or call a tool by its name") }
+}
+
+/// The description as comments, and how to call it.
+priv fn tool_text(tool: Callable, detail: Detail) -> str {
+    let description = tool.description.trim()
+    let whole = detail == .Full || detail == .Hit && description.len() <= MATCH_CHARS
+    let first = first_sentence(description)
+    let lines: Vec<str> = if whole { description.lines() } else if first.len() < description.len() { ["$first …"].to_vec() } else { [first].to_vec() }
+    let out = ""
+    for line in lines { if !line.trim().is_empty() { out.push("// $line\n") } }
+    "$out${signature(tool, if detail == .Full { .Full } else { .Summary })}"
+}
+
+/// `name(a, b?) — what it does`
+priv fn in_short(tool: Callable) -> str {
+    let fields = fields_of_input(tool)
+    let names = std.text.join(["${field.name}${if field.is_optional { "?" } else { "" }}" for field in fields], ", ")
+    "${identifier(tool.name)}($names) — ${first_sentence(tool.description.trim())}"
+}
+
+/// Up to the first full stop before a space, or the end of the line.
+priv fn first_sentence(text: str) -> str {
+    let line = if (try text.find("\n")).ok() is .Some(end) { text[..end].clone() } else { text.clone() }
+    if (try line.find(". ")).ok() is .Some(end) { line[..end + 1].clone() } else { line.trim_end().clone() }
+}
+
+/// What lists of tools say about one: its description and how to call it.
+fn sample(tool: Callable) -> str { "${tool.description.trim()}\n\n${signature(tool, .Full)}" }
+
+/// `{name, description}` of tools, for `all_tools` and `search_tools`.
+fn listing(tools: Vec<Callable>) -> std.json.Value {
+    pi_blood.mcp.list([pi_blood.mcp.object([("name", .Str(identifier(tool.name))), ("description", .Str(sample(tool)))]) for tool in tools])
+}
+
+/// `{name, description, instructions, tools}`, or `Null` if there is no such space.
+fn Catalog.describe_space(c: Catalog, name: str) -> std.json.Value {
+    let found = c.spaces_named(name)
+    if found.is_empty() { return .Null }
+    let names: Vec<std.json.Value> = [.Str(identifier(tool.name)) for tool in c.tools_of(found[0])]
+    pi_blood.mcp.object([
+        ("name", .Str(found[0].name.clone())), ("description", .Str(found[0].description.clone())),
+        ("instructions", .Str(found[0].instructions.clone())), ("tools", pi_blood.mcp.list(names)),
+    ])
+}

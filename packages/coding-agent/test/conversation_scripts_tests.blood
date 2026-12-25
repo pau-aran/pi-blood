@@ -1,0 +1,58 @@
+namespace pi_blood.coding_agent.conversation
+
+priv fn code_arguments(code: str) -> str { "{\"code\":${std.json.encode(code)}}" }
+
+/// The names of the tools in request number `n`.
+priv fn declared(n: u64) -> Vec<str> needs { http.ClientStubCtrl } fails { std.json.Bad, NotFound } {
+    let http.ClientBody.Json { data } = http.ClientStubCtrl.requests()[n].body else { return [] }
+    let .List { items } = std.json.Value.parse(data)?.get("tools")? else { return [] }
+    [items[i].get("name")?.as_str() ?? "" for i in 0..items.len()]
+}
+
+test "a script calls the tools of the conversation, and the session keeps what it stored" {
+    let first = "let r = tools.bash(command: \"echo hi; exit 3\")?\ntext(r.output)\ntext(r.exit_code)\nstore(\"k\", 7i64)?"
+    let second = "if load(\"k\") is .Some(kept) { text(kept) }"
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([calls("codemode", code_arguments(first)), calls("codemode", code_arguments(second)), says("Done")]) } {
+        let dir = std.r#test.TempDir.with_prefix("scripts")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = start_test(dir.path())?
+        c.tools.push(pi_blood.coding_agent.codemode.spec())
+        // The compiler has to be found.
+        c.env = std.sys.Env.snapshot()
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let seen: Vec<str> = []
+        assert c.run_turn("go", cancel, { event =>
+            match event {
+                .ToolStart(call) => seen.push("start ${call.name} ${call.parent ?? "-"}"),
+                .ToolEnd(result) => seen.push("end ${result.tool_name}"),
+                .Entry(entry) => seen.push("entry ${pi_blood.mcp.text_field(entry, "customType")} ${!pi_blood.mcp.text_field(entry, "id").is_empty()}"),
+                _ => {},
+            }
+        })? == .Stop
+        assert seen == ["start codemode -", "start bash c1", "end bash", "entry codemode-store true", "end codemode", "start codemode -", "end codemode"]
+        assert sent(1)?.contains("==> text 1/2 <==\\nhi\\n")
+        assert sent(2)?.contains("Output:\\n\"},{\"type\":\"text\",\"text\":\"7\"") || sent(2)?.contains("Output:\\n\\n7")
+        assert declared(0)?.contains("codemode") && declared(0)?.contains("read")
+    }
+}
+
+test "with codemode.mode only, the other tools are named in the prompt and not declared" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([says("Done")]) } {
+        let dir = std.r#test.TempDir.with_prefix("scripts")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = start_test(dir.path())?
+        c.tools.push(pi_blood.coding_agent.codemode.spec())
+        std.sys.write_text(dir.join("settings.json")?, r#"{"codemode":{"mode":"only"}}"#)?
+        c.settings = pi_blood.coding_agent.settings.load_settings("/", dir.path(), dir.path(), .Some(false))
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        assert c.run_turn("go", cancel, { _ => () })? == .Stop
+        assert declared(0)? == ["codemode"]
+        let system = c.system_text(pi_blood.coding_agent.mcp.Offer {})
+        assert system.contains("### `bash`\n") && system.contains("exit_code")
+        assert c.session.recorded_tools() == .Some(["codemode"])
+        let again = [tool.name.clone() for tool in builtin_tools(c.session, c.settings, StartOptions {})?]
+        assert again.contains("codemode") && again.contains("read") && again.contains("bash")
+    }
+}
