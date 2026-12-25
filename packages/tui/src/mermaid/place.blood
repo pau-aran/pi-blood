@@ -1,0 +1,315 @@
+// Ported from lovely-mermaid 0.3.3 (https://github.com/xl0/lovely-mermaid) and changed: written anew in Blood.
+// Copyright 2023-2026 SpaceXAI, Copyright 2026 Alexey Zaytsev. Apache License 2.0: see LICENSE beside this file.
+/// Where boxes, buses and lanes go. Edges between neighboring ranks share the rows or columns between them,
+/// the buses. Others go around the diagram in lanes, unless there is a free way through.
+namespace pi_blood.tui.mermaid
+
+/// The least room between boxes.
+priv const GAP_X: i64 = 3
+priv const GAP_Y: i64 = 2
+
+/// What a node takes: the box, the rows below it for an edge to itself with the columns of its label, and
+/// the room for all of it.
+@derive(Copy)
+struct Size { w: i64, h: i64, loop_h: i64 = 0, loop_label: i64 = 0 }
+
+fn Size.all_w(s: Size) -> i64 { s.w + if s.loop_label > 0 { 2 * (s.loop_label + 3) } else { 0 } }
+
+@derive(Copy)
+struct Place { x: i64 = 0, y: i64 = 0, w: i64 = 0, h: i64 = 0, cx: i64 = 0, cy: i64 = 0, rank: u64 = 0 }
+
+struct Plan {
+    w: i64,
+    h: i64,
+    places: Vec<Place>,
+    /// The bus and the lane of each edge.
+    bus: Vec<i64>,
+    lane: Vec<i64>,
+    /// The row above a rank that skips from the lanes come in on.
+    approach: Vec<i64>,
+    /// The column where an edge that skips ranks comes in, whether it needs no lane, and whether its label is left of it.
+    entry: Vec<i64>,
+    is_straight: Vec<bool>,
+    is_left: Vec<bool>,
+    /// The column where the edges from the rank before come in, or -1 for the middle.
+    node_entry: Vec<i64>,
+}
+
+/// What is not known yet of a plan.
+priv fn new_plan(nodes: u64, edges: u64, ranks: u64) -> Plan {
+    Plan {
+        w: 0, h: 0, places: Vec.filled(nodes, Place {}), bus: Vec.filled(edges, 0i64), lane: Vec.filled(edges, 0i64), approach: Vec.filled(ranks, -1i64),
+        entry: Vec.filled(edges, -1i64), is_straight: Vec.filled(edges, false), is_left: Vec.filled(edges, false), node_entry: Vec.filled(nodes, -1i64),
+    }
+}
+
+priv fn less(a: i64, b: i64) -> i64 { std.num.max(0, a - b) }
+
+/// Everything that an edge says, for ways without a place for each end.
+priv fn edge_text(e: Edge) -> str { std.text.join([part.clone() for part in [e.count_from.clone(), e.label.clone(), e.count_to.clone()] if !part.is_empty()], " ") }
+
+priv fn label_columns(text: str) -> i64 { std.num.min(columns(text), EDGE_COLUMNS) }
+
+priv fn is_next(ranks: Vec<u64>, e: Edge) -> bool { ranks[e.to] == ranks[e.from] + 1 }
+
+priv fn is_skip(ranks: Vec<u64>, e: Edge) -> bool { ranks[e.to] > ranks[e.from] + 1 }
+
+/// Against the flow to the rank before, which is a short way back between the two when the flow goes down.
+/// From left to right the boxes are too low for one.
+priv fn is_step_back(ranks: Vec<u64>, e: Edge) -> bool { ranks[e.from] == ranks[e.to] + 1 }
+
+/// The edges between ranks `r` and `r + 1` that need a bus.
+priv fn bus_runs(g: Graph, ranks: Vec<u64>, middles: Vec<i64>, r: u64, is_down: bool) -> Vec<Run> {
+    let runs: Vec<Run> = []
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        let (a, b) = (middles[e.from], middles[e.to])
+        let shift = std.num.max(a, b) - std.num.min(a, b)
+        let is_near = is_next(ranks, e) || (is_down && is_step_back(ranks, e))
+        if is_near && std.num.min(ranks[e.from], ranks[e.to]) == r && shift > (if is_down { 1i64 } else { 0i64 }) {
+            runs.push(Run { start: std.num.min(a, b), end: std.num.max(a, b), from: e.from, to: e.to, edge: i })
+        }
+    }
+    runs
+}
+
+/// Gives a lane from `base` on to each edge that has to go around, and returns how many there are.
+priv fn give_lanes(g: Graph, ranks: Vec<u64>, mut plan: Plan, base: i64, is_down: bool) -> i64 {
+    let runs: Vec<Run> = []
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        if e.from == e.to || is_next(ranks, e) || (is_down && is_step_back(ranks, e)) || plan.is_straight[i] { continue }
+        let (from, to) = (plan.places[e.from], plan.places[e.to])
+        let (a, b) = if is_down { (from.cy, to.cy) } else { (from.cx, to.cx) }
+        runs.push(Run { start: std.num.min(a, b), end: std.num.max(a, b), from: e.from, to: e.to, edge: i, is_labeled: !edge_text(e).is_empty() })
+    }
+    let lanes = std.mem.replace(mut plan.lane, [])
+    let count = give_tracks(runs, mut lanes, base, true)
+    plan.lane = lanes
+    count
+}
+
+/// The columns that the label on the last row of an edge takes, or -1 without one.
+priv fn head_label(e: Edge) -> i64 {
+    let widest: i64 = -1
+    for part in [e.label.clone(), e.count_to.clone()] { if !part.is_empty() { widest = std.num.max(widest, label_columns(part)) } }
+    widest
+}
+
+/// Spreads what comes in at the top of node `t` over its box: the edges from the rank before as one, and
+/// each skip. A label that has no room before the next one goes left of its line.
+priv fn spread_entries(g: Graph, ranks: Vec<u64>, middles: Vec<i64>, sizes: Vec<Size>, t: u64, mut plan: Plan) {
+    let skips: Vec<u64> = []
+    let steps: Vec<u64> = []
+    for i in 0..g.edges.len() {
+        if g.edges[i].to != t { continue }
+        if is_skip(ranks, g.edges[i]) { skips.push(i) } else if is_next(ranks, g.edges[i]) { steps.push(i) }
+    }
+    if skips.is_empty() { return }
+    let cx = middles[t]
+    let left = less(cx, sizes[t].w / 2)
+    let right = left + sizes[t].w - 1
+    let widest: i64 = -1
+    // An edge right from above stays in the middle, and the skips take the right half.
+    let is_aligned = false
+    for i in steps {
+        widest = std.num.max(widest, head_label(g.edges[i]))
+        let off = middles[g.edges[i].from] - cx
+        if off >= -1 && off <= 1 { is_aligned = true }
+    }
+    let start = if is_aligned { cx } else { left }
+    let slots = skips.len() + if !steps.is_empty() && !is_aligned { 1u64 } else { 0u64 }
+    let (span, parts) = (right - start, slots.to_i64() + 1)
+    // Rounded to the nearest.
+    let slot_at = [start + (2 * span * (i.to_i64() + 1) + parts) / (2 * parts) for i in 0..slots]
+    let entries: Vec<(i64, i64, Option<u64>)> = []
+    if !steps.is_empty() { entries.push((if is_aligned { cx } else { slot_at[0] }, widest, .None)) }
+    for j in 0..skips.len() { entries.push((slot_at[slots - skips.len() + j], head_label(g.edges[skips[j]]), .Some(skips[j]))) }
+
+    let found: Vec<(i64, bool)> = []
+    let free = left
+    for i in 0..entries.len() {
+        let (slot, wide, _) = entries[i]
+        let x = std.num.max(slot, free)
+        if x > right - 1 { break }
+        let next = if i + 1 < entries.len() { entries[i + 1].0 } else { 1i64 << 40 }
+        let is_left = wide >= 0 && x + wide + 2 > next && x - free >= wide
+        found.push((x, is_left))
+        free = if is_left || wide < 0 { x + 2 } else { x + wide + 2 }
+    }
+    if found.len() == entries.len() {
+        for i in 0..entries.len() {
+            let (x, is_left) = found[i]
+            if entries[i].2 is .Some(skip) {
+                plan.entry[skip] = x
+                plan.is_left[skip] = is_left
+            } else {
+                plan.node_entry[t] = x
+                if is_left { for step in steps { plan.is_left[step] = true } }
+            }
+        }
+        return
+    }
+    // Too narrow for all: the skips go past the labels of the others, or left of the middle.
+    let reach = if steps.is_empty() { -1 } else { std.num.max(cx, cx + 1 + widest) }
+    let x = std.num.min(if reach == -1 { cx + 2 } else { reach + 2 }, right - 1)
+    let has_room = x > std.num.max(cx, reach)
+    for skip in skips {
+        plan.entry[skip] = if has_room { x } else { std.num.max(left + 1, cx - 2) }
+        if !has_room { plan.is_left[skip] = true }
+    }
+}
+
+/// The plan for a graph whose ranks are rows.
+priv fn plan_down(g: Graph, ranks: Vec<u64>, rows: Vec<Vec<u64>>, sizes: Vec<Size>) -> Plan {
+    let (n, last) = (g.nodes.len(), rows.len() - 1)
+    let plan = new_plan(n, g.edges.len(), rows.len())
+    let middles = positions(rows, [size.all_w() for size in sizes], GAP_X, g.edges, ranks)
+    for t in 0..n { spread_entries(g, ranks, middles, sizes, t, mut plan) }
+    let comes_in = Vec.filled(rows.len(), false)
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        if !is_skip(ranks, e) { continue }
+        let is_free = true
+        for j in 0..n {
+            let left = less(middles[j], sizes[j].w / 2)
+            if ranks[j] > ranks[e.from] && ranks[j] < ranks[e.to] && plan.entry[i] >= left && plan.entry[i] < left + sizes[j].w { is_free = false }
+        }
+        plan.is_straight[i] = is_free
+        if !is_free { comes_in[ranks[e.to]] = true }
+    }
+
+    // The heads of the steps back are on the first row below a rank, their buses follow, and then the others.
+    let tracks = Vec.filled(rows.len(), 0i64)
+    let buses = std.mem.replace(mut plan.bus, [])
+    for r in 0..last {
+        let runs = bus_runs(g, ranks, middles, r, true)
+        for i in 0..g.edges.len() {
+            let e = g.edges[i]
+            if !is_skip(ranks, e) || ranks[e.from] != r { continue }
+            let end = if plan.is_straight[i] { plan.entry[i] } else { 1i64 << 29 }
+            runs.push(Run { start: std.num.min(middles[e.from], end), end: std.num.max(middles[e.from], end), from: e.from, to: e.to, edge: i })
+        }
+        if !runs.is_empty() {
+            let base: i64 = if g.edges.any({ e => is_step_back(ranks, e) && ranks[e.to] == r }) { 1 } else { 0 }
+            let back = give_tracks(runs.filter({ run => is_step_back(ranks, g.edges[run.edge]) }), mut buses, base, false)
+            tracks[r] = base + back + give_tracks(runs.filter({ run => !is_step_back(ranks, g.edges[run.edge]) }), mut buses, base + back, false)
+        }
+        if comes_in[r + 1] { tracks[r] += 1 }
+    }
+
+    let heights = [tallest(row, sizes) for row in rows]
+    // The numbers at both ends and the label between them take a row each.
+    let gap = if g.edges.any({ e => !e.count_from.is_empty() || !e.count_to.is_empty() }) { std.num.max(GAP_Y, 3) } else { GAP_Y }
+    let tops = Vec.filled(rows.len(), 0i64)
+    for r in 1..rows.len() {
+        tops[r] = tops[r - 1] + heights[r - 1] + std.num.max(gap, tracks[r - 1] + 1)
+        if comes_in[r] { plan.approach[r] = tops[r] - 2 }
+    }
+    let boxes_w: i64 = 1
+    for r in 0..rows.len() {
+        for v in rows[r] {
+            let size = sizes[v]
+            let x = less(middles[v], size.w / 2)
+            let y = tops[r] + (heights[r] - size.h - size.loop_h) / 2
+            plan.places[v] = Place { x, y, w: size.w, h: size.h, cx: middles[v], cy: y + size.h / 2, rank: r }
+            boxes_w = std.num.max(boxes_w, x + size.w + if size.loop_label > 0 { 2 + size.loop_label } else { 0 })
+        }
+    }
+    plan.w = boxes_w
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        if e.from == e.to { continue }
+        let text = edge_text(e)
+        let (from, to) = (plan.places[e.from].cx, plan.places[e.to].cx)
+        if is_next(ranks, e) {
+            for part in [e.label.clone(), e.count_to.clone()] { if !part.is_empty() { plan.w = std.num.max(plan.w, to + 2 + label_columns(part)) } }
+            if !e.count_from.is_empty() { plan.w = std.num.max(plan.w, from + 2 + columns(e.count_from)) }
+        } else if !text.is_empty() {
+            plan.w = std.num.max(plan.w, if is_step_back(ranks, e) { to + 2 + label_columns(text) } else { boxes_w + label_columns(text) + 1 })
+        }
+    }
+    plan.bus = [buses[i] + band_end(g.edges[i], ranks, tops, heights) for i in 0..g.edges.len()]
+    let base = plan.w + 1
+    let lanes = give_lanes(g, ranks, mut plan, base, true)
+    if lanes > 0 { plan.w = base + lanes }
+    plan.h = tops[last] + heights[last]
+    plan
+}
+
+priv fn tallest(row: Vec<u64>, sizes: Vec<Size>) -> i64 {
+    let most: i64 = if row.is_empty() { 3 } else { 0 }
+    for v in row { most = std.num.max(most, sizes[v].h + sizes[v].loop_h) }
+    most
+}
+
+/// Where the room between the two ranks of an edge begins.
+priv fn band_end(e: Edge, ranks: Vec<u64>, starts: Vec<i64>, lengths: Vec<i64>) -> i64 {
+    let r = if is_step_back(ranks, e) { ranks[e.to] } else { ranks[e.from] }
+    starts[r] + lengths[r]
+}
+
+/// The plan for a graph whose ranks are columns.
+priv fn plan_right(g: Graph, ranks: Vec<u64>, rows: Vec<Vec<u64>>, sizes: Vec<Size>) -> Plan {
+    let (n, last) = (g.nodes.len(), rows.len() - 1)
+    let plan = new_plan(n, g.edges.len(), rows.len())
+    let middles = positions(rows, [size.h + size.loop_h for size in sizes], 1, g.edges, ranks)
+    let half = [(size.h + size.loop_h) / 2 for size in sizes]
+    // A line through the row below a box would seem to belong to the edge back that ends there.
+    let heads = [less(middles[e.to], half[e.to]) + sizes[e.to].h for e in g.edges if ranks[e.to] < ranks[e.from]]
+    let labels = Vec.filled(rows.len(), 0i64)
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        if is_skip(ranks, e) {
+            let row = middles[e.to]
+            let is_free = !heads.contains(row)
+            for j in 0..n {
+                let off = middles[j] - row
+                if ranks[j] > ranks[e.from] && ranks[j] < ranks[e.to] && off <= half[j] && off >= -half[j] { is_free = false }
+            }
+            plan.is_straight[i] = is_free
+        }
+        // Labels stand after the column that their edge leaves, and only this gap has to be as wide.
+        if is_next(ranks, e) || plan.is_straight[i] {
+            let wide = label_columns(e.label)
+            for count in [e.count_from.clone(), e.count_to.clone()] { if !count.is_empty() { wide += columns(count) + 1 } }
+            labels[ranks[e.from]] = std.num.max(labels[ranks[e.from]], wide)
+        }
+    }
+    let widths: Vec<i64> = []
+    for row in rows {
+        let most: i64 = 0
+        for v in row { most = std.num.max(most, sizes[v].w) }
+        widths.push(most)
+    }
+    let buses = std.mem.replace(mut plan.bus, [])
+    let lefts = Vec.filled(rows.len(), 0i64)
+    for r in 0..last {
+        let runs = bus_runs(g, ranks, middles, r, false)
+        for i in 0..g.edges.len() {
+            let e = g.edges[i]
+            if !plan.is_straight[i] || ranks[e.from] != r { continue }
+            let (a, b) = (middles[e.from], middles[e.to])
+            runs.push(Run { start: std.num.min(a, b), end: std.num.max(a, b), from: e.from, to: e.to, edge: i })
+        }
+        let tracks = give_tracks(runs, mut buses, 0, false)
+        lefts[r + 1] = lefts[r] + widths[r] + std.num.max(std.num.max(GAP_X + 1, labels[r] + 3), tracks + 1)
+    }
+    let tail: i64 = 0
+    for v in rows[last] { if sizes[v].loop_label > 0 { tail = std.num.max(tail, 2 + sizes[v].loop_label) } }
+    plan.w = lefts[last] + widths[last] + tail
+    plan.h = 1
+    for r in 0..rows.len() {
+        for v in rows[r] {
+            let size = sizes[v]
+            let y = less(middles[v], half[v])
+            plan.places[v] = Place { x: lefts[r], y, w: size.w, h: size.h, cx: lefts[r] + size.w / 2, cy: y + size.h / 2, rank: r }
+            plan.h = std.num.max(plan.h, y + size.h + size.loop_h)
+        }
+    }
+    plan.bus = [buses[i] + band_end(g.edges[i], ranks, lefts, widths) for i in 0..g.edges.len()]
+    let base = plan.h + 1
+    let lanes = give_lanes(g, ranks, mut plan, base, false)
+    if lanes > 0 { plan.h = base + lanes }
+    plan
+}

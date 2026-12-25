@@ -108,6 +108,8 @@ priv struct Entry {
     /// Whether the prompt has yet to reach the model.
     priv is_expected: bool = false,
     priv rows: Vec<Vec<pi_blood.tui.StyledText>> = [],
+    /// Whether the model is still writing it.
+    priv is_growing: bool = false,
     /// The width `rows` was wrapped at; 0 when `rows` is out of date.
     priv wrapped_at: u64 = 0,
     /// The free columns on either side of `rows`.
@@ -222,6 +224,7 @@ priv struct ViewState {
     priv shows_addresses: bool = false,
     /// The setting `markdown.codeBlockIndent`.
     priv code_indent: str = "  ",
+    priv diagrams: DiagramMode = .Growing,
     /// The setting `outputPad`.
     priv output_pad: u64 = 1,
     /// The setting `terminal.clearOnShrink`, and the most rows there have been since the screen was cleared.
@@ -315,7 +318,7 @@ priv fn apply_update(mut s: ViewState, move update: Update) {
             if s.cancelling { show_cancelled(mut s) }
             let _ = drop_coming(mut s, "Operation aborted")
             begin(mut s, .None)
-            s.streaming = .None
+            end_text(mut s)
             for entry in mut s.transcript { entry.is_expected = false }
             settle_shells(mut s)
             s.running = false
@@ -371,7 +374,7 @@ priv fn apply_update(mut s: ViewState, move update: Update) {
             s.notices.last = .None
             s.notices.dropped = .None
             s.aside = []
-            s.streaming = .None
+            end_text(mut s)
             s.said = .None
             s.last_reply = ""
             s.top = .None
@@ -422,13 +425,22 @@ priv fn append_text(mut s: ViewState, kind: EntryKind, text: str) {
     }
     // What came between the parts of a reply, such as a notice, stays below it.
     let at = s.streaming.map({ move last => last + 1 }) ?? s.transcript.len()
-    s.transcript.insert(at, Entry { kind, text: text.clone() }) ?? ()
+    s.transcript.insert(at, Entry { kind, text: text.clone(), is_growing: true }) ?? ()
     s.streaming = .Some(at)
     if s.said is .Some(said) && said >= at { s.said = .Some(said + 1) } else {}
 }
 
-priv fn finish_assistant(mut s: ViewState, message: pi_blood.ai.message.Assistant) {
+/// The text that the model was writing has ended, and is drawn once more: a diagram may have waited for that.
+priv fn end_text(mut s: ViewState) {
+    if s.streaming is .Some(at) && at < s.transcript.len() {
+        s.transcript[at].is_growing = false
+        s.transcript[at].wrapped_at = 0
+    }
     s.streaming = .None
+}
+
+priv fn finish_assistant(mut s: ViewState, message: pi_blood.ai.message.Assistant) {
+    end_text(mut s)
     s.status.usage.add(message.usage)
     s.status.cache_hit = pi_blood.coding_agent.conversation.cache_hit(message.usage)
     let text = ""
@@ -814,10 +826,11 @@ priv fn wrap_entries(
 
 priv fn entry_rows(entry: Entry, width: u64, theme: pi_blood.coding_agent.theme.Theme, display: Display) -> Vec<Vec<pi_blood.tui.StyledText>> {
     let markdown = pi_blood.tui.MarkdownStyles { links: display.links.clone(), code_indent: display.code_indent.clone(), ..theme.markdown() }
+    let drawing = pi_blood.tui.MarkdownStyles { diagrams: diagram_styles(theme, display, entry.is_growing), ..markdown.clone() }
     let r = pi_blood.tui.new_rows(width)
     if is_panel(entry.kind) { r.rows.push([]) }
     match entry.kind {
-        .User => pi_blood.tui.push_markdown(mut r, entry.text, markdown, .Prompt(theme.style("userMessageText"))),
+        .User => pi_blood.tui.push_markdown(mut r, entry.text, drawing, .Prompt(theme.style("userMessageText"))),
         .Skill => push_skill(mut r, entry, theme, display),
         .Kept | .Compaction | .Branch => push_summary(mut r, entry, theme, display),
         .Shell => push_shell(mut r, entry, width, theme, display),
@@ -829,7 +842,7 @@ priv fn entry_rows(entry: Entry, width: u64, theme: pi_blood.coding_agent.theme.
         .Begun => return [[], [part(entry.text, theme.style("accent"))], []],
         .Thinking if display.hide_thinking => pi_blood.tui.push_cut(mut r, if display.thinking_label.is_empty() { "Thinking..." } else { display.thinking_label }, tui.Style { italic: true, ..theme.style("thinkingText") }),
         .Thinking => pi_blood.tui.push_markdown(mut r, entry.text.trim(), markdown, .Styled(tui.Style { italic: true, ..theme.style("thinkingText") })),
-        .Assistant => pi_blood.tui.push_markdown(mut r, entry.text.trim(), markdown),
+        .Assistant => pi_blood.tui.push_markdown(mut r, entry.text.trim(), drawing),
         .Own => push_own(mut r, entry, width, theme, display),
         .ToolRunning | .ToolOk | .ToolFailed => push_tool(mut r, entry, width, theme, display),
     }
@@ -893,7 +906,7 @@ priv fn draw_row(entry: Entry, i: u64, theme: pi_blood.coding_agent.theme.Theme,
     v.rich(tui.TextOptions { width: .Fill, height: .fixed(1), background: color }) { mut v =>
         if !is_gap {
             if entry.kind != .Shell && entry.kind != .Hotkeys { v.span(" ".repeat(entry.pad), tui.Style { background: color }) }
-            for part in entry.rows[i] { v.span(part.text, tui.Style { background: color, ..part.style }) }
+            for part in entry.rows[i] { v.span(part.text, if part.style.background.is_default() { tui.Style { background: color, ..part.style } } else { part.style }) }
         }
     }
 }

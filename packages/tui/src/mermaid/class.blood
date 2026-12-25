@@ -1,0 +1,244 @@
+// Ported from lovely-mermaid 0.3.3 (https://github.com/xl0/lovely-mermaid) and changed: written anew in Blood.
+// Copyright 2023-2026 SpaceXAI, Copyright 2026 Alexey Zaytsev. Apache License 2.0: see LICENSE beside this file.
+/// `classDiagram` and `erDiagram`: boxes with the title and the members in parts of their own.
+namespace pi_blood.tui.mermaid
+
+/// The braces that are open: of a node, or of something that could not be read.
+@derive(Copy)
+enum Body { Closed, Of { node: u64 }, Skipped }
+
+priv fn draw_classes(statements: Vec<str>) -> Option<Drawing> {
+    let g = Graph {}
+    let body = Body.Closed
+    for k in 1..statements.len() {
+        let statement = statements[k]
+        if !(body is .Closed) {
+            if statement == "}" { body = .Closed } else if body is .Of { node } { add_member(mut g.nodes[node], statement) }
+            continue
+        }
+        let (first, rest) = keyword(statement)
+        match first {
+            "direction" => g.dir = direction(word(statement, 1)),
+            "classdef" => { let _ = g.takes_look(first, rest) },
+            "note" | "callback" | "style" | "namespace" | "}" => {},
+            "link" | "click" => if link_target(rest) is .Some(link) { g.links.push(link) },
+            "cssclass" => if class_assignment(rest.replace("\"", "")) is .Some(found) { g.assignments.push(found) } else { g.drop(statement) },
+            "class" => body = declare_class(mut g, statement, rest),
+            _ => if statement.starts_with("<<") {
+                let .Some((note, name)) = split_at(statement[2..].clone(), ">>") else { g.drop(statement); continue }
+                if name.trim().is_empty() || has_space(name.trim()) { g.drop(statement) } else if class_node(mut g, name.trim()) is .Some(node) { annotate(mut g.nodes[node], note.trim()) }
+            } else if read_relation(statement) is .Some((from, to, edge)) {
+                if class_node(mut g, from) is .Some(one) && class_node(mut g, to) is .Some(other) { let _ = g.connect(Edge { from: one, to: other, ..edge }) }
+            } else {
+                let (name, member) = split_colon(statement) ?? ("", "")
+                if name.trim().is_empty() || has_space(name.trim()) || member.trim().is_empty() { g.drop(statement) } else if class_node(mut g, name.trim()) is .Some(node) { add_member(mut g.nodes[node], member.trim()) }
+            },
+        }
+        if g.is_full() { break }
+    }
+    g.settle()
+    if g.nodes.is_empty() { return .None }
+    let canvas = draw_graph(mut g, true)
+    graph_drawing(g, canvas)
+}
+
+/// The node of a class, with the `:::` classes of `token`.
+priv fn class_node(mut g: Graph, token: str) -> Option<u64> {
+    let (id, classes) = take_classes(token)
+    let node = g.node(id, .None, .Rect)?
+    if g.nodes[node].sections.is_empty() { g.nodes[node].sections = [[with_generics(id)], [], []] }
+    g.add_classes(node, classes)
+    .Some(node)
+}
+
+/// `Name`, `Name["Label"]` or, with a space, the classes of nodes. Each may open a body.
+priv fn declare_class(mut g: Graph, statement: str, rest: str) -> Body {
+    let opens = rest.ends_with("{")
+    let name = if opens { rest[..rest.len() - 1].trim() } else { rest.clone() }
+    let label = ""
+    if class_label(name) is .Some((id, given)) {
+        name = id
+        label = cleaned(given)
+    }
+    if !opens && has_space(name) {
+        if class_assignment(name) is .Some(found) { g.assignments.push(found) } else { g.drop(statement) }
+        return .Closed
+    }
+    if name.is_empty() || has_space(name) {
+        g.drop(statement)
+        return if opens { .Skipped } else { .Closed }
+    }
+    let node = class_node(mut g, name)
+    if node is .Some(at) && !label.is_empty() {
+        g.nodes[at].label = label.clone()
+        // The name is the last line of the title.
+        let last = g.nodes[at].sections[0].len() - 1
+        g.nodes[at].sections[0][last] = label
+    }
+    if !opens { return .Closed }
+    if node is .Some(at) { .Of { node: at } } else { .Skipped }
+}
+
+/// The parts of `Name[Label]:::class`: the name with the class, and the label.
+priv fn class_label(name: str) -> Option<(str, str)> {
+    let (id, rest) = split_at(name, "[")?
+    if id.is_empty() || has_space(id) { return .None }
+    let cut = (try rest.rfind("]")).ok()?
+    let classes = rest[cut + 1..].clone()
+    if cut == 0 || !(classes.is_empty() || (classes.starts_with(":::") && classes.len() > 3 && !has_space(classes))) { return .None }
+    .Some(("$id$classes", rest[..cut].clone()))
+}
+
+/// A line above the name of a class.
+priv fn annotate(mut node: Node, note: str) { node.sections[0] = ["«$note»", with_generics(node.label)] }
+
+/// Adds a member to the attributes or the methods.
+priv fn add_member(mut node: Node, raw: str) {
+    if raw.starts_with("<<") {
+        if split_at(raw[2..].clone(), ">>") is .Some((note, _)) { annotate(mut node, note.trim()) }
+        return
+    }
+    let member = decoded(with_generics(raw.trim()))
+    push_member(mut node.sections[if member.contains("(") { 2u64 } else { 1u64 }], member)
+}
+
+priv fn push_member(mut section: Vec<str>, member: str) {
+    if section.len() < MOST_MEMBERS { section.push(member.clone()) } else if section.len() == MOST_MEMBERS { section.push("…") }
+}
+
+/// The lines between classes, the longest first, with what is at their left and right ends.
+priv const RELATIONS: [(str, Head, Head, LineKind); 14] = [
+    ("<|--", .Triangle, .Bare, .Solid), ("--|>", .Bare, .Triangle, .Solid), ("<|..", .Triangle, .Bare, .Dotted), ("..|>", .Bare, .Triangle, .Dotted),
+    ("*--", .FullDiamond, .Bare, .Solid), ("--*", .Bare, .FullDiamond, .Solid), ("o--", .OpenDiamond, .Bare, .Solid), ("--o", .Bare, .OpenDiamond, .Solid),
+    ("<--", .Arrow, .Bare, .Solid), ("-->", .Bare, .Arrow, .Solid), ("<..", .Arrow, .Bare, .Dotted), ("..>", .Bare, .Arrow, .Dotted),
+    ("--", .Bare, .Bare, .Solid), ("..", .Bare, .Bare, .Dotted),
+]
+
+/// `A "1" --> "0..*" B : label`.
+priv fn read_relation(statement: str) -> Option<(str, str, Edge)> {
+    let chars = chars_of(statement)
+    let quoted = quoted_in(chars)
+    for at in 0..chars.len() {
+        if quoted[at] { continue }
+        for (line, head_from, head_to, kind) in RELATIONS {
+            let end = at + line.len()
+            if joined(chars, at, end) != line { continue }
+            // An `o` may as well belong to a name.
+            if line.starts_with("o") && at > 0 && is_id_char(chars[at - 1]) || line.ends_with("o") && is_id_char(char_at(chars, end)) { continue }
+            let (from, count_from) = count_after(joined(chars, 0, at).trim())
+            let (rest, count_to) = count_before(joined(chars, end, chars.len()).trim())
+            let (to, label) = split_colon(rest) ?? (rest, "")
+            if from.is_empty() || to.trim().is_empty() || has_space(from) || has_space(to.trim()) { return .None }
+            return .Some((from, to.trim(), Edge { from: 0, to: 0, label: decoded(label.trim()), count_from, count_to, head_from, head_to, line: kind }))
+        }
+    }
+    .None
+}
+
+/// `Name "1"`.
+priv fn count_after(text: str) -> (str, str) {
+    if text.ends_with("\"") {
+        let rest = text[..text.len() - 1].clone()
+        if (try rest.rfind("\"")).ok() is .Some(at) { return (rest[..at].trim_end(), rest[at + 1..].clone()) }
+    }
+    (text.clone(), "")
+}
+
+/// `"1" Name`.
+priv fn count_before(text: str) -> (str, str) {
+    if text.starts_with("\"") && split_at(text[1..].clone(), "\"") is .Some((count, rest)) { return (rest.trim_start(), count) }
+    (text.clone(), "")
+}
+
+priv fn draw_entities(statements: Vec<str>) -> Option<Drawing> {
+    let g = Graph {}
+    let body = Body.Closed
+    for k in 1..statements.len() {
+        let statement = statements[k]
+        if !(body is .Closed) {
+            if statement == "}" { body = .Closed } else if body is .Of { node } { add_attribute(mut g.nodes[node], statement) }
+            continue
+        }
+        let (relation, label) = split_at(statement, ":") ?? (statement.clone(), "")
+        let tokens = quoted_words(relation)
+        if tokens.any({ token => read_counts(token).is_some() }) {
+            if !relate(mut g, tokens, cleaned(label.trim())) { g.drop(statement) }
+        } else {
+            let opens = statement.ends_with("{")
+            let name = if opens { statement[..statement.len() - 1].trim() } else { statement.clone() }
+            let is_name = quoted_words(name).len() == 1
+            if !is_name { g.drop(statement) }
+            let node: Option<u64> = if is_name { entity_node(mut g, name) } else { .None }
+            if opens { body = if node is .Some(at) { .Of { node: at } } else { .Skipped } }
+        }
+        if g.is_full() { break }
+    }
+    g.settle()
+    if g.nodes.is_empty() { return .None }
+    let canvas = draw_graph(mut g, true)
+    graph_drawing(g, canvas)
+}
+
+priv fn relate(mut g: Graph, tokens: Vec<str>, label: str) -> bool {
+    if tokens.len() != 3 { return false }
+    let .Some((count_from, count_to, line)) = read_counts(tokens[1]) else { return false }
+    let .Some(from) = entity_node(mut g, tokens[0]) else { return false }
+    let .Some(to) = entity_node(mut g, tokens[2]) else { return false }
+    let _ = g.connect(Edge { from, to, label: label.clone(), count_from, count_to, line })
+    true
+}
+
+/// `NAME`, `"Name with spaces"` or `id[Label]`.
+priv fn entity_node(mut g: Graph, token: str) -> Option<u64> {
+    let node = if token.starts_with("\"") {
+        if cleaned(token).is_empty() { return .None }
+        g.node(token, .Some(cleaned(token)), .Rect)?
+    } else if split_at(token, "[") is .Some((id, rest)) {
+        if !token.ends_with("]") { g.warnings.push("the label of \"$id\" has no closing `]`") }
+        let end = rest.len()
+        while end > 0 && rest.byte(end - 1) == ']' { end -= 1 }
+        let label = cleaned(rest[..end])
+        if id.is_empty() || label.is_empty() { return .None }
+        g.labeled(id, label)?
+    } else { g.node(token, .None, .Rect)? }
+    if g.nodes[node].sections.is_empty() { g.nodes[node].sections = [[], []] }
+    g.nodes[node].sections[0] = [with_generics(g.nodes[node].label)]
+    .Some(node)
+}
+
+/// The words of `text`, with what is in quotes as part of one.
+priv fn quoted_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let current = ""
+    let is_quoted = false
+    for c in chars_of(text) {
+        if c == "\"" { is_quoted = !is_quoted }
+        if !is_quoted && has_space(c) {
+            if !current.is_empty() { out.push(current.clone()) }
+            current = ""
+        } else { current.push(c) }
+    }
+    if !current.is_empty() { out.push(current) }
+    out
+}
+
+/// Two crow's feet with a line between them, such as `||--o{`.
+priv fn read_counts(token: str) -> Option<(str, str, LineKind)> {
+    if token.len() != 6 || !std.text.is_ascii(token) { return .None }
+    let line: LineKind = match token[2..4] { "--" => .Solid, ".." => .Dotted, _ => return .None }
+    .Some((foot(token[..2])?, foot(token[4..])?, line))
+}
+
+priv fn foot(mark: str) -> Option<str> {
+    match mark { "|o" | "o|" => .Some("0..1"), "||" => .Some("1"), "}o" | "o{" => .Some("*"), "}|" | "|{" => .Some("1..*"), _ => .None }
+}
+
+/// Adds `type name`, without the comment in quotes.
+priv fn add_attribute(mut node: Node, raw: str) {
+    let parts: Vec<str> = []
+    for part in std.text.split_whitespace(raw) {
+        if part.starts_with("\"") { break }
+        parts.push(part.clone())
+    }
+    if !parts.is_empty() { push_member(mut node.sections[1], decoded(std.text.join(parts, " "))) }
+}
