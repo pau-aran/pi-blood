@@ -102,10 +102,7 @@ priv fn submit_command(mut s: ViewState, typed: Typed, delivery: Delivery) -> Re
         return .None
     }
     if !is_builtin { return submit_text(mut s, delivery) }
-    let text = s.editor.text().trim()
-    s.editor.clear()
-    s.memory.remember(text)
-    s.top = .None
+    let text = take_line(mut s)
     match typed.name {
         "quit" => .Exit,
         "copy" => copy_reply(mut s),
@@ -114,16 +111,33 @@ priv fn submit_command(mut s: ViewState, typed: Typed, delivery: Delivery) -> Re
             .None
         },
         name => {
-            if !s.running {
-                s.running = true
-                return .Submit(text)
+            if s.running && (name == "new" || name == "compact") {
+                s.after_turn.push(text)
+                return cancel_turn(mut s)
             }
-            s.after_turn.push(text)
-            if name == "new" || name == "compact" { return cancel_turn(mut s) }
-            s.transcript.push(Entry { kind: .Notice, text: "/$name runs when the turn has ended" })
-            .None
+            run_or_wait(mut s, text)
         },
     }
+}
+
+/// Takes the text out of the editor.
+priv fn take_line(mut s: ViewState) -> str {
+    let text = s.editor.text().trim()
+    s.editor.clear()
+    s.memory.remember(text)
+    s.top = .None
+    text
+}
+
+/// Sends a command to the worker, after the turn if there is one.
+priv fn run_or_wait(mut s: ViewState, text: str) -> Request {
+    if s.running {
+        s.after_turn.push(text.clone())
+        s.transcript.push(Entry { kind: .Notice, text: pi_blood.tui.printable("$text runs when the turn has ended") })
+        return .None
+    }
+    s.running = true
+    .Submit(text.clone())
 }
 
 priv fn copy_reply(mut s: ViewState) -> Request {
@@ -139,13 +153,13 @@ priv fn copy_reply(mut s: ViewState) -> Request {
 priv fn next_submission(mut s: ViewState) -> Request {
     if s.running || s.after_turn.is_empty() { return .None }
     let text = s.after_turn.remove(0) ?? ""
-    if read_builtin(text).is_none() { return start_prompt(mut s, text) }
+    if read_builtin(text).is_none() && read_shell(text).is_none() { return start_prompt(mut s, text) }
     s.running = true
     .Submit(text)
 }
 
-/// Runs what was submitted on the worker task: an answer to `/trust`, a command or a prompt. Then
-/// runs what has been queued meanwhile.
+/// Runs what was submitted on the worker task: an answer to `/trust`, a command, a `!` command or
+/// a prompt. Then runs what has been queued meanwhile.
 priv fn run_submission(
     conversation: std.sync.Mutex<pi_blood.coding_agent.conversation.Conversation>,
     pending_trust: std.sync.Mutex<bool>,
@@ -164,6 +178,8 @@ priv fn run_submission(
         send_update(reporter, .Notice(answer))
     } else if read_builtin(text) is .Some(typed) {
         run_command(conversation, typed, cancel, reporter)
+    } else if read_shell(text) is .Some(line) {
+        run_shell(conversation, line, cancel, reporter)
     } else {
         run_prompts(conversation, queue, [text.clone()], cancel, reporter)
     }
