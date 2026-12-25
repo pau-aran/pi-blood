@@ -126,13 +126,14 @@ It serves these commands of [Pi's list](https://github.com/earendil-works/pi/blo
 and answers any other with an error:
 
 - `prompt`, `steer`, `follow_up`, `abort`, `clear_queue`, `compact`
-- `set_model`
+- `set_model`, `cycle_model`, `get_available_models`
+- `set_thinking_level`, `cycle_thinking_level`, `get_available_thinking_levels`
 - `get_state`, `get_messages`, `get_last_assistant_text`, `get_session_stats`
 - `new_session`, `switch_session`, `fork`, `clone`, `set_session_name`
 - `get_fork_messages`, `get_entries`, `get_tree`, `export_html`
 - `bash`, `abort_bash`
 
-A prompt with images is refused. During a run, `set_model` and `set_session_name` take effect when it ends, and so
+A prompt with images is refused. During a run, a new model, thinking level or session name takes effect when it ends, and so
 do queries for entries when the session is not saved. Closing stdin, or SIGTERM, cancels
 what is running, kills its processes and exits. A second signal exits at once.
 
