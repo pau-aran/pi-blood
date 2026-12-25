@@ -21,6 +21,11 @@ pub enum Command {
     GetState,
     GetMessages,
     SetModel { provider: str, model_id: str },
+    CycleModel,
+    GetAvailableModels,
+    SetThinkingLevel { level: pi_blood.ai.message.ThinkingLevel },
+    CycleThinkingLevel,
+    GetAvailableThinkingLevels,
     Compact { instructions: Option<str> },
     GetLastAssistantText,
     SetSessionName { name: str },
@@ -103,6 +108,10 @@ priv fn command_from(name: str, v: std.json.Value) -> Command fails { BadCommand
             if provider.contains("/") { fail BadCommand { error: "Invalid provider: $provider" } }
             .SetModel { provider, model_id: required(v, "modelId")? }
         },
+        "set_thinking_level" => {
+            let level = required(v, "level")?
+            .SetThinkingLevel { level: pi_blood.ai.message.thinking_level(level) ?? fail BadCommand { error: "Invalid thinking level: $level" } }
+        },
         "compact" => .Compact { instructions: opt_str(v, "customInstructions") },
         "set_session_name" => .SetSessionName { name: required(v, "name")? },
         "new_session" => .NewSession { parent: opt_str(v, "parentSession") },
@@ -120,6 +129,10 @@ priv fn bare_command(name: str) -> Option<Command> {
     match name {
         "abort" => .Some(.Abort),
         "clear_queue" => .Some(.ClearQueue),
+        "cycle_model" => .Some(.CycleModel),
+        "get_available_models" => .Some(.GetAvailableModels),
+        "cycle_thinking_level" => .Some(.CycleThinkingLevel),
+        "get_available_thinking_levels" => .Some(.GetAvailableThinkingLevels),
         "clone" => .Some(.Clone),
         "get_fork_messages" => .Some(.GetForkMessages),
         "get_tree" => .Some(.GetTree),
@@ -177,6 +190,10 @@ pub struct SessionInfo { pub id: str, pub file: Option<str>, pub name: Option<st
 /// `messages` is a copy for answering queries, filled from what the conversation reports.
 pub struct State {
     priv model: pi_blood.ai.provider.Model,
+    /// The level in use.
+    priv thinking: pi_blood.ai.message.ThinkingLevel,
+    /// The models that have a key.
+    priv available: Vec<pi_blood.ai.provider.Model>,
     priv session: SessionInfo,
     priv messages: Vec<pi_blood.ai.message.Message>,
     /// A prompt was accepted and `agent_settled` has not been written.
@@ -206,7 +223,9 @@ priv struct Streaming { index: u64, kind: str, text: str }
 
 pub fn State.new(move model: pi_blood.ai.provider.Model, move session: SessionInfo, move messages: Vec<pi_blood.ai.message.Message>) -> State {
     State {
+        thinking: if model.effort(.Medium) is .Some(effort) { effort.level } else { .Off },
         model,
+        available: [],
         session,
         messages,
         running: false,
@@ -223,6 +242,16 @@ pub fn State.new(move model: pi_blood.ai.provider.Model, move session: SessionIn
         pending_bash: [],
         now: 0,
     }
+}
+
+/// The state of `c` with nothing running.
+pub fn state_of(c: pi_blood.coding_agent.conversation.Conversation) -> State {
+    let history = c.history()
+    let session = SessionInfo { id: history.id.clone(), file: history.file(), name: history.name() }
+    let state = State.new(c.model().to_owned(), session, [message.clone() for message in c.messages()])
+    state.thinking = c.thinking()
+    state.available = c.available_models()
+    state
 }
 
 /// Whether a run, a compaction or a `bash` command has yet to end.
@@ -263,11 +292,17 @@ pub fn State.handle(mut s: State, r: Request) -> Step {
 priv fn query(s: State, command: Command) -> Option<std.json.Value> {
     match command {
         .GetState => .Some(state_data(s)),
+        .GetAvailableModels => .Some(object([("models", .List { items: [model_value(model) for model in s.available].items })])),
+        .GetAvailableThinkingLevels => .Some(object([("levels", strings(level_names(s.model)))])),
         .GetMessages => .Some(object([("messages", messages_value(all_messages(s)))])),
         .GetLastAssistantText => .Some(object([("text", last_assistant_text(s.messages.view_of()))])),
         .GetSessionStats => .Some(stats_data(s)),
         _ => .None,
     }
+}
+
+priv fn level_names(model: pi_blood.ai.provider.Model) -> Vec<str> {
+    if model.efforts.is_empty() { ["off"] } else { [effort.level.name() for effort in model.efforts] }
 }
 
 /// The conversation with any `bash` output waiting to join it.
@@ -603,27 +638,35 @@ priv fn pending_count(s: State) -> u64 {
     s.steering.len() + s.follow_up.len()
 }
 
-/// Answers a command that has moved the conversation to another session. `text` is the message that
-/// a fork took back. Nothing may be running.
-pub fn State.session_changed(
-    mut s: State,
-    r: Request,
-    move model: pi_blood.ai.provider.Model,
-    move session: SessionInfo,
-    move messages: Vec<pi_blood.ai.message.Message>,
-    text: Option<str>,
-) -> str {
-    s = State.new(move model, move session, move messages)
+/// Answers a command that has moved the conversation to another session, whose state is `fresh`.
+/// `text` is the message that a fork took back. Nothing may be running.
+pub fn State.session_changed(mut s: State, r: Request, move fresh: State, text: Option<str>) -> str {
+    s = fresh
     let fields: Vec<(str, std.json.Value)> = []
     if text is .Some(taken) { fields.push(("text", .Str(taken.clone()))) }
     fields.push(("cancelled", .Bool(false)))
     r.ok(.Some(object(move fields)))
 }
 
-/// Answers `set_model` once the server has switched to `model`.
-pub fn State.model_set(mut s: State, r: Request, move model: pi_blood.ai.provider.Model) -> str {
+/// Answers the commands for the model and the thinking level, once the server has done what they ask.
+pub fn State.model_changed(mut s: State, r: Request, move model: pi_blood.ai.provider.Model, thinking: pi_blood.ai.message.ThinkingLevel) -> Vec<str> {
+    let before = s.model.key()
     s.model = model
-    r.ok(.Some(model_value(s.model)))
+    let out: Vec<str> = []
+    if thinking != s.thinking {
+        s.thinking = thinking
+        out.push(record("thinking_level_changed", [("level", .Str(thinking.name()))]))
+    }
+    let data: Option<std.json.Value> = match r.command {
+        .SetModel { .. } => .Some(model_value(s.model)),
+        .CycleModel => .Some(if s.model.key() == before { .Null } else {
+            object([("model", model_value(s.model)), ("thinkingLevel", .Str(thinking.name())), ("isScoped", .Bool(false))])
+        }),
+        .CycleThinkingLevel => .Some(if s.model.efforts.is_empty() { .Null } else { object([("level", .Str(thinking.name()))]) }),
+        _ => .None,
+    }
+    out.push(r.ok(data))
+    out
 }
 
 /// Answers `set_session_name`, whose name is in `r`.
@@ -732,7 +775,7 @@ priv fn bash_data(outcome: pi_blood.coding_agent.bash_tool.Outcome) -> std.json.
 priv fn state_data(s: State) -> std.json.Value {
     let fields: Vec<(str, std.json.Value)> = [
         ("model", model_value(s.model)),
-        ("thinkingLevel", .Str(if s.model.effort(.Medium) is .Some(effort) { effort.level.name() } else { "off" })),
+        ("thinkingLevel", .Str(s.thinking.name())),
         ("isStreaming", .Bool(s.running)),
         ("isCompacting", .Bool(s.compacting)),
         ("steeringMode", .Str("one-at-a-time")),
