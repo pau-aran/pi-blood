@@ -6,6 +6,22 @@ fn user(text: str) -> pi_blood.ai.message.Message {
     pi_blood.ai.message.user_message(text, 7)
 }
 
+/// A session of `cwd` whose file in `dir` has only its header yet.
+fn create(dir: str, cwd: str) -> Session
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    let s = save_in(in_memory(cwd)?, dir)?
+    write_file(mut s, [])?
+    s
+}
+
+/// The path of the newest session of `cwd` in `dir`.
+fn latest(dir: str, cwd: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    for session in (Store { agent_dir: "", custom: .Some(dir.clone()) }).sessions_of(cwd)? { return .Some(session.path.clone()) }
+    .None
+}
+
 fn copy_of_tree(dir: std.r#test.TempDir, extra: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let path = dir.join("s.jsonl")?
     std.sys.write_text(path, "${std.sys.Fs.read_text(TREE)?}$extra")?
@@ -21,7 +37,7 @@ test "a created session has Pi's file name and header" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let s = create("/sessions/demo", "/work/demo")?
         assert s.path == "/sessions/demo/1970-01-01T00-00-00-000Z_${s.id}.jsonl"
-        assert s.id.len() == 36 && s.id.byte(14) == '4'
+        assert s.id.len() == 36 && s.id.starts_with("00000000-0000-7")
         assert std.sys.Fs.read_text(s.path)? == "{\"type\":\"session\",\"version\":3,\"id\":\"${s.id}\",\"timestamp\":\"1970-01-01T00:00:00.000Z\",\"cwd\":\"/work/demo\"}\n"
     }
 }
@@ -89,9 +105,9 @@ test "a complete last line without a newline still counts" {
     }
 }
 
-test "files that are not sessions of a known version are refused" {
+test "files that are not sessions are refused" {
     provide { std.sys.MemFs } {
-        for text in ["", "junk\n", "{\"type\":\"session\",\"version\":4,\"id\":\"a\",\"cwd\":\"/w\"}\n", "{\"type\":\"session\",\"version\":\"x\",\"id\":\"a\",\"cwd\":\"/w\"}\n"] {
+        for text in ["", "junk\n", "{\"type\":\"label\",\"id\":\"a\"}\n{\"type\":\"session\",\"id\":\"a\"}\n", "{\"type\":\"session\",\"version\":3}\n"] {
             std.sys.write_text("/s.jsonl", text)?
             let refused = try { let _ = open("/s.jsonl")?; false } catch { BadSession { .. } => true, _ => ? }
             assert refused
@@ -225,14 +241,57 @@ test "replies kept by a compaction no longer report the context it replaced" {
     }
 }
 
-test "a session whose history is cut off by an unreadable line is refused" {
+test "a session is written with its first user message, in one go" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let s = save_in(in_memory("/work")?, "/sessions")?
+        let _ = s.append_model_change("anthropic", "claude-opus-5-6")?
+        let _ = s.append_session_info("Demo")?
+        assert s.is_unwritten() && !std.sys.Fs.exists("/sessions")?
+        let _ = s.append_message(user("hi"))?
+        assert !s.is_unwritten() && open(s.path)?.entries.len() == 3
+        let _ = s.append_message(user("again"))?
+        assert std.sys.Fs.read_text(s.path)?.lines().len() == 5
+    }
+}
+
+test "open_or_start starts a session where there is none, and fills in a missing directory" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let s = open_or_start("/made/s.jsonl", "/work")?
+        assert s.is_unwritten() && s.path == "/made/s.jsonl"
+        let _ = s.append_message(user("hi"))?
+        assert open("/made/s.jsonl")?.cwd == "/work"
+        std.sys.write_text("/empty.jsonl", "")?
+        let _ = open_or_start("/empty.jsonl", "/work")?
+        assert open("/empty.jsonl")?.cwd == "/work"
+        std.sys.write_text("/later.jsonl", "\nnot json\n{\"type\":\"session\",\"version\":9,\"id\":\"a\"}\n")?
+        let later = open_or_start("/later.jsonl", "/here")?
+        assert later.cwd == "/here" && later.id == "a"
+    }
+}
+
+test "messages without content, summaries without text and edits do what they do in Pi" {
+    provide { std.sys.MemFs } {
+        let at = "\"timestamp\":\"2024-12-03T14:00:01.000Z\""
+        let lines: Vec<str> = [
+            "{\"type\":\"session\",\"version\":3,\"id\":\"a\",\"cwd\":\"/w\"}",
+            "{\"type\":\"message\",\"id\":\"01\",\"parentId\":null,$at,\"message\":{\"role\":\"user\",\"content\":null,\"timestamp\":1}}",
+            "{\"type\":\"branch_summary\",\"id\":\"02\",\"parentId\":\"01\",$at,\"fromId\":\"root\",\"summary\":\"\"}",
+            "{\"type\":\"message\",\"id\":\"03\",\"parentId\":\"02\",$at,\"message\":{\"role\":\"toolResult\",\"toolCallId\":\"c\",\"toolName\":\"read\",\"content\":[],\"isError\":false,\"timestamp\":1}}",
+            "{\"type\":\"context_edit\",\"id\":\"04\",\"parentId\":\"03\",$at,\"targetId\":\"03\",\"replacement\":{\"content\":\"cut\"}}",
+        ]
+        std.sys.write_text("/s.jsonl", std.text.join(lines, "\n"))?
+        assert described(open("/s.jsonl")?)? == ["01 user ", "03 tool cut"]
+    }
+}
+
+test "a session whose history is cut off by an unreadable line has what follows it" {
     provide { std.sys.MemFs } {
         let header = "{\"type\":\"session\",\"version\":3,\"id\":\"a\",\"cwd\":\"/w\"}\n"
         let first = "{\"type\":\"label\",\"id\":\"01\",\"parentId\":null}\n"
         let last = "{\"type\":\"label\",\"id\":\"03\",\"parentId\":\"02\"}\n"
         std.sys.write_text("/s.jsonl", "$header${first}damaged\n$last")?
-        let reason = try { let _ = open("/s.jsonl")?; "" } catch { BadSession { reason, .. } => reason.clone(), _ => ? }
-        assert reason == "entry 02 is missing or unreadable"
+        let s = open("/s.jsonl")?
+        assert s.entries.len() == 2 && s.leaf == .Some("03") && branch(s.entries, s.leaf) == [1]
     }
 }
 

@@ -17,6 +17,10 @@ priv struct Options {
 
 priv struct SearchState {
     out: str,
+    // What there is within the match limit, shown or not.
+    lines: u64,
+    bytes: u64,
+    shown: u64,
     matches: u64,
     hit_limit: bool,
     hit_bytes: bool,
@@ -31,12 +35,12 @@ pub fn spec() -> pi_blood.ai.message.ToolSpec {
     }
 }
 
-pub fn run(cwd: str, arguments: std.json.Value) -> str needs { std.sys.Fs } fails { pi_blood.coding_agent.file_tools.ToolError } {
+pub fn run(cwd: str, arguments: std.json.Value) -> pi_blood.coding_agent.file_tools.ToolOutput needs { std.sys.Fs } fails { pi_blood.coding_agent.file_tools.ToolError } {
     let opts = parse_options(cwd, arguments)?
     opts.target = pi_blood.coding_agent.file_tools.as_spelled_on_disk(opts.target)
     let matcher = compile_matcher(opts.pattern, opts.literal, opts.ignore_case)?
     let is_file = target_is_file(opts.target)?
-    let state = SearchState { out: "", matches: 0, hit_limit: false, hit_bytes: false, truncated_lines: false }
+    let state = SearchState { out: "", lines: 0, bytes: 0, shown: 0, matches: 0, hit_limit: false, hit_bytes: false, truncated_lines: false }
     if is_file {
         search_file(opts.target, basename(opts.target), matcher, opts.context, opts.limit, mut state)
     } else {
@@ -163,7 +167,7 @@ priv fn search_dir(opts: Options, matcher: regex.Matcher, mut state: SearchState
     walk_opts.hidden = true
     walk_opts.gitignore = .Always
     let w = walk.Walk.new(walk_opts)
-    while !state.hit_limit && !state.hit_bytes && w.next() is .Some(entry) {
+    while !state.hit_limit && w.next() is .Some(entry) {
         if entry.rel.is_empty() || entry.kind is .Dir { continue }
         if opts.glob is .Some(g) && !g.matches(entry.rel, walk.EntryKind.File) { continue }
         if !is_regular_file(entry.path) { continue }
@@ -236,7 +240,7 @@ priv fn emit_matches(display: str, lines: Vec<str>, matched: Vec<u64>, context: 
         while j <= to {
             let is_hit = hit_idx < matched.len() && matched[hit_idx] == j
             if is_hit { hit_idx += 1 }
-            if !push_line(display, j + 1, lines[j], is_hit, mut state) { return }
+            push_line(display, j + 1, lines[j], is_hit, mut state)
             if is_hit { state.matches += 1 }
             j += 1
         }
@@ -244,19 +248,21 @@ priv fn emit_matches(display: str, lines: Vec<str>, matched: Vec<u64>, context: 
     }
 }
 
-priv fn push_line(display: str, line_num: u64, text: str, is_hit: bool, mut state: SearchState) -> bool {
+priv fn push_line(display: str, line_num: u64, text: str, is_hit: bool, mut state: SearchState) {
     let (shown, cut) = truncate_line(text)
     let sep = if is_hit { ":" } else { "-" }
     let formatted = "$display$sep$line_num$sep $shown"
-    let gap = if state.out.is_empty() { "" } else { "\n" }
-    if state.out.len() + gap.len() + formatted.len() > MAX_BYTES {
+    let gap = if state.lines == 0 { "" } else { "\n" }
+    state.lines += 1
+    state.bytes += gap.len() + formatted.len()
+    if cut { state.truncated_lines = true }
+    if state.bytes > MAX_BYTES {
         state.hit_bytes = true
-        return false
+        return
     }
+    state.shown += 1
     state.out.push(gap)
     state.out.push(formatted)
-    if cut { state.truncated_lines = true }
-    true
 }
 
 priv fn truncate_line(line: str) -> (str, bool) {
@@ -269,8 +275,8 @@ priv fn truncate_line(line: str) -> (str, bool) {
     if at < line.len() { ("${line[..at]}... [truncated]", true) } else { (line.clone(), false) }
 }
 
-priv fn format_result(move state: SearchState, limit: u64) -> str {
-    if state.matches == 0 && !state.hit_bytes { return "No matches found" }
+priv fn format_result(move state: SearchState, limit: u64) -> pi_blood.coding_agent.file_tools.ToolOutput {
+    if state.matches == 0 { return pi_blood.coding_agent.file_tools.ToolOutput { text: "No matches found" } }
     let notices: Vec<str> = []
     if state.hit_limit {
         notices.push("$limit matches limit reached. Use limit=${limit * 2} for more, or refine pattern")
@@ -279,8 +285,11 @@ priv fn format_result(move state: SearchState, limit: u64) -> str {
     if state.truncated_lines {
         notices.push("Some lines truncated to 500 chars. Use read tool to see full lines")
     }
-    if notices.is_empty() { return state.out }
+    let cut: Option<pi_blood.coding_agent.file_tools.Truncation> = if state.hit_bytes {
+        .Some(pi_blood.coding_agent.file_tools.Truncation { total_lines: state.lines, total_bytes: state.bytes, output_lines: state.shown, output_bytes: state.out.len() })
+    } else { .None }
+    let details = pi_blood.coding_agent.file_tools.limit_details("matchLimitReached", if state.hit_limit { .Some(limit) } else { .None }, cut, state.truncated_lines)
     let out = state.out
-    out.push("\n\n[${std.text.join(notices, ". ")}]")
-    out
+    if !notices.is_empty() { out.push("\n\n[${std.text.join(notices, ". ")}]") }
+    pi_blood.coding_agent.file_tools.ToolOutput { text: out, details }
 }

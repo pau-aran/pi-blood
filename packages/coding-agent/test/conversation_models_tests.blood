@@ -12,7 +12,7 @@ test "the thinking level is sent, saved and restored" {
         let again = start_test("/", .Resume(c.history().to_owned()))?
         assert again.thinking() == .XHigh
         c.new_session()?
-        assert c.thinking() == .XHigh && c.history().thinking() == .Some(.XHigh)
+        assert c.thinking() == .Medium && c.history().thinking() == .Some(.Medium)
     }
 }
 
@@ -100,7 +100,7 @@ test "the first model comes from the flag, the settings, the scope, or whoever h
         assert started("{}", google, .None, none)? == "google/gemini-4-argon medium"
         assert started("{}", [], .None, none)? == "! ANTHROPIC_API_KEY is not set, and anthropic models need it"
         assert started(r#"{"defaultProvider":"openai"}"#, all, .None, none)? == "openai/gpt-6.3-astra medium"
-        assert started(r#"{"defaultProvider":"openai"}"#, google, .None, none)? == "! OPENAI_API_KEY is not set, and openai models need it"
+        assert started(r#"{"defaultProvider":"openai"}"#, google, .None, none)? == "google/gemini-4-argon medium"
         let scoped = r#"{"defaultModel":"claude-haiku-5-5","enabledModels":["gpt-6-luna:low","haiku:high"]}"#
         assert started(scoped, all, .None, none)? == "anthropic/claude-haiku-5-5 high"
         assert started(scoped, all, .None, StartOptions { models: .Some(["luna", "opus-9"]) })? == "openai/gpt-6-luna medium\nNo available model matches \"opus-9\""
@@ -120,6 +120,8 @@ test "the level comes from the flag, the pattern, the session, or the settings, 
         let session = pi_blood.coding_agent.session.in_memory("/")?
         let _ = session.append_model_change("anthropic", "claude-haiku-5-5")?
         let _ = session.append_thinking_change(.Minimal)?
+        assert started(settings, key, .None, StartOptions {}, .Resume(session.clone()))? == "anthropic/claude-opus-5-6 xhigh"
+        let _ = session.append_message(pi_blood.ai.message.user_message("hi", 1))?
         assert started(settings, key, .None, StartOptions {}, .Resume(session.clone()))? == "anthropic/claude-haiku-5-5 minimal"
         assert started(settings, key, .None, high, .Resume(session.clone()))? == "anthropic/claude-haiku-5-5 high"
     }
@@ -166,5 +168,33 @@ test "commands of the model can read the session, and only those" {
         let _ = c.run_turn("go", cancel) { _ => () }?
         assert http.ClientStubCtrl.requests()[1].body is .Json(data) && data.contains("anthropic/claude-opus-5-6 medium none pi ${c.history().id}\\n")
         assert c.env.get("PI_MODEL").is_none() && c.env.get("PI_CODING_AGENT") == .Some("true")
+    }
+}
+
+test "a resumed session gets no settings entries, and a new level is recorded with the next prompt" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ScriptedModel([says("A"), says("B")]) } {
+        let c = start_test("/")?
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let _ = c.run_turn("one", cancel) { _ => () }?
+        let count = c.history().entries.len()
+        let agent = pi_blood.coding_agent.settings.load_settings("/", "/.pi/agent", "/", .Some(false))
+        let again = provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("ANTHROPIC_API_KEY", "k")])?) } {
+            let options = StartOptions { thinking: .Some(.High) }
+            start(.Some("claude-haiku-5-5"), "/", .Resume(c.history().to_owned()), agent, pi_blood.coding_agent.registry.load("/.pi/agent", std.sys.Env.snapshot()), options)?
+        }
+        again.auto_retry = false
+        assert again.model().id == "claude-haiku-5-5" && again.history().entries.len() == count
+        let _ = again.run_turn("two", cancel) { _ => () }?
+        assert [entry.kind.clone() for entry in again.history().entries][count..] == ["thinking_level_change", "message", "message"]
+    }
+}
+
+test "a session whose model cannot be used goes on with another" {
+    provide { std.sys.Host } {
+        let session = pi_blood.coding_agent.session.in_memory("/")?
+        let _ = session.append_model_change("gone", "m")?
+        let _ = session.append_message(pi_blood.ai.message.user_message("hi", 1))?
+        assert started("{}", [("ANTHROPIC_API_KEY", "a")], .None, StartOptions {}, .Resume(session))? == "anthropic/claude-opus-5-6 medium\nThe session's model gone/m cannot be used now"
     }
 }
