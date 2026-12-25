@@ -146,8 +146,13 @@ The other commands wait for a running turn to end. A line that starts with `!` i
 model gets to see; with `!!` it does not. Copying uses `pbcopy`, `wl-copy`, `xclip` or `xsel`. Over SSH,
 with `PI_CLIPBOARD_OSC52=1` and where those are missing, it also asks the terminal, by OSC 52.
 
-The view uses the terminal's own colors. `--use-theme` or the `theme` setting picks `dark`, `light` or a
-theme of yours; `light/dark` follows the terminal's background. Themes are files in
+Before the first prompt the view names the keys to begin with and the commands that skills and prompt
+templates add. Below the editor, one row shows the directory and the next the tokens sent (`↑`), received
+(`↓`) and read from the cache (`R`), with the model and its thinking level on the right.
+
+The view uses the terminal's own colors. The built-in `dark` and `light` themes take their greys, red accent
+and other inks from Blood's `ui.tokens` and put prompts and tool results on tinted panels, as Pi does.
+`--use-theme` or the `theme` setting picks `dark`, `light` or a theme of yours; `light/dark` follows the terminal's background. Themes are files in
 [Pi's format](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/themes.md), read
 from `themes/` in the agent directory, `.pi/themes/` in a trusted project and the `themes` setting. One
 that cannot be used is reported at startup and by `/reload`.
