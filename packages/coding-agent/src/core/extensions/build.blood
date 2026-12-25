@@ -1,0 +1,187 @@
+/// Makes a program of an extension's source. That takes seconds even without optimizing it, so programs are
+/// kept under a hash of all that went into them.
+namespace pi_blood.coding_agent.extensions
+
+/// The toolchain that extensions are built with. `blood` fetches it if it has another one.
+priv const TOOLCHAIN: str = "0.0.22"
+/// What extensions are written against.
+pub const API_PACKAGE: str = "pi_blood.extension"
+priv const BUILD_LIMIT_NS: u64 = 600_000_000_000
+priv const MAX_SOURCE_BYTES: u64 = 16_000_000
+
+/// A file of a package, with its path in there.
+@derive(Eq, Show)
+priv struct SourceFile { path: str, text: str }
+
+/// A package that `blood` can build, made of an extension's source.
+priv struct Package {
+    /// Without `package.blood` and `workspace.blood`.
+    files: Vec<SourceFile>,
+    manifest: str,
+    entry: str,
+    /// Belongs in the workspace.
+    grants: str = "",
+    lock: str = "",
+}
+
+/// Where programs are kept.
+pub fn build_dir() -> str needs { std.sys.Env } {
+    let cache = std.sys.Env.var_non_empty("XDG_CACHE_HOME") ?? std.path.join(pi_blood.coding_agent.conversation.home(), ".cache")
+    std.path.join(cache, "pi_blood/extensions")
+}
+
+/// The program for the extension at `path`, built if there is none in `dir`. `announce` is called before that.
+pub fn build_extension(path: str, dir: str, announce: () -> ()) -> str
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { LoadError }
+{
+    let package = read_package(path) catch { std.sys.IoError { kind, path: file } => fail LoadError { path: path.clone(), reason: "$file: ${kind.message()}" }, _ => ? }
+    let key = key_of(package)
+    let program = std.path.join(dir, key)
+    if is_file(program) { return program }
+    announce()
+    try {
+        let work = std.path.join(dir, "$key-${std.enc.hex_str(std.sys.Random.bytes(4)?)}")
+        defer std.sys.Fs.remove_tree(work) ?? ()
+        write_workspace(work, package)?
+        let out = std.path.join(work, "program")
+        let command = std.sys.command("blood")
+        for word in ["build", "--dev", package.entry.clone(), "-o", out.clone()] { std.sys.arg(mut command, word) }
+        std.sys.in_dir(mut command, work)
+        std.sys.timeout(mut command, BUILD_LIMIT_NS)
+        let _ = std.sys.Process.run(command)?
+        std.sys.Fs.rename(out, program)?
+        program
+    } catch {
+        std.sys.Nonzero { output, .. } => fail LoadError { path: path.clone(), reason: "It does not compile:\n${told_by(output)}" },
+        std.os.Errno { .. } => fail LoadError { path: path.clone(), reason: "There are no random numbers" },
+        std.sys.IoError { kind: .NotFound, path: "blood" } =>
+            fail LoadError { path: path.clone(), reason: "Building an extension needs the Blood toolchain, and there is no `blood` on PATH. See https://github.com/anomalyco/blood" },
+        std.sys.IoError { kind, path: file } => fail LoadError { path: path.clone(), reason: "$file: ${kind.message()}" },
+    }
+}
+
+priv fn told_by(output: std.sys.Output) -> str {
+    let text = "${output.stdout.trim()}\n${output.stderr.trim()}".trim()
+    if text.is_empty() { "blood build has failed" } else { text }
+}
+
+priv fn key_of(package: Package) -> str {
+    let hash = std.hash.Blake3.new()
+    let parts: Vec<str> = [TOOLCHAIN, package.manifest.clone(), package.entry.clone(), package.grants.clone(), package.lock.clone()]
+    for file in api_files() { parts.append_move([file.path.clone(), file.text.clone()]) }
+    for file in package.files { parts.append_move([file.path.clone(), file.text.clone()]) }
+    // With its length in front, no part can pass for the start of another.
+    for part in parts { hash.update(std.bytes.of_str("${part.len()}:$part").view_of()) }
+    std.enc.hex_str(hash.finish())[..32].clone()
+}
+
+priv fn write_workspace(dir: str, package: Package) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let grants = if package.grants.is_empty() { "" } else { "\n    grants: ${package.grants}" }
+    write_file(dir, "workspace.blood", "Workspace {\n    members: [\"api\", \"extension\"]\n    toolchain: \"$TOOLCHAIN\"$grants\n}\n")?
+    if !package.lock.is_empty() { write_file(dir, "package.lock", package.lock)? }
+    write_file(dir, "extension/package.blood", package.manifest)?
+    for file in package.files { write_file(dir, "extension/${file.path}", file.text)? }
+    for file in api_files() { write_file(dir, "api/${file.path}", file.text)? }
+}
+
+priv fn write_file(dir: str, path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.path.join(dir, path)
+    std.sys.Fs.make_dir_all(std.path.parent(file) ?? dir)?
+    std.sys.write_text(file, text)?
+}
+
+/// Reads a single file, a directory with `index.blood`, or a package.
+priv fn read_package(path: str) -> Package needs { std.sys.Fs } fails { std.sys.IoError, LoadError } {
+    if !is_directory(path) {
+        let text = read_source(path)?
+        return plain_package(path, [SourceFile { path: "index.blood", text: text.clone() }], text)?
+    }
+    let files: Vec<SourceFile> = []
+    collect(path, "", mut files)?
+    let (manifest, lock, index) = ("", "", "")
+    let kept: Vec<SourceFile> = []
+    for file in files {
+        match file.path {
+            "package.blood" => manifest = file.text.clone(),
+            "package.lock" => lock = file.text.clone(),
+            "workspace.blood" => {},
+            _ => {
+                if file.path == "index.blood" { index = file.text.clone() }
+                kept.push(file.clone())
+            },
+        }
+    }
+    if manifest.is_empty() { return plain_package(path, kept, index)? }
+    let entry = quoted_field(manifest, "entry") ?? ""
+    if entry.is_empty() { entry = "${quoted_field(manifest, "name") ?? ""}.main" }
+    if entry == ".main" { fail LoadError { path: path.clone(), reason: "package.blood has neither an entry nor a name" } }
+    let (rest, grants) = without_grants(manifest)
+    Package { files: kept, manifest: rest, entry, grants, lock }
+}
+
+/// A package for files that come without one. `first` is the text of the file with `main`.
+priv fn plain_package(path: str, move files: Vec<SourceFile>, first: str) -> Package fails { LoadError } {
+    let .Some(name) = namespace_of(first) else {
+        fail LoadError { path: path.clone(), reason: "It has to start with a namespace, and have a `pub fn main()`" }
+    }
+    let manifest = "Package {\n    name: \"$name\"\n    entry: \"$name.main\"\n    deps: [Dep { name: \"$API_PACKAGE\" }]\n}\n"
+    Package { files, manifest, entry: "$name.main" }
+}
+
+priv fn namespace_of(text: str) -> Option<str> {
+    for line in text.lines() {
+        if (try std.text.strip_prefix(line.trim(), "namespace ")) is .Ok(name) {
+            let plain = name.replace(";", "").trim()
+            return if plain.is_empty() { .None } else { .Some(plain) }
+        }
+    }
+    .None
+}
+
+/// All text files below `dir` that a build could need.
+priv fn collect(dir: str, below: str, mut files: Vec<SourceFile>) needs { std.sys.Fs } fails { std.sys.IoError, LoadError } {
+    let entries = std.sys.Fs.list(std.path.join(dir, below))?
+    let names = [entry.name.clone() for entry in entries]
+    names.sort()
+    for name in names {
+        if name.starts_with(".") || name == "node_modules" || name == "test" { continue }
+        let path = if below.is_empty() { name.clone() } else { "$below/$name" }
+        let full = std.path.join(dir, path)
+        if is_directory(full) { collect(dir, path, mut files)? } else if name.ends_with(".blood") || name == "package.lock" {
+            files.push(SourceFile { path, text: read_source(full)? })
+        }
+    }
+}
+
+priv fn read_source(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, LoadError } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_SOURCE_BYTES)?
+    bytes.to_str() catch { std.Malformed { .. } => fail LoadError { path: path.clone(), reason: "It is not UTF-8 text" } }
+}
+
+/// The text that `name:` gives in a manifest, outside of its lists.
+priv fn quoted_field(manifest: str, name: str) -> Option<str> {
+    for line in manifest.lines() {
+        if (try std.text.strip_prefix(line.trim(), "$name:")) is .Ok(rest) {
+            let parts = rest.split("\"")
+            if parts.len() > 1 { return .Some(parts[1].clone()) }
+        }
+    }
+    .None
+}
+
+/// Takes `grants: [...]` out of a manifest. In a workspace they have to be in `workspace.blood`.
+priv fn without_grants(manifest: str) -> (str, str) {
+    let start = manifest.find("grants:") ?? return (manifest.clone(), "")
+    let open = start + "grants:".len()
+    while open < manifest.len() && manifest.byte(open) != '[' { open += 1 }
+    let depth: u64 = 0
+    for at in open..manifest.len() {
+        if manifest.byte(at) == '[' { depth += 1 }
+        if manifest.byte(at) == ']' {
+            depth -= 1
+            if depth == 0 { return ("${manifest[..start]}${manifest[at + 1..]}", manifest[open..at + 1].clone()) }
+        }
+    }
+    (manifest.clone(), "")
+}

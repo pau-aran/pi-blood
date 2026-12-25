@@ -1,0 +1,211 @@
+/// What an extension has registered, and what all of them know about the session.
+namespace pi_blood.coding_agent.extensions
+
+pub struct Tool {
+    pub spec: pi_blood.ai.message.ToolSpec,
+    pub label: str,
+    /// Its line in the system prompt, or empty.
+    pub snippet: str,
+    pub guidelines: Vec<str>,
+    pub sequential: bool,
+    pub default_active: bool,
+    /// Whether the model may be told of it.
+    pub visible: bool,
+    /// Whether the extension draws it.
+    pub renders: bool,
+    /// The definition as the extension gave it.
+    pub definition: std.json.Value,
+}
+
+@derive(Eq)
+pub struct Command { pub name: str, pub description: str, pub completes: bool }
+
+pub struct Flag { pub name: str, pub description: str, pub default: std.json.Value }
+
+pub struct Shortcut { pub key: str, pub description: str }
+
+/// A running extension.
+pub struct Card {
+    /// Its place among all, which `send` takes.
+    pub at: u64,
+    pub path: str,
+    pub origin: pi_blood.coding_agent.resources.Origin,
+    /// The events that it asked for.
+    pub events: Vec<str> = [],
+    pub tools: Vec<Tool> = [],
+    pub commands: Vec<Command> = [],
+    pub shortcuts: Vec<Shortcut> = [],
+    pub flags: Vec<Flag> = [],
+    /// Providers with their configuration, as in `models.json`.
+    pub providers: Vec<(str, std.json.Value)> = [],
+    pub virtual_models: Vec<std.json.Value> = [],
+    pub servers: Vec<(str, std.json.Value)> = [],
+    /// The types of messages and entries that it draws.
+    pub message_types: Vec<str> = [],
+    pub entry_types: Vec<str> = [],
+}
+
+/// Puts `item` in the place of the one that `is_same` finds, or at the end.
+@inline
+priv fn put<T: std.Clone>(mut items: Vec<T>, item: T, is_same: T -> bool) {
+    for at in 0..items.len() {
+        if is_same(items[at]) {
+            items[at] = item.clone()
+            return
+        }
+    }
+    items.push(item.clone())
+}
+
+/// Files what a `register` call says. Returns whether `method` was one.
+priv fn file_in(mut card: Card, method: str, params: std.json.Value) -> bool {
+    let name = text_in(params, "name")
+    match method {
+        "on" => {
+            let event = text_in(params, "event")
+            if !card.events.contains(event) { card.events.push(event) }
+        },
+        "off" => {
+            let event = text_in(params, "event")
+            card.events.retain { other => other != event }
+        },
+        "registerTool" => put(mut card.tools, tool_from(params)) { other => other.spec.name == name },
+        "registerCommand" => {
+            let command = Command { name: name.clone(), description: text_in(params, "description"), completes: flag_in(params, "completes") }
+            put(mut card.commands, command) { other => other.name == name }
+        },
+        "registerShortcut" => {
+            let key = text_in(params, "key")
+            put(mut card.shortcuts, Shortcut { key: key.clone(), description: text_in(params, "description") }) { other => other.key == key }
+        },
+        "registerFlag" => {
+            let flag = Flag { name: name.clone(), description: text_in(params, "description"), default: value_in(params, "default") }
+            put(mut card.flags, flag) { other => other.name == name }
+        },
+        "registerProvider" => put(mut card.providers, (name.clone(), value_in(params, "config"))) { other => other.0 == name },
+        "unregisterProvider" => card.providers.retain { other => other.0 != name },
+        "registerVirtualModel" => {
+            let id = model_name(params)
+            put(mut card.virtual_models, params) { other => model_name(other) == id }
+        },
+        "unregisterVirtualModel" => {
+            let id = model_name(params)
+            card.virtual_models.retain { other => model_name(other) != id }
+        },
+        "registerMcpServer" => put(mut card.servers, (name.clone(), value_in(params, "config"))) { other => other.0 == name },
+        "unregisterMcpServer" => card.servers.retain { other => other.0 != name },
+        "registerMessageRenderer" => card.message_types.push(text_in(params, "customType")),
+        "registerEntryRenderer" => card.entry_types.push(text_in(params, "customType")),
+        _ => return false,
+    }
+    true
+}
+
+priv fn model_name(model: std.json.Value) -> str { "${text_in(model, "provider")}/${text_in(model, "id")}" }
+
+priv fn tool_from(definition: std.json.Value) -> Tool {
+    let name = text_in(definition, "name")
+    let exposure = text_in(definition, "exposure")
+    Tool {
+        spec: pi_blood.ai.message.ToolSpec { name: name.clone(), description: text_in(definition, "description"), parameters: value_in(definition, "parameters").encode() },
+        label: text_in(definition, "label"), snippet: text_in(definition, "promptSnippet"), guidelines: texts_in(definition, "promptGuidelines"),
+        sequential: text_in(definition, "executionMode") == "sequential",
+        default_active: value_in(definition, "defaultActive").as_bool() ?? true,
+        visible: exposure is "" | "direct" | "model-only", renders: flag_in(definition, "renders"), definition: definition.clone(),
+    }
+}
+
+/// What extensions can ask about the session. The conversation keeps it up to date.
+pub struct Facts {
+    /// `tui`, `rpc`, `json` or `print`.
+    pub mode: str = "print",
+    pub cwd: str = "",
+    pub trusted: bool = false,
+    pub session_id: str = "",
+    pub session_file: str = "",
+    pub session_name: str = "",
+    pub leaf: str = "",
+    /// The entries of the session as its file has them.
+    pub entries: Vec<std.json.Value> = [],
+    pub model: std.json.Value = .Null,
+    pub models: Vec<std.json.Value> = [],
+    pub thinking: str = "off",
+    pub active_tools: Vec<str> = [],
+    /// Those of the program itself.
+    pub tools: Vec<std.json.Value> = [],
+    pub commands: Vec<std.json.Value> = [],
+    pub system_prompt: str = "",
+    pub settings: std.json.Value = .Null,
+    pub usage: std.json.Value = .Null,
+    /// Whether a run is going on, and whether messages wait for it.
+    pub busy: bool = false,
+    pub pending: bool = false,
+    /// What the command line gave for flags.
+    pub flags: Vec<(str, std.json.Value)> = [],
+    pub editor_text: str = "",
+    pub tools_expanded: bool = false,
+    pub themes: Vec<str> = [],
+}
+
+/// Whether there is somebody who can answer a dialog.
+pub fn Facts.has_ui(facts: Facts) -> bool { facts.mode is "tui" | "rpc" }
+
+pub fn text_in(value: std.json.Value, name: str) -> str {
+    let .Some(found) = value.get_view(name) else { return "" }
+    found.as_str() ?? ""
+}
+
+pub fn flag_in(value: std.json.Value, name: str) -> bool {
+    let .Some(found) = value.get_view(name) else { return false }
+    found.as_bool() ?? false
+}
+
+pub fn value_in(value: std.json.Value, name: str) -> std.json.Value {
+    let .Some(found) = value.get_view(name) else { return .Null }
+    found.to_owned()
+}
+
+pub fn count_in(value: std.json.Value, name: str) -> u64 { value_in(value, name).as_u64() ?? 0 }
+
+pub fn items_in(value: std.json.Value, name: str) -> Vec<std.json.Value> {
+    let .List { items } = value_in(value, name) else { return [] }
+    let all: Vec<std.json.Value> = []
+    for at in 0..items.len() { all.push(items[at].clone()) }
+    all
+}
+
+pub fn texts_in(value: std.json.Value, name: str) -> Vec<str> { [item.as_str() ?? "" for item in items_in(value, name)] }
+
+pub fn object(fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o = std.json.object()
+    for (name, value) in fields { o.push(name, value) }
+    o.finish()
+}
+
+pub fn list(items: Vec<std.json.Value>) -> std.json.Value {
+    let all = items.clone()
+    .List { items: all.items }
+}
+
+pub fn texts(items: Vec<str>) -> std.json.Value { list([std.json.Value.Str(item.clone()) for item in items]) }
+
+/// An event for extensions, with the fields that Pi gives it.
+pub fn event(name: str, fields: Vec<(str, std.json.Value)> = []) -> std.json.Value {
+    let all: Vec<(str, std.json.Value)> = [("type", .Str(name.clone()))]
+    all.append_cloned(fields)
+    object(all)
+}
+
+/// `value` with its field `name` set.
+pub fn with_field(value: std.json.Value, name: str, new: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    let found = false
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() {
+            found = found || keys[i] == name
+            o.push(keys[i], if keys[i] == name { new } else { values[i] })
+        }
+    }
+    if !found { o.push(name, new) }
+    o.finish()
+}
