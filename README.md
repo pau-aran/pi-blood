@@ -425,7 +425,9 @@ and 2, are rewritten as version 3 when a session continues, but not by `--fork` 
 In a terminal, `--session` asks before it forks a session of another directory, and what to do when the
 session's directory is gone. Elsewhere it refuses.
 
-An exported page holds the whole session, with its other branches folded. Read it before you share it.
+An exported page has a list of all entries with a search and filters, and the other branches folded. T folds thinking,
+O tool output and H shows messages that extensions hide; a button gives the session back as JSONL. The page holds all of
+the session, the system prompt and hidden messages too, so read it before you share it.
 
 Prompts are cached at the provider. `PI_CACHE_RETENTION=long` keeps Anthropic's for an hour instead of five
 minutes, at a higher price.
