@@ -1,0 +1,51 @@
+namespace pi_blood.coding_agent.mcp
+
+/// The servers of an mcp.json in these states, which nothing connects to. Signing in shows a page and waits
+/// for an address.
+layer Mcp.Pretend(servers: Vec<ServerConfig>, states: Vec<State>): Mcp needs { Mcp, std.sys.Clock } {
+    fn reports(wait_ms: u64, cancel: std.tasks.CancelSource) -> Vec<Report> { pretended(servers, states) }
+    fn change(name: str, change: Change) -> str fails { Refused } { if name == "broken" { fail Refused { message: "$name is broken" } } else { "changed $name" } }
+    fn login(name: str, show: str -> (), pasted: () -> str, cancel: std.tasks.CancelSource) -> str fails { Refused } {
+        show("https://sign.in/$name")
+        while !cancel.is_cancelled() {
+            let address = pasted()
+            if !address.is_empty() { return "$name got $address" }
+            std.time.sleep(std.time.millis(5))
+        }
+        fail Refused { message: "$name got nothing" }
+    }
+    ..
+}
+
+priv fn pretended(servers: Vec<ServerConfig>, states: Vec<State>) -> Vec<Report> {
+    [Report { config: servers[i].clone(), status: new_status(states[i].clone()) } for i in 0..servers.len()]
+}
+
+fn pretended_tool(name: str) -> McpTool { McpTool { name: name.clone(), remote: name.clone(), description: "", schema: .Null, exposure: .Codemode, about_server: "" } }
+
+/// `local` over stdio, `web` and `site` over HTTP, and `off`, which is disabled.
+fn pretended_servers() -> Vec<ServerConfig> needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("mcp")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    std.sys.write_text(dir.join("mcp.json")?, r#"{"mcpServers":{"local":{"command":"x"},"web":{"url":"https://web.test/mcp"},"site":{"url":"https://site.test/mcp"},"off":{"url":"https://off.test/mcp","enabled":false}}}"#)?
+    load_config(dir.path(), dir.path(), false).servers
+}
+
+priv fn meant(argument: str, reports: Vec<Report>) -> str {
+    let commands = meanings(argument, reports) catch { Refused { message, .. } => return "no: $message" }
+    std.text.join(commands, ", ")
+}
+
+test "/mcp login, logout and reconnect find their server without a name" {
+    provide { std.sys.Host } {
+        let servers = pretended_servers()?
+        let connected = pretended(servers, [.Connected, .Connected, .Connected, .Disabled])
+        assert meant("reconnect", connected) == "reconnect local, reconnect web, reconnect site"
+        assert meant("login", connected) == "login web, login site" && meant("login web", connected) == "login web"
+        assert meant("web", connected) == "web" && meant("", connected) == ""
+        let waiting = pretended(servers, [.Failed("gone"), .Connected, .NeedsSignIn, .Disabled])
+        assert meant("reconnect", waiting) == "reconnect local" && meant("logout", waiting) == "logout site"
+        assert meant("reconnect", waiting[3..].to_vec()) == "no: No MCP server is enabled"
+        assert meant("login", waiting[..1].to_vec()).starts_with("no: No enabled MCP server uses OAuth")
+    }
+}

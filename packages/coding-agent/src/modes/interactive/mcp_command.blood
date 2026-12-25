@@ -21,24 +21,26 @@ priv fn run_mcp_command(
             follow_menu(wish, place, queue, cancel, reporter)?
             return
         }
-        let words = argument_words(argument)
-        if words.is_empty() {
-            send_update(reporter, .Open(servers_dialog(pi_blood.coding_agent.mcp.Mcp.reports(0, cancel), "")))
+        let reports = pi_blood.coding_agent.mcp.Mcp.reports(0, cancel)
+        if argument_words(argument).is_empty() {
+            send_update(reporter, .Open(servers_dialog(reports, "")))
             return
         }
-        let verb = words[0].clone()
-        let is_plain = verb is "login" | "logout" | "reconnect"
-        if words.len() == 1 && !is_plain {
-            send_update(reporter, .Open(server_dialog(pi_blood.coding_agent.mcp.report_of(verb, 0, cancel)?, place, "")))
+        let meant = pi_blood.coding_agent.mcp.meanings(argument, reports) catch {
+            pi_blood.coding_agent.mcp.Refused { message, .. } => { send_update(reporter, .Answer(message)); return },
+        }
+        if meant.len() > 1 {
+            let ways: Vec<(str, str)> = [(argument_words(command)[1].clone(), command.clone()) for command in meant]
+            send_update(reporter, .Open(choice_dialog(.PickServer, "MCP server", ways, .Quietly)))
             return
         }
-        let command = argument.clone()
+        let command = meant[0].clone()
+        let words = argument_words(command)
         if words.len() == 1 {
-            let .Some(name) = pick_server(verb, pi_blood.coding_agent.mcp.Mcp.reports(0, cancel), reporter) else { return }
-            command = "$verb $name"
-            words.push(name)
+            send_update(reporter, .Open(server_dialog(pi_blood.coding_agent.mcp.report_of(words[0], 0, cancel)?, place, "")))
+            return
         }
-        if verb == "login" && words.len() == 2 {
+        if words[0] == "login" && words.len() == 2 {
             let outcome = try sign_in_to(words[1], queue, cancel, reporter)
             send_update(reporter, .CloseMenu)
             if cancel.is_cancelled() { send_update(reporter, .Answer(NO_SIGN_IN)); return }
@@ -47,8 +49,8 @@ priv fn run_mcp_command(
         }
         send_update(reporter, .Answer(pi_blood.coding_agent.mcp.run_command(command, { _ => () }, { => "" }, 0, cancel)?))
     } catch {
-        pi_blood.coding_agent.mcp.Refused { message } => if !cancel.is_cancelled() {
-            send_update(reporter, if message == pi_blood.coding_agent.mcp.USAGE { .Warning(message) } else { .TurnFailed(message) })
+        pi_blood.coding_agent.mcp.Refused { message, is_usage } => if !cancel.is_cancelled() {
+            send_update(reporter, if is_usage { .Warning(message) } else { .TurnFailed(message) })
         },
     }
 }
@@ -119,24 +121,4 @@ priv fn take_address(queue: std.sync.Mutex<Queue>) -> str {
         let at = q.replies.find_index({ text => text.starts_with("http://") })
         if at is .Some(i) { q.replies.remove(i) ?? "" } else { "" }
     }
-}
-
-/// The server for `verb` when the user names none: the only one, or the only one that needs it. With
-/// several it opens a list.
-priv fn pick_server(verb: str, reports: Vec<pi_blood.coding_agent.mcp.Report>, reporter: Reporter) -> Option<str> needs { terminal.TermWakeSys } {
-    let able = [report.clone() for report in reports if can_be_picked(verb, report)]
-    if able.is_empty() {
-        send_update(reporter, .Answer(if verb == "reconnect" { "No MCP server is enabled" } else { "No enabled MCP server has a sign-in: that is for HTTP servers without an Authorization header" }))
-        return .None
-    }
-    let wanting = [report.config.name.clone() for report in able if (if verb == "reconnect" { report.status.state is .Failed(_) | .Disconnected(_) } else { report.status.state is .NeedsSignIn })]
-    if able.len() == 1 { return .Some(able[0].config.name.clone()) }
-    if wanting.len() == 1 { return .Some(wanting[0].clone()) }
-    let names = [report.config.name.clone() for report in able]
-    send_update(reporter, .Open(choice_dialog(.PickServer, "MCP server", [(name.clone(), "$verb $name") for name in names], .Quietly)))
-    .None
-}
-
-priv fn can_be_picked(verb: str, report: pi_blood.coding_agent.mcp.Report) -> bool {
-    report.config.enabled && (verb == "reconnect" || report.config.transport is .Http { auth: .OAuth(_), .. })
 }

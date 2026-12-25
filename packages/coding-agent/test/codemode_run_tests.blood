@@ -24,10 +24,11 @@ priv fn script_call(code: str) -> pi_blood.ai.message.ToolCall {
 /// Runs `code` with a `read` that knows one file and a `bash` that says what it was given. The command `wait` cancels
 /// the script and goes on until it is told to stop.
 priv fn run_script(code: str, kept: std.json.Value, cancel: std.tasks.CancelSource, mut events: Vec<str>) -> pi_blood.ai.message.ToolResult
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
 {
+    let registry = pi_blood.coding_agent.registry.load("/nowhere", std.sys.EnvMap.from([("TYPESAFE_API_KEY", "k1"), ("OPENROUTER_API_KEY", "k2")]) ?? std.sys.Env.snapshot())
     run(
-        script_call(code), Setting { catalog: tools(), kept: kept.clone(), temp_dir: std.sys.Env.var("TMPDIR") ?? "/tmp" }, cancel,
+        script_call(code), Setting { catalog: tools(), kept: kept.clone(), temp_dir: std.sys.Env.var("TMPDIR") ?? "/tmp" }, registry, cancel,
         { _names => tools() },
         { _call => pi_blood.agent.Order.Parallel },
         { call, stop, _emit => .Some(answer(call, stop)) },
@@ -60,7 +61,7 @@ priv fn output(result: pi_blood.ai.message.ToolResult) -> str {
 }
 
 test "a script calls tools, shows what it wants and keeps values" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let events: Vec<str> = []
         let cancel = std.tasks.CancelSource.new()
         defer cancel.close()
@@ -88,7 +89,7 @@ fn double(n: i64) -> i64 { n * 2 }"#, pi_blood.mcp.object([("old", .Bool(true))]
 }
 
 test "a script that fails says why, and keeps what it has shown but nothing else" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let events: Vec<str> = []
         let cancel = std.tasks.CancelSource.new()
         defer cancel.close()
@@ -102,7 +103,7 @@ test "a script that fails says why, and keeps what it has shown but nothing else
 }
 
 test "a script cannot reach the machine, and the compiler's words fit its lines" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let events: Vec<str> = []
         let cancel = std.tasks.CancelSource.new()
         defer cancel.close()
@@ -119,11 +120,44 @@ test "a script cannot reach the machine, and the compiler's words fit its lines"
 }
 
 test "calls that are still running stop with their script" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let events: Vec<str> = []
         let cancel = std.tasks.CancelSource.new()
         defer cancel.close()
         let result = run_script("text(\"before\")\nlet _ = tools.bash(command: \"wait\")?", .Null, cancel, mut events)
         assert output(result) == "Script failed\nOutput:\n\nbefore\nScript error:\nScript aborted: Execution aborted\n\nTool calls made before the failure (they are not undone): bash (cancelled)"
+    }
+}
+
+test "a script finds models, asks them, and is told what it did wrong" {
+    let answer = r#"{"answers":{"q":{"type":"noul","noul":0.9}},"usage":{"input_tokens":1000000,"output_tokens":0},"id":"r1"}"#
+    let image = r#"{"data":[{"b64_json":"QUJD","media_type":"image/png"}],"usage":{"prompt_tokens":4,"completion_tokens":6,"cost":0.25}}"#
+    let routes: Vec<http.StubRoute> = [
+        http.StubRoute.any(.Url { url: "https://api.typesafe.ai/v1/systemone" }, .Ok { status: 200, body: std.bytes.of_str(answer) }),
+        http.StubRoute.any(.Url { url: "https://openrouter.ai/api/v1/images" }, .Ok { status: 200, body: std.bytes.of_str(image) }),
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig { routes }) } {
+        let events: Vec<str> = []
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let code = r#"let decisions = models.available("classifier")?
+text(pick(decisions, "0.provider"))
+text(models.find("chat", "openai", "nothing")?.is_null())
+let task = json("{\"state\":{\"a\":1},\"questions\":{\"q\":{\"type\":\"bool\",\"instructions\":\"Good?\",\"criteria\":{\"true\":\"yes\",\"false\":\"no\"}}}}")?
+let judged = models.classify("typesafe", "jev-latest", task)?
+text(pick(judged, "answers.q.probability"))
+let drawn = models.generate_images("openrouter", "IMAGE", json("{\"input\":[{\"type\":\"text\",\"text\":\"a cat\"}]}")?)?
+text(pick(drawn, "output.0.mimeType"))
+match try models.classify("openrouter", "IMAGE", task) { .Ok(_) => text("?"), .Err(e) => text(e.message) }
+match try models.classify("typesafe", "jev-latest", json("{}")?) { .Ok(_) => text("?"), .Err(e) => text(e.message) }"#
+        let result = run_script(code.replace("IMAGE", "openai/gpt-image-2"), .Null, cancel, mut events)
+        let shown = output(result).replace("\n==> text", "|")
+        assert shown.starts_with("Script completed\nOutput:\n| 1/6 <==\nopenrouter| 2/6 <==\ntrue| 3/6 <==\n0.9| 4/6 <==\nimage/png| 5/6 <==\n\"openrouter/openai/gpt-image-2\" is a model of the type image, not classifier.")
+        assert shown.contains("models.classify: `state` has to be an object") && shown.contains("models.generate_images made 1 image(s), and the script showed none.")
+        // The image cost 0.25, and TypeSafe takes nothing for now.
+        assert result.usage is .Some(usage) && usage.cost.total == 0.25 && usage.input == 1_000_004
+        let details = (result.details.clone() ?? .Null).encode()
+        assert details.starts_with(r#"{"calls":[{"id":"c/models.classify/1","name":"models.classify","args":"typesafe/jev-latest","status":"ok","durationMs":"#)
+        assert details.contains(r#""id":"c/models.generate_images/2""#) && details.ends_with(r#""cost":0.25}]}"#)
     }
 }

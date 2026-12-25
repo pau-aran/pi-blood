@@ -1,0 +1,99 @@
+/// `models` for scripts: which models there are, and calls to those that do not chat. A script names a model by its
+/// provider and id only, so that it cannot send a key anywhere else.
+namespace pi_blood.coding_agent.codemode
+
+/// The most calls of a script to models at the same time. More of them wait.
+priv const MODEL_CALLS: u64 = 4
+
+priv const DECISION_CONTEXT: str = r#"{"state": {…}, "images": [{"data": "<base64>", "mimeType": "…"}], "questions": {"<id>": {"type": "choice", "instructions": "…", "criteria": {"<label>": "<meaning>"}}, "<id>": {"type": "score", "instructions": "…", "criteria": ["<lowest level>", "<highest level>"]}, "<id>": {"type": "bool", "instructions": "…", "criteria": {"true": "<meaning>", "false": "<meaning>"}}}}, where images can be left out"#
+priv const IMAGE_CONTEXT: str = r#"{"input": [{"type": "text", "text": "<what to make>"}, {"type": "image", "data": "<base64>", "mimeType": "…"}]}, where only a text is needed"#
+
+/// A call that has been checked. `is_image` is whether it makes images.
+struct ModelTask { entry: std.json.Value, context: std.json.Value, is_image: bool, aspect_ratio: str = "", size: str = "" }
+
+fn ModelTask.function(t: ModelTask) -> str { if t.is_image { "models.generate_images" } else { "models.classify" } }
+
+fn ModelTask.model_key(t: ModelTask) -> str { "${pi_blood.mcp.text_field(t.entry, "provider")}/${pi_blood.mcp.text_field(t.entry, "id")}" }
+
+/// What scripts get of such a call. `images` counts those that the model made.
+struct ModelAnswer { value: std.json.Value, stop: pi_blood.ai.message.StopReason, error: str = "", usage: Option<pi_blood.ai.message.Usage> = .None, images: u64 = 0 }
+
+/// Answers `of_type`, `available` and `find`.
+fn models_listed(registry: pi_blood.coding_agent.registry.Registry, name: str, asked: std.json.Value) -> std.json.Value fails { BadSource } {
+    let kind = pi_blood.mcp.text_field(asked, "kind")
+    let provider = pi_blood.mcp.text_field(asked, "provider")
+    let all: Vec<std.json.Value> = match kind {
+        "chat" => [pi_blood.coding_agent.message_json.model_value(model) for model in registry.models if provider.is_empty() || model.provider == provider],
+        "image" | "classifier" => [without_headers(entry) for entry in registry.special_of(kind, provider)],
+        _ => fail BadSource { reason: "There is no type \"$kind\" of models, only chat, image and classifier" },
+    }
+    if name == "find" {
+        let id = pi_blood.mcp.text_field(asked, "id")
+        for model in all { if pi_blood.mcp.text_field(model, "id") == id { return model.clone() } }
+        return .Null
+    }
+    if name == "available" { all.retain { model => registry.has_key(pi_blood.mcp.text_field(model, "provider")) } }
+    pi_blood.mcp.list(all)
+}
+
+/// They can have keys in them.
+priv fn without_headers(entry: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = entry else { return entry.clone() }
+    pi_blood.mcp.object([(keys[i].clone(), values[i].clone()) for i in 0..keys.len() if keys[i] != "headers"])
+}
+
+/// Checks a call before anything is sent, so that a mistake is told in the words of its fields.
+fn model_task(registry: pi_blood.coding_agent.registry.Registry, name: str, asked: std.json.Value) -> ModelTask fails { BadSource } {
+    let is_image = name == "generate_images"
+    let kind = if is_image { "image" } else { "classifier" }
+    let provider = pi_blood.mcp.text_field(asked, "provider")
+    let id = pi_blood.mcp.text_field(asked, "id")
+    let place = "See which there are with models.available(\"$kind\")"
+    let context = pi_blood.ai.special.context_of(asked)
+    for entry in registry.special_of(kind, provider) {
+        if pi_blood.mcp.text_field(entry, "id") != id { continue }
+        let problem = if is_image { pi_blood.ai.special.image_problem(context) } else { pi_blood.ai.special.decision_problem(context) }
+        if !problem.is_empty() { fail BadSource { reason: "models.$name: $problem. It takes ${if is_image { IMAGE_CONTEXT } else { DECISION_CONTEXT }}" } }
+        return ModelTask { entry: entry.clone(), context, is_image, aspect_ratio: pi_blood.mcp.text_field(asked, "aspectRatio").trim(), size: pi_blood.mcp.text_field(asked, "size").trim() }
+    }
+    let other = if registry.models.any({ model => model.provider == provider && model.id == id }) { "chat" } else {
+        let another = if is_image { "classifier" } else { "image" }
+        if registry.special_of(another, provider).any({ entry => pi_blood.mcp.text_field(entry, "id") == id }) { another } else { "" }
+    }
+    fail BadSource { reason: if other.is_empty() { "There is no $kind model \"$provider/$id\". $place" } else { "\"$provider/$id\" is a model of the type $other, not $kind. $place" } }
+}
+
+/// Runs `task`. Problems of the provider are in the answer, as they are no mistake of the script.
+fn call_model(registry: pi_blood.coding_agent.registry.Registry, task: ModelTask, cancel: std.tasks.CancelSource) -> ModelAnswer needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    let ready = registry.ready_special(task.entry) catch {
+        pi_blood.ai.provider.SetupError { message } => return answer_of(task, pi_blood.ai.special.Outcome { fields: [(if task.is_image { "output" } else { "answers" }, if task.is_image { pi_blood.mcp.list([]) } else { pi_blood.mcp.object([]) })], stop: .Error, error: message }),
+    }
+    scope {
+        let request = std.tasks.scope_token()
+        scope {
+            let watcher = fork { stop_with(cancel, request)? }
+            defer std.tasks.Task.cancel(move watcher)
+            answer_of(task, if task.is_image { pi_blood.ai.special.generate_images(ready, task.context, task.aspect_ratio, task.size) } else { pi_blood.ai.special.classify(ready, task.context) })
+        }
+    }
+}
+
+priv fn stop_with(cancel: std.tasks.CancelSource, request: std.tasks.CancelToken) needs { std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    while !cancel.is_cancelled() { std.tasks.sleep(std.time.millis(50))? }
+    request.cancel()
+}
+
+/// The result as Pi's `ClassifierResult` and `AssistantImages` have it.
+priv fn answer_of(task: ModelTask, outcome: pi_blood.ai.special.Outcome) -> ModelAnswer needs { std.sys.Clock } {
+    let fields: Vec<(str, std.json.Value)> = [("api", .Str(pi_blood.mcp.text_field(task.entry, "api"))), ("provider", .Str(pi_blood.mcp.text_field(task.entry, "provider"))), ("model", .Str(pi_blood.mcp.text_field(task.entry, "id")))]
+    fields.append_cloned(outcome.fields)
+    fields.push(("stopReason", .Str(match outcome.stop { .Stop => "stop", .Aborted => "aborted", _ => "error" })))
+    fields.push(("timestamp", std.json.Value.from_u64((std.sys.Clock.wall().ns / 1_000_000).to_u64())))
+    if !outcome.id.is_empty() { fields.push(("responseId", .Str(outcome.id.clone()))) }
+    if outcome.usage is .Some(usage) {
+        fields.push(("usage", pi_blood.coding_agent.message_json.usage_value(usage)))
+    }
+    if !outcome.error.is_empty() { fields.push(("errorMessage", .Str(outcome.error.clone()))) }
+    let value = pi_blood.mcp.object(fields)
+    ModelAnswer { images: pi_blood.ai.special.images_in(value), value, stop: outcome.stop, error: outcome.error.clone(), usage: outcome.usage.clone() }
+}

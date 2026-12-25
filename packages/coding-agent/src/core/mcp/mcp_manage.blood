@@ -5,13 +5,13 @@ namespace pi_blood.coding_agent.mcp
 @derive(Copy)
 pub enum Change { Reconnect, Logout, Enable { on: bool, here: bool }, Expose { exposure: Exposure } }
 
-/// Why something could not be done.
-pub struct Refused { pub message: str }
+/// Why something could not be done. `is_usage` is whether the command is no such command.
+pub struct Refused { pub message: str, pub is_usage: bool = false }
 
 /// How long the user has to sign in.
 priv const SIGN_IN_MS: u64 = 300_000
 
-pub const USAGE: str = "Use it as /mcp, /mcp <server>, or /mcp tools|login|logout|reconnect|enable|disable|expose <server>"
+priv const USAGE: str = "Use it as /mcp, /mcp <server>, or /mcp tools|login|logout|reconnect|enable|disable|expose <server>"
 
 priv fn unknown_server(name: str) -> Refused { Refused { message: "There is no MCP server \"$name\"" } }
 
@@ -29,7 +29,12 @@ pub fn run_command(argument: str, show: str -> (), pasted: () -> str, wait_ms: u
 {
     let words = [word.clone() for word in argument.split(" ") if !word.is_empty()]
     if words.is_empty() { return describe_servers(Mcp.reports(wait_ms, cancel)) }
-    if words.len() == 1 { return describe_report(report_of(words[0], wait_ms, cancel)?) }
+    if words.len() == 1 {
+        let meant = meanings(words[0], Mcp.reports(wait_ms, cancel))?
+        if meant.len() > 1 { fail Refused { message: "Say which server: ${std.text.join(["/mcp $command" for command in meant], ", ")}" } }
+        if meant[0] != words[0] { return run_command(meant[0], show, pasted, wait_ms, cancel)? }
+        return describe_report(report_of(words[0], wait_ms, cancel)?)
+    }
     let name = words[1]
     let rest = std.text.join(words.slice(2, words.len()), " ")
     if words[0] == "expose" {
@@ -39,14 +44,28 @@ pub fn run_command(argument: str, show: str -> (), pasted: () -> str, wait_ms: u
     if words[0] is "enable" | "disable" && rest is "" | "--project" {
         return Mcp.change(name, .Enable { on: words[0] == "enable", here: !rest.is_empty() })?
     }
-    if !rest.is_empty() { fail Refused { message: USAGE.clone() } }
+    if !rest.is_empty() { fail Refused { message: USAGE.clone(), is_usage: true } }
     match words[0] {
         "tools" => describe_tools(report_of(name, wait_ms, cancel)?),
         "login" => Mcp.login(name, show, pasted, cancel)?,
         "logout" => Mcp.change(name, .Logout)?,
         "reconnect" => Mcp.change(name, .Reconnect)?,
-        _ => fail Refused { message: USAGE.clone() },
+        _ => fail Refused { message: USAGE.clone(), is_usage: true },
     }
+}
+
+/// The commands that `argument` can mean. `login`, `logout` and `reconnect` need no name: then there is a
+/// command for every server that they are for, or for the only one that waits for them.
+pub fn meanings(argument: str, reports: Vec<Report>) -> Vec<str> fails { Refused } {
+    let action = argument.trim()
+    if !(action is "login" | "logout" | "reconnect") || reports.any({ report => report.config.name == action }) { return [argument.clone()] }
+    let connects = action == "reconnect"
+    let fitting = [report.clone() for report in reports if report.config.enabled && (connects || report.config.transport is .Http { auth: .OAuth(_), .. })]
+    if fitting.is_empty() {
+        fail Refused { message: if connects { "No MCP server is enabled" } else { "No enabled MCP server uses OAuth. Those over HTTP without an Authorization header do" } }
+    }
+    let waiting = [report.clone() for report in fitting if if connects { report.status.state is .Failed(_) | .Disconnected(_) } else { report.status.state is .NeedsSignIn }]
+    ["$action ${report.config.name}" for report in if waiting.len() == 1 { waiting } else { fitting }]
 }
 
 pub fn report_of(name: str, wait_ms: u64, cancel: std.tasks.CancelSource) -> Report needs { Mcp } fails { Refused } {
@@ -148,7 +167,9 @@ priv fn change_server(server: Server, change: Change, place: Place) -> str
     match change {
         .Reconnect => {
             if !now.enabled { fail Refused { message: "MCP server \"$name\" is disabled" } }
-            reconnect(server, place)
+            let outcome = reconnect(server, place)
+            if state_of(server) is .Failed(_) { fail Refused { message: outcome } }
+            outcome
         },
         .Enable { on, here } => {
             if here && !now.may_override(place.session_dir, place.trusted) { fail Refused { message: "Only a trusted project can enable or disable a server of the user" } }

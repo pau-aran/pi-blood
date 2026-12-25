@@ -2,7 +2,7 @@
 /// module connects them to a conversation.
 ///
 /// Three tasks share the protocol's `State`: one reads commands, so that `abort`, `steer` and queries
-/// work at any time, one owns the conversation, and one runs `bash` commands beside it.
+/// work at any time, one owns the conversation, and one runs `bash` commands and `/mcp` beside it.
 namespace pi_blood.coding_agent.rpc_server
 
 /// Apart from the state, whose lock is held for as long as the client leaves a record unread.
@@ -11,6 +11,8 @@ priv linear struct Cancels {
     work: std.tasks.CancelSource,
     /// Cancels the accepted `bash` commands.
     bash: std.tasks.CancelSource,
+    /// Cancels the accepted `/mcp` commands.
+    commands: std.tasks.CancelSource,
     /// Everything ends, so queued messages are not to start another run.
     leaving: bool,
 }
@@ -19,14 +21,16 @@ priv fn new_cancels() -> Cancels {
     Cancels {
         work: std.tasks.CancelSource.new(),
         bash: std.tasks.CancelSource.new(),
+        commands: std.tasks.CancelSource.new(),
         leaving: false,
     }
 }
 
 priv fn close_cancels(move c: Cancels) {
-    let Cancels { work, bash, leaving: _ } = move c
+    let Cancels { work, bash, commands, leaving: _ } = move c
     work.close()
     bash.close()
+    commands.close()
 }
 
 /// An accepted request. Whoever takes it closes `cancel`.
@@ -94,10 +98,10 @@ pub fn run(move conversation: pi_blood.coding_agent.conversation.Conversation)
 }
 
 /// Where and how `bash` commands run, and where settings are kept.
-priv struct Place { cwd: str, shell: pi_blood.coding_agent.settings.Shell, agent_dir: str }
+priv struct Place { cwd: str, trusted: bool, shell: pi_blood.coding_agent.settings.Shell, agent_dir: str }
 
 priv fn place_of(conversation: pi_blood.coding_agent.conversation.Conversation) -> Place {
-    Place { cwd: conversation.cwd(), shell: conversation.settings.shell.clone(), agent_dir: conversation.store().agent_dir }
+    Place { cwd: conversation.cwd(), trusted: conversation.settings.trusted, shell: conversation.settings.shell.clone(), agent_dir: conversation.store().agent_dir }
 }
 
 /// Until the tasks have ended. After a signal it exits instead, because the reader is blocked on stdin.
@@ -136,6 +140,7 @@ priv fn stop(cancels: std.sync.Mutex<Cancels>) {
         c.leaving = true
         c.work.cancel()
         c.bash.cancel()
+        c.commands.cancel()
     }
 }
 
@@ -205,6 +210,9 @@ priv fn accept(
         .Bash { .. } => {
             enqueue(bash_jobs, Job { request: request.clone(), cancel: cancels.with { mut c => usable(mut c.bash) } })
         },
+        .Prompt { .. } if request.mcp_argument().is_some() => {
+            enqueue(bash_jobs, Job { request: request.clone(), cancel: cancels.with { mut c => usable(mut c.commands) } })
+        },
         .Compact { .. } if s.interrupts_run() => {
             // The compaction itself gets a new way to cancel once the run is over.
             enqueue(work_jobs, Job { request: request.clone(), cancel: cancels.with { c => c.work.cancel(); c.work.share() } })
@@ -247,10 +255,12 @@ priv fn run_shells(
     env: std.sys.EnvMap,
     jobs: std.sync.Channel<Job>,
 )
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    needs { pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
 {
     let _ = std.tasks.for_n_bounded(8, 8) { _ =>
-        while (try jobs.recv()).ok() is .Some(job) { run_bash(state, conversation, place, env, move job) }
+        while (try jobs.recv()).ok() is .Some(job) {
+            if job.request.mcp_argument() is .Some(argument) { run_mcp_command(state, place, argument, move job) } else { run_bash(state, conversation, place, env, move job) }
+        }
     }
 }
 
@@ -267,7 +277,7 @@ priv fn run_bash(
         let arguments = std.json.object()
         arguments.push("command", .Str(command.clone()))
         let call = pi_blood.ai.message.ToolCall { id: "", name: "bash", arguments: arguments.finish() }
-        let Place { cwd, shell, agent_dir: _ } = place.with { p => Place { cwd: p.cwd.clone(), shell: p.shell.clone(), agent_dir: "" } }
+        let (cwd, shell) = place.with { p => (p.cwd.clone(), p.shell.clone()) }
         let outcome = provide { std.sys.Env.Fixed(env.clone()) } {
             pi_blood.coding_agent.bash_tool.run_outcome(call, cwd, job.cancel, shell) { chunk => write_update(state, job.request, chunk) }
         }
@@ -421,8 +431,8 @@ priv fn begin_turn(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>) -> Ve
     }
 }
 
-priv fn report(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, progress: pi_blood.coding_agent.conversation.Progress, cancel: std.tasks.CancelSource) needs { std.sys.Stdio } {
-    if progress is .Problem(message) { std.sys.Stdio.eprintln(message) }
+priv fn report(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, progress: pi_blood.coding_agent.conversation.Progress, cancel: std.tasks.CancelSource) needs { std.sys.Random, std.sys.Stdio } {
+    if progress is .Problem(message) { tell(state, message, "warning") }
     state.with { mut s => write(s.progress(progress, cancel.is_cancelled())) }
 }
 
