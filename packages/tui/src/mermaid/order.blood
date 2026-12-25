@@ -1,0 +1,197 @@
+// Ported from lovely-mermaid 0.3.3 (https://github.com/xl0/lovely-mermaid) and changed: written anew in Blood.
+// Copyright 2023-2026 SpaceXAI, Copyright 2026 Alexey Zaytsev. Apache License 2.0: see LICENSE beside this file.
+/// Where the nodes of a graph go: ranks along the flow, an order in each rank with few crossings, and
+/// positions across the flow that keep chains straight.
+namespace pi_blood.tui.mermaid
+
+/// The rank of each node by the longest path to it. Edges that close a cycle do not count.
+priv fn ranks_of(g: Graph) -> Vec<u64> {
+    let n = g.nodes.len()
+    let children: Vec<Vec<u64>> = [[] for _ in 0..n]
+    let is_entry = Vec.filled(n, true)
+    for e in g.edges {
+        if e.from != e.to {
+            children[e.from].push(e.to)
+            is_entry[e.to] = false
+        }
+    }
+    // 0 is not seen yet, 1 on the way to it, and 2 done.
+    let seen = Vec.filled(n, 0u8)
+    let kept: Vec<Vec<u64>> = [[] for _ in 0..n]
+    let done: Vec<u64> = []
+    for wants_entry in [true, false] {
+        for start in 0..n {
+            if seen[start] != 0 || (wants_entry && !is_entry[start]) { continue }
+            let way: Vec<(u64, u64)> = [(start, 0)]
+            seen[start] = 1
+            while !way.is_empty() {
+                let top = way.len() - 1
+                let (u, i) = way[top]
+                if i == children[u].len() {
+                    seen[u] = 2
+                    done.push(u)
+                    way.truncate(top)
+                    continue
+                }
+                way[top] = (u, i + 1)
+                let v = children[u][i]
+                if seen[v] == 1 { continue }
+                kept[u].push(v)
+                if seen[v] == 0 {
+                    seen[v] = 1
+                    way.push((v, 0))
+                }
+            }
+        }
+    }
+    let ranks = Vec.filled(n, 0u64)
+    for k in 0..n {
+        let u = done[n - 1 - k]
+        for v in kept[u] { ranks[v] = std.num.max(ranks[v], ranks[u] + 1) }
+    }
+    ranks
+}
+
+/// The nodes before and after each node, by the edges that go with the flow.
+priv fn neighbors(n: u64, edges: Vec<Edge>, ranks: Vec<u64>) -> (Vec<Vec<u64>>, Vec<Vec<u64>>) {
+    let before: Vec<Vec<u64>> = [[] for _ in 0..n]
+    let after: Vec<Vec<u64>> = [[] for _ in 0..n]
+    for e in edges {
+        if ranks[e.to] > ranks[e.from] {
+            before[e.to].push(e.from)
+            after[e.from].push(e.to)
+        }
+    }
+    (before, after)
+}
+
+/// Sorts each rank by where the neighbors of its nodes are, down and up in turns, and keeps the order with
+/// the fewest crossings.
+priv fn order_ranks(mut rows: Vec<Vec<u64>>, edges: Vec<Edge>, ranks: Vec<u64>) {
+    if rows.len() < 2 || ranks.len() < 3 { return }
+    let (before, after) = neighbors(ranks.len(), edges, ranks)
+    let at = Vec.filled(ranks.len(), 0.0f64)
+    for row in rows { number_row(row, mut at) }
+    let best = rows.clone()
+    let fewest = crossings(edges, ranks, at)
+    for turn in 0u64..8 {
+        if fewest == 0 { break }
+        for k in 1..rows.len() {
+            let r = if turn % 2 == 0 { k } else { rows.len() - 1 - k }
+            let keyed = [(mean(v, if turn % 2 == 0 { before[v] } else { after[v] }, at), v) for v in rows[r]]
+            keyed.sort_by({ a, b => by_number(a.0, b.0) })
+            rows[r] = [v for (_, v) in keyed]
+            number_row(rows[r], mut at)
+        }
+        let now = crossings(edges, ranks, at)
+        if now < fewest {
+            fewest = now
+            best = rows.clone()
+        }
+    }
+    rows = best
+}
+
+priv fn by_number(a: f64, b: f64) -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+priv fn number_row(row: Vec<u64>, mut at: Vec<f64>) { for i in 0..row.len() { at[row[i]] = i.to_f64() } }
+
+/// Where `near` are on average, or where `v` is if there are none.
+priv fn mean(v: u64, near: Vec<u64>, at: Vec<f64>) -> f64 {
+    if near.is_empty() { return at[v] }
+    let sum: f64 = 0.0
+    for u in near { sum += at[u] }
+    sum / near.len().to_f64()
+}
+
+priv fn crossings(edges: Vec<Edge>, ranks: Vec<u64>, at: Vec<f64>) -> u64 {
+    let near = [(ranks[e.from], at[e.from], at[e.to]) for e in edges if ranks[e.to] == ranks[e.from] + 1]
+    let count: u64 = 0
+    for i in 0..near.len() {
+        let (rank, from, to) = near[i]
+        for j in i + 1..near.len() {
+            let (other, start, end) = near[j]
+            if rank == other && ((from < start && to > end) || (from > start && to < end)) { count += 1 }
+        }
+    }
+    count
+}
+
+/// The middle of each node across the flow: near its neighbors, in the order of its rank, and with
+/// `gap` between the boxes.
+priv fn positions(rows: Vec<Vec<u64>>, sizes: Vec<i64>, gap: i64, edges: Vec<Edge>, ranks: Vec<u64>) -> Vec<i64> {
+    let (before, after) = neighbors(sizes.len(), edges, ranks)
+    let at = Vec.filled(sizes.len(), 0.0f64)
+    for row in rows {
+        let x: f64 = 0.0
+        for v in row {
+            let half = sizes[v].to_f64() / 2.0
+            at[v] = x + half
+            x += half + half + gap.to_f64()
+        }
+    }
+    for turn in 0u64..10 {
+        for k in 0..rows.len() {
+            if turn % 2 == 0 { relax(rows[k], before, mut at, sizes, gap) } else { relax(rows[rows.len() - 1 - k], after, mut at, sizes, gap) }
+        }
+    }
+    let least: f64 = 1e300
+    for v in 0..sizes.len() { least = std.num.min(least, at[v] - sizes[v].to_f64() / 2.0) }
+    [std.f64.floor(x - least + 0.5).to_i64() for x in at]
+}
+
+/// Moves the nodes of a rank to between the closest places that keep their order when they are packed from
+/// one side and from the other.
+priv fn relax(row: Vec<u64>, near: Vec<Vec<u64>>, mut at: Vec<f64>, sizes: Vec<i64>, gap: i64) {
+    let n = row.len()
+    if n == 0 { return }
+    let wanted = [mean(v, near[v], at) for v in row]
+    let half = [sizes[v].to_f64() / 2.0 for v in row]
+    let between = gap.to_f64()
+    // Added up one by one and in this order: the sums are not exact, and halves are common.
+    let left = wanted.clone()
+    for i in 1..n { left[i] = std.num.max(wanted[i], left[i - 1] + half[i - 1] + between + half[i]) }
+    let right = wanted
+    for k in 1..n {
+        let i = n - 1 - k
+        right[i] = std.num.min(right[i], right[i + 1] - half[i + 1] - between - half[i])
+    }
+    for i in 0..n { at[row[i]] = (left[i] + right[i]) / 2.0 }
+    for i in 1..n { at[row[i]] = std.num.max(at[row[i]], at[row[i - 1]] + half[i - 1] + between + half[i]) }
+}
+
+/// The part of a line that runs across the flow.
+@derive(Copy)
+struct Run { start: i64, end: i64, from: u64, to: u64, edge: u64, is_labeled: bool = false }
+
+/// Gives each run a track, as few as possible, and returns their number. Runs that share an end share a
+/// track, so that lines which part or meet do it in one place.
+priv fn give_tracks(runs: Vec<Run>, mut tracks: Vec<i64>, base: i64, shortest_first: bool) -> i64 {
+    let sorted = runs.clone()
+    sorted.sort_by({ a, b => by_keys(run_key(a, shortest_first), run_key(b, shortest_first)) })
+    let used: Vec<Vec<Run>> = []
+    for run in sorted {
+        let slot: u64 = 0
+        while slot < used.len() && !used[slot].all({ other => fits_beside(run, other) }) { slot += 1 }
+        if slot == used.len() { used.push([]) }
+        used[slot].push(run)
+        tracks[run.edge] = base + slot.to_i64()
+    }
+    used.len().to_i64()
+}
+
+priv fn fits_beside(a: Run, b: Run) -> bool {
+    b.end + 2 <= a.start || a.end + 2 <= b.start || ((a.from == b.from || a.to == b.to) && !a.is_labeled && !b.is_labeled)
+}
+
+priv fn run_key(r: Run, shortest_first: bool) -> [i64; 6] {
+    [if shortest_first { r.end - r.start } else { 0 }, r.start, r.end, r.from.to_i64(), r.to.to_i64(), r.edge.to_i64()]
+}
+
+priv fn by_keys(a: [i64; 6], b: [i64; 6]) -> std.Ordering {
+    for i in 0u64..6 {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+    }
+    .Equal
+}

@@ -225,7 +225,10 @@ that is not trusted are told of in the conversation. Prompts and tool results si
 shown as `$ command` with how long it took; a file that was read shows only its path until full output is
 on, and an edit shows its diff. Replies, prompts and thoughts are laid out as Markdown,
 with framed tables, and a code block keeps its fences and is colored by the rules of the language it names; a language
-without rules has one color. The editor is
+without rules has one color. A code block in the language `mermaid` is drawn as a diagram if it is a flowchart, a
+sequence, state, class or entity diagram, a pie, a mindmap, a timeline or a Git graph and fits the width; else its
+source stays, with the reason below. `markdown.mermaid` is `"streaming"` (the default), `"final"` for drawing it only once the
+reply is complete, or `"off"`. The editor is
 between two rules in the color of the thinking level. It breaks long lines between words and takes up to three tenths
 of the screen; the rules then say how many rows are above and below. A click puts the cursor in the text. A backslash
 before Enter also makes a new line, for terminals that do not tell Shift-Enter from Enter. `editorPaddingX` (0 to 3)
@@ -571,6 +574,9 @@ Needs Clang 16+ and Blood; `workspace.blood` pins the version. Run the commands 
 root, where the tests look for their data.
 
 To use the packages in a program of your own, see [the SDK page](docs/sdk.md) and `examples/sdk`.
+
+The drawing of Mermaid diagrams in `packages/tui/src/mermaid` is a port of
+[lovely-mermaid](https://github.com/xl0/lovely-mermaid) and has [its license](packages/tui/src/mermaid/LICENSE), Apache 2.0.
 
 The layout follows Pi's. Each package has its sources in `src/` and its tests in `test/`.
 

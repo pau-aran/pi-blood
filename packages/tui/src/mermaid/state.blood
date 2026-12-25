@@ -1,0 +1,160 @@
+// Ported from lovely-mermaid 0.3.3 (https://github.com/xl0/lovely-mermaid) and changed: written anew in Blood.
+// Copyright 2023-2026 SpaceXAI, Copyright 2026 Alexey Zaytsev. Apache License 2.0: see LICENSE beside this file.
+/// `stateDiagram`. A state with states in it is a group, and `--` parts it into regions, which are groups
+/// without a title. Each group has its own `[*]`.
+namespace pi_blood.tui.mermaid
+
+/// An open state with states in it, and its part if it has some.
+@derive(Copy)
+struct OpenState { group: u64, part: Option<u64> = .None }
+
+priv fn draw_states(statements: Vec<str>) -> Option<Drawing> {
+    let g = Graph {}
+    let open: Vec<OpenState> = []
+    let is_note = false
+    for k in 1..statements.len() {
+        let statement = statements[k]
+        if is_note {
+            if std.text.ascii_lower_str(statement) == "end note" { is_note = false }
+            continue
+        }
+        let (first, rest) = keyword(statement)
+        match first {
+            "direction" => g.dir = direction(word(statement, 1)),
+            "note" => is_note = !statement.contains(":"),
+            "hide" | "scale" => {},
+            "state" => if rest.ends_with("{") {
+                let name = state_name(rest[..rest.len() - 1].trim())
+                // One without a name opens a group as well, for its brace will be closed.
+                if name.is_none() { g.drop(statement) }
+                let (id, label) = name ?? ("anon ${g.groups.len()}", "")
+                if g.open_group(id, label, open.len()) is .Some(group) {
+                    open.push(OpenState { group })
+                    g.group = .Some(group)
+                }
+            } else if !declare_state(mut g, rest) { g.drop(statement) },
+            "}" => {
+                let _ = open.try_pop()
+                g.group = if open.is_empty() { .None } else { .Some(open[open.len() - 1].part ?? open[open.len() - 1].group) }
+            },
+            "--" => if !open.is_empty() { next_part(mut g, mut open) },
+            _ => if !g.takes_look(first, rest) && !(if statement.contains("-->") { read_transition(mut g, statement) } else { describe_state(mut g, statement) }) { g.drop(statement) },
+        }
+        if g.is_full() { break }
+    }
+    g.settle()
+    if g.nodes.is_empty() { return .None }
+    let canvas = if g.groups.is_empty() { draw_graph(mut g) } else { draw_grouped(g) }
+    graph_drawing(g, canvas)
+}
+
+/// Opens the next part. What came before the first `--` goes into a part too.
+priv fn next_part(mut g: Graph, mut open: Vec<OpenState>) {
+    let top = open.len() - 1
+    let group = open[top].group
+    if open[top].part.is_none() && g.open_group("region ${g.groups.len()}", "", open.len()) is .Some(first) {
+        for i in 0..g.node_groups.len() { if g.node_groups[i] == .Some(group) { g.node_groups[i] = .Some(first) } }
+        for i in 0..g.groups.len() { if i != first && g.groups[i].parent == .Some(group) { g.groups[i].parent = .Some(first) } }
+    }
+    g.group = .Some(group)
+    let part = g.open_group("region ${g.groups.len()}", "", open.len())
+    open[top].part = part
+    if part.is_some() { g.group = part }
+}
+
+/// `"Label" as id` with the part after the label, if a label is there and closed.
+priv fn quoted_name(text: str) -> Option<(str, str)> {
+    let (label, after) = split_at(text[1..].clone(), "\"")?
+    let rest = after.trim()
+    .Some((label.clone(), if rest.starts_with("as") { rest[2..].trim() } else { label }))
+}
+
+priv fn state_name(body: str) -> Option<(str, str)> {
+    if body.starts_with("\"") {
+        let (label, name) = quoted_name(body)?
+        let (id, _) = take_classes(name)
+        return if id.is_empty() { .None } else { .Some((id, decoded(label))) }
+    }
+    let (id, _) = take_classes(body.split("<<")[0].trim())
+    if id.is_empty() || has_space(id) { .None } else { .Some((id.clone(), id)) }
+}
+
+/// `"Label" as id` or `id <<choice>>`.
+priv fn declare_state(mut g: Graph, rest: str) -> bool {
+    if rest.is_empty() { return true }
+    if rest.starts_with("\"") {
+        let .Some((label, name)) = quoted_name(rest) else { return false }
+        let (id, classes) = take_classes(name)
+        let .Some(node) = g.labeled(id, decoded(label)) else { return false }
+        g.add_classes(node, classes)
+        return true
+    }
+    let kind = split_at(rest, "<<")
+    let (id, classes) = take_classes(if kind is .Some((name, _)) { name.trim() } else { rest.clone() })
+    if id.is_empty() || has_space(id) { return false }
+    let is_choice = kind is .Some((_, what)) && (if what.ends_with(">>") { what[..what.len() - 2].trim() } else { what.trim() }) == "choice"
+    let .Some(node) = g.node(id, if kind.is_some() { .Some(id.clone()) } else { .None }, if is_choice { .Diamond } else { .Round }) else { return false }
+    g.add_classes(node, classes)
+    true
+}
+
+priv fn without_dashes(text: str) -> str {
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '-' { end -= 1 }
+    text[..end].trim()
+}
+
+/// `A --> B: label` and `A --> B --> C`. Behind a label nothing follows.
+priv fn read_transition(mut g: Graph, statement: str) -> bool {
+    let rest = statement.clone()
+    let before: Option<u64> = .None
+    while split_at(rest, "-->") is .Some((left, right)) {
+        let (from_id, from_classes) = take_classes(without_dashes(left.trim_end()))
+        if before.is_some() != from_id.is_empty() { return false }
+        if before.is_none() {
+            before = state_end(mut g, from_id, true)
+            let .Some(node) = before else { return false }
+            g.add_classes(node, from_classes)
+        }
+        let .Some(from) = before else { return false }
+        let arrow = (try right.find("-->")).ok()
+        let labeled = split_colon(right)
+        let is_labeled = labeled is .Some((name, _)) && name.len() < (arrow ?? right.len())
+        let target = if is_labeled && labeled is .Some((name, _)) { name.clone() } else { right[..arrow ?? right.len()].clone() }
+        let label = if is_labeled && labeled is .Some((_, text)) { decoded(text.trim()) } else { "" }
+        let start: u64 = 0
+        target = target.trim_start()
+        while start < target.len() && target.byte(start) == '>' { start += 1 }
+        let (to_id, to_classes) = take_classes(without_dashes(target[start..].trim_end()))
+        if to_id.is_empty() { return false }
+        let .Some(to) = state_end(mut g, to_id, false) else { return false }
+        g.add_classes(to, to_classes)
+        if !g.connect(Edge { from, to, label, head_to: .Arrow }) { return true }
+        before = .Some(to)
+        rest = if is_labeled || arrow.is_none() { "" } else { right[arrow ?? 0..].clone() }
+    }
+    true
+}
+
+/// `[*]` is the start on the left of an arrow and the end on its right.
+priv fn state_end(mut g: Graph, id: str, is_source: bool) -> Option<u64> {
+    if id != "[*]" { return g.node(id, .None, .Round) }
+    let scope = if g.group is .Some(group) { " g$group" } else { "" }
+    g.node("[*]${if is_source { "start" } else { "end" }}$scope", .Some("●"), .Round)
+}
+
+/// `id: description`, or just an id. Further descriptions join the first.
+priv fn describe_state(mut g: Graph, statement: str) -> bool {
+    let parts = split_colon(statement)
+    let (id, classes) = take_classes((if parts is .Some((name, _)) { name.clone() } else { statement.clone() }).trim())
+    if id.is_empty() || has_space(id) { return false }
+    let node = if parts is .Some((_, about)) {
+        if about.trim().is_empty() { return false }
+        let text = decoded(about.trim())
+        if g.index.get_cloned(id) is .Some(known) && g.nodes[known].label != id { text = "${g.nodes[known].label} $text" }
+        g.labeled(id, text)
+    } else { g.node(id, .None, .Round) }
+    let .Some(found) = node else { return false }
+    g.add_classes(found, classes)
+    true
+}

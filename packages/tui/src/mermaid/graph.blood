@@ -1,0 +1,151 @@
+// Ported from lovely-mermaid 0.3.3 (https://github.com/xl0/lovely-mermaid) and changed: written anew in Blood.
+// Copyright 2023-2026 SpaceXAI, Copyright 2026 Alexey Zaytsev. Apache License 2.0: see LICENSE beside this file.
+/// What flowcharts, states, classes and entities are read into: nodes, the lines between them and groups.
+namespace pi_blood.tui.mermaid
+
+/// What is beyond these is left out, with a warning.
+priv const MOST_NODES: u64 = 128
+priv const MOST_EDGES: u64 = 512
+priv const MOST_GROUPS: u64 = 24
+priv const MOST_DEPTH: u64 = 6
+/// The members that a class or an entity shows in one part.
+priv const MOST_MEMBERS: u64 = 8
+
+@derive(Copy, Eq)
+enum Direction { Down, Up, Right, Left }
+
+@derive(Copy, Eq)
+enum Shape { Rect, Round, Diamond }
+
+/// What is at the end of a line.
+@derive(Copy, Eq)
+enum Head { Bare, Arrow, Circle, Cross, Triangle, FullDiamond, OpenDiamond }
+
+@derive(Copy, Eq)
+enum LineKind { Solid, Dotted, Thick }
+
+struct Node {
+    label: str,
+    shape: Shape,
+    classes: Vec<str> = [],
+    href: str = "",
+    /// The parts of a class or an entity, the title first.
+    sections: Vec<Vec<str>> = [],
+}
+
+struct Edge {
+    from: u64,
+    to: u64,
+    label: str = "",
+    /// How many there are at each end.
+    count_from: str = "",
+    count_to: str = "",
+    head_to: Head = .Bare,
+    head_from: Head = .Bare,
+    line: LineKind = .Solid,
+}
+
+struct Group { id: str, label: str, parent: Option<u64> }
+
+struct Graph {
+    nodes: Vec<Node> = [],
+    edges: Vec<Edge> = [],
+    index: Map<str, u64> = Map.new(),
+    groups: Vec<Group> = [],
+    /// The innermost group of each node.
+    node_groups: Vec<Option<u64>> = [],
+    group: Option<u64> = .None,
+    /// The limit that was reached, if one was.
+    truncated: str = "",
+    warnings: Vec<str> = [],
+    class_defs: Map<str, Vec<(str, str)>> = Map.new(),
+    /// What waits for all nodes to be known.
+    assignments: Vec<(Vec<str>, Vec<str>)> = [],
+    links: Vec<(str, str)> = [],
+    dir: Direction = .Down,
+}
+
+priv fn direction(token: str) -> Direction {
+    match std.text.ascii_upper_str(token) { "LR" => .Right, "RL" => .Left, "BT" => .Up, _ => .Down }
+}
+
+/// The node `id`, which is made if there is none yet. A label goes in place of the name that a line gave it.
+fn Graph.node(mut g: Graph, id: str, label: Option<str>, shape: Shape) -> Option<u64> {
+    if g.index.get_cloned(id) is .Some(known) {
+        if label is .Some(text) {
+            g.nodes[known].label = text.clone()
+            g.nodes[known].shape = shape
+        }
+        return .Some(known)
+    }
+    if g.nodes.len() >= MOST_NODES {
+        g.stop("node cap ($MOST_NODES) reached")
+        return .None
+    }
+    g.index.insert(id.clone(), g.nodes.len())
+    g.nodes.push(Node { label: label.clone() ?? id.clone(), shape })
+    g.node_groups.push(g.group)
+    .Some(g.nodes.len() - 1)
+}
+
+/// The same for a label that leaves the shape alone.
+fn Graph.labeled(mut g: Graph, id: str, label: str) -> Option<u64> {
+    let .Some(known) = g.index.get_cloned(id) else { return g.node(id, .Some(label.clone()), .Round) }
+    g.nodes[known].label = label.clone()
+    .Some(known)
+}
+
+fn Graph.stop(mut g: Graph, limit: str) { if g.truncated.is_empty() { g.truncated = limit.clone() } }
+
+fn Graph.is_full(g: Graph) -> bool { !g.truncated.is_empty() }
+
+fn Graph.add_classes(mut g: Graph, node: u64, classes: Vec<str>) {
+    for name in classes { if !g.nodes[node].classes.contains(name) { g.nodes[node].classes.push(name.clone()) } }
+}
+
+/// What a statement says about the look of a node. Returns whether it was one.
+fn Graph.takes_look(mut g: Graph, first: str, rest: str) -> bool {
+    match first {
+        "classdef" => if class_definition(rest) is .Some((names, properties)) {
+            for name in names { g.class_defs.insert(name.clone(), properties.clone()) }
+        },
+        "class" => if class_assignment(rest) is .Some(found) { g.assignments.push(found) },
+        _ => return false,
+    }
+    true
+}
+
+/// Once all nodes are known: gives them their classes and addresses, and notes what was left out.
+fn Graph.settle(mut g: Graph) {
+    let assignments = std.mem.replace(mut g.assignments, [])
+    for (ids, names) in assignments {
+        for id in ids { if g.index.get_cloned(id) is .Some(node) { g.add_classes(node, names) } }
+    }
+    let links = std.mem.replace(mut g.links, [])
+    for (id, href) in links { if g.index.get_cloned(id) is .Some(node) { g.nodes[node].href = href.clone() } }
+    if g.is_full() { g.warnings.push("diagram truncated: ${g.truncated}") }
+}
+
+/// Notes a statement that cannot be read, unless the limit is to blame.
+fn Graph.drop(mut g: Graph, statement: str) { if !g.is_full() { g.warnings.push(unreadable(statement)) } }
+
+fn Graph.connect(mut g: Graph, move edge: Edge) -> bool {
+    if g.edges.len() >= MOST_EDGES {
+        g.stop("edge cap ($MOST_EDGES) reached")
+        return false
+    }
+    g.edges.push(edge)
+    true
+}
+
+/// A group in the one that is open, unless there are too many. `depth` is that of the open one.
+fn Graph.open_group(mut g: Graph, id: str, label: str, depth: u64) -> Option<u64> {
+    if g.groups.len() >= MOST_GROUPS || depth >= MOST_DEPTH {
+        g.stop("subgraph cap ($MOST_GROUPS groups, depth $MOST_DEPTH) reached")
+        return .None
+    }
+    g.groups.push(Group { id: id.clone(), label: label.clone(), parent: g.group })
+    .Some(g.groups.len() - 1)
+}
+
+priv fn unreadable(statement: str) -> str { "cannot read \"$statement\"" }

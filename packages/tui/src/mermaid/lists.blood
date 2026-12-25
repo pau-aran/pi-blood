@@ -1,0 +1,378 @@
+// Ported from lovely-mermaid 0.3.3 (https://github.com/xl0/lovely-mermaid) and changed: written anew in Blood.
+// Copyright 2023-2026 SpaceXAI, Copyright 2026 Alexey Zaytsev. Apache License 2.0: see LICENSE beside this file.
+/// The diagrams that are lists here: `pie`, `timeline` and `mindmap`, and `gitGraph`.
+namespace pi_blood.tui.mermaid
+
+/// The columns of a full bar.
+priv const BAR: i64 = 20
+
+struct Slice { label: str, value: f64 }
+
+/// The shares as bars: a terminal has no round shapes.
+priv fn draw_pie(statements: Vec<str>) -> Option<Drawing> {
+    let head = std.text.split_whitespace(statements[0])
+    let title = ""
+    let shows_data = false
+    for i in 0..head.len() {
+        match std.text.ascii_lower_str(head[i]) {
+            "showdata" => shows_data = true,
+            "title" => { title = std.text.join(head[i + 1..].to_vec(), " "); break },
+            _ => {},
+        }
+    }
+    let slices: Vec<Slice> = []
+    let warnings: Vec<str> = []
+    for k in 1..statements.len() {
+        let (first, rest) = keyword(statements[k])
+        if first == "title" { title = rest; continue }
+        let .Some(slice) = read_slice(statements[k]) else {
+            warnings.push(unreadable(statements[k]))
+            continue
+        }
+        if slices.len() >= MOST_NODES {
+            warnings.push("diagram truncated: slice cap ($MOST_NODES) reached")
+            break
+        }
+        slices.push(slice)
+    }
+    if slices.is_empty() { return .None }
+    let total: f64 = 0.0
+    let names: i64 = 0
+    for slice in slices {
+        total += slice.value
+        names = std.num.max(names, columns(slice.label))
+    }
+    let shares = [if total == 0.0 { 0.0f64 } else { slice.value / total } for slice in slices]
+    let ends: Vec<str> = []
+    for i in 0..slices.len() {
+        let text = ""
+        text.push_pad_start("${rounded(shares[i] * 100.0)}%", 4, std.text.Char(32))
+        if shows_data { text.push("  (${number_text(slices[i].value)})") }
+        ends.push(text)
+    }
+    let start = names + 2
+    let w = start + BAR + 1 + widest(ends)
+    let top: i64 = if title.is_empty() { 0 } else { 1 }
+    let c = new_canvas(w, top + slices.len().to_i64())
+    c.write(title, less(w, columns(title)) / 2, 0, .Title)
+    for i in 0..slices.len() {
+        let y = top + i.to_i64()
+        c.write(slices[i].label, 0, y, .Text)
+        let eighths = rounded(shares[i] * 160.0)
+        let bar = "█".repeat((eighths / 8).to_u64())
+        bar.push(["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"][(eighths % 8).to_u64()])
+        if bar.is_empty() && slices[i].value > 0.0 { bar = "▏" }
+        let filled = columns(bar)
+        c.write(bar, start, y, .Edge)
+        c.write("░".repeat((BAR - filled).to_u64()), start + filled, y, .Border)
+        c.write(ends[i], start + BAR + 1, y, .EdgeLabel)
+    }
+    .Some(Drawing { canvas: c, warnings })
+}
+
+priv fn rounded(x: f64) -> i64 { std.f64.floor(x + 0.5).to_i64() }
+
+/// A whole number without a point.
+priv fn number_text(x: f64) -> str { if x < 1e15 && x.to_i64().to_f64() == x { "${x.to_i64()}" } else { "$x" } }
+
+/// `"Label" : 42.5`.
+priv fn read_slice(statement: str) -> Option<Slice> {
+    let chars = chars_of(statement)
+    let quoted = quoted_in(chars)
+    for i in 0..chars.len() {
+        if chars[i] != ":" || quoted[i] { continue }
+        let label = fitted(cleaned(joined(chars, 0, i)), LABEL_COLUMNS)
+        let number = joined(chars, i + 1, chars.len()).trim()
+        let value = if number.is_empty() { 0.0 } else { (try std.num.parse_f64(number)).ok()? }
+        return if label.is_empty() || !(value >= 0.0 && value < 1e300) { .None } else { .Some(Slice { label, value }) }
+    }
+    .None
+}
+
+/// A period with one of its events, or the name of a section.
+struct Moment { period: str, event: str, is_section: bool = false }
+
+priv fn draw_timeline(statements: Vec<str>) -> Option<Drawing> {
+    let title = ""
+    let rows: Vec<Moment> = []
+    let warnings: Vec<str> = []
+    let has_period = false
+    for k in 1..statements.len() {
+        if rows.len() >= MOST_EDGES {
+            warnings.push("diagram truncated: event cap ($MOST_EDGES) reached")
+            break
+        }
+        let statement = statements[k]
+        let (first, rest) = keyword(statement)
+        if first == "title" { title = rest; continue }
+        if first == "section" {
+            rows.push(Moment { period: "", event: event_text(rest), is_section: true })
+            has_period = false
+            continue
+        }
+        let parts = [event_text(part) for part in statement.split(":")]
+        if parts.len() == 1 { rows.push(Moment { period: parts[0].clone(), event: "" }) } else if parts[0].is_empty() && has_period {
+            // More events of the period before.
+            for i in 1..parts.len() { rows.push(Moment { period: "", event: parts[i].clone() }) }
+        } else if parts.any({ part => part.is_empty() }) {
+            warnings.push(unreadable(statement))
+            continue
+        } else { for i in 1..parts.len() { rows.push(Moment { period: if i == 1 { parts[0].clone() } else { "" }, event: parts[i].clone() }) } }
+        has_period = true
+    }
+    if rows.is_empty() { return .None }
+    let periods: i64 = 0
+    for row in rows { periods = std.num.max(periods, columns(row.period)) }
+    let w = if title.is_empty() { 0 } else { columns(title) + 6 }
+    for row in rows { w = std.num.max(w, columns(row.event) + if row.is_section { 0 } else { periods + 3 }) }
+    let top: i64 = if title.is_empty() { 0 } else { 1 }
+    let c = new_canvas(w, top + rows.len().to_i64())
+    if !title.is_empty() {
+        let x = less(w, columns(title) + 6) / 2
+        c.write("──", x, 0, .Edge)
+        c.write(" $title ", x + 2, 0, .Title)
+        c.write("──", x + 4 + columns(title), 0, .Edge)
+    }
+    for i in 0..rows.len() {
+        let y = top + i.to_i64()
+        if rows[i].is_section { c.write(rows[i].event, 0, y, .Title); continue }
+        c.write(rows[i].period, 0, y, .Text)
+        if rows[i].event.is_empty() { continue }
+        c.write("─", periods + 1, y, .Edge)
+        c.write(rows[i].event, periods + 3, y, .EdgeLabel)
+    }
+    .Some(Drawing { canvas: c, warnings })
+}
+
+priv fn event_text(text: str) -> str { fitted(decoded(text.trim()), EDGE_COLUMNS) }
+
+struct Thought { text: str, indent: u64, children: Vec<u64> = [] }
+
+/// A tree by the indentation of the lines, which is why it reads the source and not its statements.
+priv fn draw_mindmap(source: str) -> Option<Drawing> {
+    let lines = source_lines(source)
+    let start = frontmatter_end(lines)
+    while start < lines.len() && lines[start].trim().is_empty() { start += 1 }
+    if start == lines.len() || std.text.ascii_lower_str(lines[start].trim()) != "mindmap" { return .None }
+    let thoughts: Vec<Thought> = []
+    let roots: Vec<u64> = []
+    let above: Vec<u64> = []
+    let warnings: Vec<str> = []
+    for k in start + 1..lines.len() {
+        let line = lines[k].split("%%")[0].clone()
+        let body = line.trim()
+        // Icons and classes belong to the line before.
+        if body.is_empty() || body.starts_with("::icon") || body.starts_with(":::") { continue }
+        let text = thought_text(body)
+        if text.is_empty() {
+            warnings.push(unreadable(body))
+            continue
+        }
+        if thoughts.len() >= MOST_NODES {
+            warnings.push("diagram truncated: node cap ($MOST_NODES) reached")
+            break
+        }
+        let indent = line.len() - line.trim_start().len()
+        while !above.is_empty() && thoughts[above[above.len() - 1]].indent >= indent { let _ = above.try_pop() }
+        let node = thoughts.len()
+        if above.is_empty() { roots.push(node) } else { thoughts[above[above.len() - 1]].children.push(node) }
+        thoughts.push(Thought { text: fitted(text, LABEL_COLUMNS), indent })
+        above.push(node)
+    }
+    if roots.is_empty() { return .None }
+    let rows: Vec<(str, str)> = []
+    for root in roots { push_thoughts(thoughts, root, "", "", mut rows) }
+    let w: i64 = 0
+    for (guide, text) in rows { w = std.num.max(w, columns(guide) + columns(text)) }
+    let c = new_canvas(w, rows.len().to_i64())
+    for y in 0..rows.len() {
+        let (guide, text) = rows[y].clone()
+        c.write(guide, 0, y.to_i64(), .Edge)
+        c.write(text, columns(guide), y.to_i64(), .Text)
+    }
+    .Some(Drawing { canvas: c, warnings })
+}
+
+priv fn push_thoughts(thoughts: Vec<Thought>, node: u64, guide: str, below: str, mut rows: Vec<(str, str)>) {
+    rows.push((guide.clone(), thoughts[node].text.clone()))
+    let children = thoughts[node].children
+    for i in 0..children.len() {
+        let (branch, more) = if i + 1 == children.len() { ("└── ", "    ") } else { ("├── ", "│   ") }
+        push_thoughts(thoughts, children[i], "$below$branch", "$below$more", mut rows)
+    }
+}
+
+/// The text in the brackets of any shape, with or without a name before them.
+priv fn thought_text(body: str) -> str {
+    for (open, close) in [("((", "))"), ("))", "(("), ("(-", "-)"), ("{{", "}}"), ("[", "]"), ("(", ")")] {
+        if !body.ends_with(close) { continue }
+        let .Some(at) = (try body.find(open)).ok() else { continue }
+        if body.len() >= at + open.len() + close.len() { return cleaned(body[at + open.len()..body.len() - close.len()]) }
+    }
+    cleaned(body)
+}
+
+struct Commit { lane: u64, id: str, tag: Option<str> = .None, merged: Option<u64> = .None }
+
+/// A row of the history: a commit, or the place where a lane joins or leaves another.
+@derive(Copy)
+enum HistoryRow { Commit { at: u64 }, Open { parent: u64, lane: u64 }, Close { parent: u64, lane: u64 } }
+
+/// The lanes of the branches with the newest commit on top, as `git log --graph` has them.
+priv fn draw_history(statements: Vec<str>) -> Option<Drawing> {
+    let branches: Vec<str> = ["main"]
+    // Which commit each branch starts from, and its newest.
+    let forks: Vec<Option<u64>> = [.None]
+    let heads: Vec<Option<u64>> = [.None]
+    let commits: Vec<Commit> = []
+    let warnings: Vec<str> = []
+    let current: u64 = 0
+    let unnamed: u64 = 0
+    for k in 1..statements.len() {
+        if commits.len() >= MOST_EDGES {
+            warnings.push("diagram truncated: commit cap ($MOST_EDGES) reached")
+            break
+        }
+        let (first, rest) = keyword(statements[k])
+        let (name, after) = branch_name(rest)
+        let lane = branches.find_index({ branch => branch == name })
+        match first {
+            "commit" | "cherry-pick" => {
+                let (id, tag) = commit_names(rest)
+                if id is .Some(given) { if first == "cherry-pick" { id = .Some("⟲ $given") } } else {
+                    id = .Some("c$unnamed")
+                    unnamed += 1
+                }
+                heads[current] = .Some(commits.len())
+                commits.push(Commit { lane: current, id: id ?? "", tag })
+                continue
+            },
+            "branch" => {
+                let fork = if heads[current].is_some() { heads[current] } else { forks[current] }
+                if !name.is_empty() && lane.is_none() && fork.is_some() {
+                    branches.push(name)
+                    forks.push(fork)
+                    heads.push(.None)
+                    current = branches.len() - 1
+                    continue
+                }
+            },
+            "checkout" | "switch" => if lane is .Some(at) { current = at; continue },
+            "merge" => if lane is .Some(at) && at != current {
+                let (id, tag) = commit_names(after)
+                heads[current] = .Some(commits.len())
+                commits.push(Commit { lane: current, id: id ?? "", tag, merged: lane })
+                continue
+            },
+            _ => {},
+        }
+        warnings.push(unreadable(statements[k]))
+    }
+    if commits.is_empty() { return .None }
+
+    let rows: Vec<HistoryRow> = []
+    for back in 0..commits.len() {
+        let i = commits.len() - 1 - back
+        rows.push(.Commit { at: i })
+        if commits[i].merged is .Some(lane) { rows.push(.Open { parent: commits[i].lane, lane }) }
+        // The outer lanes end first, and the inner ones still cross them.
+        for k in 1..branches.len() {
+            let lane = branches.len() - k
+            let is_used = commits.any({ commit => commit.lane == lane || commit.merged == .Some(lane) })
+            if i > 0 && forks[lane] == .Some(i - 1) && is_used { rows.push(.Close { parent: commits[i - 1].lane, lane }) }
+        }
+    }
+    let start = branches.len().to_i64() * 2
+    let labels = [if row is .Commit { at } { commit_labels(commits, branches, heads, at) } else { [] } for row in rows]
+    let w = start + 1
+    for parts in labels {
+        let wide = start - 1
+        for (text, _) in parts { wide += columns(text) + 1 }
+        w = std.num.max(w, wide)
+    }
+    let c = new_canvas(w, rows.len().to_i64())
+    let is_live = Vec.filled(branches.len(), false)
+    for k in 0..rows.len() {
+        let y = k.to_i64()
+        let (one, other) = match rows[k] { .Commit { at } => (commits[at].lane, commits[at].lane), .Open { parent, lane } | .Close { parent, lane } => (parent, lane) }
+        let was_live = is_live[other]
+        if !(rows[k] is .Close { .. }) { is_live[other] = true }
+        for lane in 0..branches.len() { if is_live[lane] && lane != one && lane != other { c.add_ways(lane.to_i64() * 2, y, UP | DOWN) } }
+        let (x, end) = (one.to_i64() * 2, other.to_i64() * 2)
+        match rows[k] {
+            .Commit { .. } => {
+                c.set(x, y, "●", .Edge)
+                let at = start
+                for (text, role) in labels[k] {
+                    c.write(text, at, y, role)
+                    at += columns(text) + 1
+                }
+            },
+            .Open { .. } => {
+                c.add_ways(x, y, UP | DOWN)
+                c.line_across(y, x, end)
+                c.add_ways(end, y, if was_live { UP | DOWN } else { DOWN })
+            },
+            .Close { .. } => {
+                c.add_ways(x, y, if is_live[one] { UP | DOWN } else { DOWN })
+                c.line_across(y, x, end)
+                c.add_ways(end, y, UP)
+                is_live[other] = false
+            },
+        }
+        is_live[one] = true
+    }
+    c.finish()
+    .Some(Drawing { canvas: c, warnings })
+}
+
+/// What stands beside a commit. The newest of a branch has its name.
+priv fn commit_labels(commits: Vec<Commit>, branches: Vec<str>, heads: Vec<Option<u64>>, at: u64) -> Vec<(str, Role)> {
+    let commit = commits[at]
+    let parts: Vec<(str, Role)> = []
+    if !commit.id.is_empty() { parts.push((commit.id.clone(), .Text)) }
+    if heads[commit.lane] == .Some(at) { parts.push(("(${branches[commit.lane]})", .EdgeLabel)) }
+    if commit.tag is .Some(tag) { parts.push(("[$tag]", .EdgeLabel)) }
+    if commit.merged is .Some(lane) { parts.push(("⇐ ${branches[lane]}", .EdgeLabel)) }
+    parts
+}
+
+/// The name that `rest` starts with, in quotes or not, and what follows it.
+priv fn branch_name(rest: str) -> (str, str) {
+    if rest.starts_with("\"") && split_at(rest[1..].clone(), "\"") is .Some(found) { return found }
+    let name = word(rest, 0)
+    (name.clone(), rest[name.len()..].clone())
+}
+
+/// The last `id: "..."` and the last `tag: "..."`.
+priv fn commit_names(text: str) -> (Option<str>, Option<str>) {
+    let id: Option<str> = .None
+    let tag: Option<str> = .None
+    let at: u64 = 0
+    while at < text.len() {
+        let size: u64 = if text.len() >= at + 2 && std.text.eq_ignore_ascii_case("id", start_bytes(text, at, 2)) { 2 } else if std.text.eq_ignore_ascii_case("tag", start_bytes(text, at, 3)) { 3 } else { 0 }
+        let i = skip_blanks(text, at + size)
+        if size == 0 || byte_of(text, i) != ':' || byte_of(text, skip_blanks(text, i + 1)) != '"' { at += 1; continue }
+        let from = skip_blanks(text, i + 1) + 1
+        let to = from
+        while to < text.len() && text.byte(to) != '"' { to += 1 }
+        if to == text.len() { break }
+        let name = fitted(cleaned(text[from..to]), EDGE_COLUMNS)
+        if size == 2 { id = .Some(name) } else { tag = .Some(name) }
+        at = to + 1
+    }
+    (id, tag)
+}
+
+priv fn byte_of(text: str, i: u64) -> u8 { if i < text.len() { text.byte(i) } else { 0 } }
+
+priv fn skip_blanks(text: str, from: u64) -> u64 {
+    let i = from
+    while byte_of(text, i) is ' ' | '\t' { i += 1 }
+    i
+}
+
+/// The `count` bytes from `at`, or nothing when they are not whole characters.
+priv fn start_bytes(text: str, at: u64, count: u64) -> str {
+    if at + count <= text.len() && text.is_char_boundary(at) && text.is_char_boundary(at + count) { text[at..at + count].clone() } else { "" }
+}
