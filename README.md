@@ -185,7 +185,9 @@ with 1 if one does not work or an entry is invalid; `--json` is for programs.
 
 The model sees tools with `"exposure": "direct"` at once and finds all others with `tool_search`,
 because there is no codemode here. `--exclude-tools` and entries of `--tools` that start with `mcp__` choose among
-MCP tools too. A `--tools` list without such entries has to name `tool_search` for the model to find them. What a server logs goes to `~/.pi/agent/mcp.log`. Not supported yet: `/mcp`.
+MCP tools too. A `--tools` list without such entries has to name `tool_search` for the model to find them. What a server logs goes to
+`~/.pi/agent/mcp.log`. A session that goes on in another directory gets the servers of that project in place of the
+earlier ones. Not supported yet: `/mcp`.
 
 A server over HTTP that wants a sign-in needs nothing in `mcp.json`. `login` opens its page in the browser and
 waits for the answer on this machine; if the browser runs elsewhere, paste the address it ends at. Tokens are
