@@ -2,7 +2,6 @@
 /// of text says that there is one.
 namespace pi_blood.coding_agent.interactive
 
-priv const MAX_PICTURE_ROWS: u64 = 24
 /// Of 64,000,000 pixels, as for images that go to a model.
 priv const PICTURE_LIMIT: image.Caps = image.Caps { max_pixels: 64_000_000 }
 
@@ -107,18 +106,20 @@ priv fn picture_size(data: str) -> Option<(u64, u64)> {
     }
 }
 
-/// Leaves blank rows for the pictures of `entry` below its text.
+/// Leaves blank rows for the pictures of `entry` below its panel. `width` is that of the screen.
 priv fn make_room(mut entry: Entry, width: u64, p: PictureSettings, cell: pi_blood.tui.CellSize) {
     entry.spots = []
     if !p.is_on || p.protocol.is_none() { return }
     for picture in entry.pictures {
-        let (cols, rows) = pi_blood.tui.picture_cells(picture.width, picture.height, cell, std.num.min(p.width, width), MAX_PICTURE_ROWS)
+        let (cols, rows) = pi_blood.tui.picture_cells(picture.width, picture.height, cell, std.num.min(p.width, width.saturating_sub(2)), p.protocol == .Some(.Kitty))
+        entry.rows.push([])
         entry.spots.push(PictureSpot { at: entry.rows.len(), cols, rows })
         for _ in 0..rows { entry.rows.push([]) }
     }
 }
 
-priv fn is_picture_row(entry: Entry, row: u64) -> bool { entry.spots.any({ spot => row >= spot.at && row < spot.at + spot.rows }) }
+/// Whether the row belongs to a picture or is the empty one above it.
+priv fn is_picture_row(entry: Entry, row: u64) -> bool { entry.spots.any({ spot => row + 1 >= spot.at && row < spot.at + spot.rows }) }
 
 /// The pictures of `entry`, whose first row is `at` of the transcript, that the screen shows from row
 /// `top` on. iTerm2 cannot show part of one.
@@ -131,7 +132,7 @@ priv fn want_pictures(mut wanted: Vec<pi_blood.tui.Placement>, entry: Entry, at:
         if from >= to { continue }
         if to - from < spot.rows && protocol != .Some(.Kitty) { continue }
         wanted.push(pi_blood.tui.Placement {
-            id: entry.pictures[i].id, col: 1, row: from - top, cols: spot.cols, rows: spot.rows, skipped: from - start, shown: to - from,
+            id: entry.pictures[i].id, col: 0, row: from - top, cols: spot.cols, rows: spot.rows, skipped: from - start, shown: to - from,
             width: entry.pictures[i].width, height: entry.pictures[i].height,
         })
     }
@@ -155,21 +156,30 @@ priv fn show_pictures(mut s: ViewState) -> str {
     let is_kitty = s.pictures.settings.protocol == .Some(.Kitty)
     let out = if is_kitty { pi_blood.tui.kitty_clear() } else { "" }
     if is_kitty { out.push(forget_pictures(mut s)) }
-    for place in s.pictures.wanted {
-        let .Some(data) = picture_data(s.transcript, place.id) else { continue }
-        if !is_kitty {
-            out.push(pi_blood.tui.iterm2_show(place, data))
-            continue
-        }
-        if !s.pictures.sent.contains(place.id) {
-            let .Some(png) = as_png(data) else { continue }
-            out.push(pi_blood.tui.kitty_send(place.id, png))
-            s.pictures.sent.push(place.id)
-        }
-        out.push(pi_blood.tui.kitty_show(place))
-    }
+    for (place, sequence) in wanted_pictures(mut s) { out.push(pi_blood.tui.placed(place, sequence)) }
     s.pictures.on_screen = s.pictures.wanted.clone()
     pi_blood.tui.aside(out)
+}
+
+/// What shows each of the pictures that the frame wants, once the cursor is in its place. Kitty tells
+/// two views of the same picture apart by `number`.
+priv fn wanted_pictures(mut s: ViewState, number: u64 = 1) -> Vec<(pi_blood.tui.Placement, str)> {
+    let shown: Vec<(pi_blood.tui.Placement, str)> = []
+    for place in s.pictures.wanted {
+        let .Some(data) = picture_data(s.transcript, place.id) else { continue }
+        if s.pictures.settings.protocol != .Some(.Kitty) {
+            shown.push((place.clone(), pi_blood.tui.iterm2_show(place, data)))
+            continue
+        }
+        let sequence = ""
+        if !s.pictures.sent.contains(place.id) {
+            let .Some(png) = as_png(data) else { continue }
+            sequence = pi_blood.tui.kitty_send(place.id, png)
+            s.pictures.sent.push(place.id)
+        }
+        shown.push((place.clone(), "$sequence${pi_blood.tui.kitty_show(place, number)}"))
+    }
+    shown
 }
 
 /// Lets Kitty drop the pictures of a session that is no longer shown.
@@ -238,7 +248,7 @@ priv fn settle_later(mut s: ViewState, updates: std.sync.Channel<Update>, wake: 
 
 /// Call it when a frame has been drawn, before it is on the screen.
 priv fn picture_frame(mut s: ViewState, updates: std.sync.Channel<Update>, wake: terminal.WakeChannel) needs { std.sys.Stdio, terminal.TermWakeSys } {
-    if s.pictures.is_settling { return }
+    if s.pictures.is_settling || s.regular { return }
     write_aside(hide_pictures(mut s.pictures))
     if s.pictures.on_screen == s.pictures.wanted || s.pictures.is_asked { return }
     s.pictures.is_asked = updates.try_send(.ShowPictures).is_ok()
@@ -250,8 +260,9 @@ priv fn write_aside(text: str) needs { std.sys.Stdio } {
 }
 
 /// Another program may have had the terminal: it has none of the pictures any more.
-priv fn restart_pictures(mut s: ViewState) needs { std.sys.Stdio } {
-    if s.pictures.settings.protocol == .Some(.Kitty) && !s.pictures.sent.is_empty() { write_aside(pi_blood.tui.kitty_clear(true)) }
+priv fn restart_pictures(mut s: ViewState, was_regular: bool) needs { std.sys.Stdio } {
+    // In regular mode they belong to the terminal's history.
+    if !was_regular && s.pictures.settings.protocol == .Some(.Kitty) && !s.pictures.sent.is_empty() { write_aside(pi_blood.tui.kitty_clear(true)) }
     s.pictures.sent = []
     s.pictures.on_screen = []
     s.pictures.is_asked = false

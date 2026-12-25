@@ -15,6 +15,12 @@ priv struct PrintedRow { priv spans: Vec<pi_blood.tui.StyledText>, priv backgrou
 
 priv fn run_config(regular: bool) -> tui.RunConfig { tui.RunConfig { alt_screen: !regular, inline_rows: if regular { MOST_ROWS } else { 0 } } }
 
+/// Takes the terminal. In regular mode the view begins where the cursor is and makes room as it grows, so that
+/// only its first row is asked for.
+priv fn open_terminal(config: tui.RunConfig) -> terminal.Host needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    tui.open_host(tui.RunConfig { inline_rows: if config.alt_screen { 0 } else { 1 }, ..config.clone() })
+}
+
 /// `tui.run`, which cannot leave rows behind. Returns 0 or the terminal's error number, also when
 /// the view is to go on in the other mode.
 priv fn run_loop(
@@ -27,7 +33,7 @@ priv fn run_loop(
     on_event: |mut ViewState, terminal.Event, [u8]| -> tui.Action,
 ) -> i32 needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
     let regular = state.regular
-    let h = tui.open_host(run_config(regular))
+    let h = open_terminal(run_config(regular))
     if !h.is_tty() { return terminal.Host.close(move h) }
     let size = h.size()
     if size.ws_col > 0 && size.ws_row > 0 {
@@ -67,6 +73,8 @@ priv fn run_loop(
         let pending = rt.rx.len()
         let ready = rt.poll_host(mut h, wake, if taken == MOST_UPDATES { 1 } else { due }, mut scratch)
         if ready < 0 { status = 1; break }
+        // Another program has had the terminal meanwhile.
+        if regular && (ready & terminal.WAIT_RESUMED) != 0 { state.starts_again = true }
         pasting = spell_line_feeds(mut rt.rx, pending, pasting)
         let now = h.now()
         if (ready & terminal.WAIT_INPUT) == 0 && rt.rx.len() == 0 && (rt.keys.deadline == 0 || now < rt.keys.deadline) { continue }
@@ -109,7 +117,14 @@ priv fn print_frames(mut rt: tui.Runtime<Update>, mut s: ViewState, mut h: termi
     needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup }
 {
     let size = h.size()
+    let is_first = s.screen_rows == 0
     let plan = plan_print(mut s, std.num.max(size.ws_col.to_u64(), 1), std.num.max(size.ws_row.to_u64(), 1))
+    let has_moved = is_first || plan.restart || !plan.pages.is_empty() || rt.rows != plan.rows.to_u16() || rt.cols != size.ws_col
+    let is_kitty = s.pictures.settings.protocol == .Some(.Kitty)
+    if (plan.restart || !plan.pages.is_empty()) && !s.pictures.on_screen.is_empty() {
+        if is_kitty && !h.write(std.bytes.of_str(pi_blood.tui.kitty_clear())) { return false }
+        s.pictures.on_screen = []
+    }
     if plan.restart {
         if !h.write(std.bytes.of_str("\u{1b}[0m\u{1b}[2J\u{1b}[H\u{1b}[3J")) { return false }
         rt.enc.note_resume()
@@ -120,15 +135,51 @@ priv fn print_frames(mut rt: tui.Runtime<Update>, mut s: ViewState, mut h: termi
         rt.resize(size.ws_col, rows.to_u16())
         paint(mut rt, h.now(), mut s, draw)
         if !rt.flush(mut h) { return false }
+        let number = s.printed.len() + 2
+        if !show_beside(mut s, rt.enc.row, number, mut h) { return false }
         let down = rows.saturating_sub(rt.enc.row + 1)
         if !h.write(std.bytes.of_str("${if down > 0 { "\u{1b}[${down}B" } else { "" }}\r\n")) { return false }
         rt.enc.note_resume()
         note_printed(mut s, rows)
     }
     s.paging = .None
-    if !plan.pages.is_empty() || plan.restart || rt.rows != plan.rows.to_u16() || rt.cols != size.ws_col { rt.resize(size.ws_col, plan.rows.to_u16()) }
+    if has_moved {
+        rt.resize(size.ws_col, plan.rows.to_u16())
+        // Room is made by erasing, which these pictures do not survive.
+        if !is_kitty { s.pictures.on_screen = [] }
+    }
     paint(mut rt, h.now(), mut s, draw)
-    rt.flush(mut h)
+    let shows_others = s.pictures.on_screen != s.pictures.wanted
+    if shows_others && !s.pictures.on_screen.is_empty() {
+        let gone = if is_kitty { pi_blood.tui.kitty_clear() } else {
+            pi_blood.tui.aside(pi_blood.tui.placed_from(rt.enc.row, blank(s.pictures.on_screen)))
+        }
+        if !h.write(std.bytes.of_str(gone)) { return false }
+    }
+    if !rt.flush(mut h) { return false }
+    if shows_others {
+        if !show_beside(mut s, rt.enc.row, 1, mut h) { return false }
+        s.pictures.on_screen = s.pictures.wanted.clone()
+    }
+    if !has_moved && !shows_others { return true }
+    // Whatever comes after the view, also after a crash, goes on below the row that is saved here.
+    let down = pi_blood.tui.rows_away(rt.enc.row, plan.rows.saturating_sub(1))
+    h.write(std.bytes.of_str("$down\u{1b}7${pi_blood.tui.rows_away(plan.rows.saturating_sub(1), rt.enc.row)}"))
+}
+
+/// Shows the pictures of the frame just drawn, while the cursor is in its row `from`.
+priv fn show_beside(mut s: ViewState, from: u64, number: u64, mut h: terminal.Host) -> bool needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let shown = wanted_pictures(mut s, number)
+    shown.is_empty() || h.write(std.bytes.of_str(pi_blood.tui.aside(pi_blood.tui.placed_from(from, shown))))
+}
+
+/// What blanks each row of the pictures.
+priv fn blank(places: [pi_blood.tui.Placement]) -> Vec<(pi_blood.tui.Placement, str)> {
+    let rows: Vec<(pi_blood.tui.Placement, str)> = []
+    for place in places {
+        for i in 0..place.shown { rows.push((pi_blood.tui.Placement { row: place.row + i, ..place.clone() }, "\u{1b}[${place.cols}X")) }
+    }
+    rows
 }
 
 /// What is to be printed: from the start again if the history is out of date, then `pages` with so many
@@ -137,21 +188,18 @@ priv struct PrintPlan { priv restart: bool, priv pages: Vec<u64>, priv rows: u64
 
 priv fn plan_print(mut s: ViewState, cols: u64, screen: u64) -> PrintPlan {
     let plan = PrintPlan { restart: false, pages: [], rows: 1 }
-    // A place on the screen is not known here, and pictures need one.
-    if s.pictures.settings.protocol.is_some() {
-        s.pictures.settings.protocol = .None
-        rewrap(mut s)
-    }
-    if s.screen_rows != 0 && (s.screen_cols != cols || s.screen_rows != screen) { plan.restart = true }
+    if std.mem.replace(mut s.starts_again, false) || s.screen_rows != 0 && (s.screen_cols != cols || s.screen_rows != screen) { plan.restart = true }
     s.screen_cols = cols
     s.screen_rows = screen
     s.header = header_rows(s, std.num.max(cols, 3) - 2)
     let total = wrap_transcript(mut s, std.num.max(cols, 3) - 2)
-    if plan.restart || !is_printed(s) {
+    let needed = total + arrange(mut s, cols, screen).below
+    if plan.restart || !is_printed(s) || s.clears_on_shrink && needed < s.most_rows {
         plan.restart = true
         s.printed = []
+        s.most_rows = 0
     }
-    let needed = total + arrange(mut s, cols, screen).below
+    s.most_rows = std.num.max(s.most_rows, needed)
     let printed = s.printed.len()
     let gone = std.num.max(printed, std.num.min(needed.saturating_sub(screen), total))
     let left = gone - printed
@@ -178,7 +226,7 @@ priv fn rows_between(s: ViewState, from: u64, to: u64) -> Vec<PrintedRow> {
             if at >= from {
                 let is_gap = i == entry.rows.len()
                 let is_picture = is_picture_row(entry, i)
-                let spans: Vec<pi_blood.tui.StyledText> = if is_gap || entry.kind == .Shell { [] } else { [pi_blood.tui.span(" ", tui.Style {})] }
+                let spans: Vec<pi_blood.tui.StyledText> = if is_gap || entry.kind == .Shell || entry.pad == 0 { [] } else { [pi_blood.tui.span(" ".repeat(entry.pad), tui.Style {})] }
                 if !is_gap { spans.append_cloned(entry.rows[i]) }
                 rows.push(PrintedRow { spans, background: if is_gap || is_picture { "" } else { background_role(entry.kind) }, is_picture })
             }
@@ -205,7 +253,7 @@ priv fn print_view(mut s: ViewState, caps: terminal.Caps) needs { terminal.HostS
     let config = tui.RunConfig { mouse: false, kitty: false, probes: false, ..run_config(true) }
     let rt = tui.Runtime.new<Update>(80, 24, ui.tokens.Theme.Dark, caps, config)
     rt.set_theme(s.theme.widgets(caps.color))
-    let h = tui.open_host(config)
+    let h = open_terminal(config)
     s.regular = true
     s.printed = []
     s.screen_rows = 0

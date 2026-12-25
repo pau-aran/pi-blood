@@ -226,14 +226,15 @@ without rules has one color. The editor is
 between two rules in the color of the thinking level. It breaks long lines between words and takes up to three tenths
 of the screen; the rules then say how many rows are above and below. A click puts the cursor in the text. A backslash
 before Enter also makes a new line, for terminals that do not tell Shift-Enter from Enter. `editorPaddingX` (0 to 3)
-is the margin beside the text, and `showHardwareCursor` or `PI_HARDWARE_CURSOR=1` shows the terminal's own cursor in
+is the margin beside the text, `outputPad` (0 or 1) the one beside messages and tool output, and `showHardwareCursor` or `PI_HARDWARE_CURSOR=1` shows the terminal's own cursor in
 place of a block. While the model works, waits to retry or compacts, a sign
 turns on the upper rule beside what goes on.
 
 With `tuiMode` set to `regular`, or `--tui-mode regular`, the view stays on the terminal's main screen: it takes only the
 rows it needs, and what no longer fits goes into the terminal's own history, so that its scrolling, search and
-selection work. Images are not shown there. The history is written again when the terminal changes its size, or
-something in it changes, as with the key for full tool output. The usual full screen writes the conversation to the
+selection work. It begins below what the terminal shows already. The history is written again when the terminal changes its size, or
+something in it changes, as with the key for full tool output, or after Ctrl-Z. `terminal.clearOnShrink`, or
+`PI_CLEAR_ON_SHRINK=1`, does so too whenever the view gets shorter. The usual full screen writes the conversation to the
 main screen when it ends, unless `fullscreenExitOutput` is `"resume-hint"`. Both end with the command that goes on
 with the session.
 
