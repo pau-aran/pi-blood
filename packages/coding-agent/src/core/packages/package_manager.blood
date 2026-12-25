@@ -1,0 +1,286 @@
+/// Installs, updates and removes packages, and keeps the setting `packages`.
+namespace pi_blood.coding_agent.packages
+
+pub struct PackageError { pub message: str }
+
+/// How long a git command may take whose output is read.
+const GIT_TIMEOUT_NS: u64 = 10_000_000_000
+
+/// `loud` shows what git says and lets it ask for a password. Otherwise it is silent and never asks.
+pub struct Manager { pub places: Places, pub loud: bool = false }
+
+/// What an update did. `before` is empty for a package that was not there.
+@derive(Eq, Show)
+pub struct Updated { pub source: str, pub scope: Scope, pub before: str, pub after: str }
+
+impl Show for Scope {
+    fn show(x: Self, mut s: str) {
+        s.push(match x {
+            .User => "user",
+            .Project => "project",
+            .Temporary => "temporary",
+        })
+    }
+}
+
+priv fn failed(message: str) -> PackageError { PackageError { message: message.clone() } }
+
+priv fn io_failed(e: std.sys.IoError) -> PackageError { PackageError { message: "${e.path}: ${e.kind.message()}" } }
+
+/// `PI_OFFLINE` keeps packages from being fetched.
+pub fn is_offline() -> bool needs { std.sys.Env } {
+    let value = std.sys.Env.var("PI_OFFLINE") ?? ""
+    value == "1" || std.text.eq_ignore_ascii_case(value, "true") || std.text.eq_ignore_ascii_case(value, "yes")
+}
+
+pub fn Manager.settings_path(m: Manager, scope: Scope) -> str { std.path.join(m.places.base(scope), "settings.json") }
+
+/// The packages in the settings of `scope`.
+pub fn Manager.declared(m: Manager, scope: Scope) -> Vec<Declared> needs { std.sys.Fs } fails { PackageError } {
+    declared_in(m.read(scope)?, scope)
+}
+
+fn Manager.read(m: Manager, scope: Scope) -> std.json.Value needs { std.sys.Fs } fails { PackageError } {
+    pi_blood.coding_agent.settings.read_object(m.settings_path(scope)) catch {
+        pi_blood.coding_agent.settings.InvalidSetting { message } => fail PackageError { message },
+    }
+}
+
+/// Puts the package on the disk, or brings one that is there to the version that `text` names.
+pub fn Manager.install(m: Manager, text: str, scope: Scope) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { PackageError } {
+    let source = parse_source(text)
+    match source {
+        .Npm { .. } => fail failed("$text is an npm package, and pi_blood has no npm. Install from git or a local path instead"),
+        .Local(path) => {
+            let place = local_path(m.places.home, m.places.cwd, path)
+            if !exists(place) { fail failed("Path does not exist: $place") }
+        },
+        .Git { .. } => m.fetch(source, scope)?,
+    }
+}
+
+/// Writes `text` into the settings of `scope`. An entry for the same package gives way but keeps its filters.
+pub fn Manager.add_setting(m: Manager, text: str, scope: Scope) needs { std.sys.Fs } fails { PackageError } {
+    let settings = m.read(scope)?
+    let stored = m.places.for_settings(text, scope)
+    let same = m.identity_of(stored, scope)
+    let out: Vec<std.json.Value> = []
+    let found = false
+    for entry in entries_of(settings) {
+        if source_of(entry) is .Some(source) && m.identity_of(source, scope) == same && !found {
+            found = true
+            out.push(with_source(entry, stored))
+        } else {
+            out.push(entry.clone())
+        }
+    }
+    if !found { out.push(.Str(stored)) }
+    m.write(move out, scope)?
+}
+
+/// Takes the package out of the settings of `scope`. Returns whether it was there.
+pub fn Manager.remove_setting(m: Manager, text: str, scope: Scope) -> bool needs { std.sys.Fs } fails { PackageError } {
+    let entries = entries_of(m.read(scope)?)
+    let same = m.given_identity(text)
+    let kept: Vec<std.json.Value> = []
+    for entry in entries {
+        if source_of(entry) is .Some(source) && m.identity_of(source, scope) == same { continue }
+        kept.push(entry.clone())
+    }
+    if kept.len() == entries.len() { return false }
+    m.write(move kept, scope)?
+    true
+}
+
+/// Deletes what `install` made. A local package stays, and so does what npm has installed.
+pub fn Manager.delete(m: Manager, text: str, scope: Scope) needs { std.sys.Fs } fails { PackageError } {
+    let source = parse_source(text)
+    if !(source is .Git { .. }) { return }
+    let dir = m.places.installed_path(source, scope)
+    try {
+        std.sys.Fs.remove_tree(dir)?
+        std.sys.Fs.remove_tree(marker_of(dir))?
+    } catch { e => fail io_failed(e) }
+    m.prune(dir, scope)
+}
+
+priv fn entries_of(settings: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if settings.get_view("packages") is .Some(.List { items }) { for i in 0..items.len() { out.push(items[i].clone()) } }
+    out
+}
+
+priv fn source_of(entry: std.json.Value) -> Option<str> {
+    if entry.as_str() is .Some(text) { .Some(text) } else { entry.get_view("source")?.as_str() }
+}
+
+priv fn with_source(entry: std.json.Value, source: str) -> std.json.Value {
+    let .Object { keys, values } = entry else { return .Str(source.clone()) }
+    let out = std.json.object()
+    for i in 0..keys.len() { out.push(keys[i].clone(), if keys[i] == "source" { .Str(source.clone()) } else { values[i].clone() }) }
+    out.finish()
+}
+
+/// What a source in the settings of `scope` means.
+fn Manager.identity_of(m: Manager, source: str, scope: Scope) -> str { m.places.identity(parse_source(source), m.places.base(scope)) }
+
+/// What a source on the command line means.
+fn Manager.given_identity(m: Manager, text: str) -> str { m.places.identity(parse_source(text), m.places.cwd) }
+
+fn Manager.write(m: Manager, move entries: Vec<std.json.Value>, scope: Scope) needs { std.sys.Fs } fails { PackageError } {
+    pi_blood.coding_agent.settings.write_setting(m.settings_path(scope), "packages", .List { items: entries.items }) catch {
+        pi_blood.coding_agent.settings.InvalidSetting { message } => fail PackageError { message },
+        std.sys.IoError { kind, path } => fail failed("$path: ${kind.message()}"),
+    }
+}
+
+fn Manager.git(m: Manager, dir: str, args: Vec<str>) needs { std.sys.Env, std.sys.Process } fails { PackageError } {
+    let cmd = std.sys.command("git")
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    if !dir.is_empty() { std.sys.in_dir(mut cmd, dir) }
+    if m.loud {
+        cmd.stdout = .Inherit
+        cmd.stderr = .Inherit
+    } else {
+        cmd.env = .Some(quiet_env())
+    }
+    let output = std.sys.Process.run_status(cmd) catch { std.sys.IoError { kind, .. } => fail failed("Cannot run git: ${kind.message()}") }
+    let problem = match output.status {
+        .Code(0) => return,
+        .Code(code) => "failed with code $code",
+        _ => "was stopped",
+    }
+    let said = output.stderr.trim()
+    fail failed("git ${std.text.join(args, " ")} $problem${if said.is_empty() { "" } else { ": $said" }}")
+}
+
+/// So that git and ssh fail instead of asking.
+priv fn quiet_env() -> Vec<str> needs { std.sys.Env } {
+    let env = std.sys.Env.snapshot()
+    let ssh = env.get("GIT_SSH_COMMAND") ?? "ssh -o BatchMode=yes"
+    pi_blood.coding_agent.child_env.entries(pi_blood.coding_agent.child_env.with_pairs(env, [("GIT_TERMINAL_PROMPT", "0"), ("GIT_SSH_COMMAND", ssh)]))
+}
+
+/// What git answers, or `.None` if it fails.
+priv fn ask_git(dir: str, args: Vec<str>) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    let cmd = std.sys.command("git")
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    std.sys.in_dir(mut cmd, dir)
+    cmd.env = .Some(quiet_env())
+    cmd.timeout_ns = GIT_TIMEOUT_NS
+    let answer: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    .Some(answer?.stdout.trim())
+}
+
+/// Clones a package that is missing, and otherwise resets it to what its source names now.
+fn Manager.fetch(m: Manager, source: Source, scope: Scope) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { PackageError } {
+    let .Git { repo, reference, .. } = source else { return }
+    let dir = m.places.installed_path(source, scope)
+    if exists(dir) {
+        if reference is .Some(name) { return m.reset_to(dir, ["fetch", "origin", name.clone()], "FETCH_HEAD")? }
+        let (fetch, target) = m.newest(dir)
+        return m.reset_to(dir, fetch, target)?
+    }
+    try {
+        if scope != .Temporary { hide_from_git(std.path.join(m.places.base(scope), "git"))? }
+        std.sys.Fs.make_dir_all(std.path.parent(dir) ?? "/")?
+        std.sys.Fs.remove_tree(marker_of(dir))?
+    } catch { e => fail io_failed(e) }
+    try {
+        m.git("", ["clone", repo.clone(), dir.clone()])?
+        if reference is .Some(name) { m.git(dir, ["checkout", name.clone()])? }
+    } catch {
+        PackageError { message } => {
+            let _ = try std.sys.Fs.remove_tree(dir)
+            m.prune(dir, scope)
+            fail PackageError { message }
+        },
+    }
+}
+
+/// Packages of a project are not part of its repository.
+priv fn hide_from_git(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(root, ".gitignore")
+    if std.sys.Fs.exists(path)? { return }
+    std.sys.Fs.make_dir_all(root)?
+    std.sys.write_text(path, "*\n!.gitignore\n")?
+}
+
+/// What to fetch for the newest commit of the branch that the clone follows, and what it is called then.
+fn Manager.newest(m: Manager, dir: str) -> (Vec<str>, str) needs { std.sys.Env, std.sys.Process } {
+    let upstream = ask_git(dir, ["rev-parse", "--abbrev-ref", "@{upstream}"]) ?? ""
+    if (try std.text.strip_prefix(upstream, "origin/")) is .Ok(branch) && !branch.is_empty() {
+        return (["fetch", "--prune", "--no-tags", "origin", "+refs/heads/$branch:refs/remotes/origin/$branch"], "@{upstream}")
+    }
+    let _ = try m.git(dir, ["remote", "set-head", "origin", "-a"])
+    let head = ask_git(dir, ["symbolic-ref", "refs/remotes/origin/HEAD"]) ?? ""
+    if (try std.text.strip_prefix(head, "refs/remotes/origin/")) is .Ok(branch) && !branch.is_empty() {
+        return (["fetch", "--prune", "--no-tags", "origin", "+refs/heads/$branch:refs/remotes/origin/$branch"], "origin/HEAD")
+    }
+    (["fetch", "--prune", "--no-tags", "origin", "+HEAD:refs/remotes/origin/HEAD"], "origin/HEAD")
+}
+
+/// A file beside the clone that is there while an update is under way, so that the next one finishes it.
+priv fn marker_of(dir: str) -> str { std.path.join(std.path.parent(dir) ?? "/", ".${std.path.file_name(dir) ?? ""}.pi-update-incomplete") }
+
+fn Manager.reset_to(m: Manager, dir: str, fetch: Vec<str>, target: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { PackageError } {
+    m.git(dir, fetch)?
+    let commit = "$target^{commit}"
+    let .Some(wanted) = ask_git(dir, ["rev-parse", commit.clone()]) else { fail failed("There is no commit $target in $dir") }
+    let marker = marker_of(dir)
+    if ask_git(dir, ["rev-parse", "HEAD"]) == .Some(wanted) {
+        if !exists(marker) { return }
+    } else {
+        std.sys.write_text(marker, "") catch { e => fail io_failed(e) }
+        m.git(dir, ["reset", "--hard", commit])?
+    }
+    m.git(dir, ["clean", "-fdx"])?
+    std.sys.Fs.remove_tree(marker) catch { e => fail io_failed(e) }
+}
+
+/// Deletes the directories above `dir` that have nothing left in them.
+fn Manager.prune(m: Manager, dir: str, scope: Scope) needs { std.sys.Fs } {
+    if scope == .Temporary { return }
+    let root = std.path.join(m.places.base(scope), "git")
+    let current = std.path.parent(dir) ?? return
+    while current.starts_with("$root/") {
+        if exists(current) {
+            if !(std.sys.Fs.list(current) ?? return).is_empty() { return }
+            std.sys.Fs.remove_tree(current) catch { std.sys.IoError { .. } => return }
+        }
+        current = std.path.parent(current) ?? return
+    }
+}
+
+/// Of `all`, those that an update is for: everything, or the package that `only` names.
+pub fn Manager.chosen(m: Manager, all: Vec<Declared>, only: Option<str>) -> Vec<Declared> fails { PackageError } {
+    let .Some(text) = only else { return all.clone() }
+    let same = m.given_identity(text)
+    let found = [entry.clone() for entry in all if m.identity_of(entry.source, entry.scope) == same]
+    if !found.is_empty() { return found }
+    for entry in all {
+        if is_like(text, entry.source) { fail failed("No matching package found for $text. Did you mean ${entry.source}?") }
+    }
+    fail failed("No matching package found for $text")
+}
+
+/// Whether `text` is `source` without the prefix that says what it is.
+priv fn is_like(text: str, source: str) -> bool {
+    match parse_source(source) {
+        .Npm(name) => text == name || "npm:$text" == source,
+        .Git { host, path, reference, .. } => text == "$host/$path" || reference is .Some(name) && text == "$host/$path@$name",
+        .Local(_) => false,
+    }
+}
+
+/// Brings a package from git up to date. `.None` if it was, or if it is a local one.
+pub fn Manager.update(m: Manager, entry: Declared) -> Option<Updated> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { PackageError } {
+    let source = parse_source(entry.source)
+    if !(source is .Git { .. }) { return .None }
+    let dir = m.places.installed_path(source, entry.scope)
+    let before = if exists(dir) { ask_git(dir, ["rev-parse", "HEAD"]) ?? "" } else { "" }
+    m.fetch(source, entry.scope)?
+    let after = ask_git(dir, ["rev-parse", "HEAD"]) ?? ""
+    if before == after { return .None }
+    .Some(Updated { source: entry.source.clone(), scope: entry.scope, before, after })
+}

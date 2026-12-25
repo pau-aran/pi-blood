@@ -1,0 +1,214 @@
+namespace pi_blood.coding_agent.packages
+
+priv fn put(path: str, text: str = "") needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.write_text(path, text)?
+}
+
+priv fn object(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+priv fn places() -> Places { Places { home: "/h", agent: "/h/.pi/agent", cwd: "/w" } }
+
+priv fn show(source: Source) -> str {
+    match source {
+        .Npm(name) => "npm $name",
+        .Git { repo, host, path, reference } => "git $repo $host $path ${reference ?? "-"}",
+        .Local(path) => "local $path",
+    }
+}
+
+/// `kind path` of what is enabled, with `!` in front of what is not, relative to `/`.
+priv fn listing(r: Resources) -> str {
+    let out: Vec<str> = []
+    for kind in kinds() {
+        for item in r.of(kind) {
+            if item.found is .Builtin { continue }
+            out.push("${if item.enabled { "" } else { "!" }}${item.path}")
+        }
+    }
+    std.text.join(out, " ")
+}
+
+test "a source is npm, git or a path" {
+    assert show(parse_source("npm:@a/b@1.2")) == "npm @a/b" && show(parse_source("npm:b@1")) == "npm b"
+    assert show(parse_source("git:github.com/u/r@v1")) == "git https://github.com/u/r github.com u/r v1"
+    assert show(parse_source("git:git@github.com:u/r.git")) == "git git@github.com:u/r.git github.com u/r -"
+    assert show(parse_source("https://github.com/u/r.git@main")) == "git https://github.com/u/r.git github.com u/r main"
+    assert show(parse_source("ssh://git@host.test:22/u/r")) == "git ssh://git@host.test:22/u/r host.test u/r -"
+    for path in ["github.com/u/r", "./x", "git:nohost/u/r", "git:github.com/u", "git:github.com/../x", "git:github.com/u/%2e%2e/r"] {
+        assert parse_source(path) is .Local(_)
+    }
+}
+
+test "one package has one identity and one place, whatever its version" {
+    let p = places()
+    assert p.identity(parse_source("git:github.com/u/r@v1"), "/") == p.identity(parse_source("https://github.com/u/r"), "/")
+    assert p.identity(parse_source("../x"), "/w/a") == p.identity(parse_source("/w/x"), "/")
+    assert p.installed_path(parse_source("git:github.com/u/r@v1"), .User) == "/h/.pi/agent/git/github.com/u/r"
+    assert p.installed_path(parse_source("npm:@a/b"), .Project) == "/w/.pi/npm/node_modules/@a/b"
+    assert p.installed_path(parse_source("../../x"), .Project) == "/x"
+    assert p.for_settings("./x", .Project) == "../x" && p.for_settings("~/.pi/agent", .User) == "." && p.for_settings("npm:x", .User) == "npm:x"
+}
+
+test "a manifest names the resources, and without one the usual directories do" {
+    provide { std.sys.MemFs } {
+        put("/h/plain/skills/a/SKILL.md")?
+        put("/h/plain/skills/b.md")?
+        put("/h/plain/skills/a/more/SKILL.md")?
+        put("/h/plain/skills/.gitignore", "gone\n")?
+        put("/h/plain/skills/gone/SKILL.md")?
+        put("/h/plain/prompts/deep/p.md")?
+        put("/h/plain/prompts/node_modules/x/n.md")?
+        put("/h/plain/themes/t.json")?
+        put("/h/plain/extensions/one.ts")?
+        put("/h/plain/extensions/two/package.blood", "entry: x.main")?
+        put("/h/plain/extensions/three/index.js")?
+        put("/h/plain/extensions/three/other.js")?
+        let user = object(r#"{"packages":["../../plain"]}"#)
+        assert listing(find_resources(places(), user, .None)) == "/h/plain/extensions/one.ts /h/plain/extensions/three/index.js /h/plain/extensions/two /h/plain/skills/a/SKILL.md /h/plain/skills/b.md /h/plain/prompts/deep/p.md /h/plain/themes/t.json"
+        put("/h/plain/package.json", r#"{"pi":{"prompts":["./prompts/*/*.md","!**/q.md"]}}"#)?
+        put("/h/plain/prompts/deep/q.md")?
+        assert listing(find_resources(places(), user, .None)) == "/h/plain/prompts/deep/p.md"
+        // Its own file goes before Pi's.
+        put("/h/plain/pi.json", r#"{"skills":["skills/a"]}"#)?
+        assert listing(find_resources(places(), user, .None)) == "/h/plain/skills/a/SKILL.md"
+    }
+}
+
+test "filters of an entry choose from what the package has" {
+    provide { std.sys.MemFs } {
+        for name in ["a", "b", "c"] { put("/p/prompts/$name.md")? }
+        put("/p/skills/s/SKILL.md")?
+        for (rules, expected) in [
+            (r#""prompts":["[ab].md","-prompts/a.md"]"#, "/p/skills/s/SKILL.md !/p/prompts/a.md /p/prompts/b.md !/p/prompts/c.md"),
+            (r#""prompts":["!prompts/*","+prompts/c.md"],"skills":[]"#, "!/p/skills/s/SKILL.md !/p/prompts/a.md !/p/prompts/b.md /p/prompts/c.md"),
+            (r#""prompts":["+prompts/c.md"],"skills":["s"]"#, "/p/skills/s/SKILL.md /p/prompts/a.md /p/prompts/b.md /p/prompts/c.md"),
+            (r#""autoload":false,"prompts":["b.md","-prompts/c.md"]"#, "/p/prompts/b.md !/p/prompts/c.md"),
+        ] {
+            assert listing(find_resources(places(), object("{\"packages\":[{\"source\":\"/p\",$rules}]}"), .None)) == expected
+        }
+    }
+}
+
+test "the project's entry replaces the user's, or changes it with autoload off" {
+    provide { std.sys.MemFs } {
+        put("/p/prompts/a.md")?
+        put("/p/prompts/b.md")?
+        let user = object(r#"{"packages":[{"source":"/p","prompts":["-prompts/a.md"]}]}"#)
+        assert listing(find_resources(places(), user, .Some(object(r#"{"packages":["../../p"]}"#)))) == "/p/prompts/a.md /p/prompts/b.md"
+        let delta = find_resources(places(), user, .Some(object(r#"{"packages":[{"source":"/p","autoload":false,"prompts":["+prompts/a.md"]}]}"#)))
+        assert listing(delta) == "/p/prompts/a.md /p/prompts/b.md"
+        assert delta.of(.Prompts)[0].scope == .Project && delta.of(.Prompts)[1].scope == .User
+    }
+}
+
+test "settings and the usual directories go before packages, and the project before the user" {
+    provide { std.sys.MemFs } {
+        put("/w/.git/HEAD")?
+        for path in ["/p/skills/x/SKILL.md", "/h/.pi/agent/skills/x/SKILL.md", "/h/.agents/skills/x/SKILL.md", "/w/.pi/skills/x/SKILL.md", "/w/.agents/skills/x/SKILL.md", "/set/x/SKILL.md"] { put(path)? }
+        // Only below the top are Markdown files skills there.
+        put("/w/.agents/skills/no.md")?
+        let found = find_resources(places(), object(r#"{"packages":["/p"],"skills":["/set","-skills/x"]}"#), .Some(object("{}")))
+        assert listing(found) == "/w/.pi/skills/x/SKILL.md /w/.agents/skills/x/SKILL.md /set/x/SKILL.md !/h/.pi/agent/skills/x/SKILL.md !/h/.agents/skills/x/SKILL.md /p/skills/x/SKILL.md"
+    }
+}
+
+test "a package that is not there is reported, unless it is a path" {
+    provide { std.sys.MemFs } {
+        let found = find_resources(places(), object(r#"{"packages":["npm:x","git:a.test/u/r","../gone",{"source":"git:a.test/u/r@v2"},7]}"#), .None)
+        assert std.text.join([missing.source.clone() for missing in found.missing], " ") == "npm:x git:a.test/u/r"
+    }
+}
+
+test "the last entry about a built-in extension counts" {
+    assert is_builtin_on([], "builtin:mcp") && is_builtin_on(["-builtin:mcp", "+builtin:mcp"], "builtin:mcp")
+    assert !is_builtin_on(["-builtin:mcp", "-builtin:x"], "builtin:mcp")
+}
+
+/// Runs git with an identity and without the user's settings.
+priv fn git(dir: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    for arg in ["-c", "user.name=t", "-c", "user.email=t@t.test", "-c", "init.defaultBranch=main"] { std.sys.arg(mut cmd, arg) }
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    std.sys.in_dir(mut cmd, dir)
+    let _ = std.sys.Process.run(cmd)?
+}
+
+/// A home whose git finds `https://git.test/` in the directory `srv`, with `u/r` in it that has the tag `v1` and a newer commit.
+priv fn prepare_home(root: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    put("$root/srv/u/r/prompts/one.md", "One")?
+    git("$root/srv/u/r", ["init", "-q"])?
+    git("$root/srv/u/r", ["add", "-A"])?
+    git("$root/srv/u/r", ["commit", "-qm", "one"])?
+    git("$root/srv/u/r", ["tag", "v1"])?
+    commit(root, "two")?
+    std.sys.Fs.make_dir_all("$root/w")?
+    put("$root/.gitconfig", "[url \"$root/srv/\"]\n\tinsteadOf = https://git.test/\n")?
+}
+
+priv fn commit(root: str, name: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    put("$root/srv/u/r/prompts/$name.md", name)?
+    git("$root/srv/u/r", ["add", "-A"])?
+    git("$root/srv/u/r", ["commit", "-qm", name.clone()])?
+}
+
+priv fn names_in(dir: str) -> str needs { std.sys.Fs } {
+    let names = [entry.name.clone() for entry in std.sys.Fs.list(dir) ?? []]
+    names.sort()
+    std.text.join(names, " ")
+}
+
+test "a package from git is cloned, moved to another version, updated and removed" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("packages")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        prepare_home(root)?
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", root.clone()), ("PATH", "/usr/bin:/bin")])?) } {
+            let m = Manager { places: Places { home: root.clone(), agent: "$root/.pi/agent", cwd: "$root/w" } }
+            let dir = "$root/.pi/agent/git/git.test/u/r"
+            m.install("git:git.test/u/r@v1", .User)?
+            assert names_in("$dir/prompts") == "one.md"
+            assert std.sys.Fs.read_text("$root/.pi/agent/git/.gitignore")? == "*\n!.gitignore\n"
+            std.sys.write_text("$dir/junk", "")?
+            m.install("https://git.test/u/r", .User)?
+            assert names_in("$dir/prompts") == "one.md two.md" && !std.sys.Fs.exists("$dir/junk")?
+
+            let entry = Declared { source: "https://git.test/u/r", scope: .User, filter: .None }
+            assert m.update(entry)?.is_none()
+            commit(root, "three")?
+            let done = m.update(entry)? ?? Updated { source: "", scope: .Project, before: "", after: "" }
+            assert done.scope == .User && done.before.len() == 40 && done.after.len() == 40 && done.before != done.after
+            assert names_in("$dir/prompts") == "one.md three.md two.md"
+            assert names_in("$root/.pi/agent/git/git.test/u") == "r"
+
+            m.delete("git:git.test/u/r", .User)?
+            assert names_in("$root/.pi/agent/git") == ".gitignore"
+            let refused = try m.install("git:git.test/u/none", .Project)
+            assert refused is .Err(PackageError { message }) && message.starts_with("git clone https://git.test/u/none")
+            assert names_in("$root/w/.pi/git") == ".gitignore"
+        }
+    }
+}
+
+test "a missing package is fetched for a conversation unless PI_OFFLINE is set" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("packages")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        prepare_home(root)?
+        let p = Places { home: root.clone(), agent: "$root/.pi/agent", cwd: "$root/w" }
+        put("$root/.pi/agent/settings.json", r#"{"packages":["git:git.test/u/r","npm:gone"]}"#)?
+        put("$root/.pi/agent/extensions/old.ts")?
+        let cases: Vec<(str, u64)> = [("yes", 0), ("", 2)]
+        for (offline, count) in cases {
+            provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", root.clone()), ("PATH", "/usr/bin:/bin"), ("PI_OFFLINE", offline.clone())])?) } {
+                let warnings: Vec<str> = []
+                let found = prepare(p, false, mut warnings)
+                assert found.enabled(.Prompts).len() == count
+                let said = std.text.join(warnings, "\n")
+                assert said.contains("PI_OFFLINE") == (count == 0) && said.contains("npm:gone") && said.contains("extensions/old.ts")
+            }
+        }
+    }
+}

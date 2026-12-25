@@ -1,0 +1,268 @@
+/// Which files of a directory are resources, and which of them the rules of a list keep.
+namespace pi_blood.coding_agent.packages
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Extensions, Skills, Prompts, Themes }
+
+/// In the order in which Pi goes through them.
+pub fn kinds() -> Vec<Kind> { [.Extensions, .Skills, .Prompts, .Themes] }
+
+/// The key in settings and manifests, and the usual directory.
+pub fn Kind.key(k: Kind) -> str {
+    match k {
+        .Extensions => "extensions",
+        .Skills => "skills",
+        .Prompts => "prompts",
+        .Themes => "themes",
+    }
+}
+
+const IGNORE_FILES: [str; 3] = [".gitignore", ".ignore", ".fdignore"]
+
+/// A directory being searched: `ignore` holds the rules met so far, relative to `root`.
+priv struct Search { root: str, ignore: walk.Ignore, seen: Set<str> }
+
+priv fn new_search(root: str) -> Search { Search { root: root.clone(), ignore: walk.Ignore.empty(), seen: Set.new() } }
+
+priv struct Entry { name: str, path: str, is_dir: bool }
+
+/// What is in `dir` and not hidden or ignored, by name. Symlinks count as what they lead to.
+priv fn Search.entries(mut s: Search, dir: str) -> Vec<Entry> needs { std.sys.Fs } {
+    let out: Vec<Entry> = []
+    // A link can lead back up.
+    if !s.seen.insert(std.sys.Fs.resolve(dir) ?? dir.clone()) { return out }
+    let base = if dir == s.root { "" } else { std.path.relative(s.root, dir) }
+    for name in IGNORE_FILES {
+        let rules: Option<str> = try std.sys.Fs.read_text(std.path.join(dir, name))
+        if rules is .Some(text) { s.ignore.add(base, text) }
+    }
+    let names = [entry.name.clone() for entry in std.sys.Fs.list(dir) ?? [] if !entry.name.starts_with(".") && entry.name != "node_modules"]
+    names.sort()
+    for name in names {
+        let path = std.path.join(dir, name)
+        let .Some(is_dir) = directory_or_file(path) else { continue }
+        if !s.ignore.ignored(std.path.relative(s.root, path), if is_dir { .Dir } else { .File }) { out.push(Entry { name: name.clone(), path, is_dir }) }
+    }
+    out
+}
+
+/// Whether `path` leads to a directory; `.None` when it leads to neither that nor a file.
+priv fn directory_or_file(path: str) -> Option<bool> needs { std.sys.Fs } {
+    let .Ok(info) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) else { return .None }
+    match info.kind {
+        .Dir => .Some(true),
+        .File => .Some(false),
+        _ => .None,
+    }
+}
+
+/// The resources of `kind` in `dir`, which belongs to a package or is named by a setting.
+pub fn files_in(dir: str, kind: Kind) -> Vec<str> needs { std.sys.Fs } {
+    let search = new_search(dir)
+    let out: Vec<str> = []
+    match kind {
+        .Extensions => add_extensions(mut search, dir, mut out),
+        .Skills => add_skills(mut search, dir, false, mut out),
+        .Prompts => add_files(mut search, dir, ".md", true, mut out),
+        .Themes => add_files(mut search, dir, ".json", true, mut out),
+    }
+    out
+}
+
+/// The resources of `kind` in one of the usual directories, where prompts and themes are not looked for any deeper.
+/// `.agents/skills` has its Markdown skills below the top, and Pi's own directories at the top.
+pub fn usual_files_in(dir: str, kind: Kind, of_agents: bool = false) -> Vec<str> needs { std.sys.Fs } {
+    let search = new_search(dir)
+    let out: Vec<str> = []
+    match kind {
+        .Extensions => add_extensions(mut search, dir, mut out),
+        .Skills => add_skills(mut search, dir, of_agents, mut out),
+        .Prompts => add_files(mut search, dir, ".md", false, mut out),
+        .Themes => add_files(mut search, dir, ".json", false, mut out),
+    }
+    out
+}
+
+priv fn add_files(mut search: Search, dir: str, suffix: str, deep: bool, mut out: Vec<str>) needs { std.sys.Fs } {
+    for entry in search.entries(dir) {
+        if entry.is_dir {
+            if deep { add_files(mut search, entry.path, suffix, true, mut out) }
+        } else if entry.name.ends_with(suffix) {
+            out.push(entry.path.clone())
+        }
+    }
+}
+
+/// A directory with a `SKILL.md` is one skill.
+priv fn add_skills(mut search: Search, dir: str, of_agents: bool, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = search.entries(dir)
+    for entry in entries {
+        if entry.name == "SKILL.md" && !entry.is_dir {
+            out.push(entry.path.clone())
+            return
+        }
+    }
+    for entry in entries {
+        if entry.is_dir {
+            add_skills(mut search, entry.path, of_agents, mut out)
+        } else if entry.name.ends_with(".md") && (dir == search.root) != of_agents {
+            out.push(entry.path.clone())
+        }
+    }
+}
+
+priv fn add_extensions(mut search: Search, dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let own = extension_entries(dir)
+    if !own.is_empty() {
+        out.append_move(own)
+        return
+    }
+    for entry in search.entries(dir) {
+        if entry.is_dir {
+            out.append_move(extension_entries(entry.path))
+        } else if is_extension_file(entry.name) {
+            out.push(entry.path.clone())
+        }
+    }
+}
+
+priv fn is_extension_file(name: str) -> bool { name.ends_with(".blood") && name != "package.blood" && name != "workspace.blood" || is_script(name) }
+
+/// Whether `path` is an extension for Pi, in TypeScript or JavaScript. Those are listed but cannot be loaded.
+pub fn is_script(path: str) -> bool { path.ends_with(".ts") || path.ends_with(".js") }
+
+/// The extensions that `dir` as a whole stands for: those of its manifest, or else itself as a Blood
+/// package, or else its `index.blood`, or Pi's `index.ts` or `index.js`.
+priv fn extension_entries(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    if read_manifest(dir) is .Some(manifest) && manifest.list(.Extensions) is .Some(listed) {
+        let paths = [std.path.normalize(std.path.join(dir, item)) for item in listed]
+        let found = [path.clone() for path in paths if exists(path)]
+        if !found.is_empty() { return found }
+    }
+    if exists(std.path.join(dir, "package.blood")) { return [dir.clone()] }
+    for name in ["index.blood", "index.ts", "index.js"] {
+        let path = std.path.join(dir, name)
+        if exists(path) { return [path] }
+    }
+    []
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// What a package says it contains: its `pi.json`, or else the key `pi` in the `package.json` of a package for Pi.
+struct Manifest { value: std.json.Value }
+
+fn read_manifest(dir: str) -> Option<Manifest> needs { std.sys.Fs } {
+    if json_at(std.path.join(dir, "pi.json")) is .Some(value) { return .Some(Manifest { value }) }
+    let value = json_at(std.path.join(dir, "package.json"))?.get_view("pi")?.to_owned()
+    if value.is_object() { .Some(Manifest { value }) } else { .None }
+}
+
+priv fn json_at(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let text = (try std.sys.Fs.read_text(path)).ok()?
+    let plain = if text.starts_with("\u{FEFF}") { text["\u{FEFF}".len()..].clone() } else { text }
+    let value = (try std.json.Value.parse(plain)).ok()?
+    if value.is_object() { .Some(value) } else { .None }
+}
+
+/// The entries for `kind`; `.None` unless they are a list of texts.
+fn Manifest.list(m: Manifest, kind: Kind) -> Option<Vec<str>> { texts(m.value.get_view(kind.key())?) }
+
+priv fn texts(value: std.json.Value) -> Option<Vec<str>> {
+    let .List { items } = value else { return .None }
+    let out: Vec<str> = []
+    for i in 0..items.len() { out.push(items[i].as_str()?) }
+    .Some(out)
+}
+
+fn Manifest.names_resources(m: Manifest) -> bool {
+    for kind in kinds() { if m.list(kind).is_some() { return true } }
+    false
+}
+
+/// Without a glob or an override.
+priv fn is_plain(entry: str) -> bool { !is_rule(entry) && !entry.contains("*") && !entry.contains("?") }
+
+priv fn is_rule(entry: str) -> bool { entry.starts_with("!") || entry.starts_with("+") || entry.starts_with("-") }
+
+/// The files that the entries of a manifest or setting lead to, which are absolute.
+priv fn files_at(paths: Vec<str>, kind: Kind) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for path in paths {
+        match directory_or_file(path) {
+            .Some(true) => out.append_move(files_in(path, kind)),
+            .Some(false) => out.push(path.clone()),
+            .None => {},
+        }
+    }
+    out
+}
+
+/// What a manifest entry with `*` or `?` stands for. Hidden files and directories have to be named.
+priv fn expand(root: str, pattern: str) -> Vec<str> needs { std.sys.Fs } {
+    let plain = (try std.text.strip_prefix(pattern, "./")).ok() ?? pattern.clone()
+    let out: Vec<str> = []
+    let search = new_search(root)
+    expand_in(mut search.seen, root, root, plain, mut out)
+    out.sort()
+    out
+}
+
+priv fn expand_in(mut seen: Set<str>, root: str, dir: str, pattern: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    if !seen.insert(std.sys.Fs.resolve(dir) ?? dir.clone()) { return }
+    for entry in std.sys.Fs.list(dir) ?? [] {
+        if entry.name.starts_with(".") { continue }
+        let path = std.path.join(dir, entry.name)
+        if walk.glob_at(pattern, 0, std.path.relative(root, path), 0, .Sensitive) { out.push(path.clone()) }
+        if entry.kind is .Dir { expand_in(mut seen, root, path, pattern, mut out) }
+    }
+}
+
+/// The names by which rules can mean `file`: relative to `base`, alone, and in full. A `SKILL.md` also goes
+/// by its directory.
+priv fn names_of(file: str, base: str) -> Vec<str> {
+    let name = std.path.file_name(file) ?? file.clone()
+    let out: Vec<str> = [std.path.relative(base, file), name.clone(), file.clone()]
+    if name == "SKILL.md" && (try std.path.parent(file)) is .Ok(dir) { out.append_move([std.path.relative(base, dir), std.path.file_name(dir) ?? "", dir]) }
+    out
+}
+
+priv fn matches(file: str, pattern: str, base: str) -> bool {
+    let plain = std.path.normalize(pattern)
+    names_of(file, base).any({ name => walk.glob_at(plain, 0, name, 0, .Sensitive) })
+}
+
+/// Whether `rule` names `file` itself, by its path.
+priv fn is_exactly(file: str, rule: str, base: str) -> bool {
+    let plain = std.path.normalize(rule)
+    let names = names_of(file, base)
+    for i in 0..names.len() { if i % 3 != 1 && names[i] == plain { return true } }
+    false
+}
+
+/// Whether the rules in `rules` keep `file`: any `!` pattern leaves it out, `+` puts one path back in, and
+/// `-` leaves one out for good.
+pub fn is_kept(file: str, rules: Vec<str>, base: str) -> bool {
+    if rules.any({ rule => rule.starts_with("-") && is_exactly(file, rule[1..], base) }) { return false }
+    if rules.any({ rule => rule.starts_with("+") && is_exactly(file, rule[1..], base) }) { return true }
+    !rules.any({ rule => rule.starts_with("!") && matches(file, rule[1..], base) })
+}
+
+/// `is_kept`, for a list whose plain entries are patterns too, one of which has to match.
+priv fn is_chosen(file: str, rules: Vec<str>, base: str) -> bool {
+    let plain = [rule.clone() for rule in rules if !is_rule(rule)]
+    if plain.is_empty() || plain.any({ pattern => matches(file, pattern, base) }) { return is_kept(file, rules, base) }
+    let exact = [rule.clone() for rule in rules if rule.starts_with("+") || rule.starts_with("-")]
+    exact.any({ rule => rule.starts_with("+") && is_exactly(file, rule[1..], base) }) && is_kept(file, exact, base)
+}
+
+/// What the last rule about `file` says; `.None` when there is none.
+priv fn last_word(file: str, rules: Vec<str>, base: str) -> Option<bool> {
+    let word: Option<bool> = .None
+    for rule in rules {
+        let target = if is_rule(rule) { rule[1..].clone() } else { rule.clone() }
+        let means = if rule.starts_with("+") || rule.starts_with("-") { is_exactly(file, target, base) } else { matches(file, target, base) }
+        if means { word = .Some(!rule.starts_with("-") && !rule.starts_with("!")) }
+    }
+    word
+}

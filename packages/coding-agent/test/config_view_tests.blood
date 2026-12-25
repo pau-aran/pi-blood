@@ -1,0 +1,95 @@
+namespace pi_blood.coding_agent.interactive
+
+priv fn put_file(path: str, text: str = "") needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.write_text(path, text)?
+}
+
+/// The list for a package of the user's with two skills, and a prompt of the project's.
+priv fn sample_view() -> ConfigView needs { std.sys.Fs } fails { std.sys.IoError } {
+    put_file("/p/skills/a/SKILL.md")?
+    put_file("/p/skills/b/SKILL.md")?
+    put_file("/w/.pi/prompts/own.md")?
+    put_file("/h/.pi/agent/settings.json", r#"{"packages":["/p"]}"#)?
+    let manager = pi_blood.coding_agent.packages.Manager {
+        places: pi_blood.coding_agent.packages.Places { home: "/h", agent: "/h/.pi/agent", cwd: "/w" },
+    }
+    let user = std.json.Value.parse(r#"{"packages":["/p"]}"#) ?? .Null
+    new_config_view(manager, user, .Some(std.json.object().finish()), default_keybindings(), pi_blood.coding_agent.theme.built_in().current())
+}
+
+priv fn screen(mut c: ConfigView, height: u64 = 40) -> str needs { std.sys.Fs } {
+    let lines: Vec<str> = []
+    for row in config_rows(mut c, 80, height) {
+        let line = ""
+        for piece in row { line.push(piece.text) }
+        lines.push(line.trim_end().clone())
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Presses the keys of `codes`, characters or key codes.
+priv fn press_all(mut c: ConfigView, codes: Vec<u32>) needs { std.sys.Fs } {
+    for code in codes { let _ = config_key(mut c, .Key { code, mods: 0, kind: terminal.KEY_PRESS }) }
+}
+
+priv fn packages_in(path: str) -> str needs { std.sys.Fs } { (std.sys.Fs.read_text(path) ?? "").replace(" ", "").replace("\n", "") }
+
+test "space turns off a skill of a package in the settings of the user" {
+    provide { std.sys.MemFs } {
+        let c = sample_view()?
+        assert screen(mut c).contains("  /p (user)\n    Skills\n>     [x] a\n      [x] b\n  Built-in\n    Extensions\n")
+        press_all(mut c, [terminal.KEY_DOWN, 32])
+        assert screen(mut c).contains("      [x] a\n>     [ ] b\n")
+        assert packages_in("/h/.pi/agent/settings.json") == r#"{"packages":[{"source":"/p","skills":["-skills/b/SKILL.md"]}]}"#
+        press_all(mut c, [32])
+        assert packages_in("/h/.pi/agent/settings.json").contains("+skills/b/SKILL.md")
+    }
+}
+
+test "in the project a resource of the user's goes through unload, load and inherit" {
+    provide { std.sys.MemFs } {
+        let c = sample_view()?
+        press_all(mut c, [terminal.KEY_TAB])
+        let shown = screen(mut c)
+        assert shown.contains("Project Local Resources") && shown.contains("  /p (user) · inherited global\n") && shown.contains("  Project (/w/.pi/)\n    Prompts\n      [x] own.md\n")
+        assert shown.contains(">     [x] a  inherited global\n")
+        press_all(mut c, [32])
+        assert screen(mut c).contains(">     [-] a  project unload\n")
+        assert packages_in("/w/.pi/settings.json") == r#"{"packages":[{"source":"../../p","autoload":false,"skills":["-skills/a/SKILL.md"]}]}"#
+        press_all(mut c, [32])
+        assert screen(mut c).contains(">     [+] a  project load\n")
+        press_all(mut c, [32])
+        assert screen(mut c).contains(">     [x] a  inherited global\n") && packages_in("/w/.pi/settings.json") == r#"{"packages":[]}"#
+        // A resource that only the project has.
+        press_all(mut c, ['o', 'w', 'n', 32])
+        assert screen(mut c).contains("> own\n\n  Project (/w/.pi/)\n    Prompts\n>     [-] own.md  project unload\n")
+        assert packages_in("/w/.pi/settings.json") == r#"{"packages":[],"prompts":["-prompts/own.md"]}"#
+    }
+}
+
+test "a file of the user's is listed by the project that overrides it, a built-in extension is not" {
+    provide { std.sys.MemFs } {
+        put_file("/h/.pi/agent/prompts/x.md")?
+        let c = sample_view()?
+        press_all(mut c, [terminal.KEY_TAB, 'x', '.', 'm', 32])
+        assert packages_in("/w/.pi/settings.json") == r#"{"prompts":["/h/.pi/agent/prompts/x.md","-/h/.pi/agent/prompts/x.md"]}"#
+        let d = sample_view()?
+        press_all(mut d, [terminal.KEY_TAB, 'm', 'c', 'p', 32])
+        assert packages_in("/w/.pi/settings.json").contains(r#""extensions":["-builtin:mcp"]"#)
+    }
+}
+
+test "the list scrolls and says where it is" {
+    provide { std.sys.MemFs } {
+        for i in 0..20 { put_file("/h/.pi/agent/prompts/p${10 + i}.md")? }
+        let c = sample_view()?
+        assert screen(mut c, 20).contains("(1/")
+        press_all(mut c, [terminal.KEY_PAGE_DOWN, terminal.KEY_PAGE_DOWN])
+        let shown = screen(mut c, 20)
+        assert !shown.contains("/p (user)") && shown.contains("\n>     [x] p")
+        assert screen(mut c, 20).lines().len() <= 20
+        press_all(mut c, ['z', 'z'])
+        assert screen(mut c).contains("  No resources found\n")
+    }
+}

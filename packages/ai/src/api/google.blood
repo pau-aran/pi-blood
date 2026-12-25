@@ -4,6 +4,7 @@ namespace pi_blood.ai.google
 
 /// The version of `Gemini` in a model's id, and 0 if there is none: 3 for `vendor-gemini-3.1-pro`.
 priv fn gemini_version(id: str) -> u64 {
+    let id = std.text.ascii_lower_str(id).replace("gemini-live-", "gemini-")
     let at = id.find("gemini-") catch { NotFound => return 0 }
     let version: u64 = 0
     for i in at + 7..id.len() {
@@ -18,10 +19,10 @@ priv fn gemini_version(id: str) -> u64 {
 /// Whether the model takes a thinking level. The others take a budget in tokens.
 priv fn takes_level(model: pi_blood.ai.provider.Model) -> bool {
     if model.compat.get_view("thinkingConfig") is .Some(kind) && kind.as_str() is .Some(kind) { return kind == "level" }
-    let id = model.id
+    let id = std.text.ascii_lower_str(model.id)
     let version = gemini_version(id)
     version > 3 || (version == 3 && (id.contains("pro") || id.contains("flash")))
-        || id is "gemini-flash-latest" | "gemini-flash-lite-latest" || id.contains("gemma-4")
+        || id is "gemini-flash-latest" | "gemini-flash-lite-latest" || id.contains("gemma-4") || id.contains("gemma4")
 }
 
 priv fn needs_call_id(model: pi_blood.ai.provider.Model) -> bool {
@@ -33,38 +34,90 @@ priv fn needs_call_id(model: pi_blood.ai.provider.Model) -> bool {
 priv fn encode_request(request: pi_blood.ai.provider.Request) -> str fails { std.json.Bad } {
     let body = std.json.object()
     body.push("contents", encode_contents(request))
-    if !request.system.is_empty() { body.push("systemInstruction", field("parts", list([text_part(request.system)]))) }
-    if !request.tools.is_empty() { body.push("tools", encode_tools(request.tools)?) }
+    if !request.system.is_empty() { body.push("systemInstruction", turn("user", [text_part(request.system)])) }
+    if !request.tools.is_empty() {
+        let (tools, strict) = encode_tools(request)?
+        body.push("tools", tools)
+        if strict { body.push("toolConfig", field("functionCallingConfig", field("mode", .Str("VALIDATED")))) }
+    }
     let config = std.json.object()
-    config.push("maxOutputTokens", std.json.Value.from_u64(request.model.max_output))
+    config.push("maxOutputTokens", std.json.Value.from_u64(request.reply_limit()))
     if request.model.effort(request.thinking) is .Some(effort) { config.push("thinkingConfig", thinking_config(request, effort)) }
     body.push("generationConfig", config.finish())
     body.finish().encode()
 }
 
-/// Models with levels cannot stop thinking, only do little of it.
 priv fn thinking_config(request: pi_blood.ai.provider.Request, effort: pi_blood.ai.provider.Effort) -> std.json.Value {
-    let off = effort.level is .Off
+    if effort.level is .Off { return field("thinkingBudget", std.json.Value.from_u64(0)) }
     let config = std.json.object()
-    if !off { config.push("includeThoughts", .Bool(true)) }
+    config.push("includeThoughts", .Bool(true))
     if takes_level(request.model) {
-        config.push("thinkingLevel", .Str(if off { "LOW" } else { std.text.ascii_upper_str(effort.value) }))
+        config.push("thinkingLevel", .Str(std.text.ascii_upper_str(if effort.value.is_empty() { effort.level.name() } else { effort.value })))
     } else {
-        config.push("thinkingBudget", std.json.Value.from_u64(request.budget(effort.level)))
+        let own = request.budgets.at(effort.level)
+        let budget = if own.is_some() { own } else { usual_budget(request.model.id, effort.level) }
+        // With -1 the model decides.
+        config.push("thinkingBudget", if budget is .Some(tokens) { std.json.Value.from_u64(tokens) } else { std.json.Value.from_i64(-1) })
     }
     config.finish()
 }
 
-priv fn encode_tools(tools: Vec<pi_blood.ai.message.ToolSpec>) -> std.json.Value fails { std.json.Bad } {
+/// The limits are at https://ai.google.dev/gemini-api/docs/thinking#set-budget
+priv fn usual_budget(id: str, level: pi_blood.ai.message.ThinkingLevel) -> Option<u64> {
+    let lite = id.contains("2.5-flash-lite")
+    let pro = id.contains("2.5-pro")
+    if !lite && !pro && !id.contains("2.5-flash") { return .None }
+    .Some(match level {
+        .Off => 0,
+        .Minimal => if lite { 512 } else { 128 },
+        .Low => 2048,
+        .Medium => 8192,
+        .High | .XHigh | .Max => if pro { 32_768 } else { 24_576 },
+    })
+}
+
+/// Also says whether the model is held to the schema of a tool.
+priv fn encode_tools(request: pi_blood.ai.provider.Request) -> (std.json.Value, bool) fails { std.json.Bad } {
     let functions: Vec<std.json.Value> = []
-    for tool in tools {
+    let can_be_strict = request.model.flag("supportsStrictMode", gemini_version(request.model.id) >= 3)
+    let any_strict = false
+    for tool in request.tools {
+        let schema = std.json.Value.parse(tool.parameters)?
+        if can_be_strict && tool.strict && pi_blood.ai.strict_schema.of(schema) is .Some(exact) {
+            schema = exact.clone()
+            any_strict = true
+        }
         let f = std.json.object()
         f.push("name", .Str(tool.name.clone()))
         f.push("description", .Str(tool.description.clone()))
-        f.push("parametersJsonSchema", std.json.Value.parse(tool.parameters)?)
+        f.push("parametersJsonSchema", without_const(schema))
         functions.push(f.finish())
     }
-    list([field("functionDeclarations", list(functions))])
+    (list([field("functionDeclarations", list(functions))]), any_strict)
+}
+
+/// Google passes over `const`, but not over an `enum` of one value. In `names`, the keys are names of
+/// properties and not of keywords.
+priv fn without_const(schema: std.json.Value, names: bool = false) -> std.json.Value {
+    if schema is .List { items } {
+        let out: Vec<std.json.Value> = []
+        for i in 0..items.len() { out.push(without_const(items[i])) }
+        return list(out)
+    }
+    let .Object { keys, values } = schema else { return schema.clone() }
+    let o = std.json.object()
+    let has_enum = schema.get_view("enum").is_some()
+    for i in 0..keys.len() {
+        match keys[i] {
+            _ if names => o.push(keys[i], without_const(values[i])),
+            "const" if !has_enum && values[i] is .Str(_) | .Number(_) => o.push("enum", list([values[i].clone()])),
+            "properties" | "patternProperties" | "$$defs" | "definitions" | "dependentSchemas" | "dependencies" => o.push(keys[i], without_const(values[i], true)),
+            // Everything else that holds an object or a list holds schemas, or data without a meaning of its own.
+            "enum" | "default" | "examples" | "const" => o.push(keys[i], values[i].clone()),
+            _ => o.push(keys[i], without_const(values[i])),
+        }
+    }
+    o.finish()
 }
 
 /// The results of one turn's calls go back together, in one content.
@@ -95,32 +148,34 @@ priv fn flush_results(mut contents: Vec<std.json.Value>, mut results: Vec<std.js
 
 /// Models before Gemini 3 take no images in a result; theirs go to `images`, for a content of their own.
 priv fn encode_result(model: pi_blood.ai.provider.Model, result: pi_blood.ai.message.ToolResult, mut images: Vec<std.json.Value>) -> std.json.Value {
+    let texts: Vec<str> = []
+    for part in result.content { if part is .Text(text) { texts.push(text.clone()) } }
+    let shown = [encode_part(part) for part in result.content if part is .Image { .. }]
+    let said = std.text.join(texts, "\n")
+    if said.trim().is_empty() { said = if shown.is_empty() { "" } else { "(the image is attached)" } }
     let response = std.json.object()
     if needs_call_id(model) { response.push("id", .Str(result.call_id.clone())) }
     response.push("name", .Str(result.tool_name.clone()))
-    response.push("response", field(if result.is_error { "error" } else { "output" }, .Str(pi_blood.ai.message.text_of(result.content))))
-    let shown = [encode_part(part) for part in result.content if part is .Image { .. }]
+    response.push("response", field(if result.is_error { "error" } else { "output" }, .Str(said)))
     if !shown.is_empty() {
-        if gemini_version(model.id) >= 3 || needs_call_id(model) { response.push("parts", list(shown)) } else { images.append_move(move shown) }
+        if !(gemini_version(model.id) is 1 | 2) { response.push("parts", list(shown)) } else {
+            images.push(text_part("Images from the result of ${result.tool_name}:"))
+            images.append_move(move shown)
+        }
     }
     field("functionResponse", response.finish())
 }
 
-/// Signatures are good only for the model that made them.
+/// Signatures are good only for the model that made them, and only if they are base64.
 priv fn encode_reply(model: pi_blood.ai.provider.Model, reply: pi_blood.ai.message.Assistant) -> Vec<std.json.Value> {
     let same = reply.api == model.api && reply.provider == model.provider && reply.model == model.id
     let parts: Vec<std.json.Value> = []
-    let first_call = true
     for block in reply.content {
         match block {
-            .Text { text, signature } => parts.push(signed("text", .Str(text.clone()), if same { signature } else { "" }, false)),
-            .Thinking { text, signature, .. } => if same { parts.push(signed("text", .Str(text.clone()), signature, true)) },
+            .Text { text, signature } => parts.push(signed("text", .Str(text.clone()), if same { good_signature(signature) } else { "" }, false)),
+            .Thinking { text, signature, .. } => if same { parts.push(signed("text", .Str(text.clone()), good_signature(signature), true)) },
             .Call(call) => {
-                let signature = if same { call.signature.clone() } else { "" }
-                // Gemini 3 refuses a turn whose first call is unsigned, unless it is told not to check:
-                // https://ai.google.dev/gemini-api/docs/thought-signatures
-                if signature.is_empty() && first_call && gemini_version(model.id) >= 3 { signature = "skip_thought_signature_validator" }
-                first_call = false
+                let signature = if same { good_signature(call.signature) } else { "" }
                 let f = std.json.object()
                 if needs_call_id(model) { f.push("id", .Str(call.id.clone())) }
                 f.push("name", .Str(call.name.clone()))
@@ -130,6 +185,18 @@ priv fn encode_reply(model: pi_blood.ai.provider.Model, reply: pi_blood.ai.messa
         }
     }
     parts
+}
+
+/// `signature` if it can be one, or nothing. Google fails on what is not base64.
+priv fn good_signature(signature: str) -> str {
+    if signature.len() % 4 != 0 { return "" }
+    let end = signature.len()
+    while end > 0 && signature.len() - end < 2 && signature.byte(end - 1) == '=' { end -= 1 }
+    for i in 0..end {
+        let c = signature.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c is '+' | '/' | '_' | '-') { return "" }
+    }
+    signature.clone()
 }
 
 priv fn signed(key: str, value: std.json.Value, signature: str, thought: bool) -> std.json.Value {
@@ -169,120 +236,114 @@ priv fn field(key: str, value: std.json.Value) -> std.json.Value {
 
 priv fn list(move items: Vec<std.json.Value>) -> std.json.Value { .List { items: items.items } }
 
-/// Turns the chunks of one stream into a reply. `text` and `signature` collect the block being
-/// streamed, which is thinking if `thought`.
+/// Turns the chunks of one stream into a reply. `open` is the place of the text or thinking that
+/// still grows.
 priv struct Decoder {
-    priv reply: pi_blood.ai.message.Assistant,
-    priv text: str = "",
-    priv signature: str = "",
-    priv thought: bool = false,
+    priv b: pi_blood.ai.reply_stream.Builder,
+    priv open: Option<u64> = .None,
     priv done: bool = false,
 }
 
-/// The deltas that a chunk carries. A finished block, of any kind, is reported by a `ThinkingDelta`
-/// without text; no other delta is empty.
-priv fn Decoder.push(mut d: Decoder, data: str) -> Vec<pi_blood.ai.message.Event> {
-    let events: Vec<pi_blood.ai.message.Event> = []
-    if d.done { return events }
-    let bytes = std.bytes.of_str(data)
-    d.chunk(std.json.Cursor.new(bytes), mut events) catch {
-        std.json.Bad { .. } => d.end(.Error, "${d.reply.provider} sent a malformed event"),
+priv fn Decoder.push(mut d: Decoder, data: str) {
+    if d.done { return }
+    d.chunk(std.json.Cursor.new(data)) catch {
+        std.json.Bad { .. } => d.fail_with("${d.b.reply.provider} sent a malformed event"),
     }
-    events
 }
 
-priv fn Decoder.end(mut d: Decoder, stop: pi_blood.ai.message.StopReason, error: str, retryable: bool = false) {
-    d.reply.stop = stop
-    d.reply.error = .Some(error.clone())
-    d.reply.retryable = retryable
+priv fn Decoder.fail_with(mut d: Decoder, error: str) {
+    d.b.reply.stop = .Error
+    d.b.reply.error = .Some(error.clone())
+    d.b.reply.retryable = false
     d.done = true
 }
 
-priv fn Decoder.finish(move d: Decoder) -> pi_blood.ai.message.Assistant {
-    let _ = d.close_block()
-    d.reply
-}
-
-priv fn Decoder.chunk(mut d: Decoder, data: std.json.Cursor, mut events: Vec<pi_blood.ai.message.Event>) fails { std.json.Bad } {
+priv fn Decoder.chunk(mut d: Decoder, data: std.json.Cursor) fails { std.json.Bad } {
     if data.opt_field("error")?.is_some() {
-        let failure = pi_blood.ai.provider.reported_error(d.reply.provider, data)?
-        d.end(failure.stop, failure.error, failure.retryable)
+        let failure = pi_blood.ai.provider.reported_error(d.b.reply.provider, data)?
+        d.fail_with(failure.error)
+        d.b.reply.stop = failure.stop
+        d.b.reply.retryable = failure.retryable
         return
     }
-    d.reply.identify(data.opt_str("responseId")?)
-    if data.opt_field("usageMetadata")? is .Some(usage) { read_usage(mut d.reply.usage, usage)? }
+    d.b.reply.identify(data.opt_str("responseId")?)
+    if data.opt_field("usageMetadata")? is .Some(usage) { read_usage(mut d.b.reply.usage, usage)? }
     if data.opt_field("promptFeedback")? is .Some(feedback) {
         if feedback.opt_str("blockReason")? is .Some(reason) {
-            d.end(.Error, "${d.reply.provider} blocked the prompt: $reason")
+            let detail = if feedback.opt_str("blockReasonMessage")? is .Some(message) { " ($message)" } else { "" }
+            d.fail_with("${d.b.reply.provider} blocked the prompt: $reason$detail")
             return
         }
     }
     let .Some(candidates) = data.opt_field("candidates")? else { return }
     let .Some(candidate) = candidates.next_elem()? else { return }
-    if candidate.opt_field("content")? is .Some(content) { d.content(content, mut events)? }
+    if candidate.opt_field("content")? is .Some(content) { d.content(content)? }
     if candidate.opt_str("finishReason")? is .Some(reason) {
-        if d.close_block() { events.push(.ThinkingDelta("")) }
-        d.reply.raw_stop = .Some(reason.clone())
+        d.close()
+        d.b.reply.raw_stop = .Some(reason.clone())
         d.stop(reason, candidate.str_or("finishMessage", "")?)
     }
 }
 
-priv fn Decoder.content(mut d: Decoder, content: std.json.Cursor, mut events: Vec<pi_blood.ai.message.Event>) fails { std.json.Bad } {
+priv fn Decoder.content(mut d: Decoder, content: std.json.Cursor) fails { std.json.Bad } {
     let .Some(parts) = content.opt_field("parts")? else { return }
-    while parts.next_elem()? is .Some(part) { d.part(part, mut events)? }
+    while parts.next_elem()? is .Some(part) { d.part(part)? }
 }
 
-priv fn Decoder.part(mut d: Decoder, part: std.json.Cursor, mut events: Vec<pi_blood.ai.message.Event>) fails { std.json.Bad } {
+/// A part can have a signature behind an empty text. It must go back all the same, or the model
+/// loses its thread.
+priv fn Decoder.part(mut d: Decoder, part: std.json.Cursor) fails { std.json.Bad } {
     let signature = part.str_or("thoughtSignature", "")?
-    if part.opt_field("functionCall")? is .Some(call) {
-        if d.close_block() { events.push(.ThinkingDelta("")) }
-        d.call(call, signature)?
-        events.push(.ThinkingDelta(""))
-        return
-    }
-    let .Some(text) = part.opt_str("text")? else { return }
-    if !text.is_empty() {
+    if part.opt_str("text")? is .Some(text) {
         let thought = if part.opt_field("thought")? is .Some(flag) { flag.as_bool()? } else { false }
-        if thought != d.thought && d.close_block() { events.push(.ThinkingDelta("")) }
-        d.thought = thought
-        d.text.push(text)
-        events.push(if thought { .ThinkingDelta(text) } else { .TextDelta(text) })
+        let at = d.open_block(if thought { .Thinking } else { .Text })
+        d.b.extend(at, text)
+        if !signature.is_empty() { d.b.set_signature(at, signature) }
     }
-    // The last signature can come alone, with an empty text.
-    if !signature.is_empty() && !d.text.is_empty() { d.signature = signature }
+    if part.opt_field("functionCall")? is .Some(call) {
+        d.close()
+        d.call(call, signature)?
+    }
+}
+
+priv fn Decoder.open_block(mut d: Decoder, kind: pi_blood.ai.message.BlockKind) -> u64 {
+    if d.open is .Some(at) && d.b.reply.content[at].kind() == kind { return at }
+    d.close()
+    let at = d.b.start(if kind is .Thinking { .Thinking { text: "", signature: "", redacted: false } } else { .Text { text: "" } })
+    d.open = .Some(at)
+    at
+}
+
+priv fn Decoder.close(mut d: Decoder) {
+    if d.open is .Some(at) { d.b.end(at) }
+    d.open = .None
 }
 
 /// Google sends a call whole, and older models without an id.
 priv fn Decoder.call(mut d: Decoder, call: std.json.Cursor, signature: str) fails { std.json.Bad } {
-    let name = call.field("name")?.as_str()?
-    let arguments = if call.opt_field("args")? is .Some(args) { std.json.Value.parse_bytes(args.raw()?)? } else { std.json.object().finish() }
+    let name = call.str_or("name", "")?
+    let arguments = if call.opt_field("args")? is .Some(args) { std.json.Value.parse_bytes(args.raw()?)?.encode() } else { "{}" }
     let id = call.str_or("id", "")?
-    if id.is_empty() || d.reply.content.any({ block => block is .Call(other) && other.id == id }) {
-        id = "${name}_${d.reply.timestamp}_${d.reply.content.len()}"
+    if id.is_empty() || d.b.reply.content.any({ block => block is .Call(other) && other.id == id }) {
+        id = "${name}_${d.b.reply.timestamp}_${d.b.reply.content.len()}"
     }
-    d.reply.content.push(.Call(pi_blood.ai.message.ToolCall { id, name, arguments, signature: signature.clone() }))
-}
-
-/// Whether there was a block to close.
-priv fn Decoder.close_block(mut d: Decoder) -> bool {
-    if d.text.is_empty() { return false }
-    let text = std.mem.take(mut d.text)
-    let signature = std.mem.take(mut d.signature)
-    d.reply.content.push(if d.thought { .Thinking { text, signature, redacted: false } } else { .Text { text, signature } })
-    true
+    let at = d.b.start(.Call(pi_blood.ai.message.ToolCall { id, name, arguments: std.json.object().finish(), signature: signature.clone() }))
+    d.b.extend(at, arguments)
+    d.b.end(at)
 }
 
 /// Usage can still follow, so this does not end the reply.
 priv fn Decoder.stop(mut d: Decoder, reason: str, message: str) {
-    d.reply.retryable = false
-    d.reply.error = .None
-    let called = d.reply.content.any { block => block is .Call(_) }
+    d.b.reply.retryable = false
+    d.b.reply.error = .None
+    let called = d.b.reply.content.any { block => block is .Call(_) }
     match reason {
-        "STOP" => { d.reply.stop = if called { .ToolUse } else { .Stop } },
-        "MAX_TOKENS" => { d.reply.stop = .Length },
+        "STOP" => { d.b.reply.stop = if called { .ToolUse } else { .Stop } },
+        "MAX_TOKENS" | "CONTINUATION" => { d.b.reply.stop = .Length },
         _ => {
             let detail = if message.is_empty() { "" } else { " ($message)" }
-            d.end(.Error, "${d.reply.provider} stopped the reply: $reason$detail")
+            d.fail_with("${d.b.reply.provider} stopped the reply: $reason$detail")
+            d.done = false
         },
     }
 }
@@ -291,15 +352,14 @@ priv fn Decoder.stop(mut d: Decoder, reason: str, message: str) {
 /// outside the candidates; `Usage` has it the other way round.
 priv fn read_usage(mut u: pi_blood.ai.message.Usage, data: std.json.Cursor) fails { std.json.Bad } {
     u.cache_read = data.u64_or("cachedContentTokenCount", 0)?
-    u.input = data.u64_or("promptTokenCount", 0)?.saturating_sub(u.cache_read) + data.u64_or("toolUsePromptTokenCount", 0)?
+    u.input = data.u64_or("promptTokenCount", 0)?.saturating_sub(u.cache_read)
     let thoughts = data.u64_or("thoughtsTokenCount", 0)?
     u.reasoning = .Some(thoughts)
     u.output = data.u64_or("candidatesTokenCount", 0)? + thoughts
 }
 
-/// Streams one reply, passing text and thinking to `on_event` as they arrive, and a `ThinkingDelta`
-/// without text after each finished block. A failure comes back in the reply's `stop` and `error`.
-/// Cancelling the task scope aborts the reply, even mid-wait.
+/// Streams one reply. A failure comes back in its `stop` and `error`. Cancelling the task scope aborts
+/// the reply, even mid-wait.
 pub fn stream(
     request: pi_blood.ai.provider.Request,
     on_event: pi_blood.ai.message.Event -> () fails E,
@@ -313,21 +373,29 @@ pub fn stream_with(
     headers: Vec<(str, str)>,
     on_event: pi_blood.ai.message.Event -> () fails E,
 ) -> pi_blood.ai.message.Assistant needs { http.Client, std.sys.Clock } fails E {
-    let d = Decoder { reply: pi_blood.ai.provider.new_reply(request) }
+    let reply = pi_blood.ai.provider.new_reply(request)
+    let blank = reply.clone()
+    let d = Decoder { b: pi_blood.ai.reply_stream.builder(reply) }
     try {
         let body = encode_request(request)?
-        let path = "/models/${request.model.id}:streamGenerateContent?alt=sse"
-        pi_blood.ai.provider.exchange(request, path, headers, body) { event =>
-            for delta in d.push(event.data) { on_event(delta)? }
+        let path = "/models/${request.model.wire_name()}:streamGenerateContent?alt=sse"
+        pi_blood.ai.provider.exchange_from(request, path, headers, body) { arrival =>
+            match arrival {
+                .Open => on_event(pi_blood.ai.reply_stream.open(blank))?,
+                .Event(event) => d.push(event.data),
+            }
+            for change in d.b.take_events() { on_event(change)? }
             d.done
         }?
     } catch {
-        std.json.Bad { .. } => d.end(.Error, "a tool's parameters are not valid JSON"),
+        std.json.Bad { .. } => d.fail_with("a tool's parameters are not valid JSON"),
         pi_blood.ai.provider.Failure { stop, error, retryable, refusal } => {
-            d.end(stop, error, retryable)
-            d.reply.refusal = refusal
+            d.fail_with(error)
+            d.b.reply.stop = stop
+            d.b.reply.retryable = retryable
+            d.b.reply.refusal = refusal
         },
         _ => ?,
     }
-    Decoder.finish(move d)
+    pi_blood.ai.reply_stream.Builder.finish(move d.b)
 }
