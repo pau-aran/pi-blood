@@ -71,6 +71,7 @@ A line that starts with `/` is a command:
 | `/model [provider/model]` | Switch to a model, or choose from those that have a key |
 | `/thinking [level]` | Set how much the model thinks, or choose from the levels it has |
 | `/new` | Start a new session, cancelling the turn |
+| `/resume [id]` | Continue another session, or choose from the saved ones |
 | `/name [name]` | Name the session, or show its name |
 | `/session` | Show the session's file, id, messages, tokens and cost |
 | `/clone` | Go on in a copy of the session |
@@ -84,7 +85,8 @@ A line that starts with `/` is a command:
 | `/skill:name [text]`, `/template [text]` | Send the skill's or the prompt template's text |
 
 In a list, typing narrows it down, Enter chooses and Escape closes it. In the lists of models and thinking levels
-Ctrl-S also makes the choice the default of new sessions.
+Ctrl-S also makes the choice the default of new sessions. In the list of sessions Ctrl-R renames, Ctrl-D twice deletes,
+Ctrl-S sorts by name, Ctrl-N leaves out sessions without one and Ctrl-P shows the files.
 
 The other commands wait for a running turn to end. A line that starts with `!` is a shell command, whose output the
 model gets to see; with `!!` it does not. Copying uses `pbcopy`, `wl-copy`, `xclip` or `xsel`. Over SSH,
@@ -170,6 +172,7 @@ signing in with OAuth, `auth`, and `/mcp`.
 | `--mode <mode>` | `text`, the default; `json`: write events as JSON lines; `rpc`: serve JSON commands on stdin, without a prompt |
 | `--model <id>` | `<provider>/<id>`, or an id that starts as in the table above; defaults to the resumed model, then settings, then `claude-opus-5-6` |
 | `-c`, `--continue` | Continue the newest session of the current directory |
+| `-r`, `--resume` | Choose the session to continue from all saved ones |
 | `--session <path or id>` | Continue a session in the directory it belongs to. The start of an id is enough |
 | `--session-id <id>` | Continue the session of the current directory with this id, or start it |
 | `--fork <path or id>` | Copy a session into a new one in the current directory; `--session-id` can choose its id |
