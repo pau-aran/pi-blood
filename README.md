@@ -152,7 +152,8 @@ and kills the running command. In both modes SIGTERM, SIGHUP and closing the ter
 and `pi_blood` then exits with status 1. The exit status is 0 only when the reply is complete. Piped stdin
 goes in front of the prompt.
 
-Several prompts run one after the other. `@path` puts a text file in front of the first one, and `--` ends the options:
+Several prompts run one after the other. `@path` puts a text file, or with `-p` and `--mode json` an image,
+in front of the first one, and `--` ends the options:
 
 ```sh
 ./pi_blood -p @notes.txt "Summarize this" "Now list the open questions"
