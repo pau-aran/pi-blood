@@ -58,7 +58,8 @@ Not yet compared with the real Pi, so assume differences:
 - **Footer.** Pi adds a billing label for subscriptions, which are out of scope.
 - **Code.** `highlight_*.blood` colors the common languages as Pi does, apart from rare constructs.
   Ruby, PHP, C#, Kotlin, Swift, Lua and makefiles are only close, and other languages have one color.
-- **Markdown.** Control characters are dropped, where Pi passes them to the terminal.
+- **Markdown.** Control characters are dropped, where Pi passes them to the terminal. A limit such as `I^*` below a large
+  sign stays in its row, where Pi 1.11.0 prints private characters. An indented `$$` that starts no formula adds no empty rows.
 - **Tools.** The path of a tool is in the theme's `accent`, which is red here and purple in Pi's
   theme. `Took` is shown for `bash` only; check which other tools Pi shows it for. A successful
   `edit` or `write` has no diff. Our error texts are our own.
@@ -124,7 +125,8 @@ context files, skills and prompt templates. Remaining differences:
   `footer.blood`, `interactive.blood` (transcript), `tool_panels.blood`, `editor_view.blood`, `scrolling.blood`,
   `selection.blood`, `screen_selection.blood` and `conversation_search.blood`, `view_loop.blood` (terminal),
   `built_in_themes.blood` and `system_theme.blood` (colors).
-  Markdown is in `packages/tui/src/markdown*.blood`, code in `highlight*.blood` beside it.
+  Markdown is in `packages/tui/src/markdown*.blood`, code in `highlight*.blood` beside it,
+  LaTeX in `formula/` and Mermaid in `mermaid/`, a port of lovely-mermaid with its license.
 - Most interactive tests run with the header hidden (`open_screen` sets `startup = .Quiet`).
 - `conversation.start(model, cwd, storage, settings, options: StartOptions = {})`. Anything that
   reaches `Conversation.run` needs the `pi_blood.coding_agent.mcp.Mcp` service; tests provide
