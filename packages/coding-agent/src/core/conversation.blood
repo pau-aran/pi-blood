@@ -410,7 +410,11 @@ priv fn Conversation.run_round(
                     ask(c, if offer.section.is_empty() { c.system.clone() } else { "${c.system}\n${offer.section}\n" }, history, available, cancel, emit)
                 }
             },
-            { call => provide { std.sys.Env.Fixed(env.clone()) } { execute(call, c.cwd, c.tools.view_of(), cancel, c.settings.shell) } },
+            { call, emit =>
+                provide { std.sys.Env.Fixed(env.clone()) } {
+                    execute(call, c.cwd, c.tools.view_of(), cancel, c.settings.shell, c.image_rules(), emit)
+                }
+            },
             { event =>
                 let ended = replied && event is .AssistantEnd(_)
                 replied = replied || event is .AssistantEnd(_)
@@ -615,6 +619,11 @@ priv fn save(mut session: pi_blood.coding_agent.session.Session, record: Record)
     }
 }
 
+/// The provider modules put a marker in place of an image that the model must not get.
+priv fn Conversation.image_rules(c: Conversation) -> pi_blood.coding_agent.images.Rules {
+    pi_blood.coding_agent.images.Rules { resize: c.settings.resizes_images(), visible: c.model.images && !c.settings.blocks_images() }
+}
+
 /// The one place that calls the model. `provider.stream` stops when its task scope is cancelled, so
 /// a watcher passes `cancel` on to `request`. That scope is outside the watcher's own because
 /// Blood does not let a task borrow the token of the scope that runs it.
@@ -637,8 +646,9 @@ priv fn ask(
         scope {
             let watcher = fork { forward_cancel(cancel, request)? }
             defer std.tasks.Task.cancel(move watcher)
+            let model = pi_blood.ai.provider.Model { images: c.image_rules().visible, ..ready.model.clone() }
             let question = pi_blood.ai.provider.Request {
-                model: ready.model.clone(), api_key: ready.api_key.clone(), system: system.clone(), messages: messages.clone(), tools: tools.clone(),
+                model, api_key: ready.api_key.clone(), system: system.clone(), messages: messages.clone(), tools: tools.clone(),
                 thinking: c.thinking, budgets: c.settings.thinking_budgets,
                 timeout_ms: c.settings.retry.provider_timeout_ms,
                 long_cache: c.registry.env_of(c.model.provider).get("PI_CACHE_RETENTION") == .Some("long"),
@@ -688,14 +698,23 @@ priv fn has_tool(enabled: [pi_blood.ai.message.ToolSpec], name: str) -> bool {
     false
 }
 
-priv fn execute(call: pi_blood.ai.message.ToolCall, cwd: str, enabled: [pi_blood.ai.message.ToolSpec], cancel: std.tasks.CancelSource, shell: pi_blood.coding_agent.settings.Shell)
+priv fn execute(call: pi_blood.ai.message.ToolCall, cwd: str, enabled: [pi_blood.ai.message.ToolSpec], cancel: std.tasks.CancelSource, shell: pi_blood.coding_agent.settings.Shell,
+    images: pi_blood.coding_agent.images.Rules, emit: pi_blood.ai.message.Event -> ())
     -> Option<pi_blood.ai.message.ToolResult>
     needs { pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
 {
-    if !has_tool(enabled, call.name) { return pi_blood.coding_agent.mcp.Mcp.call(call, cancel) }
+    if !has_tool(enabled, call.name) {
+        let .Some(result) = pi_blood.coding_agent.mcp.Mcp.call(call, cancel) else { return .None }
+        pi_blood.coding_agent.images.fit_parts(mut result.content, images.resize)
+        return .Some(result)
+    }
     let outcome = match call.name {
-        "bash" => return .Some(pi_blood.coding_agent.bash_tool.run(call, cwd, cancel, shell)),
-        "read" => try pi_blood.coding_agent.file_tools.run_read(cwd, call.arguments),
+        "bash" => return .Some(pi_blood.coding_agent.bash_tool.run(call, cwd, cancel, shell) { partial => emit(.ToolUpdate { call: call.clone(), partial: partial.clone() }) }),
+        "read" => match try pi_blood.coding_agent.file_tools.run_read_image(cwd, call.arguments, images) {
+            .Ok(.Some(content)) => return .Some(pi_blood.ai.message.ToolResult { content, ..call.text_result("", false, now_ms()) }),
+            .Ok(.None) => try pi_blood.coding_agent.file_tools.run_read(cwd, call.arguments),
+            .Err(e) => return .Some(call.text_result(e.message, true, now_ms())),
+        },
         "edit" => try pi_blood.coding_agent.file_tools.run_edit(cwd, call.arguments),
         "write" => try pi_blood.coding_agent.file_tools.run_write(cwd, call.arguments),
         "grep" => try pi_blood.coding_agent.grep_tool.run(cwd, call.arguments),

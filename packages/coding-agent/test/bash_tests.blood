@@ -4,11 +4,19 @@ priv fn call_with(arguments: str) -> pi_blood.ai.message.ToolCall fails { std.js
     pi_blood.ai.message.ToolCall { id: "c1", name: "bash", arguments: std.json.Value.parse(arguments)? }
 }
 
+priv fn quiet_run(call: pi_blood.ai.message.ToolCall, cancel: std.tasks.CancelSource) -> pi_blood.ai.message.ToolResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    run(call, "/", cancel, pi_blood.coding_agent.settings.Shell {}) { _ => () }
+}
+
+priv fn quiet_outcome(call: pi_blood.ai.message.ToolCall, cancel: std.tasks.CancelSource) -> Outcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    run_outcome(call, "/", cancel, pi_blood.coding_agent.settings.Shell {}) { _ => () }
+}
+
 priv fn run_once(arguments: str) -> pi_blood.ai.message.ToolResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.json.Bad } {
     let call = call_with(arguments)?
     let cancel = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move cancel)
-    run(call, "/", cancel)
+    quiet_run(call, cancel)
 }
 
 priv fn outcome_once(command: str, cancelled: bool) -> Outcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.json.Bad } {
@@ -16,7 +24,7 @@ priv fn outcome_once(command: str, cancelled: bool) -> Outcome needs { std.sys.C
     let cancel = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move cancel)
     if cancelled { cancel.cancel() }
-    run_outcome(call, "/", cancel)
+    quiet_outcome(call, cancel)
 }
 
 priv fn alive(pid: str) -> bool needs { std.sys.Process } {
@@ -69,7 +77,7 @@ test "the selected shell interprets the prefix and command in the same process" 
         defer cancel.close()
         let call = call_with(r#"{"command":"printf '%s:%s' \"$0\" \"$word\""}"#)?
         let shell = pi_blood.coding_agent.settings.Shell { path: "/bin/sh", prefix: "word=hello" }
-        assert run_outcome(call, "/", cancel, shell).output == "/bin/sh:hello"
+        assert run_outcome(call, "/", cancel, shell) { _ => () }.output == "/bin/sh:hello"
     }
 }
 
@@ -155,7 +163,7 @@ test "long output keeps its tail and the full file" {
         let result = run_once(r#"{"command":"seq 1 2500"}"#)?
         assert !result.is_error
         assert pi_blood.ai.message.text_of(result.content).starts_with("501\n502\n")
-        assert pi_blood.ai.message.text_of(result.content).contains("2500\n\n[Truncated to the last 2000 lines. Full output: ")
+        assert pi_blood.ai.message.text_of(result.content).contains("2500\n\n[Truncated to the last 2000 of 2500 lines. Full output: ")
         let text = pi_blood.ai.message.text_of(result.content)
         let path = text[text.find("Full output: ")? + 13..text.len() - 1].clone()
         assert std.sys.Fs.read_text(path)?.lines().len() == 2500
@@ -237,7 +245,7 @@ test "an aborted command leaves no process behind" {
         defer std.tasks.CancelSource.close(move cancel)
         scope {
             let canceller = fork { cancel_when_exists("$path.ready", cancel) }
-            let result = run(call, "/", cancel)
+            let result = quiet_run(call, cancel)
             std.tasks.Task.join_ok(move canceller)
             assert result.is_error && pi_blood.ai.message.text_of(result.content) == "started\n\nCommand aborted"
         }
@@ -258,7 +266,7 @@ test "an aborted command cannot outrun the kill by starting more jobs" {
         defer std.tasks.CancelSource.close(move cancel)
         scope {
             let canceller = fork { cancel_when_exists("$path.ready", cancel) }
-            let _ = run(call, "/", cancel)
+            let _ = quiet_run(call, cancel)
             std.tasks.Task.join_ok(move canceller)
         }
         let pids = std.sys.Fs.read_text(path)?.lines()
@@ -276,7 +284,7 @@ test "a call cancelled before it starts runs nothing" {
         let cancel = std.tasks.CancelSource.new()
         defer std.tasks.CancelSource.close(move cancel)
         cancel.cancel()
-        assert pi_blood.ai.message.text_of(run(call, "/", cancel).content) == "Command aborted"
+        assert pi_blood.ai.message.text_of(quiet_run(call, cancel).content) == "Command aborted"
         assert !std.sys.Fs.exists(path)?
     }
 }
@@ -286,7 +294,7 @@ test "Ctrl-C aborts the running command" {
         let call = call_with("{\"command\":\"kill -INT ${std.sys.Process.pid()}; sleep 300\"}")?
         let cancel = std.tasks.CancelSource.new()
         defer std.tasks.CancelSource.close(move cancel)
-        let result = cancel_on_interrupt(cancel) { run(call, "/", cancel) }?
+        let result = cancel_on_interrupt(cancel) { quiet_run(call, cancel) }?
         assert pi_blood.ai.message.text_of(result.content) == "Command aborted"
         assert cancel_on_interrupt(cancel) { 7u64 }? == 7
     }
@@ -296,4 +304,67 @@ test "signals we were started to ignore are not watched" {
     assert heeded_signals("Name:\tpi_blood\nSigIgn:\t0000000000000001\nSigCgt:\tffffffffffffffff\n") == [.Int, .Term]
     assert heeded_signals("SigIgn:\t0000000000001000\n") == [.Int, .Term, .Hup]
     assert heeded_signals("") == [.Int, .Term, .Hup]
+}
+
+test "output arrives while the command runs, and an update holds all of it so far" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let go = dir.join("go")?
+        // The command goes on only once its first output has been reported.
+        let call = call_with("{\"command\":\"printf 'one\\\\303'; until [ -e $go ]; do sleep 0.01; done; printf '\\\\251two'\",\"timeout\":20}")?
+        let updates: Vec<str> = []
+        let result = run(call, "/", cancel, pi_blood.coding_agent.settings.Shell {}) { partial =>
+            updates.push(pi_blood.ai.message.text_of(partial.content))
+            std.sys.write_text(go, "") ?? ()
+        }
+        assert !result.is_error && result.details.is_none()
+        assert updates == ["one", "oneétwo"]
+    }
+}
+
+test "the pieces of long output add up to all of it, and an update stays within the limits" {
+    provide { std.sys.Host } {
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let call = call_with(r#"{"command":"seq 1 30000"}"#)?
+        let whole = ""
+        let live = LiveEnd { text: "" }
+        let longest: u64 = 0
+        let outcome = run_outcome(call, "/", cancel, pi_blood.coding_agent.settings.Shell {}) { chunk =>
+            whole.push(chunk)
+            longest = std.num.max(longest, pi_blood.ai.message.text_of(live.grow(call, chunk).content).len())
+        }
+        let path = outcome.full_output_path ?? ""
+        defer std.sys.Fs.remove_tree(std.path.parent(path)?)?
+        assert whole.lines().len() == 30000 && whole == std.sys.Fs.read_text(path)?
+        assert longest <= MAX_BYTES && live.text == outcome.output
+        let details = outcome.result.details ?? .Null
+        assert details.get("fullOutputPath")?.as_str() == .Some(path.clone())
+        assert details.get("truncation")?.encode() == "{\"truncated\":true,\"totalLines\":30000,\"totalBytes\":${whole.len()},\"outputLines\":2000,\"outputBytes\":${outcome.output.len()}}"
+    }
+}
+
+test "without a place for the full output its end is returned with the reason" {
+    provide { std.sys.Host } {
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let call = call_with(r#"{"command":"seq 1 30000"}"#)?
+        let vars = std.sys.Env.snapshot()
+        let outcome = provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PATH", vars.get("PATH") ?? ""), ("TMPDIR", "/nowhere/at/all")])?) } { quiet_outcome(call, cancel) }
+        assert outcome.truncated && outcome.exit_code == .Some(0) && outcome.output.ends_with("\n30000\n")
+        assert outcome.full_output_path.is_none() && (outcome.full_output_error ?? "").contains("/nowhere/at/all")
+        assert pi_blood.ai.message.text_of(outcome.result.content).contains("of 30000 lines. The full output could not be saved: /nowhere")
+        assert outcome.execution("seq", false).full_output_error.is_some()
+    }
+}
+
+test "an unfinished character waits for its other bytes" {
+    let cases: Vec<(str, u64, u64)> = [("ab", 0, 2), ("", 0, 0), ("aé", 0, 3), ("aé", 1, 1), ("a€", 1, 1), ("😀", 1, 0)]
+    for (text, cut, ready) in cases {
+        assert whole_characters(std.bytes.of_str(text).view_of()[..text.len() - cut]) == ready
+    }
+    assert whole_characters([0x80, 0x80, 0x80, 0x80]) == 4
 }
