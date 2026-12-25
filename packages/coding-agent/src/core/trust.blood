@@ -1,25 +1,5 @@
 namespace pi_blood.coding_agent.trust
 
-pub fn question(cwd: str) -> str {
-    "Trust project settings and resources in ${std.json.encode(cwd)}? Save decision [y/n]"
-}
-
-/// Consume /trust and its answer locally, never as prompts to the model.
-pub fn handle_command(mut pending: bool, agent: str, cwd: str, input: str) -> Option<str> needs { std.sys.Fs } {
-    if input == "/trust" {
-        pending = true
-        return .Some(question(cwd))
-    }
-    if !pending { return .None }
-    pending = false
-    if input != "y" && input != "n" { return .Some("Trust decision cancelled") }
-    save_decision(agent, cwd, input == "y") catch {
-        pi_blood.coding_agent.settings.InvalidSetting { message } => return .Some(message),
-        std.sys.IoError { path, kind } => return .Some("$path: ${kind.message()}"),
-    }
-    .Some("Trust decision saved for future runs")
-}
-
 pub fn needs_approval(home: str, cwd: str) -> bool needs { std.sys.Fs } {
     let dir = std.path.join(cwd, ".pi")
     for name in ["settings.json", "mcp.json", "extensions", "skills", "themes", "prompts", "SYSTEM.md", "APPEND_SYSTEM.md"] {
@@ -31,18 +11,36 @@ pub fn needs_approval(home: str, cwd: str) -> bool needs { std.sys.Fs } {
     false
 }
 
-/// Pi 1.11 stores canonical directory names as keys and approvals as booleans.
-pub fn saved_decision(agent: str, cwd: str, mut warnings: Vec<str>) -> Option<bool> needs { std.sys.Fs } {
+/// What the user has decided about the directory `path` and those below it.
+pub struct Decision { pub path: str, pub is_trusted: bool }
+
+/// The decision for `cwd` or the closest directory above it. Pi 1.11 stores canonical directory names as
+/// keys and approvals as booleans.
+pub fn nearest_decision(agent: str, cwd: str, mut warnings: Vec<str>) -> Option<Decision> needs { std.sys.Fs } {
     let decisions = pi_blood.coding_agent.settings.read_object(std.path.join(agent, "trust.json")) catch {
-        pi_blood.coding_agent.settings.InvalidSetting { message } => { warnings.push(message); return .Some(false) },
+        pi_blood.coding_agent.settings.InvalidSetting { message } => { warnings.push(message); return .Some(Decision { path: cwd.clone(), is_trusted: false }) },
     }
     let dir = (try std.sys.Fs.resolve(cwd)).ok()?
     for path in pi_blood.coding_agent.context.ancestors(dir) {
-        if decisions.get_view(path) is .Some(entry) { return .Some(entry.as_bool() ?? false) }
+        let .Some(entry) = decisions.get_view(path) else { continue }
+        if entry is .Null { continue }
+        return .Some(Decision { path: path.clone(), is_trusted: entry.as_bool() ?? false })
     }
     .None
 }
 
+pub fn saved_decision(agent: str, cwd: str, mut warnings: Vec<str>) -> Option<bool> needs { std.sys.Fs } {
+    if nearest_decision(agent, cwd, mut warnings) is .Some(decision) { .Some(decision.is_trusted) } else { .None }
+}
+
 pub fn save_decision(agent: str, cwd: str, trusted: bool) needs { std.sys.Fs } fails { pi_blood.coding_agent.settings.InvalidSetting, std.sys.IoError } {
-    pi_blood.coding_agent.settings.write_setting(std.path.join(agent, "trust.json"), std.sys.Fs.resolve(cwd)?, .Bool(trusted))?
+    pi_blood.coding_agent.settings.write_entry(std.path.join(agent, "trust.json"), std.sys.Fs.resolve(cwd)?, .Bool(trusted))?
+}
+
+/// Trusts the directory above `cwd` with all that it holds; `cwd` itself then needs no decision.
+pub fn trust_parent(agent: str, cwd: str) needs { std.sys.Fs } fails { pi_blood.coding_agent.settings.InvalidSetting, std.sys.IoError } {
+    let dir = std.sys.Fs.resolve(cwd)?
+    let file = std.path.join(agent, "trust.json")
+    pi_blood.coding_agent.settings.write_entry(file, std.path.parent(dir) ?? dir.clone(), .Bool(true))?
+    pi_blood.coding_agent.settings.write_entry(file, dir, .Null)?
 }

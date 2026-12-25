@@ -1,0 +1,172 @@
+/// `/trust`, and the question at the start about a project that no decision is saved for.
+namespace pi_blood.coding_agent.interactive
+
+/// What `/trust` tells about the project. `file_dir` is its directory as the decisions name it.
+priv struct TrustView {
+    priv cwd: str = "",
+    priv file_dir: str = "",
+    priv saved: Option<pi_blood.coding_agent.trust.Decision> = .None,
+    priv is_trusted: bool = false,
+}
+
+priv const TRUST: str = "yes"
+priv const TRUST_PARENT: str = "parent"
+priv const DISTRUST: str = "no"
+/// Only for this run.
+priv const TRUST_ONCE: str = "once"
+
+/// Each answer with what it stands for. `is_start` adds those that nothing is saved of.
+priv fn trust_answers(dir: str, is_start: bool) -> Vec<(str, str)> {
+    let answers: Vec<(str, str)> = [("Trust", TRUST)]
+    if folder_above(dir) is .Some(parent) { answers.push(("Trust the folder above ($parent)", TRUST_PARENT)) }
+    if is_start { answers.push(("Trust (only this time)", TRUST_ONCE)) }
+    answers.push(("Do not trust", DISTRUST))
+    if is_start { answers.push(("Do not trust (only this time)", "")) }
+    answers
+}
+
+priv fn trust_dialog(c: pi_blood.coding_agent.conversation.Conversation) -> Dialog needs { std.sys.Fs } {
+    let warnings: Vec<str> = []
+    let dir = (try std.sys.Fs.resolve(c.cwd())).ok() ?? c.cwd()
+    let saved = pi_blood.coding_agent.trust.nearest_decision(c.store().agent_dir, dir, mut warnings)
+    let d = choice_dialog(.Trust, "Project trust", trust_answers(dir, false), .Quietly)
+    d.trust = TrustView { cwd: c.cwd(), file_dir: dir, saved, is_trusted: c.settings.trusted }
+    for i in 0..d.values.len() { if is_saved_answer(d.trust, d.values[i]) { d.picker.select(i) } }
+    d
+}
+
+priv fn folder_above(dir: str) -> Option<str> { (try std.path.parent(dir)).ok() }
+
+priv fn is_saved_answer(t: TrustView, answer: str) -> bool {
+    let .Some(saved) = t.saved else { return false }
+    match answer {
+        "yes" => saved.is_trusted && saved.path == t.file_dir,
+        "parent" => saved.is_trusted && folder_above(t.file_dir) == Option<str>.Some(saved.path.clone()),
+        _ => !saved.is_trusted && saved.path == t.file_dir,
+    }
+}
+
+priv fn trust_word(is_trusted: bool) -> str { if is_trusted { "trusted" } else { "not trusted" } }
+
+/// The answer and the directory that it is saved for. Returns what to tell the user.
+priv fn run_trust_command(c: pi_blood.coding_agent.conversation.Conversation, answer: str, reporter: Reporter) -> str
+    needs { std.sys.Fs, terminal.TermWakeSys }
+    fails { pi_blood.coding_agent.conversation.ConversationError, std.sys.IoError }
+{
+    if answer.is_empty() {
+        send_update(reporter, .Open(trust_dialog(c)))
+        return ""
+    }
+    save_trust(c.store().agent_dir, c.cwd(), answer) catch {
+        pi_blood.coding_agent.settings.InvalidSetting { message } => fail refusal(message),
+        _ => ?,
+    }
+    "Saved: the project is ${trust_word(answer != DISTRUST)}, from the next start on"
+}
+
+priv fn save_trust(agent: str, cwd: str, answer: str) needs { std.sys.Fs } fails { pi_blood.coding_agent.settings.InvalidSetting, std.sys.IoError } {
+    match answer {
+        "yes" => pi_blood.coding_agent.trust.save_decision(agent, cwd, true)?,
+        "parent" => pi_blood.coding_agent.trust.trust_parent(agent, cwd)?,
+        _ => pi_blood.coding_agent.trust.save_decision(agent, cwd, false)?,
+    }
+}
+
+priv fn trust_panel(mut p: Page, d: Dialog) {
+    let saved = if d.trust.saved is .Some(decision) {
+        let from = if decision.path == d.trust.file_dir { "" } else { "from " }
+        "${trust_word(decision.is_trusted)} ($from${decision.path})"
+    } else { "none" }
+    p.rule()
+    p.blank()
+    p.title(d.picker.title, 1)
+    p.text(d.trust.cwd, "muted", 1)
+    p.blank()
+    p.text("Saved decision: $saved", "muted", 1)
+    p.text("This session: ${trust_word(d.trust.is_trusted)}", "muted", 1)
+    p.blank()
+    for i in 0..d.values.len() {
+        let mark = if is_saved_answer(d.trust, d.values[i]) { "✓ " } else { "  " }
+        let text = d.picker.items[i].text.clone()
+        if i == d.picker.position() { p.text("→ $mark$text", "accent", 1) } else {
+            p.wrapped([part("  $mark", p.theme.style("accent")), part(text, p.theme.style("text"))], 1)
+        }
+    }
+    p.blank()
+    choice_keys(mut p, "save")
+    p.blank()
+    p.rule()
+}
+
+/// The question while it is on screen.
+priv struct TrustQuestion {
+    priv dialog: Dialog,
+    priv keys: Keybindings,
+    priv theme: pi_blood.coding_agent.theme.Theme,
+    priv answer: str = "",
+}
+
+priv fn trust_question(cwd: str, dir: str) -> Dialog {
+    let question = "Trust this project?\n$cwd\n\nThen pi_blood uses the settings, skills, prompts, themes and MCP servers in its .pi directory, and those servers run as programs."
+    choice_dialog(.Trust, question, trust_answers(dir, true), .Quietly)
+}
+
+/// Asks before anything of the project in `cwd` is used, and saves the answer where it is for good.
+/// Returns whether the project is trusted this once.
+pub fn ask_about_trust(agent: str, cwd: str, settings: pi_blood.coding_agent.settings.Settings) -> bool
+    needs { Terminal, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { pi_blood.coding_agent.settings.InvalidSetting, std.sys.IoError }
+{
+    // What is wrong with these is told when the view opens.
+    let warnings: Vec<str> = []
+    let keys = load_keybindings(agent, mut warnings)
+    let places = pi_blood.coding_agent.theme.Places { agent: agent.clone(), project: .None, configured: settings.themes.clone(), given: [], only_given: false }
+    let themes = pi_blood.coding_agent.theme.load_themes(places, settings.theme, mut warnings)
+    themes.light = pi_blood.coding_agent.theme.background_is_light(std.sys.Env.var("COLORFGBG") ?? "") ?? false
+    let q = TrustQuestion { dialog: trust_question(cwd, std.sys.Fs.resolve(cwd)?), keys, theme: themes.current() }
+    show_trust_question(mut q)
+    if q.answer == TRUST_ONCE { return true }
+    if !q.answer.is_empty() { save_trust(agent, cwd, q.answer)? }
+    false
+}
+
+priv fn show_trust_question(mut q: TrustQuestion) needs { Terminal, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let wake = terminal.WakeChannel.open()
+    let updates = std.sync.Channel.new<Update>(1)
+    let config = tui.RunConfig {}
+    let caps = terminal.caps_from_env()
+    let runtime = tui.Runtime.new<Update>(80, 24, ui.tokens.Theme.Dark, caps, config)
+    runtime.set_theme(q.theme.widgets(caps.color))
+    let _ = tui.run(
+        mut runtime, mut q, config, wake, updates,
+        { mut q, mut v => draw_trust_question(q, mut v) },
+        { mut _q, move _update => tui.Action.None },
+        { mut q, event, _input => answer_trust(mut q, event) },
+    )
+    std.sync.Channel.close(updates)
+    std.sync.Channel.release(move updates)
+    terminal.WakeChannel.close(move wake)
+}
+
+priv fn draw_trust_question(q: TrustQuestion, mut v: tui.View<Update>) {
+    let rows = trust_question_rows(q, v.width().to_u64(), v.height().to_u64())
+    v.col(tui.Box.fill()) { mut v => for row in rows { draw_header_row(row, mut v) } }
+}
+
+priv fn trust_question_rows(q: TrustQuestion, width: u64, height: u64) -> Vec<Vec<pi_blood.tui.StyledText>> {
+    let p = Page { keys: q.keys.clone(), theme: q.theme.clone(), width, height }
+    choice_panel(mut p, q.dialog)
+    p.rows
+}
+
+priv fn answer_trust(mut q: TrustQuestion, event: terminal.Event) -> tui.Action {
+    let .Key { code, mods, kind, .. } = event else { return .Redraw }
+    if kind == terminal.KEY_RELEASE { return .None }
+    if is_key(q.keys, "tui.select.cancel", event) { return .Quit }
+    if is_key(q.keys, "tui.select.confirm", event) {
+        q.answer = chosen_value(q.dialog) ?? ""
+        return .Quit
+    }
+    choice_move(mut q.dialog, q.keys, event, tui.KeyEvent { code, mods, kind })
+    .Redraw
+}
