@@ -55,6 +55,7 @@ priv fn resource_commands(c: pi_blood.coding_agent.conversation.Conversation) ->
     for template in c.templates {
         commands.push(CommandInfo { name: template.name.clone(), argument: template.argument_hint.clone() ?? "", description: "${scope_tag(template.origin)}${template.description}" })
     }
+    if !c.settings.enable_skill_commands { return commands }
     for skill in c.skills { commands.push(CommandInfo { name: "skill:${skill.name}", description: "${scope_tag(skill.origin)}${skill.description}" }) }
     commands
 }
@@ -88,6 +89,11 @@ priv fn read_builtin(text: str) -> Option<Typed> {
     let typed = read_command(text)?
     if has_command(builtin_commands(), typed.name) { .Some(typed) } else { .None }
 }
+
+priv fn takes_argument(name: str) -> bool { name is "model" | "thinking" | "export" | "import" | "name" | "compact" | "mcp" }
+
+/// In front of a prompt that reads like a command to the worker.
+priv const AS_PROMPT: str = "\u{1}"
 
 /// The actions that `/hotkeys` lists: those that work in the editor and the transcript.
 priv fn hotkey_actions() -> Vec<str> {
@@ -130,6 +136,8 @@ priv fn submit_command(mut s: ViewState, typed: Typed, delivery: Delivery) -> Re
         let own = s.commands.find_index({ command => command.name == typed.name && command.at.is_some() })
         return if own is .Some(at) { submit_added(mut s, s.commands[at].clone()) } else { submit_text(mut s, delivery) }
     }
+    // So is a command with more than it takes.
+    if !typed.argument.is_empty() && !takes_argument(typed.name) { return submit_text(mut s, delivery) }
     let text = take_line(mut s)
     match typed.name {
         "quit" => .Exit,
@@ -182,17 +190,21 @@ priv fn run_or_wait(mut s: ViewState, text: str) -> Request {
     .Submit(text.clone())
 }
 
-/// Like `run_or_wait`, but without a word, for a dialog that stays open. What waits of the same command
+/// For a dialog that stays open. What waits of the same command
 /// gives way.
 priv fn run_quietly(mut s: ViewState, command: str, argument: str) -> Request {
-    let text = "$command $argument"
+    s.after_turn.retain { waiting => !waiting.starts_with("$command ") }
+    run_silently(mut s, "$command $argument")
+}
+
+/// Like `run_or_wait`, but without a word.
+priv fn run_silently(mut s: ViewState, text: str) -> Request {
     if s.running {
-        s.after_turn.retain { waiting => !waiting.starts_with("$command ") }
-        s.after_turn.push(text)
+        s.after_turn.push(text.clone())
         return .None
     }
     s.running = true
-    .Submit(text)
+    .Submit(text.clone())
 }
 
 priv fn copy_reply(mut s: ViewState) -> Request {
@@ -249,7 +261,7 @@ priv fn run_submission(
     } else if read_builtin(text) is .Some(typed) {
         run_command(conversation, typed, cancel, reporter)
     } else {
-        ended = run_prompts(conversation, queue, [text.clone()], cancel, reporter)
+        ended = run_prompts(conversation, queue, [text.replace(AS_PROMPT, "")], cancel, reporter)
     }
     let how = conversation.with { c => together(c.settings) }
     loop {

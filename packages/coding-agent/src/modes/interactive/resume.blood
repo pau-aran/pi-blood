@@ -1,4 +1,4 @@
-/// `/resume`: the list of saved sessions, and going on in one of them.
+/// `/resume`: finding the saved sessions, and going on in one of them.
 namespace pi_blood.coding_agent.interactive
 
 priv const RENAME: str = "--name"
@@ -7,106 +7,21 @@ priv const DELETE: str = "--delete"
 priv const HERE: str = "--here"
 priv const FORK: str = "--fork"
 
-priv const SESSION_HINTS: [(str, str); 5] = [
-    ("app.session.rename", "rename"), ("app.session.delete", "delete"), ("app.session.toggleSort", "order"),
-    ("app.session.toggleNamedFilter", "named"), ("app.session.togglePath", "paths"),
-]
-
-priv struct SavedSession { priv path: str, priv cwd: str, priv name: str, priv first_message: str, priv messages: u64, priv age: str }
-
-/// What the list shows of the sessions, which come newest first.
-priv struct SessionList {
-    priv all: Vec<SavedSession> = [],
-    /// The file and the directory of the session in use.
-    priv open: str = "",
-    priv here: str = "",
-    priv by_name: bool = false,
-    priv only_named: bool = false,
-    priv with_paths: bool = false,
-    /// The file to delete when the key is pressed again.
-    priv deleting: Option<str> = .None,
-}
-
-priv fn SavedSession.title(x: SavedSession) -> str {
-    if !x.name.is_empty() { x.name.clone() } else if x.first_message.is_empty() { "(empty)" } else { x.first_message.clone() }
-}
-
-/// The items and their files, as the switches of `list` have it.
-priv fn session_items(list: SessionList) -> (Vec<pi_blood.tui.PickerItem>, Vec<str>) {
-    let shown = [saved.clone() for saved in list.all if !list.only_named || !saved.name.is_empty()]
-    if list.by_name { shown.sort_by { a, b => std.text.ascii_lower_str(a.title()).cmp(std.text.ascii_lower_str(b.title())) } }
-    let items: Vec<pi_blood.tui.PickerItem> = []
-    for saved in shown {
-        let detail = "${saved.messages} ${if saved.messages == 1 { "message" } else { "messages" }} · ${saved.age}"
-        if saved.cwd != list.here { detail.push(" · ${saved.cwd}") }
-        if list.with_paths { detail.push(" · ${saved.path}") }
-        items.push(pi_blood.tui.PickerItem { text: saved.title(), detail, current: saved.path == list.open })
-    }
-    (items, [saved.path.clone() for saved in shown])
-}
-
-priv fn refresh_sessions(mut d: Dialog) {
-    let before = chosen_value(d)
-    let (items, values) = session_items(d.sessions)
-    d.values = values
-    let again: Option<u64> = if before is .Some(path) { d.values.find_index({ value => value == path }) } else { .None }
-    d.picker.replace(items, again)
-}
-
-/// Returns whether `event` is a key for the list of sessions.
-priv fn session_key(mut s: ViewState, mut d: Dialog, event: terminal.Event, mut request: Request) -> bool {
-    let armed = std.mem.take(mut d.sessions.deleting)
-    if is_key(s.keys, "app.session.togglePath", event) {
-        d.sessions.with_paths = !d.sessions.with_paths
-    } else if is_key(s.keys, "app.session.toggleSort", event) {
-        d.sessions.by_name = !d.sessions.by_name
-    } else if is_key(s.keys, "app.session.toggleNamedFilter", event) {
-        d.sessions.only_named = !d.sessions.only_named
-    } else if is_key(s.keys, "app.session.rename", event) {
-        let .Some(path) = chosen_value(d) else { return true }
-        let input = tui.TextInputState.single_line()
-        for saved in d.sessions.all { if saved.path == path { let _ = input.insert(saved.name) } }
-        d.picker.question = .Some(pi_blood.tui.Question { label: "Name", input })
-        return true
-    } else if is_key(s.keys, "app.session.delete", event) || (d.picker.query.is_empty() && is_key(s.keys, "app.session.deleteNoninvasive", event)) {
-        let .Some(path) = chosen_value(d) else { return true }
-        if path == d.sessions.open { return true }
-        if armed != .Some(path.clone()) {
-            d.sessions.deleting = .Some(path.clone())
-            return true
-        }
-        d.sessions.all.retain { saved => saved.path != path }
-        request = run_or_wait(mut s, "/resume $DELETE $path")
-    } else {
-        return false
-    }
-    refresh_sessions(mut d)
-    true
-}
-
-/// The worker does the same to the file.
-priv fn rename_session(mut s: ViewState, mut d: Dialog, name: str, mut request: Request) {
-    let .Some(path) = chosen_value(d) else { return }
-    if name.is_empty() { return }
-    for saved in mut d.sessions.all { if saved.path == path { saved.name = name.clone() } }
-    refresh_sessions(mut d)
-    request = run_or_wait(mut s, "/resume $RENAME $path\n$name")
-}
-
-/// Returns what to tell the user; nothing when a dialog opens.
+/// Without an argument it opens the list. Returns what to tell the user.
 priv fn run_resume_command(mut c: pi_blood.coding_agent.conversation.Conversation, argument: str, reporter: Reporter) -> str
     needs { pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, terminal.TermWakeSys }
     fails { pi_blood.coding_agent.conversation.ConversationError, pi_blood.ai.provider.SetupError, std.sys.IoError, pi_blood.coding_agent.session.BadSession }
 {
     if argument.is_empty() {
-        let list = saved_sessions(c)?
-        if list.all.is_empty() { fail refusal("There are no saved sessions") }
-        let (items, values) = session_items(list)
-        send_update(reporter, .Open(Dialog { sessions: list, ..new_dialog(.Sessions, pi_blood.tui.new_picker("Sessions", items), values) }))
+        send_update(reporter, .Open(session_dialog(saved_sessions(c)?)))
         return ""
     }
     if after_flag(argument, DELETE) is .Some(path) {
-        pi_blood.coding_agent.session.delete(path)?
+        let problem = ""
+        let is_trashed = pi_blood.coding_agent.session.delete(path) catch {
+            std.sys.IoError { kind, .. } => { problem = kind.message(); false },
+        }
+        send_update(reporter, .Deleted { path, is_trashed, problem })
         return ""
     }
     if after_flag(argument, RENAME) is .Some(rest) {
@@ -121,10 +36,6 @@ priv fn run_resume_command(mut c: pi_blood.coding_agent.conversation.Conversatio
     }
     let here = after_flag(argument, HERE)
     let path = here.clone() ?? argument.clone()
-    if !path.contains("/") {
-        let .Some(found) = c.store().find(c.cwd(), path)? else { fail refusal("No session matches \"$path\"") }
-        path = found.path
-    }
     let home = pi_blood.coding_agent.session.read(path)?.cwd
     if here.is_none() && !std.sys.Fs.exists(home)? {
         send_update(reporter, .Open(missing_directory_dialog(path, home, c.cwd())))
@@ -133,31 +44,24 @@ priv fn run_resume_command(mut c: pi_blood.coding_agent.conversation.Conversatio
     let cwd: Option<str> = if here.is_some() { .Some(c.cwd()) } else { .None }
     if c.go(.Resume { path, cwd })?.cancelled { return CALLED_OFF }
     show_session(c, reporter)
-    "Continuing the session in ${c.cwd()}"
+    if here.is_some() { "Continuing the session in ${c.cwd()}" } else { "Continuing the session" }
 }
 
+/// Those of every directory, newest first.
 priv fn saved_sessions(c: pi_blood.coding_agent.conversation.Conversation) -> SessionList needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
-    let now = std.sys.Clock.wall().ns
-    let found_sessions: Vec<(i64, SavedSession)> = []
-    let open = c.history().file() ?? ""
-    for found in c.store().all()? {
+    let store = c.store()
+    let all: Vec<SavedSession> = []
+    for found in store.all()? {
         let .Some(p) = found.preview() else { continue }
-        if p.message_count == 0 && p.name.is_none() && found.path != open { continue }
-        found_sessions.push((p.active, SavedSession {
-            path: found.path.clone(), cwd: found.cwd.clone(), name: p.name.clone() ?? "", first_message: p.first_message.clone(),
-            messages: p.message_count, age: age(now / 1_000_000_000 - p.active / 1000),
-        }))
+        all.push(SavedSession {
+            path: found.path.clone(), id: found.id.clone(), cwd: found.cwd.clone(), is_here: store.holds(c.cwd(), found), parent: p.parent.clone(),
+            name: p.name.clone() ?? "", first_message: p.first_message.clone(), text: one_spaced(std.text.ascii_lower_str(p.text)), messages: p.message_count, active: p.active,
+        })
     }
-    found_sessions.sort_by { a, b => b.0.cmp(a.0) }
-    let all = [saved.1.clone() for saved in found_sessions]
-    SessionList { all, open, here: c.cwd() }
-}
-
-priv fn age(seconds: i64) -> str {
-    if seconds < 60 { return "just now" }
-    if seconds < 3600 { return "${seconds / 60} min ago" }
-    if seconds < 86_400 { return "${seconds / 3600} h ago" }
-    "${seconds / 86_400} d ago"
+    // This keeps the order of those that are as old.
+    all.sort_by { a, b => b.active.cmp(a.active) }
+    let home = provide { std.sys.Env.Fixed(c.env.clone()) } { pi_blood.coding_agent.conversation.home() }
+    SessionList { all, open: c.history().file() ?? "", home, now: std.sys.Clock.wall().ns / 1_000_000 }
 }
 
 /// Names the session in the file `path`, which can be the one in use.

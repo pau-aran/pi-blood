@@ -265,7 +265,6 @@ pub fn start(
     let context_paths = overrides.paths.clone()
     for file in files { context_paths.push(file.path.clone()) }
     let prompt = pi_blood.coding_agent.context.PromptParts { files, skills: skills.clone(), custom: overrides.replace, append: overrides.append }
-    if !settings.enable_skill_commands { skills = [] }
     Conversation {
         context_paths, issues, owned, packages,
         auto_compact: budget.enabled, auto_retry: settings.retry.enabled,
@@ -433,7 +432,7 @@ priv fn Conversation.run_turns(
         // `switch_session` may have changed the directory since the last run.
         pi_blood.coding_agent.mcp.Mcp.enter(c.cwd, c.settings.trusted)
         adopt_servers()
-        let offer = pi_blood.coding_agent.mcp.Mcp.offer(c.messages.view_of(), c.session.told().tool_names(), cancel)
+        let offer = pi_blood.coding_agent.mcp.Mcp.offer(c.messages.view_of(), c.session.told().tool_names(), has_tool(c.tools.view_of(), pi_blood.coding_agent.codemode.NAME), cancel)
         for problem in offer.problems { report(.Problem(problem.clone())) }
         c.tell_system(.Some(offer.clone()), report)?
         let reason = if retries { "retry" } else if drafts.any({ draft => draft is .User(_) }) { "user" } else { "continuation" }
@@ -538,6 +537,8 @@ priv fn Conversation.run_round(
     // Messages that extensions have changed at the last moment, with their places.
     let changes: Vec<(u64, pi_blood.ai.message.Message)> = []
     let system = c.forced_text(offer) ?? c.system_text(offer)
+    let available = c.offered_tools(offer)
+    let scripts = c.scripts(offer)
     let session_id = c.session.id.clone()
     let cache: pi_blood.ai.provider.CacheUse = if c.registry.env_of(if to is .Ok(target) { target.model.provider.clone() } else { c.model.provider.clone() }).get("PI_CACHE_RETENTION") == .Some("long") { .Long } else { .Short }
     let messages = std.mem.take(mut c.messages)
@@ -554,18 +555,30 @@ priv fn Conversation.run_round(
             { history, emit =>
                 if asked { end_of_round() } else {
                     asked = true
-                    let available = c.tools.clone()
-                    available.append_cloned(offer.tools)
-                    if loose { available = pi_blood.ai.loose_tools.of(available) }
-                    let reply = asked_openly(c, to, system, shown.clone() ?? history.clone(), available, session_id, cache, cancel, emit)
+                    let tools = if loose { pi_blood.ai.loose_tools.of(available) } else { available.clone() }
+                    let reply = asked_openly(c, to, system, shown.clone() ?? history.clone(), tools, session_id, cache, cancel, emit)
                     loose = loose || reply.loose_tools
                     reply
                 }
             },
-            { call => order_of(call, c.cwd, c.tools.view_of(), offer.tools.view_of()) },
+            { call => if scripts.is_on && only_for_scripts(call.name, scripts.catalog, offer) { .Refused { reason: pi_blood.coding_agent.codemode.direct_call_error(call.name) } } else { order_of(call, c.cwd, c.tools.view_of(), offer.tools.view_of()) } },
             { call => vetted(call, toolbox.enabled.view_of(), cancel) },
-            { call, emit => with_reader(reader, call, execute_in(env, call, toolbox, cancel, emit)) },
-            { event =>
+            { call, emit => with_reader(reader, call, execute_in(env, call, toolbox, scripts, cancel, emit)) },
+            { reported =>
+                let event = reported.clone()
+                if event is .Entry(entry) && failure.is_none() {
+                    match try save(mut session, .Custom(entry.clone())) {
+                        .Ok(_) => {
+                            let value = session.entries[session.entries.len() - 1].value.clone()
+                            pi_blood.coding_agent.extensions.Extensions.learn_entry(value)
+                            event = .Entry(value)
+                        },
+                        .Err(e) => {
+                            failure = .Some(e)
+                            cancel.cancel()
+                        },
+                    }
+                }
                 let ended = replied && event is .AssistantEnd(_)
                 replied = replied || event is .AssistantEnd(_)
                 let news = event.clone()
@@ -600,6 +613,11 @@ priv fn Conversation.run_round(
     if loose { c.loose_session = session_id }
     if failure is .Some(e) { fail e }
     stop
+}
+
+/// Whether the model could call the tool in a script but was not offered it.
+priv fn only_for_scripts(name: str, catalog: pi_blood.coding_agent.codemode.Catalog, offer: pi_blood.coding_agent.mcp.Offer) -> bool {
+    !has_tool(offer.tools.view_of(), name) && catalog.tools.any({ tool => tool.name == name && tool.exposure != .Direct })
 }
 
 /// What stands in the way of a call, or else what it has to wait for.
@@ -670,6 +688,8 @@ priv enum Record {
     Model { provider: str, id: str },
     Thinking { level: pi_blood.ai.message.ThinkingLevel },
     Name { name: str },
+    /// Data that only a tool or an extension knows how to read, as an entry with `customType` and `data`.
+    Custom { entry: std.json.Value },
     Label { target: str, label: Option<str> },
     BranchSummary { from: str, summary: str, details: std.json.Value, usage: std.json.Value },
     /// An entry of a kind that extensions add.
@@ -689,6 +709,7 @@ priv fn save(mut session: pi_blood.coding_agent.session.Session, record: Record)
             .Model { provider, id } => session.append_model_change(provider, id)?,
             .Thinking(level) => session.append_thinking_change(level)?,
             .Name(name) => session.append_session_info(name)?,
+            .Custom(entry) => session.append_custom(pi_blood.mcp.text_field(entry, "customType"), entry.get("data") ?? .Null)?,
             .Label { target, label } => session.append_label(target, label)?,
             .BranchSummary { from, summary, details, usage } => session.append_branch_summary(from, summary, details, usage)?,
             .Own { kind, fields } => session.append_fields(kind, fields)?,
@@ -774,6 +795,7 @@ priv fn all_tools() -> Vec<pi_blood.ai.message.ToolSpec> {
         pi_blood.coding_agent.grep_tool.spec(),
         pi_blood.coding_agent.find_tool.spec(),
         pi_blood.coding_agent.ls_tool.spec(),
+        pi_blood.coding_agent.codemode.spec(),
     ]
 }
 
@@ -798,7 +820,29 @@ priv fn has_tool(enabled: [pi_blood.ai.message.ToolSpec], name: str) -> bool {
 }
 
 /// `execute` for a task of its own, where the system `Env` is out of reach.
-priv fn execute_in(env: std.sys.EnvMap, call: pi_blood.ai.message.ToolCall, tools: Toolbox, cancel: std.tasks.CancelSource, emit: pi_blood.ai.message.Event -> ())
+priv fn execute_in(env: std.sys.EnvMap, call: pi_blood.ai.message.ToolCall, tools: Toolbox, scripts: Scripts, cancel: std.tasks.CancelSource, emit: pi_blood.ai.message.Event -> ())
+    -> Option<pi_blood.ai.message.ToolResult>
+    needs { pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+{
+    if call.name != pi_blood.coding_agent.codemode.NAME || !scripts.is_on { return execute_with(env, call, tools, cancel, emit) }
+    provide { std.sys.Env.Fixed(env.clone()) } {
+        let result = run_script(call, tools, scripts, cancel, { nested, stop, emit => execute_nested(env, nested, tools, stop, emit) }, emit)
+        .Some(judged(call, move result, cancel))
+    }
+}
+
+/// Runs what a script calls, if extensions let it.
+priv fn execute_nested(env: std.sys.EnvMap, asked: pi_blood.ai.message.ToolCall, tools: Toolbox, cancel: std.tasks.CancelSource, emit: pi_blood.ai.message.Event -> ())
+    -> Option<pi_blood.ai.message.ToolResult>
+    needs { pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process }
+{
+    let reachable = for_tools(tools)
+    let prepared = vetted(asked, reachable.enabled.view_of(), cancel)
+    if prepared.refusal is .Some(reason) { return .Some(asked.text_result(reason, true, now_ms())) }
+    execute_with(env, prepared.changed.clone() ?? asked, reachable, cancel, emit)
+}
+
+priv fn execute_with(env: std.sys.EnvMap, call: pi_blood.ai.message.ToolCall, tools: Toolbox, cancel: std.tasks.CancelSource, emit: pi_blood.ai.message.Event -> ())
     -> Option<pi_blood.ai.message.ToolResult>
     needs { pi_blood.coding_agent.extensions.Extensions, pi_blood.coding_agent.mcp.Mcp, std.sys.Clock, std.sys.Fs, std.sys.Process }
 {

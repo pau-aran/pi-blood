@@ -1,6 +1,16 @@
 /// The tools of extensions, and what extensions do to the calls and the requests of others.
 namespace pi_blood.coding_agent.conversation
 
+/// The same with the tools besides that other tools may call.
+priv fn for_tools(tools: Toolbox) -> Toolbox {
+    let enabled: Vec<pi_blood.ai.message.ToolSpec> = []
+    for spec in tools.enabled { if !(owner_of(tools.owned, spec.name) is .Some(owner) && pi_blood.coding_agent.extensions.text_in(owner.tool.definition, "exposure") == "model-only") { enabled.push(spec.clone()) } }
+    for item in tools.owned {
+        if item.tool.is_for_scripts() && !has_tool(enabled.view_of(), item.tool.spec.name) { enabled.push(item.tool.spec.clone()) }
+    }
+    Toolbox { enabled, ..tools.clone() }
+}
+
 priv fn owner_of(owned: Vec<pi_blood.coding_agent.extensions.Owned>, name: str) -> Option<pi_blood.coding_agent.extensions.Owned> {
     for item in owned { if item.tool.spec.name == name { return .Some(item.clone()) } }
     .None
@@ -11,7 +21,9 @@ priv fn vetted(call: pi_blood.ai.message.ToolCall, enabled: [pi_blood.ai.message
     let current = fitted(call, enabled) ?? call.clone()
     let prepared = pi_blood.agent.Prepared {}
     for at in pi_blood.coding_agent.extensions.Extensions.listeners("tool_call") {
-        let event = pi_blood.coding_agent.extensions.event("tool_call", [("toolName", .Str(current.name.clone())), ("toolCallId", .Str(current.id.clone())), ("input", current.arguments.clone())])
+        let fields: Vec<(str, std.json.Value)> = [("toolName", .Str(current.name.clone())), ("toolCallId", .Str(current.id.clone())), ("input", current.arguments.clone())]
+        if current.parent is .Some(parent) { fields.push(("parentToolCallId", .Str(parent.clone()))) }
+        let event = pi_blood.coding_agent.extensions.event("tool_call", fields)
         match pi_blood.coding_agent.extensions.Extensions.send(at, event, cancel, { _, _ => .None }) {
             .Refused(reason) => {
                 prepared.refusal = .Some("Extension failed, blocking execution: $reason")
@@ -39,6 +51,7 @@ priv fn judged(call: pi_blood.ai.message.ToolCall, move result: pi_blood.ai.mess
     if pi_blood.coding_agent.extensions.Extensions.listeners("tool_result").is_empty() { return result }
     let whole = pi_blood.coding_agent.message_json.to_value(.ToolResult(result.clone()))
     let fields: Vec<(str, std.json.Value)> = [("toolName", .Str(call.name.clone())), ("toolCallId", .Str(call.id.clone())), ("input", call.arguments.clone()), ("isError", .Bool(result.is_error))]
+    if call.parent is .Some(parent) { fields.push(("parentToolCallId", .Str(parent.clone()))) }
     for name in ["content", "details", "structuredContent"] { if whole.get_view(name).is_some() { fields.push((name.clone(), pi_blood.coding_agent.extensions.value_in(whole, name))) } }
     let is_changed = false
     let event = pi_blood.coding_agent.extensions.consult(pi_blood.coding_agent.extensions.event("tool_result", fields), cancel) { answer, mut event =>
@@ -104,11 +117,12 @@ priv fn run_nested(parent: pi_blood.ai.message.ToolCall, number: u64, params: st
     let name = pi_blood.coding_agent.extensions.text_in(params, "name")
     // An extension that waits for itself would wait for ever.
     if owner_of(tools.owned, name) is .Some(other) && owner_of(tools.owned, parent.name) is .Some(own) && own.at == other.at { return .Refused("The tool $name belongs to the extension that calls it") }
-    let asked = pi_blood.ai.message.ToolCall { id: "${parent.id}:$number", name: name.clone(), arguments: pi_blood.coding_agent.extensions.value_in(params, "params") }
-    let prepared = vetted(asked, tools.enabled.view_of(), cancel)
+    let asked = pi_blood.ai.message.ToolCall { id: "${parent.id}/$number", name: name.clone(), arguments: pi_blood.coding_agent.extensions.value_in(params, "params"), parent: .Some(parent.id.clone()) }
+    let reachable = for_tools(tools)
+    let prepared = vetted(asked, reachable.enabled.view_of(), cancel)
     let call = prepared.changed.clone() ?? asked
     if prepared.refusal is .Some(reason) { return .Refused(reason) }
-    let .Some(result) = execute(call, tools, cancel) { _ => () } else { return .Refused("Unknown tool: $name") }
+    let .Some(result) = execute(call, reachable, cancel) { _ => () } else { return .Refused("Unknown tool: $name") }
     let whole = result_value(result)
     .Done(pi_blood.coding_agent.extensions.with_field(whole, "isError", .Bool(result.is_error)))
 }
