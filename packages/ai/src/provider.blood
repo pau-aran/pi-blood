@@ -63,12 +63,28 @@ pub fn stream(
     let reply = stream_api(request) { event =>
         for known in steps.follow(event, blank) { on_event(priced(request.model, known))? }
     }?
+    if pi_blood.ai.loose_tools.is_needed(request, reply) {
+        reply = stream_api(Request { tools: pi_blood.ai.loose_tools.of(request.tools), ..request.clone() }) { event =>
+            for known in steps.follow(event, blank) { on_event(priced(request.model, known))? }
+        }?
+        reply.loose_tools = true
+    } else if pi_blood.ai.loose_tools.has_failed(request, reply) {
+        reply.loose_tools = true
+    }
     for event in steps.finish(reply, blank) { on_event(event)? }
     reply.retryable = reply.stop is .Error && (reply.retryable || pi_blood.ai.failure.may_pass(reply.error.clone() ?? ""))
-    set_price(mut reply.usage, request.model)
+    set_price(mut reply.usage, answering_model(request.model, reply))
     reply.thinking = .Some(if request.model.effort(request.thinking) is .Some(effort) { effort.level } else { .Off })
     reply.duration_ms = .Some((std.sys.Clock.now() - started) / 1_000_000)
     reply
+}
+
+/// The model that `reply` is billed as: one that Anthropic put in for `model` has its own price.
+priv fn answering_model(model: Model, reply: pi_blood.ai.message.Assistant) -> Model {
+    let .Some(id) = reply.response_model else { return model.clone() }
+    if !model.fallbacks().any({ name => name == id }) { return model.clone() }
+    let known = provider_model(model.provider, id) ?? model.clone()
+    Model { rates: known.rates, rate_tiers: known.rate_tiers, ..model.clone() }
 }
 
 priv fn stream_api(
@@ -188,7 +204,8 @@ pub fn exchange_from(
     }?
 }
 
-/// As `exchange`, for a reply that is not server-sent events.
+/// As `exchange`, for a reply that is not server-sent events. The first chunk is empty, once the
+/// provider has accepted the request.
 pub fn exchange_bytes(
     request: Request,
     path: str,
@@ -196,7 +213,7 @@ pub fn exchange_bytes(
     body: str,
     on_chunk: [u8] -> bool fails E,
 ) needs { http.Client } fails { Failure, E } {
-    exchange_opened(request, path, headers, body) { chunk => !chunk.is_empty() && on_chunk(chunk)? }?
+    exchange_opened(request, path, headers, body) { chunk => on_chunk(chunk)? }?
 }
 
 /// The first chunk is empty, once the provider has accepted the request.

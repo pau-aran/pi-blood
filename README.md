@@ -126,6 +126,11 @@ Images in prompts and tool results are shown in Kitty, Ghostty, iTerm2 and WezTe
 `terminal.images` (`"kitty"`, `"iterm2"`, `false`) or `PI_IMAGE_PROTOCOL` decides where that is not found out, and
 `terminal.showImages` and `terminal.imageWidthCells` say whether and how wide.
 
+Where the terminal is known to open links (OSC 8), a click on a link, or on the path of a tool, opens it, and the
+address is not written out unless `markdown.showLinkUrls` is on. `terminal.hyperlinks` (`true`, `false`, `"auto"`) goes
+before `PI_HYPERLINKS` (`1`, `0`, `auto`), and that before what is found out. `terminal.trueColor` and `PI_TRUE_COLOR` do
+the same for 24-bit colors; without them the view uses 256.
+
 A paste of more than 10 lines or 1000 characters shows as a marker such as `[paste #1 +50 lines]`; the prompt gets
 the whole text.
 
@@ -434,7 +439,7 @@ variables that count for this provider only. Sign-ins that Pi saved there are le
 
 `pi_blood auth login <provider>` asks for a key and saves it there, readable only by you, and `pi_blood auth logout <provider>`
 removes it. `pi_blood auth check --provider <provider>` prints `ready`, `not_ready` or `invalid` and exits with 0, 1 or 2;
-with `--json` it prints JSON. `pi_blood auth print-api-key --provider <provider>` prints the key. Both take `--model` too.
+with `--json` it prints Pi's JSON, and with `--credentials` the key. `pi_blood auth print-api-key --provider <provider>` prints the key. Both take `--model` too.
 `ANTHROPIC_AUTH_TOKEN` is sent as a bearer token.
 
 `models.json` in the same directory adds servers that speak a known API, and changes built-in providers:

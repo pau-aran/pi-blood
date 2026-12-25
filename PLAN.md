@@ -85,6 +85,9 @@ milestone is done when every documented item in its pages has a test or is liste
   `accept-language`. The `user-agent`, and the names that OpenRouter, NVIDIA and OpenCode are given, are ours.
 - Changing the tools or the system prompt in the middle of a conversation, with `defer_loading` and the placeholder tool
   that Pi sends to Anthropic for it. Nothing here changes them midway without starting the cache anew.
+- Message threads on api.anthropic.com, where a request names the last reply and carries only what is new. Every request
+  here has the whole conversation, which the model reads the same way. `supportsMessageThreads` does nothing.
+- The diagnostics that Pi saves with a reply when it dropped strict schemas or Anthropic dropped thinking.
 
 ### Left out of milestone 9
 
@@ -108,7 +111,7 @@ milestone is done when every documented item in its pages has a test or is liste
 - **Themes.** `system` uses the terminal's 16 colors by their numbers, as Pi does for a terminal that
   answers no queries, instead of building colors from the palette. `scrollbar*`, `searchMatch*` and `export.*` are checked
   but have nothing to color yet: exported pages keep their own style.
-- **Markdown.** Formulas and mermaid diagrams stay as they were written, and links are not terminal hyperlinks (OSC 8).
+- **Markdown.** Formulas and mermaid diagrams stay as they were written.
   Languages without rules of their own have the one color of a code block.
 - **Sessions.** `/resume` lists the sessions of every directory together, those of this one without a path, instead of
   switching between the two with a key. Deleting one removes the file; there is no `trash`.
