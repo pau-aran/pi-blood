@@ -105,7 +105,7 @@ In a terminal, `pi_blood` opens the interactive view and asks the prompt, if the
 | Up, Down | Move, and past the first or last line go through the prompts sent before |
 | Tab | Complete the command or path before the cursor |
 | Escape | Cancel the turn and kill the running command; twice in an empty editor opens `/tree`, or what `doubleEscapeAction` says |
-| Ctrl-C | Clear the editor, or cancel if it is empty; twice in a row exits |
+| Ctrl-C | Clear the editor; twice within half a second exits |
 | Ctrl-D | Exit when the editor is empty |
 | Ctrl-X | Copy the last reply |
 | Ctrl-L | Choose a model; Ctrl-P and Ctrl-Shift-P go to the next and the previous one |
@@ -116,6 +116,11 @@ In a terminal, `pi_blood` opens the interactive view and asks the prompt, if the
 | Ctrl-V | Paste an image or text. An image shows as the path of a file, and is sent with the prompt while that is in it; needs `wl-paste`, `xclip`, `xsel` or `pbpaste` |
 | Ctrl-Z | Suspend; `fg` in the shell goes on. The turn stops meanwhile, but not the commands it runs |
 | Page Up, Page Down, mouse wheel | Scroll; Ctrl-Home and Ctrl-End go to the ends, Ctrl-Up and Ctrl-Down to a prompt |
+
+Below the editor are the directory, the git branch and the session's name, then the tokens sent (`↑`), received (`↓`),
+read from the cache (`R`) and written to it (`W`), the share of the last request that the cache had (`CH`), the cost, and
+how full the context is: a warning color above 70%, an error color above 90%, and `?` after a compaction until the next
+reply. On the right are the model and its thinking level, and its provider if there are models of several.
 
 Images in prompts and tool results are shown in Kitty, Ghostty, iTerm2 and WezTerm, and elsewhere as a line of text.
 `terminal.images` (`"kitty"`, `"iterm2"`, `false`) or `PI_IMAGE_PROTOCOL` decides where that is not found out, and
@@ -185,7 +190,7 @@ and other inks from Blood's `ui.tokens`.
 `--use-theme` or the `theme` setting picks `dark`, `light` or a theme of yours; `light/dark` follows the terminal's background. Themes are files in
 [Pi's format](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/themes.md), read
 from `themes/` in the agent directory, `.pi/themes/` in a trusted project and the `themes` setting. One
-that cannot be used is reported at startup and by `/reload`.
+that cannot be used is reported at startup and by `/reload`. Saving the file of the theme in use changes the view at once.
 
 With `-p`, the reply streams to stdout; tool calls and errors go to stderr. Ctrl-C aborts the turn
 and kills the running command. In both modes SIGTERM, SIGHUP and closing the terminal do that too,
