@@ -168,6 +168,7 @@ and answers any other with an error:
 - `get_state`, `get_messages`, `get_last_assistant_text`, `get_session_stats`
 - `new_session`, `switch_session`, `fork`, `clone`, `set_session_name`
 - `get_fork_messages`, `get_entries`, `get_tree`, `export_html`
+- `get_commands`, for the prompt templates and skills
 - `bash`, `abort_bash`
 
 An `abort` lets queued messages go on; send `clear_queue` first to keep them back. Messages can have
