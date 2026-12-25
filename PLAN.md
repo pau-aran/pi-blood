@@ -113,10 +113,9 @@ milestone is done when every documented item in its pages has a test or is liste
   but have nothing to color yet: exported pages keep their own style.
 - **Markdown.** Formulas and mermaid diagrams stay as they were written.
   Languages without rules of their own have the one color of a code block.
-- **Sessions.** `/resume` lists the sessions of every directory together, those of this one without a path, instead of
-  switching between the two with a key. Deleting one removes the file; there is no `trash`.
-- **Settings.** `/settings` has only settings that something here reads. The others of Pi are for features that are
-  not there, such as mermaid diagrams, cache warming and packages.
+- **Settings.** `/settings` has only settings that something here reads. Missing are `showHardwareCursor`, `outputPad`, `terminal.clearOnShrink`,
+  `transport`, `sessionShareDestination`, `cacheWarming`, `markdown.mermaid`, `collapseChangelog`, `warnings`, `notices` and
+  the `fullscreen*` ones but for what is printed at the end and the mouse wheel, whose `auto` is 3 lines without getting faster. A change during a turn counts from its end on.
 - **Images.** None in regular mode, where the view does not know its place on the screen. None inside tmux, screen or Zellij, unless forced: they do not pass them on. iTerm2 cannot show part of an
   image, so one that is partly scrolled off is blank. Only the first frame of an animation is sent to Kitty.
 

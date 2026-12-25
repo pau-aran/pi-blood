@@ -10,26 +10,120 @@ priv fn save_session(dir: str, cwd: str, text: str) -> str
     saved.path
 }
 
-test "/resume lists the sessions, renames, deletes and opens them" {
+/// Four sessions, newest first: a copy of the last one, one of another directory, one with a name, and the oldest.
+priv fn four_sessions() -> SessionList {
+    SessionList {
+        now: 100 * 86_400_000, open: "/s/1", home: "/home/me",
+        all: [
+            SavedSession { path: "/s/4", id: "id-four", cwd: "/work", parent: .Some("/s/1"), first_message: "fork", text: "fork it", messages: 2, active: 100 * 86_400_000 - 120_000 },
+            SavedSession { path: "/s/3", id: "id-three", cwd: "/home/me/other", is_here: false, first_message: "elsewhere", text: "elsewhere", messages: 1, active: 99 * 86_400_000 },
+            SavedSession { path: "/s/2", id: "id-two", cwd: "/work", name: "Parser", first_message: "fix the bug", text: "fix the bug please", messages: 3, active: 80 * 86_400_000 },
+            SavedSession { path: "/s/1", id: "id-one", cwd: "/work", first_message: "write\ndocs", text: "write docs about the parser", messages: 4, active: 40 * 86_400_000 },
+        ],
+    }
+}
+
+priv fn resume_screen() -> Screen {
+    let screen = open_screen(100, 30)
+    apply_update(mut screen.state, .Open(session_dialog(four_sessions())))
+    redraw(mut screen)
+    screen
+}
+
+/// The files of the sessions on screen, from top to bottom.
+priv fn files_shown(screen: Screen) -> Vec<str> {
+    let .Some(d) = screen.state.dialog else { return [] }
+    [d.values[i].clone() for i in d.picker.matches()]
+}
+
+test "/resume lists the sessions of the directory with copies below theirs" {
+    let screen = resume_screen()
+    let title = "Resume Session (Current Folder)${" ".repeat(18)}◉ Current Folder | ○ All  Name: All  Sort: Threaded\n"
+    assert screen.app.contains("\n\n$title")
+    assert screen.app.contains("\ntab scope · re:<pattern> regex · \"phrase\" exact\nctrl+s sort · ctrl+n named · ctrl+d delete · ctrl+p path (off) · ctrl+r rename\n\n>\n\n")
+    assert screen.app.contains("\n› write docs${" ".repeat(83)}4 2mo\n     └─ fork${" ".repeat(84)}2 2m\n  Parser${" ".repeat(88)}3 2w\n\n")
+    let _ = send_keys(mut screen, "\t")
+    assert screen.app.contains("Resume Session (All)") && screen.app.contains("○ Current Folder | ◉ All")
+    assert files_shown(screen) == ["/s/1", "/s/4", "/s/3", "/s/2"] && screen.app.contains("~/other 1 1d\n")
+    let _ = send_keys(mut screen, "\u{10}")
+    assert screen.app.contains("ctrl+p path (on)") && screen.app.contains(" /s/3 ~/other 1 1d\n")
+}
+
+test "sessions can be ordered by time and by match, and those without a name left out" {
+    let screen = resume_screen()
+    let _ = send_keys(mut screen, "\u{13}")
+    assert screen.app.contains("Sort: Recent") && files_shown(screen) == ["/s/4", "/s/2", "/s/1"]
+    let _ = send_keys(mut screen, "parser")
+    assert files_shown(screen) == ["/s/2", "/s/1"]
+    let _ = send_keys(mut screen, "\u{13}")
+    assert screen.app.contains("Sort: Fuzzy") && files_shown(screen) == ["/s/2", "/s/1"]
+    let _ = send_keys(mut screen, "\u{15}\u{e}")
+    assert screen.app.contains("Name: Named") && files_shown(screen) == ["/s/2"]
+    let _ = send_keys(mut screen, "nothing")
+    assert screen.app.contains("  No session with a name in this directory. ctrl+n shows all, and tab those of other directories\n")
+}
+
+priv fn found_in(list: SessionList, query: str) -> Vec<str> { [list.all[i].path[3..].clone() for (i, _) in sessions_shown(list, query)] }
+
+test "sessions are searched for words, phrases and patterns" {
+    let list = four_sessions()
+    list.is_all = true
+    list.order = .Relevance
+    assert found_in(list, "the bug") == ["2"]
+    assert found_in(list, "\"the bug\"") == ["2"] && found_in(list, "\"bug the\"").is_empty()
+    assert found_in(list, "\"bug").is_empty()
+    assert found_in(list, "parser") == ["2", "1"]
+    // Letters that are only in order count in names and directories, not in what was said.
+    assert found_in(list, "prsr") == ["2"] && found_in(list, "wrte").is_empty()
+    assert found_in(list, "ID-ONE") == ["1"] && found_in(list, "other") == ["3"]
+    assert found_in(list, "re:^FIX|docs") == ["2", "1"] && found_in(list, "re:").is_empty() && found_in(list, "re:(").is_empty()
+}
+
+test "a session is deleted when Enter confirms it, but not the one in use" {
+    let screen = resume_screen()
+    let _ = send_keys(mut screen, "\u{4}")
+    assert screen.app.contains("\nThe session in use cannot be deleted\n\n")
+    let _ = send_keys(mut screen, "\u{1b}[B\u{4}")
+    assert screen.app.contains("\nDelete this session? enter confirm · escape/ctrl+c cancel\n")
+    // Other keys do nothing until then.
+    assert send_keys(mut screen, "x\u{1b}[B\u{1b}[27u") == []
+    assert !screen.app.contains("Delete this session?") && files_shown(screen).len() == 3
+    assert send_keys(mut screen, "\u{4}\r") == [Request.Submit("/resume --delete /s/4")]
+    apply_update(mut screen.state, .Deleted { path: "/s/4", is_trashed: false, problem: "" })
+    apply_update(mut screen.state, .TurnDone)
+    redraw(mut screen)
+    assert screen.app.contains("\nThe session is deleted\n") && files_shown(screen) == ["/s/2", "/s/1"]
+    // What is said goes after a while.
+    assert has_note(screen.state)
+    screen.state.now_ns += 2_000_000_000
+    time_note(mut screen.state)
+    assert !has_note(screen.state)
+}
+
+test "a session gets a name on a screen of its own" {
+    let screen = resume_screen()
+    let _ = send_keys(mut screen, "\u{1b}[B\u{1b}[B\u{12}")
+    assert screen.app.contains("\n Rename Session\n\n> Parser\n\n enter to save · escape/ctrl+c to cancel\n\n")
+    assert send_keys(mut screen, "\u{15}\r") == [] && screen.app.contains("Rename Session")
+    assert send_keys(mut screen, "Lexer\r") == [Request.Submit("/resume --name /s/2\nLexer")]
+    assert screen.app.contains("› Lexer ")
+}
+
+test "/resume renames, deletes and opens sessions" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
         let dir = std.r#test.TempDir.with_prefix("resume")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let first = save_session(dir.path(), dir.path(), "fix the bug")?
         let second = save_session(dir.path(), dir.path(), "write the docs")?
-        let steps: Vec<str> = [
-            "/resume\r", "bug", "\u{12}", "Bugs\r", "\u{e}", "\u{e}\u{15}docs", "\u{4}", "\u{4}", "\u{15}Bugs\r",
-        ]
+        let steps: Vec<str> = ["/resume\r", "bug", "\u{12}", "Bugs\r", "\u{15}docs", "\u{4}", "\r", "\u{15}Bugs\r"]
         let screens = run_keys([], steps, dir.path())?
-        assert screens[0].contains("fix the bug     1 message · just now") && screens[0].contains("write the docs")
-        assert screens[1].contains("→ fix the bug") && !screens[1].contains("write the docs")
-        assert screens[2].contains("Name\n>\n")
-        assert screens[4].contains("Bugs") && !screens[4].contains("write the docs")
-        assert screens[5].contains("→ write the docs")
-        assert screens[6].contains("ctrl+d again deletes the session")
-        assert screens[7].contains("Nothing matches")
+        assert screens[0].contains("› write the docs") && screens[0].contains(" 1 now\n  fix the bug")
+        assert screens[1].contains("› fix the bug") && !screens[1].contains("write the docs")
+        assert screens[3].contains("› Bugs") && screens[4].contains("› write the docs")
+        assert screens[6].contains("The session is ") && screens[6].contains("  No sessions in this directory.")
         assert !std.sys.Fs.exists(second)?
         assert pi_blood.coding_agent.session.read(first)?.name() == .Some("Bugs")
-        assert screens[8].contains(" fix the bug") && screens[8].contains("Continuing the session in")
+        assert screens[7].contains(" fix the bug") && screens[7].contains("Continuing the session")
     }
 }
 
@@ -38,45 +132,33 @@ test "a session whose directory is gone can be continued here or copied" {
         let dir = std.r#test.TempDir.with_prefix("resume")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = save_session(dir.path(), "/gone", "hello")?
-        let here = run_keys([], ["/resume $path\r", "\r"], dir.path())?
-        assert here[0].contains(" The session's directory is gone: /gone\n\n → Continue in") && here[0].contains("\n   Cancel\n")
-        assert here[1].contains(" hello") && here[1].contains("Continuing the session in")
-        let left = run_keys([], ["/resume $path\r", "\u{1b}[27u", "/resume $path\r", "jj\r"], dir.path())?
-        assert left[1].contains(" The session was not resumed") && left[3].contains(" The session was not resumed") && !left[3].contains(" hello")
-        let forked = run_keys([], ["/resume $path\r", "j\r"], dir.path())?
-        assert forked[1].contains(" hello") && forked[1].contains("Continuing a copy of the session")
+        let here = run_keys([], ["/resume\r", "\t\r", "\r"], dir.path())?
+        assert here[1].contains(" The session's directory is gone: /gone\n\n → Continue in") && here[1].contains("\n   Cancel\n")
+        assert here[2].contains(" hello") && here[2].contains("Continuing the session in")
+        let left = run_keys([], ["/resume\r", "\t\r", "\u{1b}[27u", "/resume\r", "\t\r", "jj\r"], dir.path())?
+        assert left[2].contains(" The session was not resumed") && left[5].contains(" The session was not resumed") && !left[5].contains(" hello")
+        let forked = run_keys([], ["/resume\r", "\t\r", "j\r"], dir.path())?
+        assert forked[2].contains(" hello") && forked[2].contains("Continuing a copy of the session")
         assert pi_blood.coding_agent.session.read(path)?.cwd == "/gone"
         let store = pi_blood.coding_agent.session.Store { agent_dir: "", custom: .Some(dir.path().clone()) }
         assert store.sessions_of(dir.path())?.len() == 1
     }
 }
 
-test "the order and the paths of sessions can be switched" {
-    let list = SessionList {
-        here: "/a",
-        all: [
-            SavedSession { path: "/s/2", cwd: "/b", name: "", first_message: "zebra", messages: 2, age: "1 h ago" },
-            SavedSession { path: "/s/1", cwd: "/a", name: "Ant", first_message: "x", messages: 1, age: "2 d ago" },
-        ],
-    }
-    let (items, values) = session_items(list)
-    assert values == ["/s/2", "/s/1"] && items[0].detail == "2 messages · 1 h ago · /b" && items[1].detail == "1 message · 2 d ago"
-    list.by_name = true
-    list.with_paths = true
-    let (sorted, names) = session_items(list)
-    assert names == ["/s/1", "/s/2"] && sorted[0].detail.ends_with("ago · /s/1")
-}
-
 test "closing the list that the program started with ends it" {
-    let screen = open_screen(60, 20)
+    let screen = open_screen(100, 20)
     screen.state.exit_on_close = true
-    let list = new_dialog(.Sessions, pi_blood.tui.new_picker("Sessions", [pi_blood.tui.PickerItem { text: "one" }]), ["/s/1"])
-    apply_update(mut screen.state, .Open(list.clone()))
+    apply_update(mut screen.state, .Open(session_dialog(four_sessions())))
+    redraw(mut screen)
+    // There it has no names to give either.
+    assert !screen.app.contains("rename") && send_keys(mut screen, "\u{12}") == [] && !screen.app.contains("Rename")
     assert send_keys(mut screen, "\u{1b}[27u") == [Request.Exit]
-    apply_update(mut screen.state, .Open(list))
+    apply_update(mut screen.state, .Open(session_dialog(four_sessions())))
     assert send_keys(mut screen, "\r") == [Request.Submit("/resume /s/1")]
 }
 
 test "ages are rounded down" {
-    assert [age(5), age(120), age(7300), age(200_000)] == ["just now", "2 min ago", "2 h ago", "2 d ago"]
+    let days: Vec<i64> = [1, 6, 7, 29, 30, 364, 800]
+    assert [short_age(day * 86_400_000) for day in days] == ["1d", "6d", "1w", "4w", "1mo", "12mo", "2y"]
+    assert short_age(59_000) == "now" && short_age(120_000) == "2m" && short_age(7_300_000) == "2h"
 }

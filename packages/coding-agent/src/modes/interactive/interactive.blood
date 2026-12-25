@@ -45,6 +45,8 @@ priv enum Update {
     Settle,
     /// Text for the editor.
     Edit { text: str },
+    /// What has become of the file of a session.
+    Deleted { path: str, is_trashed: bool, problem: str },
     /// Something to choose from.
     Open { dialog: Dialog },
     /// The settings and files of the user have been read again.
@@ -174,6 +176,10 @@ priv struct ViewState {
     priv coming: Vec<(u64, u64)> = [],
     /// The first transcript row on screen, or none to follow the end.
     priv top: Option<u64> = .None,
+    /// Free columns on either side of the editor.
+    /// How far a step of the mouse wheel goes.
+    priv wheel_rows: u64 = WHEEL_ROWS,
+    priv progress: Progress = Progress {},
     /// Rows above the last full screen, and rows on one screen, as last drawn.
     priv last_top: u64 = 0,
     priv page: u64 = 0,
@@ -293,7 +299,8 @@ priv fn apply_update(mut s: ViewState, move update: Update) {
             s.editor.paste(text)
         },
         .Preferences(preferences) => apply_preferences(mut s, preferences),
-        .Open(dialog) => s.dialog = .Some(dialog),
+        .Open(dialog) => s.dialog = .Some(if dialog.kind == .Settings && s.pictures.settings.protocol.is_none() { without_images(dialog) } else { dialog }),
+        .Deleted { path, is_trashed, problem } => show_deleted(mut s, path, is_trashed, problem),
         .Delivered(text) => {
             remove_queued(mut s, text)
             expect_prompt(mut s, text)
@@ -458,8 +465,8 @@ priv fn handle_input(mut s: ViewState, event: terminal.Event, input: [u8]) -> Re
             click_editor(mut s, col.to_u64(), row.to_u64())
             .None
         },
-        .Mouse { kind, .. } if kind == terminal.MOUSE_SCROLL_UP => scroll_up(mut s, WHEEL_ROWS),
-        .Mouse { kind, .. } if kind == terminal.MOUSE_SCROLL_DOWN => scroll_down(mut s, WHEEL_ROWS),
+        .Mouse { kind, .. } if kind == terminal.MOUSE_SCROLL_UP => scroll_up(mut s, s.wheel_rows),
+        .Mouse { kind, .. } if kind == terminal.MOUSE_SCROLL_DOWN => scroll_down(mut s, s.wheel_rows),
         _ => .None,
     }
 }
@@ -571,7 +578,7 @@ priv fn start_prompt(mut s: ViewState, prompt: str) -> Request {
     s.running = true
     begin(mut s, .Working)
     s.top = .None
-    .Submit(prompt.clone())
+    .Submit(if read_builtin(prompt).is_some() { "$AS_PROMPT$prompt" } else { prompt.clone() })
 }
 
 priv fn cancel_turn(mut s: ViewState) -> Request {
@@ -626,6 +633,7 @@ priv fn scroll_to_prompt(mut s: ViewState, below: bool) {
 priv fn draw_view(mut s: ViewState, mut v: tui.View<Update>) {
     s.now_ns = v.now()
     if s.activity_since.is_none() { s.activity_since = .Some(s.now_ns) }
+    time_note(mut s)
     let theme = s.theme.widgets(v.color_depth())
     v.with_theme(theme) { mut v => draw_screen(mut s, mut v) }
 }
@@ -652,7 +660,7 @@ priv fn arrange(mut s: ViewState, cols: u64, height: u64) -> Lower {
         beside, aside_rows: 0, editor: lay_out_editor(mut s, cols, height), waiting: queue_rows(s, width),
         menu: if s.dialog.is_some() { [] } else { completion_rows(s, cols) }, panel: [], below: 0,
     }
-    if s.dialog is .Some(d) { l.panel = dialog_panel(d, Page { keys: s.keys.clone(), theme: s.theme.clone(), width: cols, height }) }
+    if s.dialog is .Some(d) { l.panel = dialog_panel(d, Page { keys: s.keys.clone(), theme: s.theme.clone(), width: cols, height }, !s.exit_on_close) }
     l.below = (if s.dialog.is_some() { l.panel.len() } else { l.editor.rows.len() + 2 }) + 2 + l.waiting.len() + l.menu.len()
     // What runs beside the turn leaves the turn some rows.
     let room = height.saturating_sub(l.below)
