@@ -7,8 +7,18 @@ pub struct Args {
     print: bool,
     @cli.Command(value_name: "MODE", help: "Output mode: text (default), json, or rpc")
     mode: Option<str>,
-    @cli.Command(value_name: "ID", help: "Model to use, such as claude-sonnet-5-6 or openai/<id> [default: claude-opus-5-6]")
+    @cli.Command(value_name: "NAME", require: "model", help: "Look for --model at this provider only")
+    provider: Option<str>,
+    @cli.Command(value_name: "PATTERN", help: "Model to use: an id or part of one, such as sonnet:high or openai/<id> [default: claude-opus-5-6]")
     model: Option<str>,
+    @cli.Command(value_name: "KEY", help: "API key for the provider of --model or --models, for this run only")
+    api_key: Option<str>,
+    @cli.Command(value_name: "LEVEL", help: "How much to think: off, minimal, low, medium, high, xhigh or max")
+    thinking: Option<str>,
+    @cli.Command(value_name: "PATTERNS", help: "Comma-separated models or * patterns to start with and cycle through")
+    models: Option<str>,
+    @cli.Command(help: "List the models that have a key, or those that match the words after it, and exit")
+    list_models: bool,
     @cli.Command(short: "c", long: "continue", conflicts: "session,no_session", help: "Continue the newest session of this directory")
     continue_last: bool,
     @cli.Command(short: "r", conflicts: "session,continue_last,session_id,fork,no_session,print", help: "Choose a saved session to continue")
@@ -39,8 +49,6 @@ pub struct Args {
     no_builtin_tools: bool,
     @cli.Command(alias: "-nt", help: "Disable all tools")
     no_tools: bool,
-    @cli.Command(value_name: "LEVEL", help: "How much to think: off, minimal, low, medium, high, xhigh or max")
-    thinking: Option<str>,
     @cli.Command(help: "Do not connect to MCP servers")
     no_mcp: bool,
     @cli.Command(value_name: "NAME", help: "Theme for this run, or a light and a dark one as light/dark")
@@ -101,7 +109,12 @@ priv fn tool_flags(args: Args) -> pi_blood.coding_agent.tool_selection.Selection
 }
 
 /// Nobody is asked about trust here: a saved decision or `defaultProjectTrust` has to grant it.
-priv fn run_mcp(words: Vec<str>) -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+priv fn run_mcp(words: Vec<str>) -> u8
+    needs {
+        http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio,
+        std.tasks.Tasks,
+    }
+{
     let cwd = std.sys.Fs.resolve(".") catch { std.sys.IoError { kind, path } => return complain("$path: ${kind.message()}") }
     let agent_dir = pi_blood.coding_agent.conversation.agent_dir()
     let settings = pi_blood.coding_agent.settings.load_settings(pi_blood.coding_agent.conversation.home(), agent_dir, cwd, .None)
@@ -121,6 +134,7 @@ priv fn run(args: Args) -> u8
             std.sys.Stdio.write_out("$output\n")?
             return 0
         }
+        if args.list_models { return list_models(args)? }
         match args.mode {
             .Some("rpc") => return run_rpc(args)?,
             .Some("json") => return run_json(args)?,
@@ -146,12 +160,30 @@ priv fn run(args: Args) -> u8
     }
 }
 
+priv fn list_models(args: Args) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let registry = pi_blood.coding_agent.registry.load(pi_blood.coding_agent.conversation.agent_dir(), std.sys.Env.snapshot())
+    for warning in registry.warnings { std.sys.Stdio.eprintln(warning) }
+    std.sys.Stdio.write_out(registry.model_table(std.text.join(args.messages, " ")))?
+    0
+}
+
+priv fn given_level(args: Args) -> Option<pi_blood.ai.message.ThinkingLevel> fails { Refused } {
+    let .Some(name) = args.thinking else { return .None }
+    let level = pi_blood.ai.message.thinking_level(name)
+    if level.is_none() { fail Refused { reason: "There is no thinking level \"$name\": use off, minimal, low, medium, high, xhigh or max" } }
+    level
+}
+
+/// The patterns of `--models`.
+priv fn given_models(args: Args) -> Option<Vec<str>> {
+    let .Some(list) = args.models else { return .None }
+    .Some([entry.trim() for entry in list.split(",") if !entry.trim().is_empty()])
+}
+
 priv fn start_options(args: Args) -> pi_blood.coding_agent.conversation.StartOptions fails { Refused } {
-    let thinking = pi_blood.ai.message.thinking_level(args.thinking.clone() ?? "")
-    if args.thinking is .Some(name) && thinking.is_none() {
-        fail Refused { reason: "There is no thinking level \"$name\": use off, minimal, low, medium, high, xhigh or max" }
-    }
+    if args.api_key.is_some() && args.model.is_none() && args.models.is_none() { fail Refused { reason: "--api-key needs --model or --models" } }
     pi_blood.coding_agent.conversation.StartOptions {
+        provider: args.provider.clone(), api_key: args.api_key.clone(), thinking: given_level(args)?, models: given_models(args),
         tools: tool_flags(args),
         no_context_files: args.no_context_files,
         no_skills: args.no_skills,
@@ -160,7 +192,6 @@ priv fn start_options(args: Args) -> pi_blood.coding_agent.conversation.StartOpt
         prompt_template_paths: args.prompt_template.clone(),
         system_prompt: args.system_prompt.clone(),
         append_system_prompt: args.append_system_prompt.clone(),
-        thinking,
     }
 }
 

@@ -169,6 +169,24 @@ test "header values that could be misread are encoded" {
     assert header_value("=?base64?literal?=") == "=?base64?PT9iYXNlNjQ/bGl0ZXJhbD89?="
 }
 
+test "a token is sent with every message, and one that does not reach far enough is a challenge" {
+    let refusal = answer(403, "text/plain", "", [("WWW-Authenticate", "Bearer error=\"insufficient_scope\", scope=\"write\"")])
+    let script: Vec<(str, http.StubReply)> = [("initialize", hello("")), ("tools/call", refusal), ("tools/call", answer(403, "text/plain", "no"))]
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), FakeServer(script) } {
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let config = http_config()
+        config.authorization = "Bearer one"
+        let c = connect(config, cancel)?
+        defer close(move c)
+        c.authorize("Bearer two")
+        assert (try c.request("tools/call", tool_params("echo", "{}"), cancel)) is .Err(.Unauthorized(challenge)) && parse_challenge(challenge).scope == "write"
+        assert (try c.request("tools/call", tool_params("echo", "{}"), cancel)) is .Err(.Http { status: 403, .. })
+        assert sent("initialize")[0].headers.get("Authorization") == .Some("Bearer one")
+        assert sent("tools/call")[0].headers.get("Authorization") == .Some("Bearer two")
+    }
+}
+
 /// Never answers a tool call.
 layer Silence: http.Client needs { http.Client, std.tasks.Tasks } {
     fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {

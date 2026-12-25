@@ -1,5 +1,107 @@
-/// The models a conversation can use, and how much they think.
+/// Which model a conversation talks to, and how much that thinks.
 namespace pi_blood.coding_agent.conversation
+
+const DEFAULT_MODEL: str = "claude-opus-5-6"
+
+/// In order: the model asked for, the one the session has, the default of the settings, the first in
+/// scope, and the first with a key. A default that is out of scope does not count.
+priv fn first_model(
+    registry: pi_blood.coding_agent.registry.Registry,
+    settings: pi_blood.coding_agent.settings.Settings,
+    scope: Vec<pi_blood.coding_agent.registry.Choice>,
+    asked: Option<str>,
+    recorded: Option<str>,
+    options: StartOptions,
+) -> pi_blood.coding_agent.registry.Choice
+    fails { pi_blood.ai.provider.SetupError }
+{
+    if asked is .Some(name) { return registry.choose(name, options.provider)? }
+    // A key from the command line is for the models that the command line names.
+    if recorded is .Some(name) && (options.api_key.is_none() || in_scope(scope, name).is_some()) { return plain(registry.model(name)?) }
+    let preferred = default_model(settings)
+    if preferred is .Some(name) {
+        let model = registry.model(name)?
+        if scope.is_empty() { return plain(model) }
+        if in_scope(scope, "${model.provider}/${model.id}") is .Some(choice) { return choice }
+    }
+    if !scope.is_empty() { return scope[0].clone() }
+    let usual = registry.model(DEFAULT_MODEL)?
+    if registry.has_key(usual.provider) { return plain(usual) }
+    let available = registry.available()
+    plain(if available.is_empty() { usual } else { available[0].clone() })
+}
+
+priv fn plain(model: pi_blood.ai.provider.Model) -> pi_blood.coding_agent.registry.Choice {
+    pi_blood.coding_agent.registry.Choice { model: model.clone(), thinking: .None }
+}
+
+/// `name` is `provider/model-id`.
+priv fn in_scope(scope: Vec<pi_blood.coding_agent.registry.Choice>, name: str) -> Option<pi_blood.coding_agent.registry.Choice> {
+    for choice in scope {
+        if "${choice.model.provider}/${choice.model.id}" == name { return .Some(choice.clone()) }
+    }
+    .None
+}
+
+/// What the settings ask for, if anything. A provider alone stands for its first model.
+priv fn default_model(settings: pi_blood.coding_agent.settings.Settings) -> Option<str> {
+    let .Some(provider) = settings.provider else { return settings.model.clone() }
+    if settings.model is .Some(id) { return .Some("$provider/$id") }
+    if pi_blood.ai.provider.find_provider(provider) is .Some(known) && !known.listed.is_empty() { return .Some("$provider/${known.listed[0]}") }
+    .None
+}
+
+/// Switches to the model `name`, an id with or without its provider, and records that.
+pub fn Conversation.set_model(mut c: Conversation, name: str)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { pi_blood.ai.provider.SetupError, ConversationError }
+{
+    c.use_model(c.registry.model(name)?)?
+}
+
+/// Switches to what `pattern` means as `--model` reads it, with the level in it.
+pub fn Conversation.pick_model(mut c: Conversation, pattern: str)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { pi_blood.ai.provider.SetupError, ConversationError }
+{
+    let choice = c.registry.choose(pattern)?
+    c.use_model(choice.model)?
+    if choice.thinking is .Some(level) && !c.model.efforts.is_empty() { c.set_thinking(level)? }
+}
+
+priv fn Conversation.use_model(mut c: Conversation, model: pi_blood.ai.provider.Model)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { pi_blood.ai.provider.SetupError, ConversationError }
+{
+    let budget = budget_for(c.settings, model)?
+    c.registry.unlock(model.provider)?
+    save(mut c.session, .Model { provider: model.provider.clone(), id: model.id.clone() })?
+    c.budget = budget
+    c.model = model.clone()
+}
+
+/// The models whose provider has a key.
+pub fn Conversation.available_models(c: Conversation) -> Vec<pi_blood.ai.provider.Model> { c.registry.available() }
+
+/// Switches to the next or the previous model in scope, or without a scope among those with a key.
+/// Returns false if there is no other.
+pub fn Conversation.cycle_model(mut c: Conversation, forward: bool) -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { pi_blood.ai.provider.SetupError, ConversationError }
+{
+    let choices = if c.has_scope() { c.scope.clone() } else { [plain(model) for model in c.available_models()] }
+    let n = choices.len()
+    let found = choices.find_index { choice => choice.model.provider == c.model.provider && choice.model.id == c.model.id }
+    if n == 0 || (n == 1 && found.is_some()) { return false }
+    let next = if found is .Some(at) { (if forward { at + 1 } else { at + n - 1 }) % n } else if forward { 0 } else { n - 1 }
+    let choice = choices[next].clone()
+    c.use_model(choice.model)?
+    if choice.thinking is .Some(level) && !c.model.efforts.is_empty() { c.set_thinking(level)? }
+    true
+}
+
+/// Whether `--models` or `enabledModels` limits what `cycle_model` goes through.
+pub fn Conversation.has_scope(c: Conversation) -> bool { !c.scope.is_empty() }
 
 /// The level in use: the one asked for, or the closest that the model has.
 pub fn Conversation.thinking(c: Conversation) -> pi_blood.ai.message.ThinkingLevel {
@@ -32,50 +134,4 @@ pub fn Conversation.cycle_thinking(mut c: Conversation)
     let now = c.thinking()
     let at = levels.find_index({ level => level == now }) ?? 0
     c.set_thinking(if levels.is_empty() { now } else { levels[(at + 1) % levels.len()] })?
-}
-
-/// The models whose provider has a key.
-pub fn Conversation.available_models(c: Conversation) -> Vec<pi_blood.ai.provider.Model> {
-    [model.clone() for model in c.registry.models if c.registry.runtime_key.is_some() || c.registry.has_key(model.provider)]
-}
-
-pub fn Conversation.has_other_model(c: Conversation) -> bool {
-    let now = c.model.key()
-    c.available_models().any({ model => model.key() != now })
-}
-
-/// Switches to the next or the previous model.
-pub fn Conversation.cycle_model(mut c: Conversation, forward: bool)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
-    fails { pi_blood.ai.provider.SetupError, ConversationError }
-{
-    let names = ["${model.provider}/${model.id}" for model in c.available_models()]
-    let n = names.len()
-    let now = "${c.model.provider}/${c.model.id}"
-    if n == 0 || (n == 1 && names[0] == now) { fail ConversationError { message: "There is no other model to switch to" } }
-    let next = if names.find_index({ name => name == now }) is .Some(at) {
-        (if forward { at + 1 } else { at + n - 1 }) % n
-    } else if forward { 0 } else { n - 1 }
-    c.set_model(names[next])?
-}
-
-/// What the settings say for a session that starts with `model`.
-priv fn startup_thinking(settings: pi_blood.coding_agent.settings.Settings, model: pi_blood.ai.provider.Model) -> pi_blood.ai.message.ThinkingLevel {
-    let name = settings.thinking.clone()
-    if settings.values.get_view("modelThinkingLevels") is .Some(levels) && levels.get_view("${model.provider}/${model.id}") is .Some(value) {
-        name = value.as_str() ?? name
-    }
-    pi_blood.ai.message.thinking_level(name) ?? .Medium
-}
-
-/// `model:level` in its two parts. A listed model may have such a name of its own.
-priv fn split_level(registry: pi_blood.coding_agent.registry.Registry, name: str) -> (str, Option<pi_blood.ai.message.ThinkingLevel>) {
-    let parts = name.split(":")
-    let last = parts[parts.len() - 1].clone()
-    let level = pi_blood.ai.message.thinking_level(last)
-    if parts.len() < 2 || level.is_none() { return (name.clone(), .None) }
-    for model in registry.models {
-        if model.id == name || "${model.provider}/${model.id}" == name { return (name.clone(), .None) }
-    }
-    (name[..name.len() - last.len() - 1].clone(), level)
 }

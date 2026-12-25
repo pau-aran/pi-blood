@@ -1,0 +1,168 @@
+/// Finds models by what people type: `--model`, `--models`, `enabledModels` and `--list-models`.
+namespace pi_blood.coding_agent.registry
+
+/// `thinking` is the level that came with the name, as in `sonnet:high`.
+pub struct Choice { pub model: pi_blood.ai.provider.Model, pub thinking: Option<pi_blood.ai.message.ThinkingLevel> }
+
+/// The models whose provider has a key to try.
+pub fn Registry.available(r: Registry) -> Vec<pi_blood.ai.provider.Model> {
+    let known: Map<str, bool> = Map.new()
+    let found: Vec<pi_blood.ai.provider.Model> = []
+    for model in r.models {
+        if known.lookup(model.provider).is_none() { known.insert(model.provider.clone(), r.has_key(model.provider)) }
+        if known.lookup(model.provider) == .Some(true) { found.push(model.clone()) }
+    }
+    found
+}
+
+/// The model that `pattern` means: an exact id, with or without its provider, or else part of an id
+/// or name. `:<level>` can follow it. Only models of `provider` count, if that is given.
+pub fn Registry.choose(r: Registry, pattern: str, provider: Option<str> = .None) -> Choice fails { pi_blood.ai.provider.SetupError } {
+    let candidates = r.models.clone()
+    let name = pattern.clone()
+    if provider is .Some(only) {
+        candidates = [model.clone() for model in r.models if model.provider == only]
+        if candidates.is_empty() { fail pi_blood.ai.provider.SetupError { message: "No models have the provider \"$only\"" } }
+        if !name.starts_with("$only/") { name = "$only/$pattern" }
+    }
+    let exact = exact_matches(candidates, name)
+    if exact.is_empty() && provider.is_none() {
+        for model in first_of_each(r.models) {
+            if name.starts_with("${model.provider}/") { return r.choose(name, .Some(model.provider.clone()))? }
+        }
+    }
+    if !exact.is_empty() { return Choice { model: r.of_one_provider(pattern, exact)?, thinking: .None } }
+    if split_level(name) is .Some((rest, level)) { return Choice { model: r.choose(rest, provider)?.model, thinking: .Some(level) } }
+    let typed = if provider is .Some(only) { name[only.len() + 1..].clone() } else { name.clone() }
+    let similar = matching(candidates, typed)
+    if similar.is_empty() && (try pi_blood.ai.provider.select_model(name)) is .Ok(_) { similar.push(r.model(name)?) }
+    if similar.is_empty() { similar = loosely_matching(candidates, typed) }
+    if similar.is_empty() { fail pi_blood.ai.provider.SetupError { message: "No model matches \"$pattern\"; --list-models shows those with a key" } }
+    Choice { model: r.of_one_provider(pattern, similar)?, thinking: .None }
+}
+
+/// The first of `found`, if one provider has them all or is the only one with a key.
+priv fn Registry.of_one_provider(r: Registry, pattern: str, found: Vec<pi_blood.ai.provider.Model>) -> pi_blood.ai.provider.Model fails { pi_blood.ai.provider.SetupError } {
+    let all = first_of_each(found)
+    if all.len() == 1 { return all[0].clone() }
+    let keyed = [model.clone() for model in all if r.has_key(model.provider)]
+    if keyed.len() == 1 { return keyed[0].clone() }
+    let names = [model.provider.clone() for model in all]
+    fail pi_blood.ai.provider.SetupError { message: "Several providers have \"$pattern\": ${std.text.join(names, ", ")}. Choose one with --provider" }
+}
+
+/// The best model of each provider in `found`.
+priv fn first_of_each(found: Vec<pi_blood.ai.provider.Model>) -> Vec<pi_blood.ai.provider.Model> {
+    let out: Vec<pi_blood.ai.provider.Model> = []
+    for model in found {
+        if !out.any({ m => m.provider == model.provider }) { out.push(model.clone()) }
+    }
+    out
+}
+
+/// The available models that `patterns` name, in that order. A pattern with `*`, `?` or `[` takes all
+/// it matches, and any other the best match of each provider.
+pub fn Registry.scope(r: Registry, patterns: Vec<str>, mut warnings: Vec<str>) -> Vec<Choice> {
+    let candidates = r.available()
+    let scope: Vec<Choice> = []
+    for pattern in patterns {
+        let (found, thinking) = scope_matches(candidates, pattern)
+        if found.is_empty() { warnings.push("No available model matches \"$pattern\"") }
+        if found.len() > 1 && !is_glob(pattern) {
+            let names = [model.provider.clone() for model in found]
+            warnings.push("Several providers have \"$pattern\", and all are used: ${std.text.join(names, ", ")}")
+        }
+        for model in found {
+            if !scope.any({ c => c.model.provider == model.provider && c.model.id == model.id }) { scope.push(Choice { model: model.clone(), thinking }) }
+        }
+    }
+    scope
+}
+
+priv fn scope_matches(candidates: Vec<pi_blood.ai.provider.Model>, pattern: str) -> (Vec<pi_blood.ai.provider.Model>, Option<pi_blood.ai.message.ThinkingLevel>) {
+    let found = if is_glob(pattern) { [model.clone() for model in candidates if glob_matches(pattern, model)] } else { first_of_each(exact_matches(candidates, pattern)) }
+    if !found.is_empty() { return (found, .None) }
+    if split_level(pattern) is .Some((rest, level)) { return (scope_matches(candidates, rest).0, .Some(level)) }
+    if is_glob(pattern) { return ([], .None) }
+    let similar = matching(candidates, pattern)
+    (first_of_each(if similar.is_empty() { loosely_matching(candidates, pattern) } else { similar }), .None)
+}
+
+priv fn is_glob(pattern: str) -> bool { pattern.contains("*") || pattern.contains("?") || pattern.contains("[") }
+
+priv fn glob_matches(pattern: str, model: pi_blood.ai.provider.Model) -> bool {
+    walk.glob_at(pattern, 0, "${model.provider}/${model.id}", 0, .Insensitive) || walk.glob_at(pattern, 0, model.id, 0, .Insensitive)
+}
+
+/// `sonnet:high` as `sonnet` and the level.
+priv fn split_level(name: str) -> Option<(str, pi_blood.ai.message.ThinkingLevel)> {
+    for level in pi_blood.ai.message.THINKING_LEVELS {
+        let suffix = ":${level.name()}"
+        if name.len() > suffix.len() && name.ends_with(suffix) { return .Some((name[..name.len() - suffix.len()].clone(), level)) }
+    }
+    .None
+}
+
+priv fn lower(text: str) -> str { std.text.ascii_lower_str(text) }
+
+/// Those with exactly the id or `provider/id` that `name` is, in any case.
+priv fn exact_matches(models: Vec<pi_blood.ai.provider.Model>, name: str) -> Vec<pi_blood.ai.provider.Model> {
+    let wanted = lower(name)
+    let full = [model.clone() for model in models if lower("${model.provider}/${model.id}") == wanted]
+    if full.is_empty() { [model.clone() for model in models if lower(model.id) == wanted] } else { full }
+}
+
+/// Those that have every word of `query`, or part between slashes, somewhere in their provider, id or name.
+priv fn matching(models: Vec<pi_blood.ai.provider.Model>, query: str) -> Vec<pi_blood.ai.provider.Model> {
+    let words = [word.clone() for word in lower(query).replace("/", " ").split(" ") if !word.is_empty()]
+    [model.clone() for model in models if !words.is_empty() && !words.any { word => !searched(model).contains(word) }]
+}
+
+/// Those that have `query` in their id when punctuation does not count, as in `opus56`.
+priv fn loosely_matching(models: Vec<pi_blood.ai.provider.Model>, query: str) -> Vec<pi_blood.ai.provider.Model> {
+    let wanted = squeezed(query)
+    [model.clone() for model in models if !wanted.is_empty() && squeezed("${model.provider}/${model.id}").contains(wanted)]
+}
+
+priv fn squeezed(text: str) -> str {
+    let out = lower(text)
+    for mark in [" ", "-", ".", "_"] { out = out.replace(mark, "") }
+    out
+}
+
+priv fn searched(model: pi_blood.ai.provider.Model) -> str { lower("${model.provider}/${model.id} ${model.name}") }
+
+/// The available models as a table, or those that match `search` unless it is blank.
+pub fn Registry.model_table(r: Registry, search: str) -> str {
+    let models = r.available()
+    if models.is_empty() { return "No provider has a key. Set an environment variable such as ANTHROPIC_API_KEY, or use auth.json or models.json.\n" }
+    if !search.trim().is_empty() {
+        let found = matching(models, search)
+        models = if found.is_empty() { loosely_matching(models, search) } else { found }
+        if models.is_empty() { return "No model matches \"$search\"\n" }
+    }
+    let rows: Vec<Vec<str>> = [["provider", "model", "context", "max out", "thinking", "images"]]
+    for m in models {
+        rows.push([m.provider.clone(), m.id.clone(), token_count(m.context_window), token_count(m.max_output), yes_or_no(!m.efforts.is_empty()), yes_or_no(m.images)])
+    }
+    let widths: Vec<u64> = [0, 0, 0, 0, 0, 0]
+    for row in rows { for i in 0..row.len() { widths[i] = std.num.max(widths[i], row[i].len()) } }
+    let out = ""
+    for row in rows {
+        let line = ""
+        for i in 0..row.len() { line.push("${row[i]}${" ".repeat(widths[i] + 2 - row[i].len())}") }
+        out.push("${line.trim_end()}\n")
+    }
+    out
+}
+
+priv fn yes_or_no(value: bool) -> str { if value { "yes" } else { "no" } }
+
+/// Such as `200K` or `1.05M`.
+priv fn token_count(tokens: u64) -> str {
+    if tokens < 1000 { return "$tokens" }
+    if tokens < 1_000_000 { return "${tokens / 1000}K" }
+    let hundredths = tokens / 10_000 % 100
+    let digits = if hundredths < 10 { "0$hundredths" } else if hundredths % 10 == 0 { "${hundredths / 10}" } else { "$hundredths" }
+    if hundredths == 0 { "${tokens / 1_000_000}M" } else { "${tokens / 1_000_000}.${digits}M" }
+}

@@ -1,11 +1,11 @@
 /// One conversation with the model, for print, interactive and RPC modes alike.
 namespace pi_blood.coding_agent.conversation
 
-const DEFAULT_MODEL: str = "claude-opus-5-6"
-
 pub struct Conversation {
     priv model: pi_blood.ai.provider.Model,
     pub settings: pi_blood.coding_agent.settings.Settings,
+    /// The models to cycle through; empty for every one with a key.
+    priv scope: Vec<pi_blood.coding_agent.registry.Choice>,
     priv budget: pi_blood.coding_agent.settings.Compaction,
     /// What was asked for. The model may not have it.
     priv thinking: pi_blood.ai.message.ThinkingLevel,
@@ -42,8 +42,14 @@ pub struct StartOptions {
     pub prompt_template_paths: Vec<str> = [],
     pub system_prompt: Option<str> = .None,
     pub append_system_prompt: Vec<str> = [],
+    /// Where to look for the model that `start` is given.
+    pub provider: Option<str> = .None,
+    /// A key for the provider of the first model.
+    pub api_key: Option<str> = .None,
     /// Goes before the level in the session and in the settings.
     pub thinking: Option<pi_blood.ai.message.ThinkingLevel> = .None,
+    /// Patterns in place of the setting `enabledModels`.
+    pub models: Option<Vec<str>> = .None,
 }
 
 /// Where a conversation is kept. `New` holds the directory for the session file. `Copy` continues a
@@ -103,13 +109,6 @@ pub fn home() -> str needs { std.sys.Env } {
     std.sys.Env.var_non_empty("HOME") ?? "/"
 }
 
-priv fn default_model(settings: pi_blood.coding_agent.settings.Settings) -> str {
-    let .Some(provider) = settings.provider else { return settings.model.clone() ?? DEFAULT_MODEL }
-    if settings.model is .Some(id) { return "$provider/$id" }
-    if pi_blood.ai.provider.find_provider(provider) is .Some(known) && !known.listed.is_empty() { return "$provider/${known.listed[0]}" }
-    DEFAULT_MODEL
-}
-
 priv fn budget_for(settings: pi_blood.coding_agent.settings.Settings, model: pi_blood.ai.provider.Model) -> pi_blood.coding_agent.settings.Compaction fails { ConversationError } {
     settings.compaction("${model.provider}/${model.id}") catch {
         pi_blood.coding_agent.settings.InvalidSetting { message } => fail ConversationError { message },
@@ -117,8 +116,8 @@ priv fn budget_for(settings: pi_blood.coding_agent.settings.Settings, model: pi_
 }
 
 /// Tools work in `cwd`, an absolute path. Context files, skills and prompt templates are read once,
-/// here. `model_name` is anything `Registry.model` reads, with an optional `:level` to think at;
-/// without one a resumed session keeps its model. A new session file is created only once the model and its key are known. Unless
+/// here. `model_name` is anything `Registry.choose` reads; without one a resumed session keeps
+/// its model. A new session file is created only once the model and its key are known. Unless
 /// `settings.trusted`, project-local resources are skipped with warnings.
 pub fn start(
     model_name: Option<str>,
@@ -134,26 +133,25 @@ pub fn start(
     let names = pi_blood.coding_agent.tool_selection.resolve(options.tools, builtin_tool_names(), settings.default_tools) catch {
         pi_blood.coding_agent.tool_selection.BadSelection { message } => fail ConversationError { message },
     }
-    let recorded: Option<str> = match storage {
-        .Resume(session) => session.model(),
-        .Copy { session, .. } => session.model(),
-        _ => .None,
+    let old: (Option<str>, Option<pi_blood.ai.message.ThinkingLevel>) = match storage {
+        .Resume(session) => (session.model(), session.thinking()),
+        .Copy { session, .. } => (session.model(), session.thinking()),
+        _ => (.None, .None),
     }
-    let recorded_thinking: Option<pi_blood.ai.message.ThinkingLevel> = match storage {
-        .Resume(session) => session.thinking(),
-        .Copy { session, .. } => session.thinking(),
-        _ => .None,
-    }
-    let (given, suffix) = split_level(registry, model_name.clone() ?? "")
-    let model = registry.model(if given.is_empty() { recorded.clone() ?? default_model(settings) } else { given })?
+    let notes: Vec<str> = []
+    let scope = registry.scope(options.models.clone() ?? settings.enabled_models(), mut notes)
+    let first = first_model(registry, settings, scope, model_name, old.0, options)?
+    let model = first.model
+    let thinking = options.thinking ?? first.thinking ?? old.1 ?? settings.thinking_for("${model.provider}/${model.id}")
+    if options.api_key is .Some(key) { registry.use_key(model.provider, key) }
     let budget = budget_for(settings, model)?
     registry.unlock(model.provider)?
-    let (session, messages, summary) = open_storage(move storage, cwd, model, recorded)?
+    let (session, messages, summary) = open_storage(move storage, cwd, settings, model, thinking)?
     let kept = options.clone()
-    // It is for this session, not for others opened later.
+    // Another session has a model and level of its own.
+    kept.provider = .None
+    kept.api_key = .None
     kept.thinking = .None
-    let thinking = options.thinking ?? suffix ?? recorded_thinking ?? startup_thinking(settings, model)
-    if recorded_thinking.is_some() && recorded_thinking != .Some(thinking) { save(mut session, .Thinking(thinking))? }
     kept.skill_paths = [pi_blood.coding_agent.settings.resolve_path(home(), cwd, path) for path in options.skill_paths]
     kept.prompt_template_paths = [pi_blood.coding_agent.settings.resolve_path(home(), cwd, path) for path in options.prompt_template_paths]
     let pi_blood.coding_agent.context.Context { files, warnings } = if options.no_context_files {
@@ -174,6 +172,7 @@ pub fn start(
     )
     for warning in settings.warnings { warnings.push(warning.clone()) }
     for warning in registry.warnings { warnings.push(warning.clone()) }
+    for warning in move notes { warnings.push(warning) }
     for warning in move skill_warnings { warnings.push(warning) }
     let pi_blood.coding_agent.prompt_templates.PromptTemplates { templates, warnings: template_warnings } =
         pi_blood.coding_agent.prompt_templates.load_templates(
@@ -203,7 +202,7 @@ pub fn start(
     let system = pi_blood.coding_agent.context.system_prompt(enabled, files, skills, today(), cwd, overrides.replace, overrides.append)
     if !settings.enable_skill_commands { skills = [] }
     Conversation {
-        model, settings, budget, thinking, registry, cwd: cwd.clone(), system, skills, tools: enabled, templates, env: std.sys.Env.snapshot(), messages, summary,
+        model, thinking, scope, settings, budget, registry, cwd: cwd.clone(), system, skills, tools: enabled, templates, env: std.sys.Env.snapshot(), messages, summary,
         session, session_dir: .None, approval: .None, warnings, options: kept,
     }
 }
@@ -213,8 +212,11 @@ priv fn today() -> str needs { std.sys.Clock } {
     std.time.format_civil(std.time.local(now) ?? std.time.utc(now), "%F")
 }
 
-/// Also records `model` in the session when it is not the `recorded` one.
-priv fn open_storage(move storage: Storage, cwd: str, model: pi_blood.ai.provider.Model, recorded: Option<str>)
+/// Also records `model` and `level` in the session when they are not what it has. An old session
+/// without a level is left alone if the settings give that `level` again.
+priv fn open_storage(
+    move storage: Storage, cwd: str, settings: pi_blood.coding_agent.settings.Settings, model: pi_blood.ai.provider.Model, level: pi_blood.ai.message.ThinkingLevel,
+)
     -> (pi_blood.coding_agent.session.Session, Vec<pi_blood.ai.message.Message>, Option<str>)
     needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
     fails { ConversationError }
@@ -228,7 +230,9 @@ priv fn open_storage(move storage: Storage, cwd: str, model: pi_blood.ai.provide
         }
         let context = session.context()?
         let provider = model.provider.clone()
-        if recorded != .Some("$provider/${model.id}") { let _ = session.append_model_change(provider, model.id)? }
+        if session.model() != .Some("$provider/${model.id}") { let _ = session.append_model_change(provider, model.id)? }
+        let as_usual = session.thinking().is_none() && !context.is_empty() && level == settings.thinking_for("$provider/${model.id}")
+        if session.thinking() != .Some(level) && !as_usual { let _ = session.append_thinking_change(level)? }
         let summary: Option<str> = if context.is_empty() { .None } else { summary_of(session, context[0].entry_id) }
         let messages = [item.message.clone() for item in context]
         (session, messages, summary)
@@ -492,19 +496,6 @@ priv fn bad_message(field: str) -> ConversationError {
     ConversationError { message: "The session has a message with a bad $field" }
 }
 
-/// Switches to the model `name`, which is read as `start` reads it, and records that.
-pub fn Conversation.set_model(mut c: Conversation, name: str)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
-    fails { pi_blood.ai.provider.SetupError, ConversationError }
-{
-    let model = c.registry.model(name)?
-    let budget = budget_for(c.settings, model)?
-    c.registry.unlock(model.provider)?
-    save(mut c.session, .Model { provider: model.provider.clone(), id: model.id.clone() })?
-    c.budget = budget
-    c.model = model
-}
-
 pub fn Conversation.set_session_name(mut c: Conversation, name: str)
     needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
     fails { ConversationError }
@@ -590,7 +581,7 @@ priv fn ask(
             let question = pi_blood.ai.provider.Request {
                 model: ready.model.clone(), api_key: ready.api_key.clone(), system: system.clone(), messages: messages.clone(), tools: tools.clone(),
                 thinking: c.thinking, budgets: c.settings.thinking_budgets,
-                long_cache: c.env.get("PI_CACHE_RETENTION") == .Some("long"),
+                long_cache: c.registry.env_of(c.model.provider).get("PI_CACHE_RETENTION") == .Some("long"),
             }
             pi_blood.ai.provider.stream(question, emit)
         }
