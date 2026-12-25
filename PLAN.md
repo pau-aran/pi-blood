@@ -133,8 +133,6 @@ milestone is done when every documented item in its pages has a test or is liste
 - **Arguments in RPC.** An unknown thinking level, queue mode or `streamingBehavior`, an empty message and a line that is
   `null` get an error. Pi takes the first four as they are, and ends on the last.
 - **Images.** `@image` arguments work with `-p` and `--mode json`; interactive mode refuses them.
-- **Print mode.** A reply that is as long as the model can make it, and so cut off, is an error with status 1. Pi exits
-  with 0 then.
 
 ### Left out of milestone 13
 
