@@ -83,13 +83,13 @@ From comparing `pi --help` and Pi's `slash-commands.md` with ours, and the lists
 - **Subscription sign-in** (OAuth) with `auth print-bearer-token`: also an open decision.
 - **Providers without a module:** Cloudflare, GitHub Copilot, OpenCode, Kimi, Meta, MiniMax, Qwen,
   Xiaomi, Moonshot China, Ant Ling, TypeSafe, llama.cpp router.
-- **Settings read by nothing:** `terminal.hyperlinks`, `terminal.trueColor`, `httpProxy`,
+- **Settings read by nothing:** `terminal.hyperlinks`, `terminal.trueColor`,
   `retry.provider.maxRetries`, `retry.provider.maxRetryDelayMs`, cache warming.
 - **Interactive:** search in the transcript, copy of a selection, `!` commands beside a running
   turn, theme files reloaded when they change, `/resume` switching between this directory and
   all, `trash` on delete, `@image` arguments in interactive mode.
 - Everything under "Left out of milestone N" in `PLAN.md`. Each entry there has its reason;
-  several reasons are limits of Blood (no proxy support, no RSA signing).
+  several reasons are limits of Blood (such as no RSA signing).
 
 ## Not verified
 
