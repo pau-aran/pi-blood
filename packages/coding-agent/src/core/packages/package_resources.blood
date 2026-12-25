@@ -1,0 +1,305 @@
+/// Every resource that settings, the usual directories and packages offer, and whether it is enabled.
+namespace pi_blood.coding_agent.packages
+
+/// `Auto` is for the usual directories, and `Listed` for a setting that names a path. `Builtin` is part of
+/// this program, with a path such as `builtin:mcp`.
+@derive(Eq)
+pub enum Found { Auto, Listed, Builtin, Package { source: str } }
+
+/// The built-in extensions of Pi that this program has.
+const BUILTIN: [str; 2] = ["builtin:mcp", "builtin:tool-search"]
+
+pub struct Resource {
+    pub path: str,
+    pub enabled: bool,
+    pub found: Found,
+    pub scope: Scope,
+    /// What rules and shown paths are relative to.
+    pub base: str,
+}
+
+/// A package that is in the settings but not on the disk. `source` and `scope` say how to install it.
+pub struct Missing { pub source: str, pub scope: Scope }
+
+pub struct Resources { priv lists: Vec<Vec<Resource>>, pub missing: Vec<Missing> = [] }
+
+pub fn Resources.of(r: Resources, kind: Kind) -> [Resource] { r.lists[index_of(kind)].view_of() }
+
+/// Whether the built-in extension `path` is there and enabled.
+pub fn Resources.has_builtin(r: Resources, path: str) -> bool { r.of(.Extensions).any({ item => item.path == path && item.enabled }) }
+
+/// The enabled ones in the order in which they count, for those who load `kind`.
+pub fn Resources.enabled(r: Resources, kind: Kind) -> Vec<pi_blood.coding_agent.resources.Located> {
+    let out: Vec<pi_blood.coding_agent.resources.Located> = []
+    for item in r.of(kind) {
+        if !item.enabled || item.found is .Builtin { continue }
+        let scope: pi_blood.coding_agent.resources.Scope = if item.scope == .Project { .Project } else { .User }
+        let package = if item.found is .Package { source } { source.clone() } else { "" }
+        out.push(pi_blood.coding_agent.resources.Located {
+            path: item.path.clone(), origin: pi_blood.coding_agent.resources.Origin { scope, usual: item.found is .Auto, package, base: item.base.clone() },
+        })
+    }
+    out
+}
+
+/// Reads the settings and the resources for a conversation. Packages from git that are missing are fetched
+/// first, unless `PI_OFFLINE` is set. The extensions that are not for Blood are named in `warnings`.
+pub fn prepare(places: Places, trusted: bool, mut warnings: Vec<str>) -> Resources needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    // What is wrong with these files is said where the rest of them is read.
+    let user = pi_blood.coding_agent.settings.read_object(std.path.join(places.agent, "settings.json")) ?? std.json.object().finish()
+    let project: Option<std.json.Value> = if trusted {
+        .Some(pi_blood.coding_agent.settings.read_object(std.path.join(places.cwd, ".pi/settings.json")) ?? std.json.object().finish())
+    } else {
+        .None
+    }
+    let found = find_resources(places, user, project)
+    let manager = Manager { places: places.clone() }
+    let fetched = false
+    for missing in found.missing {
+        if parse_source(missing.source) is .Npm { .. } {
+            warnings.push("The package ${missing.source} is not there, and pi_blood has no npm to install it with")
+        } else if is_offline() {
+            warnings.push("The package ${missing.source} is not there, and PI_OFFLINE keeps it from being fetched")
+        } else {
+            manager.install(missing.source, missing.scope) catch {
+                PackageError { message } => { warnings.push("Cannot install the package ${missing.source}: $message"); continue },
+            }
+            fetched = true
+        }
+    }
+    let ready = if fetched { find_resources(places, user, project) } else { found }
+    let scripts = [item.path.clone() for item in ready.of(.Extensions) if item.enabled && is_script(item.path)]
+    if !scripts.is_empty() { warnings.push("Not loaded, since pi_blood runs only extensions in Blood: ${std.text.join(scripts, ", ")}") }
+    ready
+}
+
+priv fn index_of(kind: Kind) -> u64 {
+    match kind {
+        .Extensions => 0,
+        .Skills => 1,
+        .Prompts => 2,
+        .Themes => 3,
+    }
+}
+
+/// An entry of the setting `packages`. `filter` is all of it when it is an object.
+pub struct Declared { pub source: str, pub scope: Scope, pub filter: Option<std.json.Value> }
+
+/// The packages of a settings file, in order. Entries without a source are passed over.
+pub fn declared_in(settings: std.json.Value, scope: Scope) -> Vec<Declared> {
+    let out: Vec<Declared> = []
+    let .Some(.List { items }) = settings.get_view("packages") else { return out }
+    for i in 0..items.len() {
+        if items[i].as_str() is .Some(source) {
+            out.push(Declared { source, scope, filter: .None })
+        } else if items[i].get_view("source") is .Some(named) && named.as_str() is .Some(source) {
+            out.push(Declared { source, scope, filter: .Some(items[i].clone()) })
+        }
+    }
+    out
+}
+
+/// Whether the entry only changes what the user's entry for the same package loads.
+priv fn Declared.is_delta(d: Declared) -> bool {
+    d.scope == .Project && d.filter is .Some(filter) && filter.get_view("autoload") is .Some(value) && value.as_bool() == .Some(false)
+}
+
+/// The user's entry that `d` changes, if it does that.
+priv fn base_of(p: Places, d: Declared, all: Vec<Declared>) -> Option<Declared> {
+    if !d.is_delta() { return .None }
+    let same = p.identity(parse_source(d.source), p.base(d.scope))
+    for other in all {
+        if other.scope == .User && p.identity(parse_source(other.source), p.base(.User)) == same { return .Some(other.clone()) }
+    }
+    .None
+}
+
+/// The entries to load. The project's come first and replace the user's for the same package.
+priv fn without_repeats(p: Places, all: Vec<Declared>) -> Vec<Declared> {
+    let out: Vec<Declared> = []
+    for entry in all {
+        let same = p.identity(parse_source(entry.source), p.base(entry.scope))
+        let at = out.find_index({ other => p.identity(parse_source(other.source), p.base(other.scope)) == same })
+        let .Some(i) = at else {
+            out.push(entry.clone())
+            continue
+        }
+        if out[i].scope == .Project && entry.scope == .User {
+            if out[i].is_delta() { out.push(entry.clone()) }
+        } else if entry.scope == .Project {
+            out[i] = entry.clone()
+        }
+    }
+    out
+}
+
+/// Reads what is on the disk, and installs nothing. `project` holds the settings of a trusted project.
+pub fn find_resources(p: Places, user: std.json.Value, project: Option<std.json.Value>) -> Resources needs { std.sys.Fs } {
+    let r = Resources { lists: [[], [], [], []] }
+    let of_project = project.clone() ?? std.json.object().finish()
+    let all = declared_in(of_project, .Project)
+    all.append_move(declared_in(user, .User))
+    let entries = without_repeats(p, all)
+    for entry in entries { add_package(mut r, p, entry, base_of(p, entry, entries)) }
+    for kind in kinds() {
+        add_listed(mut r, p, kind, of_project, .Project)
+        add_listed(mut r, p, kind, user, .User)
+    }
+    for kind in kinds() {
+        let project_rules = rules_of(of_project, kind)
+        if project.is_some() { add_usual(mut r, kind, std.path.join(p.base(.Project), kind.key()), p.base(.Project), .Project, project_rules, false) }
+        if kind == .Skills && project.is_some() {
+            for dir in agents_dirs(p) { add_usual(mut r, kind, std.path.join(dir, "skills"), dir, .Project, project_rules, true) }
+        }
+        let user_rules = rules_of(user, kind)
+        add_usual(mut r, kind, std.path.join(p.agent, kind.key()), p.agent, .User, user_rules, false)
+        if kind == .Skills { add_usual(mut r, kind, std.path.join(p.home, ".agents/skills"), std.path.join(p.home, ".agents"), .User, user_rules, true) }
+    }
+    let of_user = rules_of(user, .Extensions)
+    let of_both = of_user.clone()
+    of_both.append_cloned(rules_of(of_project, .Extensions))
+    for path in BUILTIN {
+        let scope: Scope = if rules_of(of_project, .Extensions).any({ rule => rule.ends_with(path) }) { .Project } else { .User }
+        r.add(.Extensions, Resource { path: path.clone(), enabled: is_builtin_on(of_both, path), found: .Builtin, scope, base: "" })
+    }
+    r.sort()
+    r
+}
+
+/// Whether `extensions`, the settings of the user and then of the project, leave the built-in extension
+/// `path` on. The last entry about it counts.
+priv fn is_builtin_on(extensions: Vec<str>, path: str) -> bool {
+    let on = true
+    for entry in extensions {
+        if entry == path || is_rule(entry) && entry[1..] == path { on = !entry.starts_with("-") && !entry.starts_with("!") }
+    }
+    on
+}
+
+/// The `.agents` directories from the working directory up to the repository's root, apart from the user's.
+priv fn agents_dirs(p: Places) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let own = std.path.join(p.home, ".agents")
+    for dir in pi_blood.coding_agent.context.ancestors(p.cwd) {
+        let agents = std.path.join(dir, ".agents")
+        if agents != own { out.push(agents) }
+        if exists(std.path.join(dir, ".git")) { break }
+    }
+    out
+}
+
+priv fn rules_of(settings: std.json.Value, kind: Kind) -> Vec<str> {
+    let .Some(value) = settings.get_view(kind.key()) else { return [] }
+    texts(value) ?? []
+}
+
+priv fn Resources.add(mut r: Resources, kind: Kind, resource: Resource) {
+    let at = index_of(kind)
+    // The first to name a file decides about it.
+    if !r.lists[at].any({ old => old.path == resource.path }) { r.lists[at].push(resource.clone()) }
+}
+
+/// Puts what goes before in front, for names that two resources share: the project's before the user's, then
+/// packages, and named paths before the usual directories. Of links to one file the first stays.
+priv fn Resources.sort(mut r: Resources) needs { std.sys.Fs } {
+    let lists: Vec<Vec<Resource>> = []
+    for list in r.lists {
+        let sorted: Vec<Resource> = []
+        let seen = Set.new<str>()
+        for rank in 0..5 {
+            for item in list {
+                if item.rank() == rank && seen.insert(std.sys.Fs.resolve(item.path) ?? item.path.clone()) { sorted.push(item.clone()) }
+            }
+        }
+        lists.push(sorted)
+    }
+    r.lists = lists
+}
+
+priv fn Resource.rank(r: Resource) -> u64 {
+    let first: u64 = if r.scope == .Project { 0 } else { 2 }
+    match r.found {
+        .Listed => first,
+        .Auto => first + 1,
+        .Package(_) | .Builtin => 4,
+    }
+}
+
+priv fn add_listed(mut r: Resources, p: Places, kind: Kind, settings: std.json.Value, scope: Scope) needs { std.sys.Fs } {
+    let base = p.base(scope)
+    let entries = rules_of(settings, kind)
+    let paths = [local_path(p.home, base, entry) for entry in entries if is_plain(entry) && !entry.starts_with("builtin:")]
+    let rules = [entry.clone() for entry in entries if !is_plain(entry)]
+    for path in files_at(paths, kind) {
+        r.add(kind, Resource { enabled: is_chosen(path, rules, base), path: path.clone(), found: .Listed, scope, base: base.clone() })
+    }
+}
+
+priv fn add_usual(mut r: Resources, kind: Kind, dir: str, base: str, scope: Scope, rules: Vec<str>, of_agents: bool) needs { std.sys.Fs } {
+    for path in usual_files_in(dir, kind, of_agents) {
+        r.add(kind, Resource { enabled: is_kept(path, rules, base), path: path.clone(), found: .Auto, scope, base: base.clone() })
+    }
+}
+
+/// `changed` is the user's entry if `d` only changes what that loads.
+priv fn add_package(mut r: Resources, p: Places, d: Declared, changed: Option<Declared>) needs { std.sys.Fs } {
+    let from = changed ?? d.clone()
+    let source = parse_source(from.source)
+    let root = p.installed_path(source, from.scope)
+    let found = Found.Package(d.source.clone())
+    match directory_or_file(root) {
+        .None => {
+            if !(source is .Local(_)) && !r.missing.any({ old => old.source == from.source && old.scope == from.scope }) {
+                r.missing.push(Missing { source: from.source, scope: from.scope })
+            }
+        },
+        // A file is one extension.
+        .Some(false) => r.add(.Extensions, Resource { path: root.clone(), enabled: true, found, scope: d.scope, base: std.path.parent(root) ?? "/" }),
+        .Some(true) => {
+            for kind in kinds() {
+                let files = package_files(root, kind)
+                let .Some(filter) = d.filter else {
+                    for path in files { r.add(kind, Resource { path: path.clone(), enabled: true, found: found.clone(), scope: d.scope, base: root.clone() }) }
+                    continue
+                }
+                let rules = filter.get_view(kind.key())
+                let wanted: Option<Vec<str>> = if rules is .Some(value) { texts(value) } else { .None }
+                let listed = wanted.clone() ?? []
+                for path in files {
+                    let enabled: Option<bool> = if d.is_autoload_off() { last_word(path, listed, root) } else if wanted is .Some(list) { .Some(!list.is_empty() && is_chosen(path, list, root)) } else { .Some(true) }
+                    if enabled is .Some(on) { r.add(kind, Resource { path: path.clone(), enabled: on, found: found.clone(), scope: d.scope, base: root.clone() }) }
+                }
+            }
+        },
+    }
+}
+
+priv fn Declared.is_autoload_off(d: Declared) -> bool {
+    d.filter is .Some(filter) && filter.get_view("autoload") is .Some(value) && value.as_bool() == .Some(false)
+}
+
+/// The files of `kind` that the package at `root` has to offer.
+priv fn package_files(root: str, kind: Kind) -> Vec<str> needs { std.sys.Fs } {
+    let manifest = read_manifest(root)
+    if manifest is .Some(m) && m.list(kind) is .Some(entries) {
+        let paths: Vec<str> = []
+        for entry in entries {
+            if is_rule(entry) { continue }
+            if entry.contains("*") || entry.contains("?") { paths.append_move(expand(root, entry)) } else { paths.push(std.path.normalize(std.path.join(root, entry))) }
+        }
+        let rules = [entry.clone() for entry in entries if is_rule(entry)]
+        return [path.clone() for path in files_at(paths, kind) if is_kept(path, rules, root)]
+    }
+    // A manifest that names some resources names all of them.
+    if manifest is .Some(m) && m.names_resources() { return [] }
+    let dir = std.path.join(root, kind.key())
+    if exists(dir) { return files_in(dir, kind) }
+    // A Blood program without a directory for extensions is one itself.
+    if kind == .Extensions && has_entry(root) { [root.clone()] } else { [] }
+}
+
+/// Whether the Blood package at `root` is a program.
+priv fn has_entry(root: str) -> bool needs { std.sys.Fs } {
+    let text = (try std.sys.Fs.read_text(std.path.join(root, "package.blood"))).ok() ?? ""
+    text.lines().any({ line => line.trim().starts_with("entry:") })
+}
