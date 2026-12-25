@@ -1,0 +1,144 @@
+namespace pi_blood.coding_agent.interactive
+
+/// Sends `keys` and answers the requests for files with `files`. Returns the other requests.
+priv fn complete(mut screen: Screen, keys: str, files: Vec<str>) -> Vec<Request> {
+    let others: Vec<Request> = []
+    for request in send_keys(mut screen, keys) {
+        if request is .ListFiles(listing) { receive_files(mut screen.state, listing, files) } else { others.push(request.clone()) }
+    }
+    redraw(mut screen)
+    others
+}
+
+priv fn labels(screen: Screen) -> Vec<str> { [choice.label.clone() for choice in screen.state.completion.choices] }
+
+test "typing / lists the commands and narrows them down" {
+    let screen = open_screen(80, 24)
+    assert send_keys(mut screen, "/") == []
+    assert screen.app.contains("→ /model [provider/model]") && screen.app.contains("Choose the model")
+    assert screen.app.contains("  1 of ${builtin_commands().len()}")
+    let _ = send_keys(mut screen, "ex")
+    assert labels(screen)[0] == "/export [path]"
+    let _ = send_keys(mut screen, "zz")
+    assert labels(screen).is_empty() && !screen.app.contains("→")
+    let _ = send_keys(mut screen, "\u{7f}\u{7f}\t")
+    assert screen.state.editor.text() == "/export " && labels(screen).is_empty()
+}
+
+test "Enter sends the chosen command, or waits for what it needs" {
+    let screen = open_screen(80, 24)
+    assert send_keys(mut screen, "/sess\r") == [Request.Submit("/session")]
+    end_turn(mut screen)
+    assert send_keys(mut screen, "/impo\r") == [] && screen.state.editor.text() == "/import "
+    assert send_keys(mut screen, "\u{15}/import\r") == [Request.Submit("/import")]
+}
+
+test "an exact name goes before longer ones, and resources are listed too" {
+    let screen = open_screen(80, 24)
+    screen.state.commands = [
+        CommandInfo { name: "newest", description: "" }, CommandInfo { name: "skill:renew", description: "Renews\nthings" },
+    ]
+    let _ = send_keys(mut screen, "/new")
+    assert labels(screen) == ["/new", "/newest", "/skill:renew"]
+    assert screen.app.contains("Renews things")
+    assert send_keys(mut screen, "\u{1b}[B\u{1b}[B\r") == [Request.Submit("/skill:renew")]
+}
+
+test "the arrows go round, and Escape closes the list and nothing else" {
+    let screen = open_screen(80, 24)
+    let _ = send_keys(mut screen, "wait\r/")
+    let count = labels(screen).len()
+    let _ = send_keys(mut screen, "\u{1b}[A")
+    assert screen.state.completion.selected == count - 1 && screen.app.contains("  $count of $count")
+    let _ = send_keys(mut screen, "\u{1b}[B")
+    assert screen.state.completion.selected == 0
+    let _ = send_keys(mut screen, "\u{1b}[6~\u{1b}[6~\u{1b}[5~")
+    assert screen.state.completion.selected == 5
+    assert send_keys(mut screen, "\u{1b}[27u") == []
+    assert labels(screen).is_empty() && screen.state.editor.text() == "/" && !screen.state.cancelling
+}
+
+test "/ is a command only at the start, and a path is not one" {
+    let screen = open_screen(80, 24)
+    for text in ["a /", "/etc/", "\u{1b}[200~/new\u{1b}[201~"] {
+        let _ = send_keys(mut screen, text)
+        assert labels(screen).is_empty()
+        screen.state.editor.clear()
+        screen.state.completion = Completion {}
+    }
+}
+
+test "@ finds files, and goes on inside a chosen directory" {
+    let screen = open_screen(80, 24)
+    let files: Vec<str> = ["README.md", "docs/", "docs/tree.md", "src/", "src/core/", "src/core/tools.blood", "src/main.blood"]
+    assert send_keys(mut screen, "see @") == [Request.ListFiles(Listing { dir: "", deep: true })]
+    let _ = complete(mut screen, "\u{15}see @", files)
+    assert labels(screen) == ["README.md", "docs/", "src/"]
+    let _ = complete(mut screen, "tools", files)
+    assert labels(screen) == ["src/core/tools.blood"]
+    let _ = complete(mut screen, "\u{1b}[27u\u{15}see @src", files)
+    assert labels(screen)[0] == "src/"
+    let _ = complete(mut screen, "\r", files)
+    assert screen.state.editor.text() == "see src/" && labels(screen) == ["src/core/", "src/main.blood"]
+    let _ = complete(mut screen, "mn", files)
+    assert labels(screen) == ["src/main.blood"]
+    assert complete(mut screen, "\t", files) == []
+    assert screen.state.editor.text() == "see src/main.blood" && labels(screen).is_empty()
+    assert complete(mut screen, " please\r", files) == [Request.Submit("see src/main.blood please")]
+}
+
+test "Tab completes the path before the cursor" {
+    let screen = open_screen(80, 24)
+    assert send_keys(mut screen, "x ~/no\t") == [Request.ListFiles(Listing { dir: "~/", deep: false })]
+    let home: Vec<str> = [".notes", "news/", "notes/", "notes.md"]
+    let _ = complete(mut screen, "\u{15}x ~/no\t", home)
+    assert labels(screen) == ["notes/", "notes.md"]
+    assert send_keys(mut screen, "\t") == [Request.ListFiles(Listing { dir: "~/notes/", deep: false })]
+    assert screen.state.editor.text() == "x ~/notes/"
+    // The only match goes in at once.
+    let _ = complete(mut screen, "\u{15}~/ne\t", home)
+    assert screen.state.editor.text() == "~/news/" && labels(screen).is_empty()
+    let _ = complete(mut screen, "\u{15}~/.\t", home)
+    assert screen.state.editor.text() == "~/.notes"
+    let _ = complete(mut screen, "\u{15}none\t", home)
+    assert labels(screen).is_empty() && screen.state.editor.text() == "none"
+}
+
+test "listing files" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        std.sys.Fs.make_dir_all(std.path.join(root, "src/deep"))?
+        for (path, text) in [(".gitignore", "*.log\n"), ("a.log", ""), ("src/deep/b.txt", ""), (".env", "")] {
+            std.sys.write_text(std.path.join(root, path), text)?
+        }
+        std.sys.Fs.symlink("src", std.path.join(root, "link"))?
+        assert list_files(Listing { dir: "", deep: true }, "/", root) == [".env", ".gitignore", "link/", "src/", "src/deep/", "src/deep/b.txt"]
+        assert list_files(Listing { dir: "", deep: false }, "/", root) == [".env", ".gitignore", "a.log", "link/", "src/"]
+        assert list_files(Listing { dir: "~/src/", deep: false }, root, "/") == ["deep/"]
+        assert list_files(Listing { dir: "missing/", deep: false }, "/", root).is_empty()
+    }
+}
+
+test "autocompleteMaxVisible sets the height of the list, from 3 to 20" {
+    provide { std.sys.MemFs } {
+        for (value, want) in [("8", 8u64), ("1", 3), ("99", 20), ("\"x\"", 5)] {
+            std.sys.Fs.make_dir_all("/agent")?
+            std.sys.write_text("/agent/settings.json", "{\"autocompleteMaxVisible\": $value}")?
+            assert visible_choices(pi_blood.coding_agent.settings.load_settings("/", "/agent", "/work", .Some(false))) == want
+        }
+    }
+    let screen = open_screen(80, 24)
+    screen.state.visible_choices = 3
+    let _ = send_keys(mut screen, "/")
+    assert completion_rows(screen.state, 60).len() == 4
+}
+
+test "a narrow list still fits" {
+    for columns in [1u16, 5, 12] {
+        let screen = open_screen(columns, 24)
+        let _ = send_keys(mut screen, "/")
+        assert !labels(screen).is_empty()
+    }
+}

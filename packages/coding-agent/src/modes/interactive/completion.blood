@@ -1,0 +1,292 @@
+/// The menu under the editor that completes commands and paths.
+namespace pi_blood.coding_agent.interactive
+
+/// Files that an `@` search looks through. More would make typing slow.
+priv const MAX_FILES: u64 = 20_000
+priv const MAX_CHOICES: u64 = 100
+priv const FEWEST_VISIBLE: u64 = 3
+priv const MOST_VISIBLE: u64 = 20
+
+@derive(Copy, Eq, Show)
+priv enum CompletionKind {
+    /// After `/` at the start: a command.
+    Command,
+    /// After `@`: any file below the directory of the session.
+    Search,
+    /// After Tab: what the path so far can become.
+    Path,
+}
+
+/// `insert` replaces what has been typed.
+priv struct Choice { priv label: str, priv detail: str = "", priv insert: str }
+
+/// Closed when there is no `kind`.
+priv struct Completion {
+    priv kind: Option<CompletionKind> = .None,
+    /// Where the text to complete starts. It ends at the cursor.
+    priv start: u64 = 0,
+    /// The paths to choose from, with `/` after a directory, and the directory they are in as typed.
+    /// `.None` until they have been listed.
+    priv files: Vec<str> = [],
+    priv listed: Option<str> = .None,
+    priv choices: Vec<Choice> = [],
+    priv selected: u64 = 0,
+    /// Insert the only choice without asking.
+    priv accept_single: bool = false,
+}
+
+/// What a request for files asks for: those in `dir` as typed, and with `deep` those below it.
+@derive(Eq, Show)
+priv struct Listing { priv dir: str, priv deep: bool }
+
+/// Handles a key that is for the menu, or returns `.None`.
+priv fn completion_key(mut s: ViewState, event: terminal.Event) -> Option<Request> {
+    if s.completion.choices.is_empty() {
+        if is_key(s.keys, "tui.input.tab", event) { return .Some(open_completion(mut s)) }
+        return .None
+    }
+    let last = s.completion.choices.len() - 1
+    let at = s.completion.selected
+    let page = s.visible_choices
+    let moves: Vec<(str, u64)> = [
+        ("tui.select.up", if at == 0 { last } else { at - 1 }), ("tui.select.down", if at == last { 0 } else { at + 1 }),
+        ("tui.select.pageUp", at.saturating_sub(page)), ("tui.select.pageDown", std.num.min(at + page, last)),
+    ]
+    for (action, target) in moves {
+        if is_key(s.keys, action, event) {
+            s.completion.selected = target
+            return .Some(.None)
+        }
+    }
+    if is_key(s.keys, "tui.select.cancel", event) {
+        s.completion = Completion {}
+        return .Some(.None)
+    }
+    if is_key(s.keys, "tui.input.tab", event) { return .Some(accept_choice(mut s)) }
+    if is_key(s.keys, "tui.select.confirm", event) { return .Some(confirm_choice(mut s)) }
+    .None
+}
+
+/// Enter also sends a command, unless something has to follow it.
+priv fn confirm_choice(mut s: ViewState) -> Request {
+    if s.completion.kind != .Some(.Command) { return accept_choice(mut s) }
+    let choice = s.completion.choices[s.completion.selected].clone()
+    let is_typed = s.editor.text().trim() == choice.insert.trim()
+    if !is_typed && choice.label.contains("<") { return accept_choice(mut s) }
+    s.completion = Completion {}
+    s.editor.set_text(choice.insert.trim())
+    submit_prompt(mut s)
+}
+
+/// Puts the selected choice in the editor. The search goes on inside a directory.
+priv fn accept_choice(mut s: ViewState) -> Request {
+    let choice = s.completion.choices[s.completion.selected].clone()
+    let _ = s.editor.replace_range(s.completion.start, s.editor.caret(), choice.insert)
+    if choice.insert.ends_with("/") { return refresh_completion(mut s) }
+    s.completion = Completion {}
+    .None
+}
+
+/// Opens the menu for the word before the cursor when Tab asks for it.
+priv fn open_completion(mut s: ViewState) -> Request {
+    let request = follow_typing(mut s)
+    if s.completion.kind.is_some() { return request }
+    s.completion = Completion { kind: .Some(.Path), start: word_start(s), accept_single: true }
+    refresh_completion(mut s)
+}
+
+/// Opens the menu if what has just been typed calls for it, or brings an open one up to date.
+priv fn follow_typing(mut s: ViewState) -> Request {
+    if s.completion.kind.is_none() {
+        let start = word_start(s)
+        let text = s.editor.text()
+        let word = text[start..s.editor.caret()]
+        if start == 0 && word.starts_with("/") && !word[1..].contains("/") {
+            s.completion = Completion { kind: .Some(.Command) }
+        } else if word.starts_with("@") {
+            s.completion = Completion { kind: .Some(.Search), start }
+        }
+    }
+    refresh_completion(mut s)
+}
+
+/// Where the word before the cursor starts.
+priv fn word_start(s: ViewState) -> u64 {
+    let text = s.editor.text()
+    let at = s.editor.caret()
+    while at > 0 && !is_space(text.byte(at - 1)) { at -= 1 }
+    at
+}
+
+/// Finds the choices for what is typed now, and closes the menu when the cursor has left it.
+priv fn refresh_completion(mut s: ViewState) -> Request {
+    let .Some(kind) = s.completion.kind else { return .None }
+    let text = s.editor.text()
+    let caret = s.editor.caret()
+    let start = s.completion.start
+    let left = caret < start || word_start(s) > start || (kind != .Path && caret == start)
+    if left || (kind == .Command && !text.starts_with("/")) {
+        s.completion = Completion {}
+        return .None
+    }
+    let typed = text[start..caret]
+    if kind == .Command {
+        let commands = builtin_commands()
+        commands.append_cloned(s.commands)
+        set_choices(mut s, command_choices(commands, typed[1..]))
+        return .None
+    }
+    let path = (try std.text.strip_prefix(typed, "@")).ok() ?? typed.clone()
+    let (dir, name) = split_path(path)
+    let listing = if kind == .Search { Listing { dir: "", deep: true } } else { Listing { dir: dir.clone(), deep: false } }
+    if s.completion.listed != .Some(listing.dir.clone()) { return .ListFiles(listing) }
+    let found = if kind == .Search { search_files(s.completion.files, path) } else { matching_names(s.completion.files, dir, name) }
+    set_choices(mut s, found)
+    .None
+}
+
+/// Takes the files that a `ListFiles` asked for.
+priv fn receive_files(mut s: ViewState, listing: Listing, files: Vec<str>) {
+    s.completion.files = files.clone()
+    s.completion.listed = .Some(listing.dir.clone())
+    let _ = refresh_completion(mut s)
+    let single = std.mem.replace(mut s.completion.accept_single, false) && s.completion.choices.len() == 1
+    if single {
+        let _ = accept_choice(mut s)
+        s.completion = Completion {}
+    }
+}
+
+priv fn set_choices(mut s: ViewState, move choices: Vec<Choice>) {
+    choices.truncate(std.num.min(choices.len(), MAX_CHOICES))
+    s.completion.choices = choices
+    s.completion.selected = 0
+    // A search stays open: deleting a character can bring choices back.
+    if s.completion.choices.is_empty() && s.completion.kind != .Some(.Search) { s.completion = Completion {} }
+}
+
+/// The directory of `path` with its `/`, and the rest.
+priv fn split_path(path: str) -> (str, str) {
+    let end = std.text.rfind(path, "/") ?? { return ("", path.clone()) }
+    (path[0..end + 1].clone(), path[end + 1..].clone())
+}
+
+/// Best match first: names that start with `typed` before others that have its letters in order.
+priv fn command_choices(commands: Vec<CommandInfo>, typed: str) -> Vec<Choice> {
+    let scored: Vec<(i64, Choice)> = []
+    for command in commands {
+        let .Some(score) = tui.fuzzy_score(typed, command.name) else { continue }
+        let bonus = if command.name == typed { 2_000_000 } else if command.name.starts_with(typed) { 1_000_000 } else { 0i64 }
+        let label = if command.argument.is_empty() { "/${command.name}" } else { "/${command.name} ${command.argument}" }
+        scored.push((score + bonus, Choice {
+            label: one_line(label), detail: one_line(command.description), insert: "/${command.name} ",
+        }))
+    }
+    best_first(move scored)
+}
+
+priv fn one_line(text: str) -> str { pi_blood.tui.printable(text).replace("\n", " ") }
+
+/// Names that contain the letters go before paths that do. In a directory that has been typed or
+/// chosen, only what is below it counts. Without letters, what is directly in the directory.
+priv fn search_files(files: Vec<str>, typed: str) -> Vec<Choice> {
+    let (dir, name) = split_path(typed)
+    let known = dir.is_empty() || files.contains(dir)
+    let below = if known { dir } else { "" }
+    let letters = if known { name } else { typed.clone() }
+    let scored: Vec<(i64, Choice)> = []
+    for file in files {
+        if !file.starts_with(below) || file.len() == below.len() { continue }
+        let rest = file[below.len()..].clone()
+        let bare = if rest.ends_with("/") { rest[0..rest.len() - 1].clone() } else { rest }
+        let (_, last) = split_path(bare)
+        if letters.is_empty() {
+            if last == bare { scored.push((0, file_choice(file))) }
+        } else if tui.fuzzy_score(letters, last) is .Some(score) {
+            scored.push((score + 1_000_000, file_choice(file)))
+        } else if last != bare && tui.fuzzy_score(letters, bare) is .Some(score) {
+            scored.push((score, file_choice(file)))
+        }
+    }
+    best_first(move scored)
+}
+
+/// What is in `dir` and starts with `name`. Hidden files show when a dot is typed.
+priv fn matching_names(files: Vec<str>, dir: str, name: str) -> Vec<Choice> {
+    [Choice { label: one_line(file), insert: "$dir$file" } for file in files if file.starts_with(name) && (name.starts_with(".") || !file.starts_with("."))]
+}
+
+priv fn file_choice(file: str) -> Choice { Choice { label: one_line(file), insert: file.clone() } }
+
+priv fn best_first(move scored: Vec<(i64, Choice)>) -> Vec<Choice> {
+    scored.sort_by { a, b => b.0.cmp(a.0) }
+    let out: Vec<Choice> = []
+    for (_, choice) in scored {
+        if out.len() == MAX_CHOICES { break }
+        out.push(choice.clone())
+    }
+    out
+}
+
+/// The paths for `listing`, relative to its directory, which is in `cwd` unless it is absolute or
+/// starts with `~`. A search leaves out what `.gitignore` names.
+priv fn list_files(listing: Listing, home: str, cwd: str) -> Vec<str> needs { std.sys.Fs } {
+    let root = pi_blood.coding_agent.settings.resolve_path(home, cwd, listing.dir)
+    let options = walk.Options.new([root])
+    options.hidden = true
+    if listing.deep { options.gitignore = .Always } else {
+        options.no_ignore = true
+        options.max_depth = 1
+    }
+    let files: Vec<str> = []
+    let walker = walk.Walk.new(options)
+    while files.len() < MAX_FILES && walker.next() is .Some(entry) {
+        if entry.rel.is_empty() { continue }
+        files.push(if entry.kind is .Dir || leads_to_dir(entry) { "${entry.rel}/" } else { entry.rel })
+    }
+    files
+}
+
+priv fn leads_to_dir(entry: walk.Entry) -> bool needs { std.sys.Fs } {
+    if !(entry.kind is .Symlink) { return false }
+    let target = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(entry.path))).ok()
+    if target is .Some(info) { info.kind is .Dir } else { false }
+}
+
+/// Pi's `autocompleteMaxVisible`.
+priv fn visible_choices(settings: pi_blood.coding_agent.settings.Settings) -> u64 {
+    let .Some(value) = settings.values.get_view("autocompleteMaxVisible") else { return 5 }
+    std.num.clamp(value.as_u64() ?? 5, FEWEST_VISIBLE, MOST_VISIBLE)
+}
+
+/// The choices around the selected one, and a count when there are more.
+priv fn completion_rows(s: ViewState, width: u64) -> Vec<Vec<pi_blood.tui.StyledText>> {
+    let rows: Vec<Vec<pi_blood.tui.StyledText>> = []
+    let choices = s.completion.choices.view_of()
+    let shown = std.num.min(choices.len(), s.visible_choices)
+    if shown == 0 { return rows }
+    let first = std.num.min(s.completion.selected.saturating_sub(shown / 2), choices.len() - shown)
+    let widest: u64 = 0
+    for choice in choices[first..first + shown] { widest = std.num.max(widest, columns(choice.label)) }
+    let room = width.saturating_sub(2)
+    let label_width = std.num.min(widest, if choices[first].detail.is_empty() { room } else { room / 2 })
+    let accent = s.theme.style("accent")
+    let dim = s.theme.style("dim")
+    for i in first..first + shown {
+        let chosen = i == s.completion.selected
+        let label = ui.tokens.fit(choices[i].label, label_width, .Right)
+        let gap = " ".repeat(label_width + 2 - columns(label))
+        let detail = ui.tokens.fit(choices[i].detail, room.saturating_sub(label_width + 2), .Right)
+        rows.push([
+            pi_blood.tui.StyledText { text: if chosen { "→ " } else { "  " }, style: accent },
+            pi_blood.tui.StyledText { text: label, style: if chosen { accent } else { s.theme.style("text") } },
+            pi_blood.tui.StyledText { text: "$gap$detail", style: dim },
+        ])
+    }
+    if choices.len() > shown {
+        rows.push([pi_blood.tui.StyledText { text: "  ${s.completion.selected + 1} of ${choices.len()}", style: dim }])
+    }
+    rows
+}
+
+priv fn columns(text: str) -> u64 { ui.tokens.str_width_with(text, .Unicode) }

@@ -1,0 +1,81 @@
+/// The models a conversation can use, and how much they think.
+namespace pi_blood.coding_agent.conversation
+
+/// The level in use: the one asked for, or the closest that the model has.
+pub fn Conversation.thinking(c: Conversation) -> pi_blood.ai.message.ThinkingLevel {
+    if c.model.effort(c.thinking) is .Some(effort) { effort.level } else { .Off }
+}
+
+/// The levels to choose from; none for a model that does not think.
+pub fn Conversation.thinking_levels(c: Conversation) -> Vec<pi_blood.ai.message.ThinkingLevel> {
+    [effort.level for effort in c.model.efforts]
+}
+
+/// Thinks at `level` from now on, or at the closest that the model has, and records that.
+pub fn Conversation.set_thinking(mut c: Conversation, level: pi_blood.ai.message.ThinkingLevel)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { ConversationError }
+{
+    if c.model.efforts.is_empty() { fail ConversationError { message: "${c.model.id} has no thinking levels" } }
+    let chosen = if c.model.effort(level) is .Some(effort) { effort.level } else { level }
+    if chosen == c.thinking { return }
+    save(mut c.session, .Thinking(chosen))?
+    c.thinking = chosen
+}
+
+/// The next level, and after the last one the first.
+pub fn Conversation.cycle_thinking(mut c: Conversation)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { ConversationError }
+{
+    let levels = c.thinking_levels()
+    let now = c.thinking()
+    let at = levels.find_index({ level => level == now }) ?? 0
+    c.set_thinking(if levels.is_empty() { now } else { levels[(at + 1) % levels.len()] })?
+}
+
+/// The models whose provider has a key.
+pub fn Conversation.available_models(c: Conversation) -> Vec<pi_blood.ai.provider.Model> {
+    [model.clone() for model in c.registry.models if c.registry.runtime_key.is_some() || c.registry.has_key(model.provider)]
+}
+
+pub fn Conversation.has_other_model(c: Conversation) -> bool {
+    let now = c.model.key()
+    c.available_models().any({ model => model.key() != now })
+}
+
+/// Switches to the next or the previous model.
+pub fn Conversation.cycle_model(mut c: Conversation, forward: bool)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { pi_blood.ai.provider.SetupError, ConversationError }
+{
+    let names = ["${model.provider}/${model.id}" for model in c.available_models()]
+    let n = names.len()
+    let now = "${c.model.provider}/${c.model.id}"
+    if n == 0 || (n == 1 && names[0] == now) { fail ConversationError { message: "There is no other model to switch to" } }
+    let next = if names.find_index({ name => name == now }) is .Some(at) {
+        (if forward { at + 1 } else { at + n - 1 }) % n
+    } else if forward { 0 } else { n - 1 }
+    c.set_model(names[next])?
+}
+
+/// What the settings say for a session that starts with `model`.
+priv fn startup_thinking(settings: pi_blood.coding_agent.settings.Settings, model: pi_blood.ai.provider.Model) -> pi_blood.ai.message.ThinkingLevel {
+    let name = settings.thinking.clone()
+    if settings.values.get_view("modelThinkingLevels") is .Some(levels) && levels.get_view("${model.provider}/${model.id}") is .Some(value) {
+        name = value.as_str() ?? name
+    }
+    pi_blood.ai.message.thinking_level(name) ?? .Medium
+}
+
+/// `model:level` in its two parts. A listed model may have such a name of its own.
+priv fn split_level(registry: pi_blood.coding_agent.registry.Registry, name: str) -> (str, Option<pi_blood.ai.message.ThinkingLevel>) {
+    let parts = name.split(":")
+    let last = parts[parts.len() - 1].clone()
+    let level = pi_blood.ai.message.thinking_level(last)
+    if parts.len() < 2 || level.is_none() { return (name.clone(), .None) }
+    for model in registry.models {
+        if model.id == name || "${model.provider}/${model.id}" == name { return (name.clone(), .None) }
+    }
+    (name[..name.len() - last.len() - 1].clone(), level)
+}
