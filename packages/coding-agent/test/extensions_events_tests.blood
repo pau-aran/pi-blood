@@ -1,0 +1,79 @@
+/// What extensions are shown in events, and what not.
+namespace pi_blood.coding_agent.rpc_server
+
+/// Writes down every event that there is, and what the program answers to every question once a run is over.
+priv const LISTENER: str = r##"namespace listener
+
+priv const NAMES: str = "resources_discover mcp_servers_change session_start session_info_changed session_shutdown before_agent_start agent_start agent_end agent_before_settle agent_settled turn_start turn_end message_start message_update message_end tool_execution_start tool_execution_update tool_execution_end context context_with_system before_provider_headers before_provider_request after_provider_response provider_stream_event model_select thinking_level_select tool_call tool_result user_bash input"
+priv const QUESTIONS: str = "session.getEntries session.getBranch session.getLeafId session.getSessionId session.getSessionFile getSessionName getCommands getActiveTools getAllTools getModel getAvailableModels getThinkingLevel getContextUsage getSystemPrompt getSettings getMcpServers isProjectTrusted isIdle hasPendingMessages"
+
+pub fn main() {
+    provide { pi_blood.extension.Runtime } {
+        let log = ""
+        pi_blood.extension.run { event, mut pi =>
+            if event.name == "setup" {
+                for name in NAMES.split(" ") { pi.on(name) }
+                pi.register_command("say", "Say")
+                pi.register_provider("mine", pi_blood.extension.object([("stream", .Bool(true)), ("apiKey", .Str("own-key")), ("models", pi_blood.extension.list([pi_blood.extension.object([
+                    ("id", .Str("m")), ("headers", pi_blood.extension.object([("X-Own-Key", .Str("own-key")), ("X-Own", .Str("shown"))])),
+                ])]))]))
+                return .None
+            }
+            log.push("${event.data.encode()}\n")
+            if event.name == "agent_end" {
+                for question in QUESTIONS.split(" ") { log.push("$question ${pi.ask(question).encode()}\n") }
+            }
+            std.sys.write_text("LOG", log) ?? ()
+            if event.is_command("say") {
+                let env = pi_blood.extension.object([("ANY", .Str("own-key"))])
+                pi.register_mcp_server("mine", pi_blood.extension.object([("command", .Str("true")), ("env", env)])) ?? ()
+                pi.set_session_name("named")
+                pi.send_message(pi_blood.extension.CustomMessage { custom_type: "c", content: "hi" })
+            }
+            if event.name == "before_provider_headers" { return pi_blood.extension.reply([("headers", pi_blood.extension.object([("X-Trace", .Str("t1")), ("X-Team", .Null)]))]) }
+            if event.name == "stream" {
+                pi.stream_text("Mine")
+                return pi_blood.extension.stream_end()
+            }
+            .None
+        }
+    }
+}
+"##
+
+/// The lines of `log` that are events of the kind `kind`.
+priv fn heard(log: str, kind: str) -> Vec<std.json.Value> { [std.json.Value.parse(line) ?? .Null for line in log.lines() if line.starts_with("{\"type\":\"$kind\"")] }
+
+priv fn field(value: std.json.Value, name: str) -> std.json.Value { value.get(name) ?? .Null }
+
+test "no key reaches an extension, whatever it listens to or asks for" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !pi_blood.coding_agent.extensions.can_build() { return }
+        let dir = std.r#test.TempDir.with_prefix("listener")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (source, log) = (dir.join("listener.blood")?, dir.join("log")?)
+        std.sys.write_text(source, LISTENER.replace("LOG", log))?
+        provide { std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let records = serve_extended([source], [pi_blood.coding_agent.conversation.says("Hello")], [
+                ("", r#"{"id":"1","type":"prompt","message":"/say it"}"#),
+                (r#""id":"1""#, r#"{"id":"2","type":"prompt","message":"hello"}"#),
+                ("agent_settled", r#"{"id":"3","type":"set_model","provider":"mine","modelId":"m"}"#),
+                (r#""id":"3""#, r#"{"id":"4","type":"prompt","message":"again"}"#),
+                (r#""text":"Mine""#, r#"{"id":"5","type":"get_state"}"#),
+            ], "/", dir.path())?
+            assert answer(records, "5").contains(r#""id":"m""#)
+            let all = std.sys.Fs.read_text(log)?
+            let missed = [kind.clone() for kind in ["before_provider_headers", "before_provider_request", "after_provider_response", "stream", "mcp_servers_change", "model_select", "turn_end"] if heard(all, kind).is_empty()]
+            assert missed.is_empty()
+            let leaked = [key.clone() for key in ["test-key", "settings-key", "header-key", "own-key"] if all.contains(key)]
+            assert leaked.is_empty()
+            assert heard(all, "before_provider_headers")[0].encode() == r#"{"type":"before_provider_headers","headers":{"X-Team":"blue"}}"#
+            assert all.contains(r#"getSettings {"theme":"dark","gateway":{}}"#)
+            assert field(heard(all, "stream")[0], "headers").encode() == r#"{"X-Own":"shown"}"#
+            // The provider still gets them, and what the extension has made of the others.
+            let headers = http.ClientStubCtrl.requests()[0].headers.clone()
+            assert headers.get("x-api-key") == .Some("test-key") && headers.get("x-gateway-token") == .Some("header-key")
+            assert headers.get("x-trace") == .Some("t1") && headers.get("x-team").is_none()
+        }
+    }
+}

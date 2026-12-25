@@ -123,7 +123,10 @@ method; look there for the `params`.
 - `context` in `turn_end` and `agent_before_settle` has `contextMessages`, `llmMessages` and `canContinue`, but neither `contextEntries` nor
   `pendingMessages`, and is not built again from what an earlier handler proposes.
 - `systemPromptOptions` in `before_agent_start` has no `sections`, `hiddenTools`, `promptGuidelines` or `toolGuidelines`.
-- `before_provider_headers` gets all headers, those with the key as well.
+- **No keys.** `before_provider_headers` shows the headers that the user has set for the model, and neither the key nor another one whose name or
+  value looks like a credential. It can still set or remove any header. Such fields are left out of `after_provider_response` and
+  `get_settings` too, and `get_mcp_servers` and `mcp_servers_change` leave out `env` and `headers`. An extension that streams a provider itself
+  has to find its key itself: `stream` has none. Only what is in the environment of `pi_blood` is in that of its extensions, as with Pi.
 - `prepareLoadout` and `directCallError` are not asked for. Only the built-in `codemode` changes how tools are declared.
 - The hooks of requests, such as `before_provider_request`, do not see providers that an extension streams itself.
 - `cache_warming_decision` never comes, as caches are not kept warm.
