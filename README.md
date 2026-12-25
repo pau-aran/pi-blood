@@ -227,7 +227,8 @@ with framed tables, and a code block keeps its fences and is colored by the rule
 without rules has one color. A code block in the language `mermaid` is drawn as a diagram if it is a flowchart, a
 sequence, state, class or entity diagram, a pie, a mindmap, a timeline or a Git graph and fits the width; else its
 source stays, with the reason below. `markdown.mermaid` is `"streaming"` (the default), `"final"` for drawing it only once the
-reply is complete, or `"off"`. The editor is
+reply is complete, or `"off"`. Formulas in LaTeX between `$`, `$$`, `\(` and `\)` or `\[` and `\]` are shown as Unicode text, on
+lines of their own also with stacked fractions and limits; one that is not known or too wide stays as written. The editor is
 between two rules in the color of the thinking level. It breaks long lines between words and takes up to three tenths
 of the screen; the rules then say how many rows are above and below. A click puts the cursor in the text. A backslash
 before Enter also makes a new line, for terminals that do not tell Shift-Enter from Enter. `editorPaddingX` (0 to 3)

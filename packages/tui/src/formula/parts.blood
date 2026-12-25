@@ -1,0 +1,197 @@
+/// What a formula consists of between reading and laying it out.
+namespace pi_blood.tui.formula
+
+enum Part {
+    Char { c: u32 },
+    /// Of those next to each other only one is shown.
+    Space,
+    /// The end of a row.
+    Break,
+    /// The name of a function with its scripts. It keeps apart from a letter before it, and after it unless `is_tight`.
+    Name { parts: Vec<Part>, is_tight: bool },
+    /// Two parts with a line between them.
+    Fraction { over: Vec<Part>, under: Vec<Part> },
+    /// A sign with limits above and below.
+    Limits { sign: str, low: Option<str>, high: Option<str> },
+    /// Scripts in rows of their own.
+    Scripts { low: Option<Vec<Part>>, high: Option<Vec<Part>> },
+    /// Rows that stand as they are, `base` in line with the rest of the formula.
+    Table { rows: Vec<str>, base: u64 },
+}
+
+priv fn is_box(part: Part) -> bool { part is .Fraction { .. } | .Limits { .. } | .Scripts { .. } | .Table { .. } }
+
+/// The same, or a name with such a script.
+priv fn has_box(part: Part) -> bool { is_box(part) || (part is .Name { parts } && parts.any({ p => is_box(p) })) }
+
+priv fn is_gap(part: Part) -> bool { part is .Space | .Break }
+
+priv fn push_str(mut out: Vec<Part>, text: str) { for c in text.chars() { out.push(if c == 32 { .Space } else { .Char(c) }) } }
+
+priv fn parts_of(text: str) -> Vec<Part> {
+    let out: Vec<Part> = []
+    push_str(mut out, text)
+    out
+}
+
+/// Drops the space at the end.
+priv fn trim_end(mut parts: Vec<Part>) { while parts.len() > 0 && is_gap(parts[parts.len() - 1]) { parts.truncate(parts.len() - 1) } }
+
+priv fn trimmed(parts: Vec<Part>) -> Vec<Part> {
+    let from: u64 = 0
+    while from < parts.len() && is_gap(parts[from]) { from += 1 }
+    let out = parts.view_of()[from..].to_vec()
+    trim_end(mut out)
+    out
+}
+
+priv fn is_letter_or_digit(c: u32) -> bool {
+    // Small digits and fractions are numbers too, as in x².
+    std.text.is_alphanumeric(std.text.Char(c)) || (c >= 0xb2 && c <= 0xb9 && c != 0xb4 && c != 0xb5 && c != 0xb6 && c != 0xb7 && c != 0xb8) || (c >= 0xbc && c <= 0xbe)
+        || (c >= 0x2070 && c <= 0x2079) || (c >= 0x2080 && c <= 0x2089) || (c >= 0x2460 && c <= 0x249b)
+}
+
+/// Whether `parts` need no parentheses: letters, digits and points.
+priv fn is_word(parts: Vec<Part>) -> bool { !parts.is_empty() && parts.all({ p => p is .Char(c) && (c == 46 || is_letter_or_digit(c)) }) }
+
+priv fn is_number(parts: Vec<Part>) -> bool {
+    is_word(parts) && parts.all({ p => p is .Char(c) && (c == 46 || !std.text.is_alphabetic(std.text.Char(c))) })
+}
+
+priv fn in_parens(parts: Vec<Part>) -> Vec<Part> {
+    let out: Vec<Part> = [.Char(40)]
+    out.append_cloned(parts)
+    out.push(.Char(41))
+    out
+}
+
+/// `over/under` in one row.
+priv fn fraction(over: Vec<Part>, under: Vec<Part>) -> Vec<Part> {
+    let (top, bottom) = (trimmed(over), trimmed(under))
+    let out = if is_word(top) { top } else { in_parens(top) }
+    out.push(.Char(47))
+    let is_single = bottom.len() == 1 && bottom[0] is .Char(_)
+    out.append_move(if is_single || is_number(bottom) { bottom } else { in_parens(bottom) })
+    out
+}
+
+priv fn root(value: Vec<Part>, sign: str) -> Vec<Part> {
+    let inner = trimmed(value)
+    let out = parts_of(sign)
+    out.append_move(if is_word(inner) { inner } else { in_parens(inner) })
+    out
+}
+
+/// `parts` without the space at the ends and beside `=`, `+` and `-`.
+priv fn tight(parts: Vec<Part>) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let all = trimmed(parts)
+    for i in 0..all.len() {
+        if is_gap(all[i]) {
+            let next = i
+            while is_gap(all[next]) { next += 1 }
+            if joins(all[next]) || joins(out[out.len() - 1]) { continue }
+        }
+        out.push(all[i].clone())
+    }
+    out
+}
+
+priv fn joins(part: Part) -> bool { part is .Char(c) && (c == 61 || c == 43 || c == 45) }
+
+/// A script in small characters, if there is one for each of its own.
+priv fn small(parts: Vec<Part>, is_low: bool) -> Option<Vec<Part>> {
+    let out: Vec<Part> = []
+    for part in tight(parts) {
+        let .Char(c) = part else { return .None }
+        push_str(mut out, word_after(if is_low { LOW } else { HIGH }, std.text.from_scalar(c))?)
+    }
+    .Some(out)
+}
+
+/// A script in the same row as what it belongs to.
+priv fn script(parts: Vec<Part>, is_low: bool) -> Vec<Part> {
+    if small(parts, is_low) is .Some(all) { return all }
+    let value = tight(parts)
+    let out: Vec<Part> = [.Char(if is_low { 95 } else { 94 })]
+    let is_single = value.len() == 1 && value[0] is .Char(_)
+    let is_label = is_low && value.all({ p => p is .Char(c) && c < 128 && std.text.is_ascii_alpha(c.to_u8()) })
+    out.append_move(if is_single || is_label { value } else { in_parens(value) })
+    out
+}
+
+/// `parts` in one row, also those that would take several.
+priv fn flat(parts: Vec<Part>) -> str {
+    let out = ""
+    for part in parts {
+        match part {
+            .Char(c) => std.text.push_scalar(mut out, c),
+            .Space => out.push(" "),
+            .Break => out.push("\n"),
+            .Name { parts: inner } => out.push(flat(inner)),
+            .Fraction { over, under } => out.push(flat(fraction(over, under))),
+            .Limits { sign, low, high } => {
+                out.push(sign)
+                if low is .Some(text) { out.push(flat(script(parts_of(text), true))) }
+                if high is .Some(text) { out.push(flat(script(parts_of(text), false))) }
+            },
+            .Scripts { low, high } => {
+                if low is .Some(value) { out.push(flat(script(value, true))) }
+                if high is .Some(value) { out.push(flat(script(value, false))) }
+            },
+            .Table { rows, base } => out.push(rows[base]),
+        }
+    }
+    out
+}
+
+/// Takes names apart, with a space where one would run into its neighbor.
+priv fn without_names(parts: Vec<Part>) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let is_apart = true
+    for i in 0..parts.len() {
+        let .Name { parts: inner, is_tight } = parts[i] else {
+            out.push(parts[i].clone())
+            is_apart = false
+            continue
+        }
+        if !is_apart {
+            let last = out[out.len() - 1].clone()
+            if is_box(last) || (last is .Char(c) && (is_letter_or_digit(c) || c == 41 || c == 93 || c == 125)) { out.push(.Space) }
+        }
+        out.append_move(without_names(inner))
+        is_apart = !is_tight
+        if is_tight || i + 1 == parts.len() { continue }
+        let next = parts[i + 1].clone()
+        if is_box(next) || next is .Name { .. } || (next is .Char(c) && (c == 0x221a || is_letter_or_digit(c))) { out.push(.Space) }
+    }
+    out
+}
+
+/// The rows of `parts`, each without space at its ends and with single ones inside.
+priv fn rows_of(parts: Vec<Part>) -> Vec<Vec<Part>> {
+    let rows: Vec<Vec<Part>> = [[]]
+    for part in without_names(parts) {
+        let last = rows.len() - 1
+        if part is .Break { trim_end(mut rows[last]); rows.push([]); continue }
+        if part is .Space && (rows[last].is_empty() || rows[last][rows[last].len() - 1] is .Space) { continue }
+        rows[last].push(part.clone())
+    }
+    let end = rows.len()
+    trim_end(mut rows[end - 1])
+    while end > 0 && rows[end - 1].is_empty() { end -= 1 }
+    let from: u64 = 0
+    while from < end && rows[from].is_empty() { from += 1 }
+    rows.view_of()[from..end].to_vec()
+}
+
+priv fn tidy(parts: Vec<Part>) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let is_first = true
+    for row in rows_of(parts) {
+        if !is_first { out.push(.Break) }
+        out.append_cloned(row)
+        is_first = false
+    }
+    out
+}
