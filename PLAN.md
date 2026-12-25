@@ -118,14 +118,13 @@ milestone is done when every documented item in its pages has a test or is liste
   Japanese are not told apart by a dictionary: the keys for words take a run of such characters as one. On macOS Ctrl-V
   asks `osascript` for files and images, which was not tried on a Mac. Of the formats that models do not take, only bitmaps are converted.
 - **Themes.** `system` takes the terminal's 16 colors by their numbers, and mixes panels, borders and faint text from
-  the colors that the terminal tells; the shares are our own, not Pi's. `export.*` is checked
-  but has nothing to color yet: exported pages keep their own style. Those pages show a tool's result after its call and not in it, and have
-  neither Pi's layout for each tool nor what an extension draws for its own.
-- **Markdown.** Formulas and mermaid diagrams stay as they were written.
+  the colors that the terminal tells; the shares are our own, not Pi's. A page exported
+  under `system`, or by `--export`, has the page's own colors. Tools of extensions look like any other tool there.
+- **Markdown.** Formulas stay as they were written.
   Languages without rules of their own have the one color of a code block.
-- **Settings.** `/settings` has only settings that something here reads. Missing are `outputPad`, `terminal.clearOnShrink`,
-  `transport`, `sessionShareDestination`, `markdown.mermaid`, `collapseChangelog` and `warnings`. A change during a turn counts from its end on.
-- **Images.** None in regular mode, where the view does not know its place on the screen. None inside tmux, screen or Zellij, unless forced: they do not pass them on. iTerm2 cannot show part of an
+- **Settings.** `/settings` has only settings that something here reads. Missing are
+  `transport`, `sessionShareDestination`, `collapseChangelog` and `warnings`. A change during a turn counts from its end on.
+- **Images.** In regular mode iTerm2 loses those that scroll into the history. None inside tmux, screen or Zellij, unless forced: they do not pass them on. iTerm2 cannot show part of an
   image, so one that is partly scrolled off is blank. Only the first frame of an animation is sent to Kitty.
 
 ### Left out of milestone 12
@@ -142,8 +141,6 @@ milestone is done when every documented item in its pages has a test or is liste
 
 - **Client ID Metadata Documents.** Pi identifies itself with a document on pi.dev. That document is Pi's and
   names Pi; we have not published one, so we register instead.
-- **Problems of MCP servers in RPC mode.** The notice about them comes with the first prompt. Pi sends it once
-  the servers have been tried after startup.
 - **Replacing the MCP support by an extension.** The one that is built in connects the servers of extensions too.
 - **Prompts, sampling and elicitation.** Pi's MCP page describes no use of server prompts, and Pi refuses the
   other two as well.

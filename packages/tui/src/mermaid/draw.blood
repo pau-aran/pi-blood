@@ -1,0 +1,459 @@
+// Ported from lovely-mermaid 0.3.3 (https://github.com/xl0/lovely-mermaid) and changed: written anew in Blood.
+// Copyright 2023-2026 SpaceXAI, Copyright 2026 Alexey Zaytsev. Apache License 2.0: see LICENSE beside this file.
+/// Draws a graph: its boxes, frames and lines.
+namespace pi_blood.tui.mermaid
+
+/// A larger diagram is not drawn.
+priv const MOST_CELLS: i64 = 2097152
+
+/// What is in a box besides its label.
+enum Inside { Label, Frame { canvas: Canvas }, Parts }
+
+/// A label that waits until all lines are there.
+struct LaneLabel { text: str, y: i64, from: i64, to: i64 }
+
+/// The whole diagram, or nothing when it is empty or too large.
+priv fn draw_graph(mut g: Graph, has_parts: bool = false) -> Option<Canvas> {
+    let insides: Vec<Inside> = [if has_parts { .Parts } else { .Label } for _ in g.nodes]
+    let canvas = drawn(mut g, insides)?
+    .Some(facing(canvas, g.dir))
+}
+
+/// A diagram that goes up or left is one that goes down or right, turned around.
+priv fn facing(move c: Canvas, dir: Direction) -> Canvas {
+    match dir { .Up => c.flip_down(), .Left => c.flip_across(), .Down | .Right => {} }
+    c
+}
+
+/// Gives the labels of further edges between the same nodes to the first: they share its cells.
+priv fn join_labels(mut g: Graph) {
+    let first: Map<str, u64> = Map.new()
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        if e.from == e.to { continue }
+        let key = "${e.from}>${e.to}"
+        let label = e.label.clone()
+        let .Some(one) = first.get_cloned(key) else {
+            first.insert(key, i)
+            continue
+        }
+        if label.is_empty() { continue }
+        g.edges[one].label = if g.edges[one].label.is_empty() { label } else { "${g.edges[one].label} / $label" }
+        g.edges[i].label = ""
+    }
+}
+
+priv fn drawn(mut g: Graph, insides: Vec<Inside>) -> Option<Canvas> {
+    let n = g.nodes.len()
+    if n == 0 { return .None }
+    join_labels(mut g)
+    let ranks = ranks_of(g)
+    let rows: Vec<Vec<u64>> = []
+    for v in 0..n {
+        while rows.len() <= ranks[v] { rows.push([]) }
+        rows[ranks[v]].push(v)
+    }
+    order_ranks(mut rows, g.edges, ranks)
+    let is_down = g.dir is .Down | .Up
+    // Nodes at the end of a lane go last in their rank, or others would be in the way.
+    let is_laned = Vec.filled(n, false)
+    for e in g.edges {
+        if e.from == e.to || is_next(ranks, e) || (is_down && is_step_back(ranks, e)) { continue }
+        is_laned[e.from] = true
+        is_laned[e.to] = true
+    }
+    for r in 0..rows.len() {
+        let row = [v for v in rows[r] if !is_laned[v]]
+        row.append_move([v for v in rows[r] if is_laned[v]])
+        rows[r] = row
+    }
+    let labels = [wrapped_label(node.label, LABEL_COLUMNS, LABEL_LINES) for node in g.nodes]
+    let sizes = [size_of(g.nodes[v], insides[v], labels[v]) for v in 0..n]
+    for e in g.edges {
+        if e.from != e.to { continue }
+        let wide = label_columns(edge_text(e))
+        sizes[e.from] = Size { w: std.num.max(sizes[e.from].w, 7), h: sizes[e.from].h, loop_h: 2, loop_label: std.num.max(sizes[e.from].loop_label, wide) }
+    }
+    let plan = if is_down { plan_down(g, ranks, rows, sizes) } else { plan_right(g, ranks, rows, sizes) }
+    if plan.w * plan.h > MOST_CELLS { return .None }
+
+    let c = new_canvas(plan.w, plan.h)
+    let is_turned = g.dir == .Up
+    for v in 0..n {
+        let node = g.nodes[v]
+        c.classes = std.text.join(node.classes, " ")
+        c.href = node.href.clone()
+        match insides[v] {
+            .Label => draw_box(mut c, plan.places[v], labels[v], node.shape, is_turned),
+            .Parts => draw_parts(mut c, plan.places[v], node.sections, is_turned),
+            .Frame { canvas } => draw_frame(mut c, plan.places[v], node.label, canvas, is_turned),
+        }
+    }
+    c.classes = ""
+    c.href = ""
+    let waiting: Vec<LaneLabel> = []
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        c.kind = match e.line { .Dotted => DOTTED, .Thick => THICK, .Solid => SOLID }
+        let (from, to) = (plan.places[e.from], plan.places[e.to])
+        if e.from == e.to { draw_loop(mut c, from, e) } else if !is_down {
+            if is_next(ranks, e) { step_right(mut c, from, to, e, plan.bus[i]) } else if plan.is_straight[i] { skip_right(mut c, from, to, e, plan.bus[i]) } else {
+                around_below(mut c, from, to, e, plan.lane[i], mut waiting)
+            }
+        } else if is_next(ranks, e) { step_down(mut c, from, to, e, plan.bus[i], plan.node_entry[e.to], plan.is_left[i]) } else if is_step_back(ranks, e) {
+            step_back(mut c, from, to, e, plan.bus[i])
+        } else if is_skip(ranks, e) { skip_down(mut c, from, to, e, plan, i) } else { around_right(mut c, from, to, e, plan.lane[i]) }
+    }
+    for label in waiting { place_lane_label(mut c, label) }
+    c.finish()
+    .Some(c)
+}
+
+priv fn size_of(node: Node, inside: Inside, label: Vec<str>) -> Size {
+    match inside {
+        .Label => Size { w: widest(label) + 4, h: label.len().to_i64() + 2 },
+        .Frame { canvas } => Size { w: std.num.max(canvas.w + 2, columns(fitted(node.label, LABEL_COLUMNS)) + 4), h: canvas.h + 2 },
+        .Parts => {
+            let (wide, high, filled) = (1i64, 0i64, 0i64)
+            for section in node.sections {
+                wide = std.num.max(wide, widest(section))
+                high += section.len().to_i64()
+                if !section.is_empty() { filled += 1 }
+            }
+            Size { w: wide + 4, h: high + less(filled, 1) + 2 }
+        },
+    }
+}
+
+priv fn widest(lines: Vec<str>) -> i64 {
+    let most: i64 = 1
+    for line in lines { most = std.num.max(most, columns(line)) }
+    most
+}
+
+/// Draws a graph with groups. Each group is a frame with a drawing of its own in it, and an edge belongs to
+/// the innermost group that has both its ends. One that leaves a group starts at its frame.
+priv fn draw_grouped(g: Graph) -> Option<Canvas> {
+    // A node with the name of a group stands for the group.
+    let stands_for: Vec<Option<u64>> = Vec.filled(g.nodes.len(), .None)
+    for i in 0..g.groups.len() { if g.index.get_cloned(g.groups[i].id) is .Some(v) { stands_for[v] = .Some(i) } }
+    let scopes = Scopes { edges: [], nodes: [[] for _ in 0..g.groups.len() + 1], is_kept: Vec.filled(g.groups.len(), false) }
+    for v in 0..g.nodes.len() {
+        if stands_for[v].is_some() { continue }
+        scopes.nodes[scope_index(g.node_groups[v])].push(v)
+        keep_group(g, g.node_groups[v], mut scopes.is_kept)
+    }
+    for i in 0..g.edges.len() {
+        let (from, outer_from) = end_of(g, stands_for, g.edges[i].from)
+        let (to, outer_to) = end_of(g, stands_for, g.edges[i].to)
+        let same: u64 = 0
+        while same < outer_from.len() && same < outer_to.len() && outer_from[same] == outer_to[same] { same += 1 }
+        let scope: Option<u64> = if same == 0 { .None } else { .Some(outer_from[same - 1]) }
+        let ends = [if outer_from.len() > same { End.Group { at: outer_from[same] } } else { from }, if outer_to.len() > same { End.Group { at: outer_to[same] } } else { to }]
+        for end in ends { if end is .Group { at } { keep_group(g, .Some(at), mut scopes.is_kept) } }
+        scopes.edges.push((scope, ends[0], ends[1], i))
+    }
+    .Some(facing(draw_scope(g, .None, scopes)?, g.dir))
+}
+
+/// What an edge starts or ends at.
+@derive(Copy, Eq)
+enum End { Node { at: u64 }, Group { at: u64 } }
+
+/// What belongs to each group, with the whole diagram in the first place of `nodes`. Groups with nothing in
+/// them are not kept.
+struct Scopes { edges: Vec<(Option<u64>, End, End, u64)>, nodes: Vec<Vec<u64>>, is_kept: Vec<bool> }
+
+priv fn scope_index(group: Option<u64>) -> u64 { if group is .Some(i) { i + 1 } else { 0 } }
+
+/// Keeps a group and those around it.
+priv fn keep_group(g: Graph, group: Option<u64>, mut is_kept: Vec<bool>) {
+    let at = group
+    while at is .Some(i) {
+        is_kept[i] = true
+        at = g.groups[i].parent
+    }
+}
+
+/// What the node stands for, and the groups around that from the outermost on.
+priv fn end_of(g: Graph, stands_for: Vec<Option<u64>>, v: u64) -> (End, Vec<u64>) {
+    let (end, at) = if stands_for[v] is .Some(i) { (End.Group { at: i }, g.groups[i].parent) } else { (End.Node { at: v }, g.node_groups[v]) }
+    let around: Vec<u64> = []
+    while at is .Some(i) {
+        around.push(i)
+        at = g.groups[i].parent
+    }
+    around.reverse()
+    (end, around)
+}
+
+priv fn draw_scope(g: Graph, scope: Option<u64>, scopes: Scopes) -> Option<Canvas> {
+    let part = Graph { dir: g.dir }
+    let insides: Vec<Inside> = []
+    let items: Vec<End> = []
+    for v in scopes.nodes[scope_index(scope)] {
+        items.push(.Node { at: v })
+        part.nodes.push(g.nodes[v].clone())
+        insides.push(.Label)
+    }
+    for i in 0..g.groups.len() {
+        if g.groups[i].parent != scope || !scopes.is_kept[i] { continue }
+        items.push(.Group { at: i })
+        part.nodes.push(Node { label: g.groups[i].label.clone(), shape: .Rect })
+        insides.push(.Frame { canvas: draw_scope(g, .Some(i), scopes)? })
+    }
+    if items.is_empty() { return .Some(new_canvas(1, 1)) }
+    for (where_drawn, one, other, i) in scopes.edges {
+        if where_drawn != scope { continue }
+        let .Some(from) = items.find_index({ item => item == one }) else { continue }
+        let .Some(to) = items.find_index({ item => item == other }) else { continue }
+        part.edges.push(Edge { from, to, count_from: "", count_to: "", ..g.edges[i].clone() })
+    }
+    drawn(mut part, insides)
+}
+
+priv fn draw_box(mut c: Canvas, p: Place, lines: Vec<str>, shape: Shape, is_turned: bool = false) {
+    let (right, bottom) = (p.x + p.w - 1, p.y + p.h - 1)
+    let corners = match shape { .Diamond => ["╔", "╗", "╚", "╝"], .Round => ["╭", "╮", "╰", "╯"], .Rect => ["┌", "┐", "└", "┘"] }
+    c.set(p.x, p.y, corners[0], .Border)
+    c.set(right, p.y, corners[1], .Border)
+    c.set(p.x, bottom, corners[2], .Border)
+    c.set(right, bottom, corners[3], .Border)
+    for x in p.x + 1..right {
+        for y in [p.y, bottom] { if shape == .Diamond { c.set(x, y, "═", .Border) } else { c.add_ways(x, y, LEFT | RIGHT, .Border) } }
+    }
+    for y in p.y + 1..bottom {
+        for x in [p.x, right] { if shape == .Diamond { c.set(x, y, "║", .Border) } else { c.add_ways(x, y, UP | DOWN, .Border) } }
+    }
+    for y in p.y..=bottom {
+        for x in p.x..=right {
+            if !c.has(x, y) { continue }
+            let i = c.at(x, y)
+            c.cells[i].is_taken = true
+            c.mark(i)
+        }
+    }
+    let inner = std.num.max(1, p.w - 4)
+    for i in 0..lines.len() {
+        let text = fitted(lines[if is_turned { lines.len() - 1 - i } else { i }], inner)
+        c.write(text, p.x + 2 + less(inner, columns(text)) / 2, p.y + 1 + i.to_i64(), .Text)
+    }
+}
+
+/// The box of a class or an entity: its parts have lines between them, and the title is in the middle.
+priv fn draw_parts(mut c: Canvas, p: Place, sections: Vec<Vec<str>>, is_turned: bool) {
+    draw_box(mut c, p, [], .Rect)
+    let inner = std.num.max(1, p.w - 4)
+    let rows: Vec<Option<(str, bool)>> = []
+    for i in 0..sections.len() {
+        if !sections[i].is_empty() && !rows.is_empty() { rows.push(.None) }
+        for line in sections[i] { rows.push(.Some((fitted(line, inner), i == 0))) }
+    }
+    if is_turned { rows.reverse() }
+    for i in 0..rows.len() {
+        let y = p.y + 1 + i.to_i64()
+        if rows[i] is .Some((text, is_title)) {
+            c.write_over(text, p.x + 2 + if is_title { less(inner, columns(text)) / 2 } else { 0 }, y, .Text)
+        } else {
+            c.set(p.x, y, "├", .Border)
+            for x in p.x + 1..p.x + p.w - 1 { c.set(x, y, "─", .Border) }
+            c.set(p.x + p.w - 1, y, "┤", .Border)
+        }
+    }
+}
+
+priv fn draw_frame(mut c: Canvas, p: Place, title: str, inner: Canvas, is_turned: bool) {
+    draw_box(mut c, p, [], .Rect)
+    if !title.is_empty() { c.write_over(" ${fitted(title, less(p.w, 4))} ", p.x + 1, if is_turned { p.y + p.h - 1 } else { p.y }, .Text) }
+    c.place(inner, p.x + 1 + (p.w - 2 - inner.w) / 2, p.y + 1 + (p.h - 2 - inner.h) / 2)
+}
+
+priv fn head_glyph(head: Head, arrow: str) -> str {
+    match head {
+        .Circle => "o",
+        .Cross => "×",
+        .FullDiamond => "◆",
+        .OpenDiamond => "◇",
+        .Triangle => match arrow { "▼" => "▽", "▲" => "△", "◄" => "◁", _ => "▷" },
+        .Arrow | .Bare => arrow.clone(),
+    }
+}
+
+/// Ends a line in `(x, y)`, which it reaches from the side `way`.
+priv fn end_line(mut c: Canvas, x: i64, y: i64, head: Head, arrow: str, way: u8) {
+    if head == .Bare { c.add_ways(x, y, way) } else { c.set(x, y, head_glyph(head, arrow), .Edge) }
+}
+
+/// The mark where a line starts, on the border of the box.
+priv fn start_line(mut c: Canvas, x: i64, y: i64, head: Head, arrow: str) { if head != .Bare { c.set(x, y, head_glyph(head, arrow), .Edge) } }
+
+priv fn is_close(a: i64, b: i64) -> bool { a - b <= 1 && b - a <= 1 }
+
+/// Down to the next rank: to the bus, along it, and to the box.
+priv fn step_down(mut c: Canvas, from: Place, to: Place, e: Edge, bus: i64, entry: i64, is_left: bool) {
+    let x = if entry == -1 { to.cx } else { entry }
+    let start = if is_close(from.cx, x) { x } else { from.cx }
+    let (bottom, head) = (from.y + from.h - 1, to.y - 1)
+    c.join(start, bottom, DOWN)
+    c.line_down(start, bottom, bus)
+    if start != x { c.line_across(bus, start, x) }
+    c.line_down(x, bus, head)
+    end_line(mut c, x, head, e.head_to, "▼", UP)
+    start_line(mut c, start, bottom, e.head_from, "▲")
+    if e.count_from.is_empty() && e.count_to.is_empty() {
+        write_label(mut c, e.label, head, if is_left { less(x, label_columns(e.label)) } else { x + 1 })
+        return
+    }
+    write_label(mut c, e.count_from, bottom + 1, start + 1)
+    write_label(mut c, e.count_to, head, x + 1)
+    // The label takes the row between them, if there is one.
+    if head - 1 > bottom + 1 { write_label(mut c, e.label, head - 1, (if head - 1 > bus { x } else { start }) + 1) } else {
+        write_label(mut c, e.label, head, x + 1 + if e.count_to.is_empty() { 0 } else { columns(e.count_to) + 1 })
+    }
+}
+
+/// Up to the rank before, right of the lines that go down.
+priv fn step_back(mut c: Canvas, from: Place, to: Place, e: Edge, bus: i64) {
+    let x = std.num.min(to.x + to.w - 2, to.cx + 2)
+    let wanted = std.num.min(from.x + from.w - 2, from.cx + 2)
+    let start = if is_close(wanted, x) { x } else { wanted }
+    let head = to.y + to.h
+    c.join(start, from.y, UP)
+    if start == x { c.line_down(x, head, from.y) } else {
+        c.line_down(start, bus, from.y)
+        c.line_across(bus, start, x)
+        c.line_down(x, head, bus)
+    }
+    end_line(mut c, x, head, e.head_to, "▲", DOWN)
+    start_line(mut c, start, from.y, e.head_from, "▼")
+    write_label(mut c, edge_text(e), head, x + 1)
+}
+
+/// An edge from a box to itself, below it.
+priv fn draw_loop(mut c: Canvas, p: Place, e: Edge) {
+    let bottom = p.y + p.h - 1
+    let (out, back) = (p.cx + 1, p.x + p.w - 2)
+    if back <= out || bottom + 2 >= c.h { return }
+    let glyphs = match e.line { .Dotted => ["╎", "╌", "╰", "╯"], .Thick => ["┃", "━", "┗", "┛"], .Solid => ["│", "─", "╰", "╯"] }
+    c.join(out, bottom, DOWN)
+    c.set(out, bottom + 1, glyphs[0], .Edge)
+    c.set(out, bottom + 2, glyphs[2], .Edge)
+    for x in out + 1..back { c.set(x, bottom + 2, glyphs[1], .Edge) }
+    c.set(back, bottom + 2, glyphs[3], .Edge)
+    c.set(back, bottom + 1, head_glyph(e.head_to, "▲"), .Edge)
+    write_label(mut c, edge_text(e), bottom + 1, p.x + p.w + 1)
+}
+
+/// Down past other ranks: along the bus, and then straight down or through a lane.
+priv fn skip_down(mut c: Canvas, from: Place, to: Place, e: Edge, plan: Plan, i: u64) {
+    let (x, bus, head) = (plan.entry[i], plan.bus[i], to.y - 1)
+    let bottom = from.y + from.h - 1
+    c.join(from.cx, bottom, DOWN)
+    c.line_down(from.cx, bottom, bus)
+    if plan.is_straight[i] {
+        c.line_across(bus, from.cx, x)
+        c.line_down(x, bus, head)
+    } else {
+        let (lane, approach) = (plan.lane[i], plan.approach[to.rank])
+        c.line_across(bus, from.cx, lane)
+        c.line_down(lane, bus, approach)
+        c.line_across(approach, x, lane)
+        c.line_down(x, approach, head)
+    }
+    end_line(mut c, x, head, e.head_to, "▼", DOWN)
+    start_line(mut c, from.cx, bottom, e.head_from, "▲")
+    let text = edge_text(e)
+    write_label(mut c, text, head, if plan.is_left[i] { less(x, label_columns(text)) } else { x + 1 })
+}
+
+/// Up past other ranks, or to the same one: out on the right, through a lane and in on the right.
+priv fn around_right(mut c: Canvas, from: Place, to: Place, e: Edge, lane: i64) {
+    let (start, end) = (from.x + from.w - 1, to.x + to.w)
+    c.join(start, from.cy, RIGHT)
+    c.line_across(from.cy, start, lane)
+    start_line(mut c, start, from.cy, e.head_from, "◄")
+    c.line_down(lane, from.cy, to.cy)
+    c.line_across(to.cy, end, lane)
+    end_line(mut c, end, to.cy, e.head_to, "◄", RIGHT)
+    let text = edge_text(e)
+    write_label(mut c, text, less(to.cy, 1), less(lane, columns(text) + 1))
+}
+
+/// The line of `step_right` and `skip_right`.
+priv fn line_right(mut c: Canvas, from: Place, to: Place, e: Edge, bus: i64) {
+    let (start, head) = (from.x + from.w - 1, to.x - 1)
+    c.join(start, from.cy, RIGHT)
+    c.line_across(from.cy, start, bus)
+    if from.cy != to.cy { c.line_down(bus, from.cy, to.cy) }
+    c.line_across(to.cy, bus, head)
+    end_line(mut c, head, to.cy, e.head_to, "▶", RIGHT)
+    start_line(mut c, start, from.cy, e.head_from, "◄")
+}
+
+/// Right to the next rank, with the label above the line and the numbers above its ends.
+priv fn step_right(mut c: Canvas, from: Place, to: Place, e: Edge, bus: i64) {
+    line_right(mut c, from, to, e, bus)
+    write_label(mut c, e.label, less(to.cy, 1), bus + 1)
+    write_label(mut c, e.count_from, less(from.cy, 1), from.x + from.w)
+    write_label(mut c, e.count_to, less(to.cy, 1), less(to.x - 1, columns(e.count_to)))
+}
+
+/// Right past other ranks, where the row of the box is free.
+priv fn skip_right(mut c: Canvas, from: Place, to: Place, e: Edge, bus: i64) {
+    line_right(mut c, from, to, e, bus)
+    write_label(mut c, edge_text(e), less(to.cy, 1), bus + 1)
+}
+
+/// Out of the bottom, through a lane and up again.
+priv fn around_below(mut c: Canvas, from: Place, to: Place, e: Edge, lane: i64, mut waiting: Vec<LaneLabel>) {
+    let (start, end) = (from.y + from.h - 1, to.y + to.h)
+    c.join(from.cx, start, DOWN)
+    c.line_down(from.cx, start, lane)
+    c.line_across(lane, from.cx, to.cx)
+    c.line_down(to.cx, lane, end)
+    end_line(mut c, to.cx, end, e.head_to, "▲", DOWN)
+    start_line(mut c, from.cx, start, e.head_from, "▲")
+    let text = edge_text(e)
+    if !text.is_empty() {
+        waiting.push(LaneLabel { text: " ${fitted(text, EDGE_COLUMNS)} ", y: lane, from: std.num.min(from.cx, to.cx), to: std.num.max(from.cx, to.cx) })
+    }
+}
+
+/// Writes a label on its lane: in the middle, or as near to it as nothing is in the way.
+priv fn place_lane_label(mut c: Canvas, label: LaneLabel) {
+    let wide = columns(label.text)
+    let (first, last) = (label.from + 1, label.to - 1 - wide)
+    if last < first || label.y >= c.h { return }
+    let middle = std.num.min(std.num.max((label.from + label.to) / 2 - wide / 2, first), last)
+    let at = middle
+    for off in 0..=last - first {
+        if middle - off >= first && is_clear(c, label.y, middle - off, wide) { at = middle - off; break }
+        if middle + off <= last && is_clear(c, label.y, middle + off, wide) { at = middle + off; break }
+    }
+    c.write_over(label.text, at, label.y, .EdgeLabel)
+}
+
+/// Whether nothing but a line along the row is there.
+priv fn is_clear(c: Canvas, y: i64, from: i64, wide: i64) -> bool {
+    for x in from..from + wide {
+        let i = c.at(x, y)
+        if c.cells[i].is_taken || c.cells[i].ways & (UP | DOWN) != 0 || c.cells[i].glyph != " " { return false }
+    }
+    true
+}
+
+/// Writes the label of an edge, up to the first cell that is not free.
+priv fn write_label(mut c: Canvas, label: str, y: i64, start: i64) {
+    if y >= c.h || label.is_empty() { return }
+    let at = start
+    for (cluster, wide) in clusters(fitted(label, EDGE_COLUMNS)) {
+        if wide == 0 { continue }
+        if at + wide > c.w { return }
+        for x in at..at + wide {
+            let i = c.at(x, y)
+            if c.cells[i].glyph != " " || c.cells[i].ways != 0 || c.cells[i].is_taken { return }
+        }
+        for k in 0..wide { c.set(at + k, y, if k == 0 { cluster } else { REST }, .EdgeLabel) }
+        at += wide
+    }
+}

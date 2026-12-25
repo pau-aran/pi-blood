@@ -34,15 +34,31 @@ pub struct Placement {
 @derive(Copy, Eq, Show)
 pub struct CellSize { pub width: u64 = 8, pub height: u64 = 16 }
 
-/// Columns and rows for a picture of `width` by `height` pixels, no larger than it is, in cells of
-/// `cell` pixels.
-pub fn picture_cells(width: u64, height: u64, cell: CellSize, max_cols: u64, max_rows: u64) -> (u64, u64) {
+/// Columns and rows for a picture of `width` by `height` pixels in cells of `cell` pixels. It is as large as
+/// `max_cols` and a square of that width allow. A terminal that stretches it over whole cells gets the
+/// number of them that does so least.
+pub fn picture_cells(width: u64, height: u64, cell: CellSize, max_cols: u64, stretches: bool) -> (u64, u64) {
     if width == 0 || height == 0 || cell.width == 0 || cell.height == 0 { return (1, 1) }
-    let cols = std.num.clamp((width + cell.width - 1) / cell.width, 1, std.num.max(max_cols, 1))
-    let line = width * cell.height
-    let rows = (height * cols * cell.width + line - 1) / line
-    if rows <= max_rows { return (cols, std.num.max(rows, 1)) }
-    (std.num.clamp(max_rows * cell.height * width / (height * cell.width), 1, cols), max_rows)
+    let most = std.num.max(max_cols, 1)
+    let max_rows = up(most * cell.width, cell.height)
+    // Both sides of `most / max_rows` against `width / height`, in pixels.
+    if most * cell.width * height <= max_rows * cell.height * width {
+        let (over, line) = (most * cell.width * height, width * cell.height)
+        return (most, std.num.min(if stretches { nearest(over, line) } else { up(over, line) }, max_rows))
+    }
+    let (over, line) = (max_rows * cell.height * width, height * cell.width)
+    (std.num.min(if stretches { nearest(over, line) } else { up(over, line) }, most), max_rows)
+}
+
+/// `over / line` rounded up.
+priv fn up(over: u64, line: u64) -> u64 { std.num.max((over + line - 1) / line, 1) }
+
+/// The number of whole cells next to `over / line` that is off by the smaller factor.
+priv fn nearest(over: u64, line: u64) -> u64 {
+    let more = up(over, line)
+    let less = more - 1
+    // `over / line / less < more * line / over`, without fractions.
+    if less > 0 && over.to_f64() * over.to_f64() < (more * less).to_f64() * line.to_f64() * line.to_f64() { less } else { more }
 }
 
 /// Bytes of base64 in one of Kitty's sequences.
@@ -62,10 +78,11 @@ pub fn kitty_send(id: u64, data: str) -> str {
     out
 }
 
-pub fn kitty_show(p: Placement) -> str {
+/// Shows a picture where the cursor is, which stays there. The same `number` moves it if it is shown already.
+pub fn kitty_show(p: Placement, number: u64 = 1) -> str {
     let y = p.height * p.skipped / p.rows
     let h = std.num.max(p.height * p.shown / p.rows, 1)
-    "${go_to(p.col, p.row)}\u{1b}_Ga=p,i=${p.id},p=1,x=0,y=$y,w=${p.width},h=$h,c=${p.cols},r=${p.shown},C=1,q=2\u{1b}\\"
+    "\u{1b}_Ga=p,i=${p.id},p=$number,x=0,y=$y,w=${p.width},h=$h,c=${p.cols},r=${p.shown},C=1,q=2\u{1b}\\"
 }
 
 /// Takes all pictures off the screen, and with `forget` out of the terminal's memory.
@@ -73,9 +90,29 @@ pub fn kitty_clear(forget: bool = false) -> str { "\u{1b}_Ga=d,d=${if forget { "
 
 pub fn kitty_forget(id: u64) -> str { "\u{1b}_Ga=d,d=I,i=$id,q=2\u{1b}\\" }
 
-/// Shows a whole picture. `data` is any file that the terminal can read, as base64.
+/// Shows a whole picture where the cursor is, which stays there. `data` is any file that the terminal can read, as base64.
 pub fn iterm2_show(p: Placement, data: str) -> str {
-    "${go_to(p.col, p.row)}\u{1b}]1337;File=inline=1;width=${p.cols};height=${p.rows};preserveAspectRatio=1;doNotMoveCursor=1:$data\u{7}"
+    "\u{1b}]1337;File=inline=1;width=${p.cols};height=${p.rows};preserveAspectRatio=1;doNotMoveCursor=1:$data\u{7}"
+}
+
+/// `sequence` at the place of `p` on the screen.
+pub fn placed(p: Placement, sequence: str) -> str { "${go_to(p.col, p.row)}$sequence" }
+
+/// The same for a frame that begins anywhere on the screen, while the cursor is in its row `from`. The
+/// cursor ends in the first column of the row of the last one.
+pub fn placed_from(from: u64, shown: [(Placement, str)]) -> str {
+    let out = ""
+    let at = from
+    for (p, sequence) in shown {
+        out.push("\r${rows_away(at, p.row)}${if p.col > 0 { "\u{1b}[${p.col}C" } else { "" }}$sequence")
+        at = p.row
+    }
+    out
+}
+
+/// Moves the cursor from one row to another.
+pub fn rows_away(from: u64, to: u64) -> str {
+    if to > from { "\u{1b}[${to - from}B" } else if to < from { "\u{1b}[${from - to}A" } else { "" }
 }
 
 /// Blanks the cells below `p`.

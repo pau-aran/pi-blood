@@ -1,0 +1,231 @@
+// Ported from lovely-mermaid 0.3.3 (https://github.com/xl0/lovely-mermaid) and changed: written anew in Blood.
+// Copyright 2023-2026 SpaceXAI, Copyright 2026 Alexey Zaytsev. Apache License 2.0: see LICENSE beside this file.
+/// The texts in a diagram: measuring, cleaning and wrapping them.
+namespace pi_blood.tui.mermaid
+
+/// The columns and lines that a label of a node may take, and the columns of one on a line.
+priv const LABEL_COLUMNS: i64 = 24
+priv const LABEL_LINES: u64 = 4
+priv const EDGE_COLUMNS: i64 = 28
+
+/// Each cluster of `text` with its columns. A tab is one, and drawn as a space.
+priv fn clusters(text: str) -> Vec<(str, i64)> {
+    let out: Vec<(str, i64)> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let cluster = std.text.cluster_at(text, at)
+        out.push((text[at..cluster.end].clone(), if text.byte(at) == '\t' { 1i64 } else { cluster.width.to_i64() }))
+        at = cluster.end
+    }
+    out
+}
+
+priv fn columns(text: str) -> i64 {
+    let total: i64 = 0
+    for (_, wide) in clusters(text) { total += wide }
+    total
+}
+
+/// Each character of `text`, as the parsers read it.
+priv fn chars_of(text: str) -> Vec<str> { [std.text.from_scalar(c) for c in text.chars()] }
+
+/// The characters from `from` up to `to`, as far as there are any.
+priv fn joined(chars: Vec<str>, from: u64, to: u64) -> str {
+    let out = ""
+    for i in from..std.num.max(std.num.min(to, chars.len()), from) { out.push(chars[i]) }
+    out
+}
+
+/// Empty past the end.
+priv fn char_at(chars: Vec<str>, i: u64) -> str { if i < chars.len() { chars[i].clone() } else { "" } }
+
+priv fn is_id_char(c: str) -> bool { c == "_" || !c.is_empty() && std.text.is_alphanumeric(std.text.Char(std.text.scalar_at(c, 0))) }
+
+priv fn has_space(text: str) -> bool {
+    for c in text.chars() { if std.text.is_whitespace(std.text.Char(c)) { return true } }
+    false
+}
+
+/// What a terminal would obey, apart from tabs and the ends of lines, is dropped.
+priv fn without_controls(source: str) -> str {
+    let out = ""
+    for c in source.chars() {
+        if (c >= 32 || c is 9 | 10 | 13) && !(c >= 127 && c <= 159) { out.push(std.text.from_scalar(c)) }
+    }
+    out
+}
+
+priv fn source_lines(source: str) -> Vec<str> {
+    let lines = [if line.ends_with("\r") { line[..line.len() - 1].clone() } else { line.clone() } for line in source.split("\n")]
+    if !lines.is_empty() && lines[lines.len() - 1].is_empty() { lines.truncate(lines.len() - 1) }
+    lines
+}
+
+/// What `&body;` stands for.
+priv fn entity(body: str) -> Option<str> {
+    match body { "lt" => return .Some("<"), "gt" => return .Some(">"), "amp" => return .Some("&"), "quot" => return .Some("\""), "apos" => return .Some("'"), _ => {} }
+    if !body.starts_with("#") { return .None }
+    let is_hex = body.starts_with("#x") || body.starts_with("#X")
+    let digits = body[(if is_hex { 2u64 } else { 1u64 })..].clone()
+    if digits.is_empty() || digits.len() > 9 { return .None }
+    let code: u32 = 0
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        let digit = if std.text.is_ascii_digit(b) { b - '0' } else if is_hex && std.text.is_ascii_hexdigit(b) { std.text.ascii_lower(b) - 'a' + 10 } else { return .None }
+        if code > 0x10ffff { return .None }
+        code = code * (if is_hex { 16u32 } else { 10u32 }) + digit.to_u32()
+    }
+    if code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) || code < 0x20 || (code >= 0x7f && code <= 0x9f) { return .None }
+    .Some(std.text.from_scalar(code))
+}
+
+/// Once only, so that `&amp;lt;` is `&lt;`.
+priv fn decoded(text: str) -> str {
+    if !text.contains("&") { return text.clone() }
+    let chars = chars_of(text)
+    let out = ""
+    let i: u64 = 0
+    while i < chars.len() {
+        if chars[i] == "&" {
+            let end = i + 1
+            while end < std.num.min(i + 11, chars.len()) && chars[end] != ";" { end += 1 }
+            if end < std.num.min(i + 11, chars.len()) && entity(joined(chars, i + 1, end)) is .Some(meant) {
+                out.push(meant)
+                i = end + 1
+                continue
+            }
+        }
+        out.push(chars[i])
+        i += 1
+    }
+    out
+}
+
+priv fn without_emphasis(text: str) -> str {
+    let chars = chars_of(text.replace("`", "").replace("**", "").replace("__", ""))
+    let out = ""
+    for i in 0..chars.len() {
+        let is_inside = i > 0 && is_letter(chars[i - 1]) && is_letter(char_at(chars, i + 1))
+        if chars[i] is "*" | "_" && !is_inside { continue }
+        out.push(chars[i])
+    }
+    out.trim()
+}
+
+priv fn is_letter(c: str) -> bool { c != "_" && is_id_char(c) }
+
+/// Tags that only format. What else looks like a tag, as `Vec<String>` does, stays.
+priv fn is_format_tag(name: str) -> bool {
+    name is "b" | "strong" | "i" | "em" | "u" | "s" | "strike" | "del" | "ins" | "mark" | "small" | "big" | "sub" | "sup" | "code" | "kbd"
+        | "samp" | "var" | "tt" | "span" | "font" | "q" | "abbr" | "cite" | "pre"
+}
+
+/// The name of the tag at byte `at` and where it ends.
+priv fn tag_at(text: str, at: u64) -> Option<(str, u64)> {
+    let from = if at + 1 < text.len() && text.byte(at + 1) == '/' { at + 2 } else { at + 1 }
+    let to = from
+    while to < text.len() && std.text.is_ascii_alnum(text.byte(to)) { to += 1 }
+    if to == from { return .None }
+    let end = to
+    while end < text.len() && text.byte(end) != '>' {
+        if text.byte(end) == '<' { return .None }
+        end += 1
+    }
+    if end < text.len() { .Some((std.text.ascii_lower_str(text[from..to].clone()), end + 1)) } else { .None }
+}
+
+priv fn without_tags(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        if text.byte(at) == '<' && tag_at(text, at) is .Some((name, end)) && (name == "br" || is_format_tag(name)) {
+            if name == "br" { out.push(" ") }
+            at = end
+            continue
+        }
+        let next = at + 1
+        while next < text.len() && text.byte(next) != '<' { next += 1 }
+        out.push(text[at..next])
+        at = next
+    }
+    out
+}
+
+priv fn unwrapped(text: str, mark: str) -> Option<str> {
+    if text.len() >= 2 && text.starts_with(mark) && text.ends_with(mark) { .Some(text[1..text.len() - 1].clone()) } else { .None }
+}
+
+/// A label as it is shown: without markup and quotes, and with the characters that entities stand for.
+priv fn cleaned(raw: str) -> str {
+    let plain = without_tags(raw.trim()).trim()
+    let bare = (unwrapped(plain, "\"") ?? unwrapped(plain, "'") ?? plain).trim()
+    decoded(if unwrapped(bare, "`") is .Some(markdown) { without_emphasis(markdown.trim()) } else { bare })
+}
+
+/// `List~T~` is written `List<T>`.
+priv fn with_generics(text: str) -> str {
+    let out = ""
+    let parts = text.split("~")
+    for i in 0..parts.len() {
+        if i > 0 { out.push(if i % 2 == 1 { "<" } else { ">" }) }
+        out.push(parts[i])
+    }
+    out
+}
+
+/// Where a word is best cut: past the last of `_`, `-`, `.` and `/`.
+priv fn last_joint(text: str) -> Option<u64> {
+    let i = text.len()
+    while i > 0 {
+        if text.byte(i - 1) is '_' | '-' | '.' | '/' { return .Some(i) }
+        i -= 1
+    }
+    .None
+}
+
+/// Breaks a label into lines of up to `width` columns, and ends the last of `most` lines in `…` if there is more.
+priv fn wrapped_label(label: str, width: i64, most: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    let line = ""
+    for word in std.text.split_whitespace(label) {
+        if columns(word) > width {
+            if !line.is_empty() { lines.push(line.clone()) }
+            line = ""
+            let used: i64 = 0
+            for (cluster, wide) in clusters(word) {
+                if used + wide > width && !line.is_empty() {
+                    let cut = last_joint(line) ?? line.len()
+                    lines.push(line[..cut].clone())
+                    line = line[cut..].clone()
+                    used = columns(line)
+                }
+                line.push(cluster)
+                used += wide
+            }
+        } else if line.is_empty() { line = word.clone() } else if columns(line) + 1 + columns(word) <= width { line.push(" $word") } else {
+            lines.push(line.clone())
+            line = word.clone()
+        }
+    }
+    if !line.is_empty() || lines.is_empty() { lines.push(line) }
+    if lines.len() > most {
+        lines.truncate(most)
+        lines[most - 1] = "${start_of(lines[most - 1], std.num.max(1, width - 1))}…"
+    }
+    lines
+}
+
+/// The clusters of `text` that fit in `width` columns.
+priv fn start_of(text: str, width: i64) -> str {
+    let out = ""
+    let used: i64 = 0
+    for (cluster, wide) in clusters(text) {
+        if used + wide > width { break }
+        out.push(cluster)
+        used += wide
+    }
+    out
+}
+
+/// `label` in `width` columns, with `…` when it is cut.
+priv fn fitted(label: str, width: i64) -> str { if columns(label) <= width { label.clone() } else { "${start_of(label, width - 1)}…" } }

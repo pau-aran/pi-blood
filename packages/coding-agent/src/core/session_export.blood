@@ -12,12 +12,13 @@ pub fn export_jsonl(s: Session, path: str) needs { std.sys.Fs, std.sys.Clock } f
 
 /// Writes one HTML page that needs no other file, and returns its path. Without an `output` that is
 /// `pi-session-<name of the session file>.html` in `dir`, which is the current directory when empty.
-pub fn export_html(s: Session, output: Option<str>, dir: str = "") -> str needs { std.sys.Fs } fails { std.sys.IoError, BadSession } {
+/// `colors` are the theme's, as `Theme.page_css` writes them; without them the page has its own.
+pub fn export_html(s: Session, output: Option<str>, dir: str = "", colors: str = "") -> str needs { std.sys.Fs } fails { std.sys.IoError, BadSession } {
     let file = std.path.file_name(s.path) ?? s.id
     let stem = if file.ends_with(".jsonl") { file[0..file.len() - 6].clone() } else { file }
     let path = output.clone() ?? std.path.join(dir, "pi-session-$stem.html")
     refuse_own_file(s, path)?
-    std.sys.write_text(path, html(s))?
+    std.sys.write_text(path, html(s, colors))?
     path
 }
 
@@ -32,16 +33,17 @@ priv fn refuse_own_file(s: Session, path: str) needs { std.sys.Fs } fails { std.
 /// The current branch, then every branch that leaves it, folded, and beside them the list of all
 /// entries. Everything from the session is escaped, the page loads nothing, and only its own script
 /// runs, by its hash.
-priv fn html(s: Session) -> str {
+priv fn html(s: Session, colors: str = "") -> str {
     let tree = s.tree()
-    let (main, sides) = branches_html(s, tree)
+    let answers = answers_of(s)
+    let (main, sides) = branches_html(s, tree, answers)
     let title = escape(s.name() ?? "Session ${s.id}")
     let hash = std.enc.base64_str(std.crypto.sha256(SCRIPT), .Standard)
     let policy = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; script-src 'sha256-$hash'"
     let out = "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n"
     out.push("<meta http-equiv=\"Content-Security-Policy\" content=\"$policy\">\n")
-    out.push("<meta name=\"viewport\" content=\"width=device-width\">\n<title>$title</title>\n<style>\n$STYLE\n</style>\n</head>\n<body>\n")
-    out.push(outline_html(s, tree))
+    out.push("<meta name=\"viewport\" content=\"width=device-width\">\n<title>$title</title>\n<style>\n$STYLE\n$colors</style>\n</head>\n<body>\n")
+    out.push(outline_html(s, tree, answers))
     out.push("<main>\n<header><h1>$title</h1>\n$KEYS${facts_html(s)}</header>\n$main")
     if !sides.is_empty() { out.push("<section><h2>Other branches</h2>\n$sides</section>\n") }
     out.push("</main>\n<script id=\"session-data\" type=\"application/json\">${std.enc.base64_str(data_json(s), .Standard)}</script>\n")
@@ -94,7 +96,7 @@ priv fn facts_html(s: Session) -> str {
         ("Session", s.id.clone()), ("Directory", s.cwd.clone()), ("Started", s.started.clone()), ("Models", std.text.join(models, ", ")),
         ("Messages", "$users from the user, $replies replies, $results tool results"), ("Tool calls", "$calls"),
         ("Tokens", "${u.input} in, ${u.output} out, ${u.cache_read} read from cache, ${u.cache_write} written to cache"),
-        ("Cost", "$$${pi_blood.coding_agent.message_json.dollars_value(u.cost.total).encode()}"),
+        ("Cost", "$$${std.text.fmt_f64_fixed(u.cost.total, 3)}"),
     ]
     let out = "<dl>"
     for (name, value) in facts { if !value.is_empty() { out.push("<dt>$name</dt><dd>${escape(value)}</dd>") } }
@@ -103,7 +105,7 @@ priv fn facts_html(s: Session) -> str {
 }
 
 /// The list of all entries, in the order of the tree and further in after each fork.
-priv fn outline_html(s: Session, tree: Tree) -> str {
+priv fn outline_html(s: Session, tree: Tree, answers: Answers) -> str {
     let out = "<nav>\n<div class=\"controls\" hidden><input id=\"search\" type=\"search\" placeholder=\"Search\" aria-label=\"Search\">\n"
     for (filter, name) in [("default", "Default"), ("no-tools", "No tools"), ("user-only", "User"), ("labeled-only", "Labeled"), ("all", "All")] {
         out.push("<button data-filter=\"$filter\">$name</button>\n")
@@ -116,10 +118,10 @@ priv fn outline_html(s: Session, tree: Tree) -> str {
     while (try todo.pop()).ok() is .Some((i, depth)) {
         let entry = s.entries[i]
         let node = tree.nodes[i]
-        let (class, _, body) = parts_html(entry)
+        let (class, _, body) = parts_html(entry, answers)
         let kind = if class == "failed" { if entry_role(entry) == "toolResult" { "tool" } else { "assistant" } } else if body.is_empty() { "setting" } else { class }
         if entry.kind is "model_change" | "thinking_level_change" { kind = "setting" }
-        let line = escape(outline_text(entry))
+        let line = escape(outline_text(entry, answers))
         let mark = if node.label is .Some(found) { " <span class=\"label\">${escape(found.text)}</span>" } else { "" }
         out.push("<li class=\"$kind${if current.contains(i) { "" } else { " off" }}\"")
         if depth > 0 { out.push(" style=\"--depth:${std.num.min(depth, 12)}\"") }
@@ -142,7 +144,7 @@ priv fn entry_role(entry: Entry) -> str {
 }
 
 /// One line about an entry, for the list.
-priv fn outline_text(entry: Entry) -> str {
+priv fn outline_text(entry: Entry, answers: Answers) -> str {
     let v = entry.value
     let (name, text) = match entry.kind {
         "message" => {
@@ -150,7 +152,7 @@ priv fn outline_text(entry: Entry) -> str {
             match entry_role(entry) {
                 "user" => ("User", block_text(m)),
                 "assistant" => ("Reply", "${block_text(m)}${field_text(m, "errorMessage")}"),
-                "toolResult" => ("Result", field_text(m, "toolName")),
+                "toolResult" => ("Result", answers.calls.get_cloned(field_text(m, "toolCallId")) ?? field_text(m, "toolName")),
                 "bashExecution" => ("Command", field_text(m, "command")),
                 "system" => ("System", ""),
                 other => (other.clone(), field_text(m, "customType")),
@@ -185,7 +187,7 @@ priv fn block_text(m: std.json.Value) -> str {
     out
 }
 
-priv fn branches_html(s: Session, tree: Tree) -> (str, str) {
+priv fn branches_html(s: Session, tree: Tree, answers: Answers) -> (str, str) {
     let current: Set<u64> = Set.new()
     for i in branch(s.entries, s.leaf) { let _ = current.insert(i) }
     // Side branches collect in the entry they start with; `starts` says which that is.
@@ -193,7 +195,7 @@ priv fn branches_html(s: Session, tree: Tree) -> (str, str) {
     let bodies: Vec<str> = []
     let main = ""
     for i in 0..s.entries.len() {
-        let entry = entry_html(s.entries[i], tree.nodes[i].label)
+        let entry = if answered_call(answers, s.entries[i]).is_empty() { entry_html(s.entries[i], tree.nodes[i].label, answers) } else { "" }
         bodies.push("")
         if current.contains(i) {
             main.push(entry)
@@ -219,8 +221,8 @@ priv fn origin_html(entry: Entry) -> str {
 }
 
 /// Empty for an entry that is only bookkeeping.
-priv fn entry_html(entry: Entry, label: Option<Label>) -> str {
-    let (class, title, body) = parts_html(entry)
+priv fn entry_html(entry: Entry, label: Option<Label>, answers: Answers) -> str {
+    let (class, title, body) = parts_html(entry, answers)
     if body.is_empty() { return "" }
     let mark = if label is .Some(found) { " <span class=\"label\">${escape(found.text)}</span>" } else { "" }
     let at = field_text(entry.value, "timestamp")
@@ -230,10 +232,10 @@ priv fn entry_html(entry: Entry, label: Option<Label>) -> str {
 }
 
 /// The class, title and body of an entry.
-priv fn parts_html(entry: Entry) -> (str, str, str) {
+priv fn parts_html(entry: Entry, answers: Answers) -> (str, str, str) {
     let v = entry.value
     match entry.kind {
-        "message" => message_html(v.get_view("message") ?? v),
+        "message" => message_html(v.get_view("message") ?? v, answers),
         "compaction" => {
             let system = if v.get_view("systemMessage") is .Some(m) { folded("Prompt", system_html(m), "tool") } else { "" }
             ("note", "Compaction", "${marked(field_text(v, "summary"))}$system")
@@ -252,12 +254,12 @@ priv fn custom_class(v: std.json.Value) -> str {
 }
 
 /// The class, title and body of a message.
-priv fn message_html(m: std.json.Value) -> (str, str, str) {
+priv fn message_html(m: std.json.Value, answers: Answers) -> (str, str, str) {
     match field_text(m, "role") {
         "user" => ("user", "User", content_html(m)),
         "assistant" => {
             let error = field_text(m, "errorMessage")
-            (if error.is_empty() { "assistant" } else { "failed" }, field_text(m, "model"), "${content_html(m)}${text_html(error)}")
+            (if error.is_empty() { "assistant" } else { "failed" }, field_text(m, "model"), "${blocks_html(m, marked, answers)}${text_html(error)}")
         },
         "toolResult" => {
             let diff = if m.get_view("details") is .Some(details) { field_text(details, "diff") } else { "" }
@@ -265,7 +267,7 @@ priv fn message_html(m: std.json.Value) -> (str, str, str) {
             let failed = m.get_view("isError").and_then({ move flag => flag.as_bool() }) ?? false
             (if failed { "failed" } else { "tool" }, "Result", folded(field_text(m, "toolName"), "${plain_content_html(m)}$shown", "tool"))
         },
-        "bashExecution" => ("tool", "Command", "${code_html("$$ ${field_text(m, "command")}")}${code_html(field_text(m, "output"))}"),
+        "bashExecution" => ("tool", "Command", "${code_html("$$ ${field_text(m, "command")}")}${cut_html(field_text(m, "output"), FILE_LINES)}"),
         "system" => ("note", "System", folded("Prompt", system_html(m), "tool")),
         "custom" => (custom_class(m), field_text(m, "customType"), content_html(m)),
         _ => ("", "", ""),
@@ -292,12 +294,12 @@ priv fn system_html(m: std.json.Value) -> str {
 }
 
 /// The `content` of a message: text, or a list of blocks.
-priv fn content_html(m: std.json.Value) -> str { blocks_html(m, marked) }
+priv fn content_html(m: std.json.Value) -> str { blocks_html(m, marked, Answers { results: Map.new(), calls: Map.new() }) }
 
 /// The same for what a tool said, which is no Markdown.
-priv fn plain_content_html(m: std.json.Value) -> str { blocks_html(m, code_text_html) }
+priv fn plain_content_html(m: std.json.Value) -> str { blocks_html(m, code_text_html, Answers { results: Map.new(), calls: Map.new() }) }
 
-priv fn blocks_html(m: std.json.Value, written: fn(str) -> str) -> str {
+priv fn blocks_html(m: std.json.Value, written: fn(str) -> str, answers: Answers) -> str {
     let .Some(content) = m.get_view("content") else { return "" }
     if content.as_str() is .Some(text) { return written(text) }
     let out = ""
@@ -306,21 +308,12 @@ priv fn blocks_html(m: std.json.Value, written: fn(str) -> str) -> str {
         out.push(match field_text(block, "type") {
             "text" => written(field_text(block, "text")),
             "thinking" => folded("Thinking", text_html(field_text(block, "thinking")), "thinking"),
-            "toolCall" => call_html(block),
+            "toolCall" => call_html(block, answers),
             "image" => image_html(field_text(block, "mimeType"), field_text(block, "data")),
             _ => "",
         })
     }
     out
-}
-
-/// A command as it was typed; the arguments of any other tool as JSON.
-priv fn call_html(call: std.json.Value) -> str {
-    let name = field_text(call, "name")
-    let .Some(arguments) = call.get_view("arguments") else { return code_html(name) }
-    let command = field_text(arguments, "command")
-    if name == "bash" && !command.is_empty() { return "<pre>$$ ${pi_blood.tui.code_html(command, "bash")}</pre>\n" }
-    "${code_html(name)}${json_html(arguments)}"
 }
 
 priv fn json_html(value: std.json.Value) -> str {

@@ -1,0 +1,246 @@
+// Ported from lovely-mermaid 0.3.3 (https://github.com/xl0/lovely-mermaid) and changed: written anew in Blood.
+// Copyright 2023-2026 SpaceXAI, Copyright 2026 Alexey Zaytsev. Apache License 2.0: see LICENSE beside this file.
+/// The grid that a diagram is drawn on. Lines collect as directions and only become characters at the
+/// end, so that crossings and joints come out right whatever is drawn first.
+namespace pi_blood.tui.mermaid
+
+/// What a part of a diagram is, which decides its color.
+@derive(Copy, Eq)
+pub enum Role { Border, Text, Edge, EdgeLabel, Title, Empty }
+
+/// The second column of a wide character. It is never written out.
+priv const REST: str = "\0"
+
+priv const UP: u8 = 1
+priv const DOWN: u8 = 2
+priv const LEFT: u8 = 4
+priv const RIGHT: u8 = 8
+
+priv const DOTTED: u8 = 1
+priv const THICK: u8 = 2
+priv const SOLID: u8 = 4
+
+struct Cell {
+    glyph: str = " ",
+    role: Role = .Empty,
+    /// The classes that the author gave it, with spaces between them, and the address it links to.
+    classes: str = "",
+    href: str = "",
+    /// The directions of the lines through it, and their kinds.
+    ways: u8 = 0,
+    kinds: u8 = 0,
+    /// Whether a box has it, which lines go around.
+    is_taken: bool = false,
+}
+
+struct Canvas {
+    w: i64,
+    h: i64,
+    cells: Vec<Cell>,
+    /// What the next cells get.
+    kind: u8 = SOLID,
+    classes: str = "",
+    href: str = "",
+}
+
+priv fn new_canvas(w: i64, h: i64) -> Canvas { Canvas { w, h, cells: [Cell {} for _ in 0..(w * h).to_u64()] } }
+
+fn Canvas.at(c: Canvas, x: i64, y: i64) -> u64 { (y * c.w + x).to_u64() }
+
+fn Canvas.has(c: Canvas, x: i64, y: i64) -> bool { x >= 0 && y >= 0 && x < c.w && y < c.h }
+
+/// Gives a cell the classes and the address in use.
+fn Canvas.mark(mut c: Canvas, i: u64) {
+    if !c.classes.is_empty() { c.cells[i].classes = c.classes.clone() }
+    if !c.href.is_empty() { c.cells[i].href = c.href.clone() }
+}
+
+fn Canvas.set(mut c: Canvas, x: i64, y: i64, glyph: str, role: Role) {
+    if !c.has(x, y) { return }
+    let i = c.at(x, y)
+    c.cells[i].glyph = if glyph == "\t" { " " } else { glyph.clone() }
+    c.cells[i].role = role
+    c.mark(i)
+}
+
+/// Adds directions to a free cell. A border stays one.
+fn Canvas.add_ways(mut c: Canvas, x: i64, y: i64, ways: u8, role: Role = .Edge) {
+    if !c.has(x, y) { return }
+    let i = c.at(x, y)
+    if c.cells[i].is_taken { return }
+    c.cells[i].ways = c.cells[i].ways | ways
+    c.cells[i].kinds = c.cells[i].kinds | c.kind
+    if c.cells[i].role != .Border { c.cells[i].role = role }
+    c.mark(i)
+}
+
+/// Adds directions to a cell of a box as well, where a line meets its border.
+fn Canvas.join(mut c: Canvas, x: i64, y: i64, ways: u8) {
+    if !c.has(x, y) { return }
+    let i = c.at(x, y)
+    c.cells[i].ways = c.cells[i].ways | ways
+    if c.cells[i].role != .Border { c.cells[i].role = .Edge }
+}
+
+/// Puts a finished canvas in this one.
+fn Canvas.place(mut c: Canvas, inner: Canvas, left: i64, top: i64) {
+    for y in 0..inner.h {
+        for x in 0..inner.w {
+            if !c.has(left + x, top + y) { continue }
+            let i = c.at(left + x, top + y)
+            let ways = c.cells[i].ways
+            c.cells[i] = Cell { ways, is_taken: true, ..inner.cells[inner.at(x, y)].clone() }
+        }
+    }
+}
+
+fn Canvas.line_down(mut c: Canvas, x: i64, y0: i64, y1: i64) {
+    let (a, b) = (std.num.min(y0, y1), std.num.max(y0, y1))
+    for y in a..=b { c.add_ways(x, y, (if y > a { UP } else { 0u8 }) | (if y < b { DOWN } else { 0u8 })) }
+}
+
+fn Canvas.line_across(mut c: Canvas, y: i64, x0: i64, x1: i64) {
+    let (a, b) = (std.num.min(x0, x1), std.num.max(x0, x1))
+    for x in a..=b { c.add_ways(x, y, (if x > a { LEFT } else { 0u8 }) | (if x < b { RIGHT } else { 0u8 })) }
+}
+
+/// Turns the directions into characters.
+fn Canvas.finish(mut c: Canvas) {
+    for i in 0..c.cells.len() {
+        let ways = c.cells[i].ways
+        if ways == 0 { continue }
+        if c.cells[i].glyph == " " {
+            let glyph = line_glyph(ways)
+            c.cells[i].glyph = match c.cells[i].kinds { DOTTED => dotted(glyph), THICK => thick(glyph), _ => glyph }
+        } else if c.cells[i].glyph is "═" | "║" { c.cells[i].glyph = double_joint(c.cells[i].glyph, ways) }
+    }
+}
+
+/// Turns the drawing upside down. The text in a row stays as it is.
+fn Canvas.flip_down(mut c: Canvas) {
+    let cells: Vec<Cell> = []
+    for y in 0..c.h {
+        for x in 0..c.w { cells.push(turned(c.cells[c.at(x, c.h - 1 - y)], FLIPS_DOWN)) }
+    }
+    c.cells = move cells
+}
+
+/// Turns it left to right, and then each text back.
+fn Canvas.flip_across(mut c: Canvas) {
+    let cells: Vec<Cell> = []
+    for y in 0..c.h {
+        for x in 0..c.w { cells.push(turned(c.cells[c.at(c.w - 1 - x, y)], FLIPS_ACROSS)) }
+    }
+    for y in 0..c.h {
+        let x: i64 = 0
+        while x < c.w {
+            let role = cells[c.at(x, y)].role
+            let start = x
+            x += 1
+            if role != .Text && role != .EdgeLabel { continue }
+            while x < c.w && cells[c.at(x, y)].role == role { x += 1 }
+            let glyphs = [cells[c.at(k, y)].glyph.clone() for k in start..x]
+            for k in 0..glyphs.len() { cells[c.at(start, y) + k].glyph = glyphs[glyphs.len() - 1 - k].clone() }
+        }
+    }
+    c.cells = move cells
+}
+
+priv fn turned(cell: Cell, pairs: [(str, str)]) -> Cell {
+    let out = cell.clone()
+    if !(cell.role is .Text | .EdgeLabel | .Title) {
+        for (one, other) in pairs {
+            if cell.glyph == one { out.glyph = other.clone(); break }
+            if cell.glyph == other { out.glyph = one.clone(); break }
+        }
+    }
+    out
+}
+
+/// The rows without the empty ones above and below, each as pieces of one kind, and the columns they take.
+fn Canvas.rows(c: Canvas) -> (Vec<Vec<Span>>, u64) {
+    let rows: Vec<Vec<Span>> = []
+    let width: i64 = 0
+    let filled: u64 = 0
+    for y in 0..c.h {
+        let last = c.w
+        while last > 0 && c.cells[c.at(last - 1, y)].glyph == " " { last -= 1 }
+        if last == 0 && rows.is_empty() { continue }
+        width = std.num.max(width, last)
+        let spans: Vec<Span> = []
+        for x in 0..last {
+            let cell = c.cells[c.at(x, y)]
+            if cell.glyph == REST { continue }
+            let end = spans.len()
+            if end > 0 && spans[end - 1].role == cell.role && spans[end - 1].classes == cell.classes && spans[end - 1].href == cell.href {
+                spans[end - 1].text.push(cell.glyph)
+            } else { spans.push(Span { text: cell.glyph.clone(), role: cell.role, classes: cell.classes.clone(), href: cell.href.clone() }) }
+        }
+        rows.push(move spans)
+        if last > 0 { filled = rows.len() }
+    }
+    rows.truncate(filled)
+    (rows, width.to_u64())
+}
+
+/// Writes `text`, a cluster to a cell.
+fn Canvas.write(mut c: Canvas, text: str, x: i64, y: i64, role: Role) {
+    let at = x
+    for (cluster, wide) in clusters(text) {
+        if wide == 0 { continue }
+        for k in 0..wide { c.set(at + k, y, if k == 0 { cluster } else { REST }, role) }
+        at += wide
+    }
+}
+
+/// The same over the lines that are there.
+fn Canvas.write_over(mut c: Canvas, text: str, x: i64, y: i64, role: Role) {
+    for k in 0..columns(text) {
+        if c.has(x + k, y) {
+            let i = c.at(x + k, y)
+            c.cells[i].ways = 0
+        }
+    }
+    c.write(text, x, y, role)
+}
+
+priv fn line_glyph(ways: u8) -> str {
+    match ways {
+        0 => " ",
+        1 | 2 | 3 => "│",
+        4 | 8 | 12 => "─",
+        10 => "┌",
+        6 => "┐",
+        9 => "└",
+        5 => "┘",
+        11 => "├",
+        7 => "┤",
+        14 => "┬",
+        13 => "┴",
+        _ => "┼",
+    }
+}
+
+/// Where a line meets a double border.
+priv fn double_joint(glyph: str, ways: u8) -> str {
+    let (one, other) = if glyph == "═" { (ways & UP != 0, ways & DOWN != 0) } else { (ways & LEFT != 0, ways & RIGHT != 0) }
+    let (both, first, second) = if glyph == "═" { ("╪", "╧", "╤") } else { ("╫", "╢", "╟") }
+    if one && other { both } else if one { first } else if other { second } else { glyph.clone() }
+}
+
+priv fn dotted(glyph: str) -> str { match glyph { "─" => "╌", "│" => "╎", _ => glyph.clone() } }
+
+priv fn thick(glyph: str) -> str {
+    match glyph {
+        "─" => "━", "│" => "┃", "┌" => "┏", "┐" => "┓", "└" => "┗", "┘" => "┛", "├" => "┣", "┤" => "┫", "┬" => "┳", "┴" => "┻", "┼" => "╋",
+        _ => glyph.clone(),
+    }
+}
+
+priv const FLIPS_DOWN: [(str, str); 13] = [
+    ("╔", "╚"), ("╗", "╝"), ("╤", "╧"), ("┌", "└"), ("┐", "┘"), ("┏", "┗"), ("┓", "┛"), ("╭", "╰"), ("╮", "╯"), ("┬", "┴"), ("┳", "┻"), ("▼", "▲"), ("▽", "△"),
+]
+
+priv const FLIPS_ACROSS: [(str, str); 13] = [
+    ("╔", "╗"), ("╚", "╝"), ("╟", "╢"), ("┌", "┐"), ("└", "┘"), ("┏", "┓"), ("┗", "┛"), ("╭", "╮"), ("╰", "╯"), ("├", "┤"), ("┣", "┫"), ("▶", "◄"), ("▷", "◁"),
+]

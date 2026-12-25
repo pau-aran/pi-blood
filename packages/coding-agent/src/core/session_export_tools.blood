@@ -1,0 +1,210 @@
+/// How an exported page shows a tool call, with what came of it in the same box.
+namespace pi_blood.coding_agent.session
+
+/// How many lines of a text stand in the page unfolded.
+priv const COMMAND_LINES: u64 = 5
+priv const FILE_LINES: u64 = 10
+priv const LIST_LINES: u64 = 20
+
+/// The tool results of a session by the id of their call, each with the id of its entry, and all calls
+/// as one line each.
+priv struct Answers { priv results: Map<str, (str, std.json.Value)>, priv calls: Map<str, str> }
+
+priv fn answers_of(s: Session) -> Answers {
+    let a = Answers { results: Map.new(), calls: Map.new() }
+    for entry in s.entries {
+        let .Some(m) = entry.value.get_view("message") else { continue }
+        match field_text(m, "role") {
+            "toolResult" => {
+                let id = field_text(m, "toolCallId")
+                if !id.is_empty() && !a.results.contains(id) { a.results.insert(id, (entry.id.clone(), m.to_owned())) }
+            },
+            "assistant" => if m.get_view("content") is .Some(content) {
+                for i in 0..content.len() {
+                    if content.at_view(i) is .Some(block) && field_text(block, "type") == "toolCall" { a.calls.insert(field_text(block, "id"), call_line(block)) }
+                }
+            },
+            _ => {},
+        }
+    }
+    a
+}
+
+/// The call that the entry is the shown answer to, or nothing.
+priv fn answered_call(a: Answers, entry: Entry) -> str {
+    let .Some(m) = entry.value.get_view("message") else { return "" }
+    let id = field_text(m, "toolCallId")
+    if a.calls.contains(id) && a.results.get_cloned(id) is .Some((shown, _)) && shown == entry.id { id } else { "" }
+}
+
+/// A call in one line, such as `read: ~/a.ts:5-16`.
+priv fn call_line(call: std.json.Value) -> str {
+    let name = field_text(call, "name")
+    let arguments = call.get_view("arguments") ?? std.json.object().finish()
+    let path = without_home(path_of(arguments) ?? "")
+    let place = if path.is_empty() { "." } else { path.clone() }
+    let pattern = argument(arguments, "pattern") ?? ""
+    let about = match name {
+        "bash" => started(argument(arguments, "command") ?? "", 50),
+        "read" => "$path${range_of(arguments)}",
+        "write" | "edit" => path,
+        "grep" => "/$pattern/ in $place",
+        "find" => "$pattern in $place",
+        "ls" => place,
+        _ => started(arguments.encode(), 40),
+    }
+    "$name: $about"
+}
+
+/// The first `most` bytes of `text`, or all of it.
+priv fn started(text: str, most: u64) -> str { if text.len() > most { "${text[..std.text.floor_char_boundary(text, most)]}..." } else { text.clone() } }
+
+priv fn call_html(call: std.json.Value, answers: Answers) -> str {
+    let id = field_text(call, "id")
+    let result: Option<(str, std.json.Value)> = if id.is_empty() { .None } else { answers.results.get_cloned(id) }
+    let arguments = call.get_view("arguments") ?? std.json.object().finish()
+    let (state, anchor, said, pictures) = match result {
+        .None => ("waiting", "", "", ""),
+        .Some((entry, m)) => {
+            let failed = m.get_view("isError").and_then({ move flag => flag.as_bool() }) ?? false
+            (if failed { "failed" } else { "done" }, "<a id=\"entry-${escape(entry)}\"></a>", said_by(m), pictures_html(m))
+        },
+    }
+    let name = field_text(call, "name")
+    let body = match name {
+        "bash" => "<pre class=\"command\">$$ ${argument_html(arguments, "command", "...")}</pre>\n${cut_html(said.trim(), COMMAND_LINES)}",
+        "read" => "${head_html(name, "${path_html(arguments, "")}${range_html(arguments)}")}$pictures${cut_html(said, FILE_LINES, language_at(arguments))}",
+        "write" => {
+            let content = argument(arguments, "content")
+            let lines = (content ?? "").split("\n").len()
+            let size = if lines > FILE_LINES { " <span class=\"aside\">($lines lines)</span>" } else { "" }
+            let written = if content is .Some(text) { cut_html(text, FILE_LINES, language_at(arguments)) } else { "<p class=\"wrong\">[the content is not a text]</p>\n" }
+            "${head_html(name, "${path_html(arguments, "")}$size")}$written${plain_html(said.trim())}"
+        },
+        "edit" => {
+            let diff = if result is .Some((_, m)) && m.get_view("details") is .Some(details) { field_text(details, "diff") } else { "" }
+            "${head_html(name, path_html(arguments, ""))}${if diff.is_empty() { plain_html(said.trim()) } else { "<pre class=\"diff\">${pi_blood.tui.code_html(diff.replace("\t", "   "), "diff")}</pre>\n" }}"
+        },
+        "ls" => {
+            let limit = if arguments.get_view("limit") is .Some(most) { " <span class=\"aside\">(limit ${escape(most.as_str() ?? most.encode())})</span>" } else { "" }
+            "${head_html(name, "${path_html(arguments, ".")}$limit")}${cut_html(said.trim(), LIST_LINES)}"
+        },
+        _ => "${head_html(name, "")}${json_html(arguments)}${cut_html(said, FILE_LINES)}",
+    }
+    let nested = if result is .Some((_, m)) { nested_html(m) } else { "" }
+    let place = if id.is_empty() { "" } else { " id=\"tool-call-${escape(id)}\"" }
+    "<section class=\"call $state\"$place>$anchor$body${if name == "read" { "" } else { pictures.clone() }}$nested</section>\n"
+}
+
+/// The texts of a result, one below the other.
+priv fn said_by(m: std.json.Value) -> str {
+    let .Some(content) = m.get_view("content") else { return "" }
+    if content.as_str() is .Some(text) { return text }
+    let texts: Vec<str> = []
+    for i in 0..content.len() {
+        if content.at_view(i) is .Some(block) && field_text(block, "type") == "text" { texts.push(field_text(block, "text")) }
+    }
+    std.text.join(texts, "\n")
+}
+
+priv fn pictures_html(m: std.json.Value) -> str {
+    let out = ""
+    if m.get_view("content") is .Some(content) {
+        for i in 0..content.len() {
+            if content.at_view(i) is .Some(block) && field_text(block, "type") == "image" { out.push(image_html(field_text(block, "mimeType"), field_text(block, "data"))) }
+        }
+    }
+    out
+}
+
+priv fn head_html(name: str, about: str) -> str { "<p class=\"head\"><b>${escape(name)}</b>${if about.is_empty() { "" } else { " $about" }}</p>\n" }
+
+/// The text of an argument, which is empty when there is none; `.None` for one that is no text.
+priv fn argument(arguments: std.json.Value, name: str) -> Option<str> {
+    match arguments.get_view(name) {
+        .None => .Some(""),
+        .Some(value) => if value.is_null() { .Some("") } else { value.as_str() },
+    }
+}
+
+priv const WRONG: str = "<span class=\"wrong\">[not a text]</span>"
+
+priv fn argument_html(arguments: std.json.Value, name: str, instead: str) -> str {
+    let .Some(text) = argument(arguments, name) else { return WRONG.clone() }
+    escape(if text.is_empty() { instead.clone() } else { text })
+}
+
+/// The path that a tool was given, under either of its names.
+priv fn path_of(arguments: std.json.Value) -> Option<str> {
+    argument(arguments, if arguments.get_view("file_path") is .Some(given) && !given.is_null() { "file_path" } else { "path" })
+}
+
+priv fn path_html(arguments: std.json.Value, instead: str) -> str {
+    let .Some(path) = path_of(arguments) else { return WRONG.clone() }
+    "<span class=\"path\">${escape(if path.is_empty() { instead.clone() } else { without_home(path) })}</span>"
+}
+
+/// `~` for a home directory, whoever's it is: the page is for others.
+priv fn without_home(path: str) -> str {
+    for homes in ["/home/", "/Users/"] {
+        if (try std.text.strip_prefix(path, homes)).ok() is .Some(rest) { return "~${rest[(rest.find("/") ?? rest.len())..]}" }
+    }
+    path.clone()
+}
+
+priv fn range_html(arguments: std.json.Value) -> str {
+    let range = range_of(arguments)
+    if range.is_empty() { "" } else { "<span class=\"range\">$range</span>" }
+}
+
+/// `:from-to` for the lines that were asked for.
+priv fn range_of(arguments: std.json.Value) -> str {
+    let offset = arguments.get_view("offset")
+    let limit = arguments.get_view("limit")
+    if offset.is_none() && limit.is_none() { return "" }
+    let from: Option<i64> = if offset is .Some(value) { line_number(value) } else { .Some(1) }
+    let .Some(first) = from else { return "" }
+    let end = if limit is .Some(value) {
+        let .Some(count) = line_number(value) else { return "" }
+        "-${first + count - 1}"
+    } else { "" }
+    ":$first$end"
+}
+
+priv fn line_number(value: std.json.Value) -> Option<i64> {
+    if value.as_str() is .Some(text) { return (try std.num.parse_i64(text.trim())).ok() }
+    value.as_i64()
+}
+
+priv fn language_at(arguments: std.json.Value) -> str { pi_blood.coding_agent.languages.language_of(path_of(arguments) ?? "") ?? "" }
+
+priv fn plain_html(text: str) -> str { if text.is_empty() { "" } else { code_html(text.replace("\t", "   ")) } }
+
+/// `text`, of which only the first `most` lines show until it is unfolded.
+priv fn cut_html(given: str, most: u64, language: str = "") -> str {
+    if given.is_empty() { return "" }
+    let text = given.replace("\t", "   ")
+    let lines = text.split("\n")
+    let whole = "<pre>${pi_blood.tui.code_html(text, language)}</pre>\n"
+    if lines.len() <= most { return whole }
+    let start = std.text.join(lines[..most].to_vec(), "\n")
+    "<details class=\"tool cut\"><summary><pre>${pi_blood.tui.code_html(start, language)}</pre><span class=\"more\">... (${lines.len() - most} more lines)</span></summary>\n$whole</details>\n"
+}
+
+/// The calls that the tool has made itself, such as those of a script.
+priv fn nested_html(m: std.json.Value) -> str {
+    let .Some(record) = m.get_view("nestedCalls") else { return "" }
+    let .Some(calls) = record.get_view("calls") else { return "" }
+    if calls.len() == 0 { return "" }
+    let is_whole = record.get_view("complete").and_then({ move flag => flag.as_bool() }) ?? false
+    let lines: Vec<str> = ["Nested calls: ${calls.len()}${if is_whole { "" } else { " (not all are known)" }}"]
+    for i in 0..calls.len() {
+        let .Some(call) = calls.at_view(i) else { continue }
+        let sign = match field_text(call, "status") { "ok" => "✓", "error" => "✗", "unfinished" => "…", _ => "?" }
+        let given = if call.get_view("arguments") is .Some(arguments) { arguments.encode() } else { "[arguments left out]" }
+        let took = if call.get_view("durationMs") is .Some(ms) { " ${ms.encode()}ms" } else { "" }
+        let error = field_text(call, "error")
+        lines.push("$sign ${field_text(call, "name")} $given$took${if error.is_empty() { "" } else { "\n    ${error.replace("\n", "\n    ")}" }}")
+    }
+    cut_html(std.text.join(lines, "\n"), 1)
+}

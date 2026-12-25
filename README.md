@@ -126,7 +126,7 @@ In a terminal, `pi_blood` opens the interactive view and asks the prompt, if the
 | Shift-Tab | Next thinking level, which the color of the editor's border shows |
 | Ctrl-O | Show tool output in full, or cut to its last lines |
 | Ctrl-T | Show or hide thinking, also in later sessions (`hideThinkingBlock` in the settings) |
-| Ctrl-G | Edit the prompt in the `externalEditor` of the settings, `$VISUAL`, `$EDITOR` or `nano` |
+| Ctrl-G | Edit the prompt, or what a dialog asks for in several lines, in the `externalEditor` of the settings, `$VISUAL`, `$EDITOR` or `nano` |
 | Ctrl-V | Paste copied files (macOS), an image or text. An image becomes the path of a new file, which the model can `read`; Linux needs `wl-paste`, `xclip` or `xsel` |
 | Ctrl-Z | Suspend; `fg` in the shell goes on. The turn stops meanwhile, but not the commands it runs |
 | Page Up, Page Down, mouse wheel | Scroll; Ctrl-Home and Ctrl-End go to the ends, Ctrl-Up and Ctrl-Down to a prompt or an answer. Alt makes the wheel five times as fast |
@@ -225,18 +225,22 @@ that is not trusted are told of in the conversation. Prompts and tool results si
 shown as `$ command` with how long it took; a file that was read shows only its path until full output is
 on, and an edit shows its diff. Replies, prompts and thoughts are laid out as Markdown,
 with framed tables, and a code block keeps its fences and is colored by the rules of the language it names; a language
-without rules has one color. The editor is
+without rules has one color. A code block in the language `mermaid` is drawn as a diagram if it is a flowchart, a
+sequence, state, class or entity diagram, a pie, a mindmap, a timeline or a Git graph and fits the width; else its
+source stays, with the reason below. `markdown.mermaid` is `"streaming"` (the default), `"final"` for drawing it only once the
+reply is complete, or `"off"`. The editor is
 between two rules in the color of the thinking level. It breaks long lines between words and takes up to three tenths
 of the screen; the rules then say how many rows are above and below. A click puts the cursor in the text. A backslash
 before Enter also makes a new line, for terminals that do not tell Shift-Enter from Enter. `editorPaddingX` (0 to 3)
-is the margin beside the text, and `showHardwareCursor` or `PI_HARDWARE_CURSOR=1` shows the terminal's own cursor in
+is the margin beside the text, `outputPad` (0 or 1) the one beside messages and tool output, and `showHardwareCursor` or `PI_HARDWARE_CURSOR=1` shows the terminal's own cursor in
 place of a block. While the model works, waits to retry or compacts, a sign
 turns on the upper rule beside what goes on.
 
 With `tuiMode` set to `regular`, or `--tui-mode regular`, the view stays on the terminal's main screen: it takes only the
 rows it needs, and what no longer fits goes into the terminal's own history, so that its scrolling, search and
-selection work. Images are not shown there. The history is written again when the terminal changes its size, or
-something in it changes, as with the key for full tool output. The usual full screen writes the conversation to the
+selection work. It begins below what the terminal shows already. The history is written again when the terminal changes its size, or
+something in it changes, as with the key for full tool output, or after Ctrl-Z. `terminal.clearOnShrink`, or
+`PI_CLEAR_ON_SHRINK=1`, does so too whenever the view gets shorter. The usual full screen writes the conversation to the
 main screen when it ends, unless `fullscreenExitOutput` is `"resume-hint"`. Both end with the command that goes on
 with the session.
 
@@ -352,13 +356,14 @@ MCP tools too. A `--tools` list without such entries has to name `codemode` or `
 earlier ones.
 
 `/mcp` lists the servers of a session, those that need you first; choose one to see its tools, reconnect it, sign in or
-out, change its exposure, or enable and disable it, and go back with Escape. `/mcp login`, `/mcp logout` and
+out, change its exposure, or enable and disable it, and go back with Escape. The list shows servers as they connect, and what is
+wrong in the files. `/mcp login`, `/mcp logout` and
 `/mcp reconnect` need no name when only one server can be meant. The choices can be typed too, such as
 `/mcp expose docs direct` or `/mcp disable docs --project`. A change is saved in the file that defines the server.
 With `--project` it goes to the project's `.pi/mcp.json`, and later choices for that server too.
 `login`, `logout` and `reconnect` need no name if it is clear which server is meant, and ask otherwise.
 `pi_blood -p /mcp` prints the list. In RPC mode the answer to a prompt with `/mcp` is a `notify` of `extension_ui_request`, and
-what it asks a `select` or an `input`, as in Pi. With `--mode json` it goes to stderr.
+what it asks a `select` or an `input`, as in Pi; what is wrong with the servers comes as a `notify` once all have been tried. With `--mode json` it goes to stderr.
 
 A server over HTTP that wants a sign-in needs nothing in `mcp.json`. `login` opens its page in the browser and
 waits for the answer on this machine; if the browser runs elsewhere, paste the address it ends at. Tokens are
@@ -430,7 +435,7 @@ different from Pi. [examples/extensions](examples/extensions) has a tool, comman
 | `--mode <mode>` | `text`, the default; `json`: write events as JSON lines; `rpc`: serve JSON commands on stdin; a prompt on the command line is passed over |
 | `--model <id>` | `<provider>/<id>`, an id, or part of one; defaults to the resumed model, then settings, then the usual model of the first provider with a key |
 | `-c`, `--continue` | Continue the newest session of the current directory |
-| `-r`, `--resume` | Choose the session to continue from all saved ones |
+| `-r`, `--resume` | Choose the session to continue from all saved ones, also before `-p`, `--mode json` and `--mode rpc`; the list is then on stderr |
 | `--session <path or id>` | Continue a session in the directory it belongs to. The start of an id is enough |
 | `--session-id <id>` | Continue the session of the current directory with this id, or start it |
 | `--fork <path or id>` | Copy a session into a new one in the current directory; `--session-id` can choose its id |
@@ -471,7 +476,9 @@ and 2, are rewritten as version 3 when a session continues, but not by `--fork` 
 In a terminal, `--session` asks before it forks a session of another directory, and what to do when the
 session's directory is gone. Elsewhere it refuses.
 
-An exported page has a list of all entries with a search and filters, and the other branches folded. T folds thinking,
+An exported page has a list of all entries with a search and filters, each tool's result in the box of its call, and
+the other branches folded. `/export` gives it the colors of the theme, whose `export.pageBg`, `export.cardBg` and
+`export.infoBg` are for the page alone. T folds thinking,
 O tool output and H shows messages that extensions hide; a button gives the session back as JSONL. The page holds all of
 the session, the system prompt and hidden messages too, so read it before you share it.
 
@@ -583,6 +590,9 @@ Needs Clang 16+ and Blood; `workspace.blood` pins the version. Run the commands 
 root, where the tests look for their data.
 
 To use the packages in a program of your own, see [the SDK page](docs/sdk.md) and `examples/sdk`.
+
+The drawing of Mermaid diagrams in `packages/tui/src/mermaid` is a port of
+[lovely-mermaid](https://github.com/xl0/lovely-mermaid) and has [its license](packages/tui/src/mermaid/LICENSE), Apache 2.0.
 
 The layout follows Pi's. Each package has its sources in `src/` and its tests in `test/`.
 

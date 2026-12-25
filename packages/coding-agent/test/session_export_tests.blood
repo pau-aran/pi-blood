@@ -78,7 +78,7 @@ test "the page shows every kind of entry, and folds other branches" {
         assert page.contains("<span class=\"label\">start</span>")
         let id = s.entries[s.entries.len() - 3].id.clone()
         assert page.contains("<article class=\"concealed\" id=\"entry-$id\" hidden>") && page.contains(" hidden data-entry=\"entry-$id\">")
-        assert page.contains("<article class=\"failed\"") && page.contains("<pre>read</pre>\n<pre>{\n  <span class=\"")
+        assert page.contains("<article class=\"failed\"") && page.contains("<section class=\"call waiting\"><p class=\"head\"><b>read</b> <span class=\"path\">a</span></p>\n</section>")
     }
 }
 
@@ -105,7 +105,45 @@ test "the page lists every entry and says what they add up to" {
         let page = html(s)
         assert page.contains(">User: root</a> <span class=\"label\">start</span></li>") && page.contains(">Reply: so **it** [bash]</a></li>")
         assert page.contains("<li class=\"setting\"") && page.contains("Model: p/m</a></li>") && page.contains("<li class=\"user off\" style=\"--depth:1\"")
-        assert page.contains("<dt>Models</dt><dd>p/m</dd>") && page.contains("<dt>Tool calls</dt><dd>1</dd>") && page.contains("<dd>5 in, 7 out, 0 read") && page.contains("<dd>$$0.25</dd>")
-        assert page.contains("<strong>it</strong>") && page.contains("<pre>$$ ls</pre>")
+        assert page.contains("<dt>Models</dt><dd>p/m</dd>") && page.contains("<dt>Tool calls</dt><dd>1</dd>") && page.contains("<dd>5 in, 7 out, 0 read") && page.contains("<dd>$$0.250</dd>")
+        assert page.contains("<strong>it</strong>") && page.contains("<pre class=\"command\">$$ ls</pre>")
+    }
+}
+
+/// A call of `name` with its result, whose texts and details are JSON.
+priv fn called(mut s: Session, id: str, name: str, arguments: str, result: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.json.Bad, std.sys.IoError, std.os.Errno } {
+    with_entry(mut s, "message", "{\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"$id\",\"name\":\"$name\",\"arguments\":$arguments}]}}")?
+    with_entry(mut s, "message", "{\"message\":{\"role\":\"toolResult\",\"toolCallId\":\"$id\",\"toolName\":\"$name\",$result}}")?
+}
+
+priv fn says(text: str) -> str { "\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}]" }
+
+test "the page shows a result in the box of its call, the way each tool looks" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let s = in_memory("/work", .Some("abc"))?
+        let lines = std.text.join(["row $i" for i in 1..=12], "\n")
+        called(mut s, "c1", "bash", "{\"command\":\"seq 12\"}", says(lines))?
+        called(mut s, "c2", "read", "{\"path\":\"/home/me/a.txt\",\"offset\":5,\"limit\":12}", says(lines))?
+        called(mut s, "c3", "edit", "{\"path\":\"b\"}", "\"details\":{\"diff\":\"-1 old\\n+1 new\"},${says("done")}")?
+        called(mut s, "c4", "mine", "{\"a\":1}", "\"isError\":true,\"nestedCalls\":{\"complete\":true,\"calls\":[{\"name\":\"read\",\"status\":\"ok\",\"arguments\":{}}]},${says("no")}")?
+        let page = html(s)
+        let answer = s.entries[1].id.clone()
+        // The list still leads to a result, which has no part of its own.
+        assert page.contains("<section class=\"call done\" id=\"tool-call-c1\"><a id=\"entry-$answer\"></a><pre class=\"command\">$$ seq 12</pre>")
+        assert !page.contains("<article id=\"entry-$answer\"") && page.contains("href=\"#entry-$answer\"") && page.contains("Result: bash: seq 12<")
+        assert page.contains("... (7 more lines)") && page.contains("... (2 more lines)")
+        assert page.contains("<span class=\"path\">~/a.txt</span><span class=\"range\">:5-16</span>") && page.contains("Result: read: ~/a.txt:5-16<")
+        assert page.contains("<pre class=\"diff\"><span class=\"removed\">-1 old") && !page.contains(">done<")
+        assert page.contains("<section class=\"call failed\" id=\"tool-call-c4\">") && page.contains("Nested calls: 1") && page.contains("✓ read {}")
+    }
+}
+
+test "a result without its call has a part of its own" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let s = in_memory("/work", .Some("abc"))?
+        with_entry(mut s, "message", "{\"message\":{\"role\":\"toolResult\",\"toolCallId\":\"gone\",\"toolName\":\"read\",${says("alone")}}}")?
+        let page = html(s)
+        assert page.contains("id=\"entry-${s.entries[0].id}\"") && page.contains("alone") && !page.contains("<section class=\"call")
+        assert html(s, ":root { --text: #123456; }\n").contains("--text: #123456; }\n</style>")
     }
 }

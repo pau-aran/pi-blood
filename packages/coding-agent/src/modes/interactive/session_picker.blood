@@ -1,0 +1,77 @@
+/// The list of saved sessions from which print, JSON and RPC modes can start.
+namespace pi_blood.coding_agent.interactive
+
+/// Lets the user choose a session of `store` for `cwd`, and returns its file. The list is on stderr if that is
+/// a terminal, so that stdout is for the mode alone.
+pub fn pick_session(store: pi_blood.coding_agent.session.Store, cwd: str, settings: pi_blood.coding_agent.settings.Settings) -> Option<str>
+    needs { Terminal, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let s = picking_view(store, cwd, settings)?
+    let wake = terminal.WakeChannel.open()
+    let updates = std.sync.Channel.new<Update>(1)
+    let caps = terminal.caps_from_env()
+    let runtime = tui.Runtime.new<Update>(80, 24, ui.tokens.Theme.Dark, caps, run_config(false))
+    runtime.set_theme(s.theme.widgets(caps.color))
+    let chosen: Option<str> = .None
+    let _ = run_loop(
+        mut runtime, mut s, wake, updates,
+        { mut s, mut v => draw_session_picker(mut s, mut v) },
+        { mut _s, move _update => tui.Action.None },
+        { mut s, event, input =>
+            match pick(handle_input(mut s, event, input)) {
+                .Chosen(path) => { chosen = .Some(path); tui.Action.Quit },
+                .Left => tui.Action.Quit,
+                .Deleting(path) => { s.running = false; apply_update(mut s, delete_session(path)); tui.Action.Redraw },
+                .Open => tui.Action.Redraw,
+            }
+        },
+        if std.sys.Stdio.is_tty(2) { 2 } else { 1 },
+    )
+    std.sync.Channel.close(updates)
+    std.sync.Channel.release(move updates)
+    terminal.WakeChannel.close(move wake)
+    chosen
+}
+
+/// A view that has nothing but the list.
+priv fn picking_view(store: pi_blood.coding_agent.session.Store, cwd: str, settings: pi_blood.coding_agent.settings.Settings) -> ViewState
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    // What is wrong with these is told when a view opens.
+    let warnings: Vec<str> = []
+    let s = new_view_state(cwd, "")
+    s.keys = load_keybindings(store.agent_dir, mut warnings)
+    let home = pi_blood.coding_agent.conversation.home()
+    let places = pi_blood.coding_agent.packages.Places { home: home.clone(), agent: store.agent_dir.clone(), cwd: cwd.clone() }
+    let found = pi_blood.coding_agent.packages.find_resources(places, settings.values, .None)
+    let themes = pi_blood.coding_agent.theme.load_themes(found.enabled(.Themes), [], settings.theme, mut warnings)
+    themes.light = pi_blood.coding_agent.theme.background_is_light(std.sys.Env.var("COLORFGBG") ?? "") ?? false
+    s.theme = themes.current()
+    s.exit_on_close = true
+    s.dialog = .Some(session_dialog(list_sessions(store, cwd, "", home)?))
+    s
+}
+
+priv enum Picked { Open, Left, Chosen(str), Deleting(str) }
+
+/// What the view would have a command do.
+priv fn pick(request: Request) -> Picked {
+    match request {
+        .Exit => .Left,
+        .Submit(command) => {
+            let argument = after_flag(command, "/resume") ?? ""
+            if after_flag(argument, DELETE) is .Some(path) { .Deleting(path) } else { .Chosen(argument) }
+        },
+        _ => .Open,
+    }
+}
+
+priv fn draw_session_picker(mut s: ViewState, mut v: tui.View<Update>) {
+    time_note(mut s)
+    let .Some(d) = s.dialog else { return }
+    let page = Page { keys: s.keys.clone(), theme: s.theme.clone(), width: v.width().to_u64(), height: v.height().to_u64(), now_ns: s.now_ns }
+    let rows = dialog_panel(d, page, false)
+    v.col(tui.Box.fill()) { mut v => for row in rows { draw_header_row(row, mut v) } }
+}

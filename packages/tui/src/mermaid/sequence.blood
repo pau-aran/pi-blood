@@ -1,0 +1,292 @@
+// Ported from lovely-mermaid 0.3.3 (https://github.com/xl0/lovely-mermaid) and changed: written anew in Blood.
+// Copyright 2023-2026 SpaceXAI, Copyright 2026 Alexey Zaytsev. Apache License 2.0: see LICENSE beside this file.
+/// `sequenceDiagram`: a column with a line for each participant, and what happens between them from the top down.
+namespace pi_blood.tui.mermaid
+
+@derive(Copy)
+enum Anchor { Left { at: u64 }, Right { at: u64 }, Over { from: u64, to: u64 } }
+
+enum Item {
+    Message { from: u64, to: u64, text: str, is_dashed: bool, is_cross: bool },
+    Note { anchor: Anchor, text: str },
+    /// Where a block such as `loop` starts, goes on or ends.
+    Divider { text: str },
+}
+
+/// The items while a participant is active, up to the end if nothing ends it.
+@derive(Copy)
+struct Active { who: u64, from: u64, to: Option<u64> = .None }
+
+struct Sequence {
+    labels: Vec<str> = [],
+    index: Map<str, u64> = Map.new(),
+    items: Vec<Item> = [],
+    active: Vec<Active> = [],
+    truncated: str = "",
+    warnings: Vec<str> = [],
+}
+
+fn Sequence.participant(mut s: Sequence, id: str, label: Option<str> = .None) -> Option<u64> {
+    if s.index.get_cloned(id) is .Some(known) {
+        if label is .Some(text) { s.labels[known] = text.clone() }
+        return .Some(known)
+    }
+    if s.labels.len() >= MOST_NODES {
+        s.stop("participant cap ($MOST_NODES) reached")
+        return .None
+    }
+    s.index.insert(id.clone(), s.labels.len())
+    s.labels.push(label.clone() ?? id.clone())
+    .Some(s.labels.len() - 1)
+}
+
+fn Sequence.stop(mut s: Sequence, limit: str) { if s.truncated.is_empty() { s.truncated = limit.clone() } }
+
+fn Sequence.add(mut s: Sequence, move item: Item) -> bool {
+    if s.items.len() >= MOST_EDGES {
+        s.stop("item cap ($MOST_EDGES) reached")
+        return false
+    }
+    s.items.push(item)
+    true
+}
+
+/// Ends the last activation of `who` that is still open.
+fn Sequence.end_active(mut s: Sequence, who: u64, at: u64) {
+    for back in 1..=s.active.len() {
+        let i = s.active.len() - back
+        if s.active[i].who == who && s.active[i].to.is_none() { s.active[i].to = .Some(at); return }
+    }
+}
+
+/// The arrows, the longest first: whether the line is dashed, and whether it ends in a cross.
+priv const ARROWS: [(str, bool, bool); 8] = [
+    ("-->>", true, false), ("->>", false, false), ("--x", true, true), ("-x", false, true), ("--)", true, false), ("-)", false, false), ("-->", true, false), ("->", false, false),
+]
+
+priv fn draw_sequence(statements: Vec<str>) -> Option<Drawing> {
+    let s = Sequence {}
+    let is_numbered = false
+    let count: u64 = 0
+    // Whether each open block has dividers.
+    let blocks: Vec<bool> = []
+    for k in 1..statements.len() {
+        let statement = statements[k]
+        let (first, rest) = keyword(statement)
+        match first {
+            "participant" | "actor" => if rest.is_empty() { s.warnings.push(unreadable(statement)) } else if split_at(rest, " as ") is .Some((id, label)) {
+                let _ = s.participant(id.trim(), .Some(cleaned(label)))
+            } else { let _ = s.participant(rest) },
+            "autonumber" => is_numbered = true,
+            "activate" | "deactivate" => if s.index.get_cloned(rest) is .Some(who) && !s.items.is_empty() {
+                let last = s.items.len() - 1
+                if first == "activate" { s.active.push(Active { who, from: last }) } else { s.end_active(who, last) }
+            },
+            "create" | "destroy" | "title" | "acctitle" | "accdescr" | "links" | "link" | "properties" => {},
+            "note" => if read_note(rest, mut s) is .Some(note) { let _ = s.add(note) } else if s.truncated.is_empty() { s.warnings.push(unreadable(statement)) },
+            "loop" | "alt" | "opt" | "par" | "critical" | "break" => {
+                blocks.push(true)
+                let _ = s.add(.Divider { text: decoded(statement) })
+            },
+            "else" | "and" | "option" => if !blocks.is_empty() && blocks[blocks.len() - 1] { let _ = s.add(.Divider { text: decoded(statement) }) },
+            "rect" | "box" => blocks.push(false),
+            "end" => if blocks.try_pop() == .Some(true) { let _ = s.add(.Divider { text: "end" }) },
+            _ => if read_message(statement, mut s) is .Some((message, marks)) {
+                if is_numbered && message is .Message { from, to, text, is_dashed, is_cross } {
+                    count += 1
+                    message = .Message { from, to, text: if text.is_empty() { "$count." } else { "$count. $text" }, is_dashed, is_cross }
+                }
+                let at = s.items.len()
+                if message is .Message { from, to, .. } && s.add(message.clone()) {
+                    if marks.contains("+") { s.active.push(Active { who: to, from: at }) }
+                    if marks.contains("-") { s.end_active(from, at) }
+                }
+            } else if s.truncated.is_empty() { s.warnings.push(unreadable(statement)) },
+        }
+        if !s.truncated.is_empty() {
+            s.warnings.push("diagram truncated: ${s.truncated}")
+            break
+        }
+    }
+    if s.labels.is_empty() { return .None }
+    .Some(Drawing { canvas: sequence_canvas(s)?, warnings: s.warnings.clone() })
+}
+
+/// `over A,B: text`, `left of A: text` or `right of A: text`.
+priv fn read_note(rest: str, mut s: Sequence) -> Option<Item> {
+    let lower = std.text.ascii_lower_str(rest)
+    let side = if lower.starts_with("over ") { "over " } else if lower.starts_with("left of ") { "left of " } else if lower.starts_with("right of ") { "right of " } else { return .None }
+    let (who, about) = split_at(rest[side.len()..].clone(), ":")?
+    let names = names_in(who)
+    if names.is_empty() { return .None }
+    let one = s.participant(names[0])?
+    let other = if side == "over " && names.len() > 1 { s.participant(names[1])? } else { one }
+    let anchor = match side { "over " => Anchor.Over { from: std.num.min(one, other), to: std.num.max(one, other) }, "left of " => Anchor.Left { at: one }, _ => Anchor.Right { at: one } }
+    .Some(.Note { anchor, text: decoded(about.trim()) })
+}
+
+/// `A->>+B: text`, with the marks before the second name.
+priv fn read_message(statement: str, mut s: Sequence) -> Option<(Item, str)> {
+    let chars = chars_of(statement)
+    for at in 0..chars.len() {
+        for (arrow, is_dashed, is_cross) in ARROWS {
+            let end = at + arrow.len()
+            if joined(chars, at, end) != arrow { continue }
+            // `pre-x->>B` has its arrow further on.
+            if (arrow.ends_with("x") || arrow.ends_with(")")) && char_at(chars, end) is "-" | ">" { continue }
+            let from_id = joined(chars, 0, at).trim()
+            let after = joined(chars, end, chars.len()).trim_start()
+            let size: u64 = 0
+            while size < after.len() && after.byte(size) is '+' | '-' { size += 1 }
+            let (to_id, text) = split_at(after[size..].clone(), ":") ?? (after[size..].clone(), "")
+            if from_id.is_empty() || to_id.trim().is_empty() { return .None }
+            let from = s.participant(from_id)?
+            let to = s.participant(to_id.trim())?
+            return .Some((.Message { from, to, text: decoded(text.trim()), is_dashed, is_cross }, after[..size].clone()))
+        }
+    }
+    .None
+}
+
+/// Where the box of a note is, and its columns.
+priv fn note_box(at: Vec<i64>, anchor: Anchor, text: i64) -> (i64, i64) {
+    match anchor {
+        .Over { from, to } => {
+            let w = std.num.max(at[to] - at[from] + 5, text + 4)
+            (less((at[from] + at[to]) / 2, w / 2), w)
+        },
+        .Left { at: who } => (less(at[who], text + 5), text + 4),
+        .Right { at: who } => (at[who] + 2, text + 4),
+    }
+}
+
+/// The columns that the items need between two participants.
+priv fn needs_of(items: Vec<Item>, count: u64) -> Vec<(u64, u64, i64)> {
+    let needs: Vec<(u64, u64, i64)> = []
+    for item in items {
+        match item {
+            .Message { from, to, text, .. } => {
+                let wide = columns(text)
+                if from != to { needs.push((std.num.min(from, to), std.num.max(from, to), std.num.max(wide + 2, 4))) } else if from + 1 < count { needs.push((from, from + 1, wide + 7)) }
+            },
+            .Note { anchor, text } => {
+                let wide = columns(text)
+                match anchor {
+                    .Over { from, to } => if from < to { needs.push((from, to, less(wide, 1))) } else {
+                        let need = (wide + 5) / 2 + 2
+                        if from > 0 { needs.push((from - 1, from, need)) }
+                        if from + 1 < count { needs.push((from, from + 1, need)) }
+                    },
+                    .Left { at } => if at > 0 { needs.push((at - 1, at, wide + 7)) },
+                    .Right { at } => if at + 1 < count { needs.push((at, at + 1, wide + 7)) },
+                }
+            },
+            .Divider { .. } => {},
+        }
+    }
+    needs
+}
+
+priv fn sequence_canvas(s: Sequence) -> Option<Canvas> {
+    let n = s.labels.len()
+    let labels = [fitted(label, LABEL_COLUMNS) for label in s.labels]
+    let boxes = [std.num.max(1, columns(label)) + 4 for label in labels]
+    let gaps = [std.num.max(5, (boxes[i] + 1) / 2 + (boxes[i + 1] + 1) / 2 + 1) for i in 0..n - 1]
+    // What spans few columns comes first, and what spans more needs less for it.
+    let needs = needs_of(s.items, n)
+    needs.sort_by({ a, b => if a.1 - a.0 < b.1 - b.0 { .Less } else if a.1 - a.0 > b.1 - b.0 { .Greater } else { .Equal } })
+    for (left, right, need) in needs {
+        let have: i64 = 0
+        for i in left..right { have += gaps[i] }
+        if have < need { gaps[right - 1] += need - have }
+    }
+    let first = boxes[0] / 2
+    for item in s.items { if item is .Note { anchor, text } && anchor is .Left { at } && at == 0 { first = std.num.max(first, columns(text) + 5) } }
+    let at: Vec<i64> = [first]
+    for i in 1..n { at.push(at[i - 1] + gaps[i - 1]) }
+
+    let w = at[n - 1] + (boxes[n - 1] + 1) / 2 + 1
+    let rows: Vec<i64> = []
+    let y: i64 = 4
+    for item in s.items {
+        rows.push(y)
+        match item {
+            .Message { from, to, text, .. } => {
+                if from == to { w = std.num.max(w, at[from] + 6 + columns(text)) }
+                y += if from == to { 4 } else if text.is_empty() { 2 } else { 3 }
+            },
+            .Note { anchor, text } => {
+                let (x, wide) = note_box(at, anchor, columns(text))
+                w = std.num.max(w, x + wide + 1)
+                y += 4
+            },
+            .Divider { text } => {
+                w = std.num.max(w, columns(text) + 4)
+                y += 2
+            },
+        }
+    }
+    let bottom = y
+    if w * (bottom + 3) > MOST_CELLS { return .None }
+    let c = new_canvas(w, bottom + 3)
+    for i in 0..n {
+        for top in [0i64, bottom] { draw_box(mut c, Place { x: less(at[i], boxes[i] / 2), y: top, w: boxes[i], h: 3 }, [labels[i].clone()], .Rect) }
+    }
+    for k in 0..s.items.len() {
+        if s.items[k] is .Note { anchor, text } {
+            let (x, wide) = note_box(at, anchor, columns(text))
+            draw_box(mut c, Place { x, y: rows[k], w: wide, h: 3 }, [text.clone()], .Rect)
+        }
+    }
+    for x in at {
+        c.join(x, 2, DOWN)
+        c.line_down(x, 3, bottom - 1)
+        c.join(x, bottom, UP)
+    }
+    for k in 0..s.items.len() {
+        match s.items[k] {
+            .Message { from, to, text, is_dashed, is_cross } => draw_message(mut c, at[from], at[to], text, if is_dashed { "╌" } else { "─" }, is_cross, rows[k]),
+            .Divider { text } => {
+                for x in 0..w { c.set(x, rows[k], "─", .Edge) }
+                c.write_over(" ${fitted(text, less(w, 4))} ", 2, rows[k], .EdgeLabel)
+            },
+            .Note { .. } => {},
+        }
+    }
+    // The line of a participant is double while it is active.
+    for active in s.active {
+        let last = if active.to is .Some(end) { arrow_row(s.items[end], rows[end], true) } else { bottom - 1 }
+        for row in arrow_row(s.items[active.from], rows[active.from], false)..=last {
+            let i = c.at(at[active.who], row)
+            if c.cells[i].ways != 0 { c.cells[i].glyph = "║" }
+        }
+    }
+    c.finish()
+    .Some(c)
+}
+
+/// The row of the arrow of an item that starts in `row`. One to its sender comes back two rows below.
+priv fn arrow_row(item: Item, row: i64, is_end: bool) -> i64 {
+    let .Message { from, to, text, .. } = item else { return row }
+    if from == to { if is_end { row + 2 } else { row } } else if text.is_empty() { row } else { row + 1 }
+}
+
+priv fn draw_message(mut c: Canvas, start: i64, end: i64, text: str, line: str, is_cross: bool, y: i64) {
+    if start == end {
+        c.join(start, y, RIGHT)
+        let head = if is_cross { "×" } else { "◄" }
+        for (dx, dy, glyph) in [(1i64, 0i64, line.clone()), (2, 0, line.clone()), (3, 0, "╮"), (3, 1, "│"), (1, 2, head), (2, 2, line.clone()), (3, 2, "╯")] { c.set(start + dx, y + dy, glyph, .Edge) }
+        c.write_over(text, start + 5, y + 1, .Text)
+        return
+    }
+    let row = if text.is_empty() { y } else { y + 1 }
+    let is_right = end > start
+    let (left, right) = (std.num.min(start, end), std.num.max(start, end))
+    c.join(start, row, if is_right { RIGHT } else { LEFT })
+    for x in left + 1..right { c.set(x, row, line, .Edge) }
+    c.set(if is_right { end - 1 } else { end + 1 }, row, if is_cross { "×" } else if is_right { "▶" } else { "◄" }, .Edge)
+    if text.is_empty() { return }
+    let room = right - left - 1
+    let shown = fitted(text, std.num.max(1, room))
+    c.write_over(shown, left + 1 + less(room, columns(shown)) / 2, y, .Text)
+}
