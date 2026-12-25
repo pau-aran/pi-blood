@@ -102,13 +102,13 @@ milestone is done when every documented item in its pages has a test or is liste
 
 - **Commands.** `/share` and `/bug` upload to Pi's own services or a GitHub account. `/login` and `/logout`:
   subscription sign-in is an open decision. `/changelog` and `/llama`: Pi's release notes, and a provider that is
-  out of scope. `/debug` writes a file for Pi's developers. `!` commands typed during a turn wait for its end,
-  where Pi runs them beside it.
+  out of scope. `/debug` writes a file for Pi's developers.
 - **Keys.** The Windows and WSL defaults: Windows is out of scope, and WSL is not told apart. The actions
   `tui.input.copy` and `tui.altScreen.search*`: the view has no selection or search of its own. Ctrl-V pastes no
   images or files on macOS, which has no command for them, and takes only the formats that models do.
+  Without Kitty's keyboard protocol Ctrl-J submits, because Blood's terminal input does not tell its byte from Enter.
 - **Themes.** `system` uses the terminal's 16 colors by their numbers, as Pi does for a terminal that
-  answers no queries, instead of building colors from the palette. `scrollbar*`, `searchMatch*` and `export.*` are checked
+  answers no queries, instead of building colors from the palette. `searchMatch*` and `export.*` are checked
   but have nothing to color yet: exported pages keep their own style.
 - **Markdown.** Formulas and mermaid diagrams stay as they were written.
   Languages without rules of their own have the one color of a code block.

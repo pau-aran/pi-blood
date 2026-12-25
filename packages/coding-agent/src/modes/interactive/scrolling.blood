@@ -1,0 +1,321 @@
+/// Moving through the conversation on the alternate screen: keys, the wheel, a scrollbar that shows
+/// while it is of use, and a way back to the end.
+namespace pi_blood.coding_agent.interactive
+
+/// How many rows a page leaves on the screen.
+priv const PAGE_KEEPS: u64 = 4
+priv const BAR_STAYS_NS: u64 = 1_000_000_000
+priv const ALT_WHEEL: u64 = 5
+/// Wheel steps this close belong together, steps further apart than a gesture do not, and at the usual
+/// pace each is one row.
+priv const WHEEL_BURST_MS: f64 = 5.0
+priv const WHEEL_GESTURE_MS: f64 = 200.0
+priv const WHEEL_PACE_MS: f64 = 100.0
+priv const WHEEL_MOST: f64 = 6.0
+
+/// The setting `fullscreenScrollbar`.
+@derive(Copy, Eq)
+priv enum BarMode { Auto, Always, Hidden }
+
+priv struct Scrolling {
+    priv bar: BarMode = .Auto,
+    /// Rows for each step of the wheel, or 0 for as many as its pace asks for.
+    priv wheel_rows: u64 = 0,
+    priv wheel: Wheel = Wheel {},
+    /// Whether the view has moved since the last frame, and until when that shows the bar.
+    priv moved: bool = false,
+    priv until_ns: u64 = 0,
+    /// Whether the pointer is over the bar, and where on its thumb it was pressed.
+    priv hover: bool = false,
+    priv grab: Option<u64> = .None,
+    /// What was drawn last: the columns of the screen, the rows of the conversation, and the row and
+    /// columns of the way back to the end.
+    priv cols: u64 = 0,
+    priv total: u64 = 0,
+    priv back: Option<(u64, u64, u64)> = .None,
+    /// The width that the rows are for, and the text at the top of the screen since it changed.
+    priv width: u64 = 0,
+    priv anchor: Option<Anchor> = .None,
+}
+
+priv struct Wheel { priv at_ms: f64 = 0.0, priv down: Option<bool> = .None, priv gap_ms: f64 = 0.0, priv rest: f64 = 0.0 }
+
+/// How many rows a step of the wheel moves: more the faster the steps follow each other.
+priv fn turn_wheel(mut w: Wheel, down: bool, now_ms: f64) -> u64 {
+    let gap = now_ms - w.at_ms
+    let goes_on = w.down == .Some(down) && gap <= WHEEL_GESTURE_MS
+    w.at_ms = now_ms
+    w.down = .Some(down)
+    if !goes_on {
+        w.gap_ms = 0.0
+        w.rest = 0.0
+        return 1
+    }
+    if gap < WHEEL_BURST_MS { return 1 }
+    w.gap_ms = if w.gap_ms == 0.0 { gap } else { (w.gap_ms + gap) / 2.0 }
+    let rows = std.num.clamp(WHEEL_PACE_MS / w.gap_ms, 1.0, WHEEL_MOST) + w.rest
+    w.rest = rows - rows.floor()
+    rows.floor().to_u64()
+}
+
+/// The rows that the conversation is seen in. The last one of the page is always empty.
+priv fn seen_rows(s: ViewState) -> u64 { s.page.saturating_sub(1) }
+
+priv fn scroll_to(mut s: ViewState, row: u64) {
+    // In regular mode the terminal scrolls.
+    if s.regular { return }
+    let next: Option<u64> = if row >= s.last_top { .None } else { .Some(row) }
+    if next == s.top { return }
+    s.top = next
+    s.scrolling.moved = true
+    s.scrolling.anchor = .None
+}
+
+priv fn scroll_up(mut s: ViewState, rows: u64) { scroll_to(mut s, (s.top ?? s.last_top).saturating_sub(rows)) }
+
+priv fn scroll_down(mut s: ViewState, rows: u64) { scroll_to(mut s, (s.top ?? s.last_top) + rows) }
+
+/// Scrolls if `event` is a key for that.
+priv fn scroll_key(mut s: ViewState, event: terminal.Event) -> bool {
+    let page = std.num.max(seen_rows(s).saturating_sub(PAGE_KEEPS), 1)
+    let half = std.num.max(seen_rows(s) / 2, 1)
+    let up: Vec<(str, u64)> = [("tui.altScreen.pageUp", page), ("tui.altScreen.halfPageUp", half), ("tui.altScreen.lineUp", 1), ("tui.altScreen.top", s.last_top)]
+    for (action, rows) in up {
+        if is_key(s.keys, action, event) { scroll_up(mut s, rows); return true }
+    }
+    let down: Vec<(str, u64)> = [("tui.altScreen.pageDown", page), ("tui.altScreen.halfPageDown", half), ("tui.altScreen.lineDown", 1), ("tui.altScreen.bottom", s.last_top)]
+    for (action, rows) in down {
+        if is_key(s.keys, action, event) { scroll_down(mut s, rows); return true }
+    }
+    if is_key(s.keys, "tui.altScreen.previousPrompt", event) { scroll_to_prompt(mut s, false); return true }
+    if is_key(s.keys, "tui.altScreen.nextPrompt", event) { scroll_to_prompt(mut s, true); return true }
+    false
+}
+
+/// Puts the nearest prompt or answer above or below the top of the screen at the top. A reply that
+/// calls tools is no answer.
+priv fn scroll_to_prompt(mut s: ViewState, below: bool) {
+    let top = s.top ?? s.last_top
+    let row: u64 = s.header.len()
+    let target: Option<u64> = .None
+    for i in 0..s.transcript.len() {
+        let start: Option<u64> = if s.transcript[i].kind == .User { .Some(row) } else if starts_answer(s.transcript, i) { .Some(row.saturating_sub(1)) } else { .None }
+        if start is .Some(at) {
+            if below && at > top { target = .Some(at); break }
+            if !below && at < top { target = .Some(at) }
+        }
+        row += s.transcript[i].rows.len() + 1
+    }
+    if target is .Some(at) { scroll_to(mut s, at) }
+}
+
+priv fn starts_answer(entries: Vec<Entry>, at: u64) -> bool {
+    if !is_reply(entries[at].kind) || at > 0 && is_reply(entries[at - 1].kind) { return false }
+    for entry in entries[at..] {
+        if !is_reply(entry.kind) { return !(entry.kind is .ToolRunning | .ToolOk | .ToolFailed) }
+    }
+    true
+}
+
+priv fn is_reply(kind: EntryKind) -> bool { kind is .Assistant | .Thinking }
+
+/// What the mouse does to the conversation.
+priv fn use_mouse(mut s: ViewState, kind: u8, button: u8, col: u64, row: u64, mods: u8) {
+    if s.regular { return }
+    if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
+        let down = kind == terminal.MOUSE_SCROLL_DOWN
+        let rows = if s.scrolling.wheel_rows > 0 { s.scrolling.wheel_rows } else { turn_wheel(mut s.scrolling.wheel, down, s.now_ns.to_f64() / 1_000_000.0) }
+        if (mods & terminal.MOD_ALT) != 0 { rows *= ALT_WHEEL }
+        if down { scroll_down(mut s, rows) } else { scroll_up(mut s, rows) }
+        note_pointer(mut s, col, row)
+        return
+    }
+    if s.scrolling.grab is .Some(at) {
+        if kind == terminal.MOUSE_RELEASE { s.scrolling.grab = .None } else { drag_bar(mut s, row, at) }
+        if kind == terminal.MOUSE_RELEASE { note_pointer(mut s, col, row) }
+        return
+    }
+    if kind == terminal.MOUSE_PRESS && button == 0 {
+        if s.scrolling.back is .Some((at, from, to)) && row == at && col >= from && col < to { scroll_to(mut s, s.last_top); return }
+        if has_bar(s) && is_on_bar(s, col, row) && thumb_of(s) is .Some((from, len)) {
+            let is_on_thumb = row >= from && row < from + len
+            let at = if is_on_thumb { row - from } else { len / 2 }
+            if !is_on_thumb { drag_bar(mut s, row, at) }
+            s.scrolling.grab = .Some(at)
+        }
+    }
+    note_pointer(mut s, col, row)
+}
+
+/// Shows the bar while the pointer is where it is, and for a moment after.
+priv fn note_pointer(mut s: ViewState, col: u64, row: u64) {
+    let over = s.scrolling.bar != .Hidden && s.last_top > 0 && is_on_bar(s, col, row)
+    if over == s.scrolling.hover { return }
+    s.scrolling.hover = over
+    s.scrolling.moved = true
+}
+
+priv fn is_on_bar(s: ViewState, col: u64, row: u64) -> bool { col + 1 == s.scrolling.cols && row < seen_rows(s) }
+
+/// Moves the thumb so that the pointer in `row` is `grab` rows below its top.
+priv fn drag_bar(mut s: ViewState, row: u64, grab: u64) {
+    let .Some((_, len)) = thumb_of(s) else { return }
+    let room = seen_rows(s) - len
+    let at = std.num.min(row.saturating_sub(grab), room)
+    scroll_to(mut s, if room == 0 { 0 } else { (at.to_f64() * s.last_top.to_f64() / room.to_f64()).round().to_u64() })
+}
+
+/// Whether the bar is on the screen.
+priv fn has_bar(s: ViewState) -> bool {
+    if s.regular || s.page < 2 { return false }
+    match s.scrolling.bar {
+        .Always => true,
+        .Hidden => false,
+        .Auto => s.last_top > 0 && (s.scrolling.hover || s.scrolling.grab.is_some() || s.now_ns < s.scrolling.until_ns),
+    }
+}
+
+/// The first row of the thumb and how many it has.
+priv fn thumb_of(s: ViewState) -> Option<(u64, u64)> {
+    let track = seen_rows(s)
+    if track == 0 { return .None }
+    let content = s.last_top + track
+    let len = std.num.clamp((track * track + content / 2) / content, std.num.min(track, 2), track)
+    let room = track - len
+    let from = if s.last_top == 0 { 0 } else { ((s.top ?? s.last_top) * room * 2 + s.last_top) / (s.last_top * 2) }
+    .Some((from, len))
+}
+
+/// What the frame at `now_ns` knows of the last events.
+priv fn settle_scrolling(mut s: ViewState, cols: u64) {
+    s.scrolling.cols = cols
+    if std.mem.take(mut s.scrolling.moved) { s.scrolling.until_ns = s.now_ns + BAR_STAYS_NS }
+    s.scrolling.back = .None
+}
+
+/// Draws the conversation from row `top` with the bar and the way back over it.
+priv fn draw_scrolled(mut s: ViewState, top: u64, mut v: tui.View<Update>) {
+    let cols = s.scrolling.cols
+    let seen = seen_rows(s)
+    let rows = rows_between(s, top, top + seen)
+    let has_bar = has_bar(s)
+    let (thumb, len): (u64, u64) = if has_bar { thumb_of(s) ?? (0, 0) } else { (0, 0) }
+    let label = back_label(s, if has_bar { cols - 1 } else { cols })
+    for y in 0..seen {
+        let row = if y < rows.len() { rows[y].clone() } else { PrintedRow { spans: [], background: "" } }
+        let ground = s.theme.color(row.background)
+        let spans = [pi_blood.tui.StyledText { style: tui.Style { background: ground, ..piece.style }, ..piece.clone() } for piece in row.spans]
+        if y + 1 == seen && !label.is_empty() && !row.is_picture {
+            let width = ui.tokens.str_width_with(label, .Unicode)
+            let from = cols.saturating_sub(width) / 2
+            let whole = take_columns(spans, 0, from, ground)
+            whole.push(pi_blood.tui.span(label, tui.Style { background: s.theme.color("selectedBg"), ..s.theme.style("text") }))
+            whole.append_move(take_columns(spans, from + width, cols, ground))
+            spans = whole
+            s.scrolling.back = .Some((y, from, from + width))
+        }
+        let end = if has_bar { cols - 1 } else { cols }
+        let shown = take_columns(spans, 0, end, ground)
+        if has_bar {
+            let is_thumb = y >= thumb && y < thumb + len
+            let sign = if !is_thumb { "│" } else if s.scrolling.hover || s.scrolling.grab.is_some() { "█" } else { "┃" }
+            shown.push(pi_blood.tui.span(sign, tui.Style { background: if s.scrolling.bar == .Always { tui.Color {} } else { ground }, ..s.theme.style(if is_thumb { "scrollbarThumb" } else { "scrollbarTrack" }) }))
+        }
+        draw_header_row(shown, mut v)
+    }
+    draw_header_row([], mut v)
+    note_places(mut s, top, seen)
+}
+
+/// How to get back to the end, unless the view is there.
+priv fn back_label(s: ViewState, room: u64) -> str {
+    if s.top.is_none() { return "" }
+    let key = key_title(s.keys, "tui.altScreen.bottom")
+    let label = if key.is_empty() { " ↓ Back to the end " } else { " ↓ Back to the end · $key " }
+    label[..bytes_of_columns(label, room)].clone()
+}
+
+/// Columns `from..to` of a row, filled up with spaces.
+priv fn take_columns(spans: Vec<pi_blood.tui.StyledText>, from: u64, to: u64, ground: tui.Color) -> Vec<pi_blood.tui.StyledText> {
+    let taken: Vec<pi_blood.tui.StyledText> = []
+    let at: u64 = 0
+    let filled = from
+    for piece in spans {
+        let width = ui.tokens.str_width_with(piece.text, .Unicode)
+        if at + width > from && at < to {
+            let start = bytes_of_columns(piece.text, from.saturating_sub(at))
+            if at + ui.tokens.str_width_with(piece.text[..start], .Unicode) < from {
+                start += bytes_of_columns(piece.text[start..], 2)
+                taken.push(pi_blood.tui.span(" ", tui.Style { background: ground }))
+            }
+            let end = bytes_of_columns(piece.text, to - at)
+            if end > start {
+                let text = piece.text[start..end].clone()
+                filled = at + ui.tokens.str_width_with(piece.text[..end], .Unicode)
+                taken.push(pi_blood.tui.StyledText { text, ..piece.clone() })
+            }
+        }
+        at += width
+    }
+    if filled < to { taken.push(pi_blood.tui.span(" ".repeat(to - filled), tui.Style { background: ground })) }
+    taken
+}
+
+/// How many bytes of `text` fit in `cols` columns.
+priv fn bytes_of_columns(text: str, cols: u64) -> u64 {
+    if cols == 0 { return 0 }
+    if ui.tokens.str_width_with(text, .Unicode) <= cols { return text.len() }
+    let end = ui.tokens.wrap_break(text.replace(" ", "x"), 0, text.len(), cols).end
+    // A wide character is not cut in two.
+    if ui.tokens.str_width_with(text[..end], .Unicode) > cols { 0 } else { end }
+}
+
+/// A place in the text of the conversation, whatever its width: an entry, or 0 for the header, and
+/// how much of its text comes before.
+@derive(Copy)
+priv struct Anchor { priv entry: u64, priv before: u64 }
+
+/// Keeps the text at the top of the screen there when the width changes. This is for before the
+/// rows are wrapped anew.
+priv fn hold_place(mut s: ViewState, width: u64) {
+    if s.scrolling.width == width { return }
+    s.scrolling.width = width
+    let .Some(top) = s.top else { s.scrolling.anchor = .None; return }
+    if s.scrolling.anchor.is_some() { return }
+    if top < s.header.len() { return }
+    let start = s.header.len()
+    for i in 0..s.transcript.len() {
+        let rows = s.transcript[i].rows
+        if top <= start + rows.len() {
+            let before: u64 = 0
+            for row in rows[..top - start] { before += letters_in(row) }
+            s.scrolling.anchor = .Some(Anchor { entry: i, before })
+            return
+        }
+        start += rows.len() + 1
+    }
+}
+
+/// Goes to the held place, once the rows are wrapped.
+priv fn find_place(mut s: ViewState) {
+    let .Some(anchor) = s.scrolling.anchor else { return }
+    if s.top.is_none() || anchor.entry >= s.transcript.len() { s.scrolling.anchor = .None; return }
+    let at = s.header.len()
+    for entry in s.transcript[..anchor.entry] { at += entry.rows.len() + 1 }
+    let passed: u64 = 0
+    let last = at
+    for row in s.transcript[anchor.entry].rows {
+        if passed > anchor.before { break }
+        last = at
+        passed += letters_in(row)
+        at += 1
+    }
+    s.top = .Some(last)
+}
+
+/// How much of a row is text and not space or a line, which depend on the width.
+priv fn letters_in(row: Vec<pi_blood.tui.StyledText>) -> u64 {
+    let count: u64 = 0
+    for piece in row { count += piece.text.replace(" ", "").replace("─", "").len() }
+    count
+}

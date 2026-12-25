@@ -116,7 +116,11 @@ In a terminal, `pi_blood` opens the interactive view and asks the prompt, if the
 | Ctrl-G | Edit the prompt in the `externalEditor` of the settings, `$VISUAL`, `$EDITOR` or `nano` |
 | Ctrl-V | Paste an image or text. An image shows as the path of a file, and is sent with the prompt while that is in it; needs `wl-paste`, `xclip`, `xsel` or `pbpaste` |
 | Ctrl-Z | Suspend; `fg` in the shell goes on. The turn stops meanwhile, but not the commands it runs |
-| Page Up, Page Down, mouse wheel | Scroll; Ctrl-Home and Ctrl-End go to the ends, Ctrl-Up and Ctrl-Down to a prompt |
+| Page Up, Page Down, mouse wheel | Scroll; Ctrl-Home and Ctrl-End go to the ends, Ctrl-Up and Ctrl-Down to a prompt or an answer. Alt makes the wheel five times as fast |
+
+The view stays where it was scrolled to while the conversation goes on; a click on the line at its foot goes back to the
+end. A scrollbar shows while the view moves and under the pointer, and can be dragged; `fullscreenScrollbar` (`"auto"`,
+`"always"`, `"hidden"`) changes that, and `fullscreenWheelScrollLines` how many rows a step of the wheel moves.
 
 Below the editor are the directory, the git branch and the session's name, then the tokens sent (`↑`), received (`↓`),
 read from the cache (`R`) and written to it (`W`), the share of the last request that the cache had (`CH`), the cost, and

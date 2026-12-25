@@ -2,7 +2,6 @@
 namespace pi_blood.coding_agent.interactive
 
 priv const MAX_EDITOR_ROWS: u64 = 8
-priv const WHEEL_ROWS: u64 = 3
 priv const MIN_PAGE: u64 = 3
 /// Ctrl-C twice within this exits.
 priv const TWICE_WITHIN_MS: u64 = 500
@@ -176,6 +175,7 @@ priv struct ViewState {
     priv top: Option<u64> = .None,
     /// Rows above the last full screen, and rows on one screen, as last drawn.
     priv last_top: u64 = 0,
+    priv scrolling: Scrolling = Scrolling {},
     priv page: u64 = 0,
     /// The mode in place of the one in the settings, unless empty.
     priv fixed_mode: str = "",
@@ -454,8 +454,10 @@ priv fn handle_input(mut s: ViewState, event: terminal.Event, input: [u8]) -> Re
             apply_theme(mut s)
             .None
         },
-        .Mouse { kind, .. } if kind == terminal.MOUSE_SCROLL_UP => scroll_up(mut s, WHEEL_ROWS),
-        .Mouse { kind, .. } if kind == terminal.MOUSE_SCROLL_DOWN => scroll_down(mut s, WHEEL_ROWS),
+        .Mouse { kind, button, col, row, mods, .. } => {
+            use_mouse(mut s, kind, button, col.to_u64(), row.to_u64(), mods)
+            .None
+        },
         _ => .None,
     }
 }
@@ -549,7 +551,6 @@ priv fn start_prompt(mut s: ViewState, prompt: str) -> Request {
     expect_prompt(mut s, prompt)
     s.running = true
     begin(mut s, .Working)
-    s.top = .None
     .Submit(prompt.clone())
 }
 
@@ -557,49 +558,6 @@ priv fn cancel_turn(mut s: ViewState) -> Request {
     if !s.running || s.cancelling { return .None }
     s.cancelling = true
     .Cancel
-}
-
-priv fn scroll_up(mut s: ViewState, rows: u64) -> Request {
-    // In regular mode the terminal scrolls.
-    if !s.regular && s.last_top > 0 { s.top = .Some((s.top ?? s.last_top).saturating_sub(rows)) }
-    .None
-}
-
-priv fn scroll_down(mut s: ViewState, rows: u64) -> Request {
-    let next = (s.top ?? s.last_top) + rows
-    s.top = if next >= s.last_top { .None } else { .Some(next) }
-    .None
-}
-
-/// Scrolls if `event` is a key for that.
-priv fn scroll_key(mut s: ViewState, event: terminal.Event) -> bool {
-    let up: Vec<(str, u64)> = [("tui.altScreen.pageUp", s.page), ("tui.altScreen.halfPageUp", s.page / 2), ("tui.altScreen.lineUp", 1), ("tui.altScreen.top", s.last_top)]
-    for (action, rows) in up {
-        if is_key(s.keys, action, event) { let _ = scroll_up(mut s, rows); return true }
-    }
-    let down: Vec<(str, u64)> = [("tui.altScreen.pageDown", s.page), ("tui.altScreen.halfPageDown", s.page / 2), ("tui.altScreen.lineDown", 1), ("tui.altScreen.bottom", s.last_top)]
-    for (action, rows) in down {
-        if is_key(s.keys, action, event) { let _ = scroll_down(mut s, rows); return true }
-    }
-    if is_key(s.keys, "tui.altScreen.previousPrompt", event) { scroll_to_prompt(mut s, false); return true }
-    if is_key(s.keys, "tui.altScreen.nextPrompt", event) { scroll_to_prompt(mut s, true); return true }
-    false
-}
-
-/// Puts the nearest prompt above or below the top of the screen at the top.
-priv fn scroll_to_prompt(mut s: ViewState, below: bool) {
-    if s.regular { return }
-    let top = s.top ?? s.last_top
-    let row: u64 = s.header.len()
-    let target: Option<u64> = .None
-    for entry in s.transcript {
-        if entry.kind == .User {
-            if below && row > top { target = .Some(row); break }
-            if !below && row < top { target = .Some(row) }
-        }
-        row += entry.rows.len() + 1
-    }
-    if target is .Some(at) { s.top = if at >= s.last_top { .None } else { .Some(at) } } else if below { s.top = .None }
 }
 
 priv fn draw_view(mut s: ViewState, mut v: tui.View<Update>) {
@@ -657,14 +615,18 @@ priv fn draw_screen(mut s: ViewState, mut v: tui.View<Update>) {
     }
     s.page = height.saturating_sub(below)
     s.editor.sync_scroll(v.width(), editor_rows.to_u16())
-    s.header = header_rows(s, width)
-    let total = wrap_transcript(mut s, width)
+    let text_width = if s.scrolling.bar == .Always && !s.regular { width - 1 } else { width }
+    hold_place(mut s, text_width)
+    s.header = header_rows(s, text_width)
+    let total = wrap_transcript(mut s, text_width)
+    find_place(mut s)
     s.last_top = if s.regular { s.printed.len() } else { total.saturating_sub(s.page) }
     if s.top is .Some(row) && row >= s.last_top { s.top = .None }
     let top = s.top ?? s.last_top
+    settle_scrolling(mut s, v.width().to_u64())
     v.col(tui.Box.fill()) { mut v =>
         v.col(tui.Box { width: .Fill, height: .fixed(s.page.to_u16()) }) { mut v =>
-            draw_transcript(mut s, top, mut v)
+            if !s.regular && s.page > 1 && (s.top.is_some() || has_bar(s)) { draw_scrolled(mut s, top, mut v) } else { draw_transcript(mut s, top, mut v) }
         }
         let at: u64 = 0
         for entry in s.aside { draw_entry(entry, s.theme, beside - aside_rows, aside_rows, mut at, mut v) }
@@ -753,19 +715,26 @@ priv fn is_panel(kind: EntryKind) -> bool { kind is .User | .Skill | .Kept | .Co
 
 priv fn draw_transcript(mut s: ViewState, top: u64, mut v: tui.View<Update>) {
     let at: u64 = 0
-    let wanted: Vec<pi_blood.tui.Placement> = []
-    let links: Vec<pi_blood.tui.LinkSpot> = []
     for row in s.header {
         if at >= top && at < top + s.page { draw_header_row(row, mut v) }
         at += 1
     }
+    for entry in s.transcript { draw_entry(entry, s.theme, top, s.page, mut at, mut v) }
+    let page = s.page
+    note_places(mut s, top, page)
+}
+
+/// Finds the pictures and links in the `page` rows from `top`.
+priv fn note_places(mut s: ViewState, top: u64, page: u64) {
+    let at = s.header.len()
+    let wanted: Vec<pi_blood.tui.Placement> = []
+    let links: Vec<pi_blood.tui.LinkSpot> = []
     for entry in s.transcript {
-        want_pictures(mut wanted, entry, at, top, s.page, s.pictures.settings.protocol)
-        let first = at
-        draw_entry(entry, s.theme, top, s.page, mut at, mut v)
+        want_pictures(mut wanted, entry, at, top, page, s.pictures.settings.protocol)
         for i in 0..entry.rows.len() {
-            if first + i >= top && first + i < top + s.page { pi_blood.tui.note_links(mut links, entry.rows[i], first + i - top, 1) }
+            if at + i >= top && at + i < top + page { pi_blood.tui.note_links(mut links, entry.rows[i], at + i - top, 1) }
         }
+        at += entry.rows.len() + 1
     }
     s.pictures.wanted = wanted
     s.links = links

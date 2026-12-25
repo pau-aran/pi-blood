@@ -1,0 +1,103 @@
+namespace pi_blood.coding_agent.interactive
+
+/// Two prompts, each with twenty lines of answer.
+priv fn long_screen(rows: u16) -> Screen {
+    let screen = open_screen(40, rows)
+    for prompt in ["first", "second"] {
+        let _ = send_keys(mut screen, "$prompt\r")
+        for i in 1..=20 { receive(mut screen, .TextDelta("$prompt line $i\n\n")) }
+        receive(mut screen, assistant_end(.Stop, .None))
+        end_turn(mut screen)
+    }
+    screen
+}
+
+/// The last column of the conversation's rows.
+priv fn bar_of(screen: Screen) -> str {
+    std.text.join([if screen.app.row(y).ends_with("│") { "│" } else if screen.app.row(y).ends_with("┃") { "┃" } else if screen.app.row(y).ends_with("█") { "█" } else { "." } for y in 0..screen.state.page], "")
+}
+
+test "a page leaves four rows, and a way back to the end is shown until it is used" {
+    let screen = long_screen(16)
+    let page = screen.state.page
+    let end = screen.state.last_top
+    assert screen.app.contains(" second line 20\n") && !screen.app.contains("Back to the end")
+    let _ = send_keys(mut screen, "\u{1b}[5~")
+    assert screen.state.top == .Some(end - (page - 5))
+    assert screen.app.row(page - 2).contains(" ↓ Back to the end · Ctrl+End ") && screen.app.row(page - 1).is_empty()
+    let _ = send_keys(mut screen, "\u{1b}[5~\u{1b}[6~")
+    assert screen.state.top == .Some(end - (page - 5))
+    // A new prompt and its answer leave the reader where they are.
+    let _ = send_keys(mut screen, "third\r")
+    receive(mut screen, .TextDelta("Third"))
+    assert screen.state.top == .Some(end - (page - 5)) && !screen.app.contains("Third")
+    // A click on it goes to the end.
+    let _ = send_keys(mut screen, "\u{1b}[<0;20;${page - 1}M\u{1b}[<0;20;${page - 1}m")
+    assert screen.state.top.is_none() && screen.app.contains(" Third ") && !screen.app.contains("Back to the end")
+}
+
+test "the scrollbar shows while the view moves or the pointer is on it" {
+    let screen = long_screen(16)
+    assert bar_of(screen) == ".".repeat(screen.state.page)
+    let _ = send_keys(mut screen, "\u{1b}[1;5H")
+    assert bar_of(screen) == "┃┃││││││││." && moves(screen.state)
+    screen.app.tick(1_100_000_000)
+    redraw(mut screen)
+    assert bar_of(screen) == "..........." && !moves(screen.state)
+    // Under the pointer it stays, and can be dragged.
+    let _ = send_keys(mut screen, "\u{1b}[<35;40;5M")
+    screen.app.tick(1_100_000_000)
+    redraw(mut screen)
+    assert bar_of(screen) == "██││││││││."
+    let _ = send_keys(mut screen, "\u{1b}[<0;40;1M\u{1b}[<32;30;5M")
+    assert bar_of(screen) == "││││██││││." && screen.state.top == .Some((screen.state.last_top + 1) / 2)
+    let _ = send_keys(mut screen, "\u{1b}[<32;30;30M\u{1b}[<0;30;30m")
+    assert screen.state.top.is_none() && screen.state.scrolling.grab.is_none()
+    screen.state.scrolling.bar = .Hidden
+    let _ = send_keys(mut screen, "\u{1b}[5~")
+    assert bar_of(screen) == "..........."
+    screen.state.scrolling.bar = .Always
+    screen.app.tick(1_100_000_000)
+    redraw(mut screen)
+    assert bar_of(screen).contains("┃")
+}
+
+test "the wheel moves more rows the faster it turns" {
+    let w = Wheel {}
+    assert [turn_wheel(mut w, true, 1000.0), turn_wheel(mut w, true, 1100.0), turn_wheel(mut w, true, 1150.0), turn_wheel(mut w, true, 1152.0)] == [1, 1, 1, 1]
+    let fast: Vec<u64> = []
+    for i in 1..=6 { fast.push(turn_wheel(mut w, false, 2000.0 + i.to_f64() * 20.0)) }
+    assert fast == [1, 5, 5, 5, 5, 5]
+    assert turn_wheel(mut w, true, 2125.0) == 1 && turn_wheel(mut w, true, 2500.0) == 1
+    let screen = long_screen(16)
+    screen.state.scrolling.wheel_rows = 2
+    let end = screen.state.last_top
+    let _ = send_keys(mut screen, "\u{1b}[<64;3;3M")
+    assert screen.state.top == .Some(end - 2)
+    let _ = send_keys(mut screen, "\u{1b}[<72;3;3M\u{1b}[<65;3;3M")
+    assert screen.state.top == .Some(end - 10)
+}
+
+test "a new width keeps the text at the top of the screen" {
+    let screen = open_screen(60, 16)
+    let _ = send_keys(mut screen, "go\r")
+    for i in 1..=30 { receive(mut screen, .TextDelta("Line $i has some words that do not fit on a narrow screen.\n\n")) }
+    let _ = send_keys(mut screen, "\u{1b}[1;5H\u{1b}[6~\u{1b}[6~\u{1b}[6~")
+    let first = if screen.app.row(0).starts_with(" Line") { screen.app.row(0) } else { screen.app.row(1) }
+    assert first.starts_with(" Line ")
+    let words = first[..9].clone()
+    for columns in [30u64, 80, 60] {
+        screen.app.resize(columns.to_u16(), 16)
+        redraw(mut screen)
+        assert screen.app.row(0).starts_with(words) || screen.app.row(1).starts_with(words)
+    }
+}
+
+test "the bar and the way back are laid over wide text" {
+    let red = tui.Style { bold: true }
+    let row: Vec<pi_blood.tui.StyledText> = [pi_blood.tui.span(" ab", red), pi_blood.tui.span("漢字 c", tui.Style {})]
+    assert std.text.join([piece.text.clone() for piece in take_columns(row, 0, 4, tui.Color {})], "|") == " ab| "
+    assert std.text.join([piece.text.clone() for piece in take_columns(row, 1, 12, tui.Color {})], "|") == "ab|漢字 c|   "
+    assert std.text.join([piece.text.clone() for piece in take_columns(row, 20, 22, tui.Color {})], "|") == "  "
+    assert std.text.join([piece.text.clone() for piece in take_columns(row, 4, 8, tui.Color {})], "|") == " |字 "
+}
