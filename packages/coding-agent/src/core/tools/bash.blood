@@ -16,18 +16,30 @@ priv enum End { Exited { exit: std.sys.Exit }, TimedOut { seconds: f64 }, Aborte
 
 /// What one `bash` call did. `output` is the shown tail alone; `result` adds our notes for the model.
 /// `exit_code` is `None` when a signal ended the command, or it did not finish or start.
-/// `full_output_path` is set when `truncated`.
+/// When `truncated`, either `full_output_path` is set, or `full_output_error` says why it was not kept.
 pub struct Outcome {
     pub output: str,
     pub exit_code: Option<u8>,
     pub cancelled: bool,
     pub truncated: bool,
     pub full_output_path: Option<str>,
+    pub full_output_error: Option<str> = .None,
     pub result: pi_blood.ai.message.ToolResult,
 }
 
 /// `problem` is why the call counts as failed.
-priv struct Report { output: str, exit_code: Option<u8>, cancelled: bool, log: Option<str>, problem: Option<str> }
+priv struct Report { output: str, exit_code: Option<u8>, cancelled: bool, truncation: Option<Truncation>, problem: Option<str> }
+
+/// What the shown end of the output leaves out. `log` holds the path of the whole output, or why there is none.
+priv struct Truncation { lines: u64, bytes: u64, log: Result<str, str> }
+
+/// The output so far: its end, how long all of it is, and the file that gets everything.
+priv struct Recorded {
+    end: std.bytes.Bytes,
+    bytes: u64,
+    newlines: u64,
+    file: Result<std.os.Fd, str>,
+}
 
 pub fn spec() -> pi_blood.ai.message.ToolSpec {
     pi_blood.ai.message.ToolSpec {
@@ -41,21 +53,69 @@ pub fn spec() -> pi_blood.ai.message.ToolSpec {
 /// Cancelling `cancel` from any thread kills every process in that session. Processes the command
 /// leaves in the background survive only when it exits by itself. Inside a `fork`, provide
 /// `std.sys.Env.Fixed`: the system `Env` is out of reach there.
-pub fn run(call: pi_blood.ai.message.ToolCall, cwd: str, cancel: std.tasks.CancelSource, shell: pi_blood.coding_agent.settings.Shell = pi_blood.coding_agent.settings.Shell {}) -> pi_blood.ai.message.ToolResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
-    run_outcome(call, cwd, cancel, shell).result
+/// `on_update` gets the end of the output, up to the usual limits, each time there is more.
+pub fn run(
+    call: pi_blood.ai.message.ToolCall,
+    cwd: str,
+    cancel: std.tasks.CancelSource,
+    shell: pi_blood.coding_agent.settings.Shell,
+    on_update: pi_blood.ai.message.ToolResult -> (),
+) -> pi_blood.ai.message.ToolResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let live = LiveEnd { text: "" }
+    run_outcome(call, cwd, cancel, shell) { chunk => on_update(live.grow(call, chunk)) }.result
 }
 
-/// `run`, for callers that need more than the model does.
-pub fn run_outcome(call: pi_blood.ai.message.ToolCall, cwd: str, cancel: std.tasks.CancelSource, shell: pi_blood.coding_agent.settings.Shell = pi_blood.coding_agent.settings.Shell {}) -> Outcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+/// The end of what a running command has written, up to the usual limits.
+pub struct LiveEnd { pub text: str }
+
+/// Adds `chunk` and returns the partial result of `call`.
+pub fn LiveEnd.grow(mut live: LiveEnd, call: pi_blood.ai.message.ToolCall, chunk: str) -> pi_blood.ai.message.ToolResult needs { std.sys.Clock } {
+    live.text.push(chunk)
+    live.text = tail(live.text).to_owned()
+    call.text_result(live.text, false, now_ms())
+}
+
+/// `run`, for callers that need more than the model does. `on_output` gets all output, piece by piece.
+pub fn run_outcome(
+    call: pi_blood.ai.message.ToolCall,
+    cwd: str,
+    cancel: std.tasks.CancelSource,
+    shell: pi_blood.coding_agent.settings.Shell,
+    on_output: str -> (),
+) -> Outcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let report = try {
-        execute(call.arguments, cwd, cancel, shell)?
+        execute(call.arguments, cwd, cancel, shell, on_output)?
     } catch {
         BadArguments { reason } => not_run(reason, false),
         std.sys.IoError { kind, path } => not_run("Could not run the command: ${kind.message()}: $path", false),
     }
-    let result = call.text_result(model_text(report), report.problem.is_some(), (std.sys.Clock.wall().ns / 1_000_000).to_u64())
-    let Report { output, exit_code, cancelled, log, problem: _ } = move report
-    Outcome { output, exit_code, cancelled, truncated: log.is_some(), full_output_path: log, result }
+    let result = call.text_result(model_text(report), report.problem.is_some(), now_ms())
+    if report.truncation is .Some(cut) { result.details = .Some(truncation_details(report.output, cut)) }
+    let Report { output, exit_code, cancelled, truncation, problem: _ } = move report
+    let truncated = truncation.is_some()
+    let (full_output_path, full_output_error) = match move truncation {
+        .Some(Truncation { log: .Ok(path), .. }) => (Option<str>.Some(path), Option<str>.None),
+        .Some(Truncation { log: .Err(reason), .. }) => (Option<str>.None, Option<str>.Some(reason)),
+        .None => (Option<str>.None, Option<str>.None),
+    }
+    Outcome { output, exit_code, cancelled, truncated, full_output_path, full_output_error, result }
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+priv fn truncation_details(shown: str, cut: Truncation) -> std.json.Value {
+    let truncation = std.json.object()
+    truncation.push("truncated", .Bool(true))
+    for (key, count) in [("totalLines", cut.lines), ("totalBytes", cut.bytes), ("outputLines", shown.lines().len()), ("outputBytes", shown.len())] {
+        truncation.push(key, std.json.Value.from_u64(count))
+    }
+    let details = std.json.object()
+    details.push("truncation", truncation.finish())
+    match cut.log {
+        .Ok(path) => details.push("fullOutputPath", .Str(path.clone())),
+        .Err(reason) => details.push("fullOutputError", .Str(reason.clone())),
+    }
+    details.finish()
 }
 
 /// What a session keeps of `command`, which the user ran.
@@ -67,24 +127,37 @@ pub fn Outcome.execution(o: Outcome, command: str, exclude: bool) -> pi_blood.co
         cancelled: o.cancelled,
         truncated: o.truncated,
         full_output_path: o.full_output_path.clone(),
+        full_output_error: o.full_output_error.clone(),
         exclude_from_context: exclude,
         timestamp: o.result.timestamp,
     }
 }
 
 priv fn not_run(problem: str, cancelled: bool) -> Report {
-    Report { output: "", exit_code: .None, cancelled, log: .None, problem: .Some(problem.clone()) }
+    Report { output: "", exit_code: .None, cancelled, truncation: .None, problem: .Some(problem.clone()) }
 }
 
 priv fn model_text(report: Report) -> str {
     let text = report.output.clone()
-    if report.log is .Some(log) { add_note(mut text, "[Truncated to the last ${text.lines().len()} lines. Full output: $log]") }
+    if report.truncation is .Some(cut) {
+        let whole = match cut.log {
+            .Ok(path) => "Full output: $path",
+            .Err(reason) => "The full output could not be saved: $reason",
+        }
+        add_note(mut text, "[Truncated to the last ${text.lines().len()} of ${cut.lines} lines. $whole]")
+    }
     if report.problem is .Some(problem) { add_note(mut text, problem) }
     if text.is_empty() { text.push("(no output)") }
     text
 }
 
-priv fn execute(arguments: std.json.Value, cwd: str, cancel: std.tasks.CancelSource, shell: pi_blood.coding_agent.settings.Shell) -> Report needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { BadArguments, std.sys.IoError } {
+priv fn execute(
+    arguments: std.json.Value,
+    cwd: str,
+    cancel: std.tasks.CancelSource,
+    shell: pi_blood.coding_agent.settings.Shell,
+    on_output: str -> (),
+) -> Report needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { BadArguments, std.sys.IoError } {
     let .Some(command) = string_argument(arguments, "command") else {
         fail BadArguments { reason: "`command` must be a string" }
     }
@@ -92,16 +165,19 @@ priv fn execute(arguments: std.json.Value, cwd: str, cancel: std.tasks.CancelSou
     if cancel.is_cancelled() {
         return not_run("Command aborted", true)
     }
-    let dir = std.r#test.TempDir.with_prefix("pi-bash")?
-    let log = std.path.join(dir.path(), "output.log")
-    let result = try run_logged(command, cwd, timeout, log, cancel, shell)
-    if result is .Ok(report) && report.log.is_some() {
+    let dir = std.r#test.TempDir.with_prefix("pi-bash") catch {
+        e => return run_logged(command, cwd, timeout, .Err(io_reason(e)), cancel, shell, on_output)?,
+    }
+    let result = try run_logged(command, cwd, timeout, .Ok(std.path.join(dir.path(), "output.log")), cancel, shell, on_output)
+    if result is .Ok(report) && report.truncation is .Some(cut) && cut.log.is_ok() {
         let _ = std.r#test.TempDir.keep(move dir)
     } else {
         std.r#test.TempDir.close_quiet(move dir)
     }
     result?
 }
+
+priv fn io_reason(e: std.sys.IoError) -> str { "${e.path}: ${e.kind.message()}" }
 
 priv fn string_argument(arguments: std.json.Value, name: str) -> Option<str> {
     let .Some(value) = arguments.get_view(name) else { return .None }
@@ -116,15 +192,30 @@ priv fn timeout_argument(arguments: std.json.Value) -> Option<f64> fails { BadAr
 }
 
 /// Output comes through a pipe: a command that opens /dev/stderr would truncate a file.
-priv fn run_logged(command: str, cwd: str, timeout: Option<f64>, log: str, cancel: std.tasks.CancelSource, shell: pi_blood.coding_agent.settings.Shell) -> Report needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+priv fn run_logged(
+    command: str,
+    cwd: str,
+    timeout: Option<f64>,
+    log: Result<str, str>,
+    cancel: std.tasks.CancelSource,
+    shell: pi_blood.coding_agent.settings.Shell,
+    on_output: str -> (),
+) -> Report needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command("bash")
     std.sys.arg(mut cmd, "-c")
     std.sys.arg(mut cmd, RELAY)
     std.sys.arg(mut cmd, shell.path)
     std.sys.arg(mut cmd, if shell.prefix.is_empty() { command.clone() } else { "${shell.prefix}\n$command" })
     std.sys.in_dir(mut cmd, cwd)
-    let fd = std.sys.Fs.open(log, .Truncate)?
-    defer std.sys.Fs.close_quiet(move fd)
+    let file: Result<std.os.Fd, str> = match log {
+        .Ok(path) => match try std.sys.Fs.open(path, .Truncate) {
+            .Ok(fd) => .Ok(fd),
+            .Err(e) => .Err(io_reason(e)),
+        },
+        .Err(reason) => .Err(reason.clone()),
+    }
+    let recorded = Recorded { end: std.bytes.Bytes.new(), bytes: 0, newlines: 0, file }
+    defer close_log(move recorded)
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
         stdin: .Null,
         stdout: .Capture,
@@ -133,7 +224,7 @@ priv fn run_logged(command: str, cwd: str, timeout: Option<f64>, log: str, cance
         detached: true,
         reset_sigpipe: true,
     })?
-    let waited = try supervise(mut child, fd, timeout, cancel)
+    let waited = try supervise(mut child, mut recorded, timeout, cancel, on_output)
     if waited is .Ok(.Exited(_)) {
         let _ = std.sys.IoChild.wait(move child)?
     } else {
@@ -142,26 +233,65 @@ priv fn run_logged(command: str, cwd: str, timeout: Option<f64>, log: str, cance
         kill_session(session)
     }
     let end = waited?
-    let output = read_end(log)?
+    let output = std.text.from_utf8_lossy(recorded.end)
     let shown = tail(output)
+    let truncation: Option<Truncation> = if shown.len() < output.len() {
+        let kept: Result<str, str> = if recorded.file is .Err(reason) { .Err(reason.clone()) } else { log.clone() }
+        .Some(Truncation { lines: recorded.newlines + if output.ends_with("\n") { 0 } else { 1 }, bytes: recorded.bytes, log: kept })
+    } else { .None }
     Report {
         output: shown.to_owned(),
         exit_code: if end is .Exited(.Code(code)) { .Some(code) } else { .None },
         cancelled: end is .Aborted,
-        log: if shown.len() < output.len() { .Some(log.clone()) } else { .None },
+        truncation,
         problem: status_note(end),
     }
 }
 
-priv fn supervise(mut child: std.sys.IoChild, log: std.os.Fd, timeout: Option<f64>, cancel: std.tasks.CancelSource) -> End needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+priv fn close_log(move recorded: Recorded) needs { std.sys.Fs } {
+    let Recorded { file, .. } = move recorded
+    if move file is .Ok(fd) { std.sys.Fs.close_quiet(move fd) }
+}
+
+/// Without room for the whole output, its end is still kept.
+priv fn Recorded.add(mut r: Recorded, bytes: std.bytes.Bytes) needs { std.sys.Fs } {
+    r.bytes += bytes.len()
+    for byte in bytes.view_of() {
+        if byte == '\n' { r.newlines += 1 }
+    }
+    let failed: Option<str> = .None
+    if r.file is .Ok(fd) && (try std.sys.Fs.write_all(fd, bytes)) is .Err(e) { failed = .Some(io_reason(e)) }
+    if failed is .Some(reason) {
+        if std.mem.replace(mut r.file, .Err(reason)) is .Ok(fd) { std.sys.Fs.close_quiet(move fd) }
+    }
+    r.end.push_bytes(bytes)
+    // Slightly more than `tail` keeps, so a character split here is always cut off.
+    let window = MAX_BYTES + 4
+    if r.end.len() > window {
+        let rest = std.bytes.Bytes.with_capacity(window)
+        rest.push_bytes(r.end.view_of()[r.end.len() - window..])
+        r.end = rest
+    }
+}
+
+priv fn supervise(
+    mut child: std.sys.IoChild,
+    mut recorded: Recorded,
+    timeout: Option<f64>,
+    cancel: std.tasks.CancelSource,
+    on_output: str -> (),
+) -> End needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
     let started = std.sys.Clock.now()
+    // The start of a character whose other bytes have yet to come.
+    let split = std.bytes.Bytes.new()
+    defer if !split.is_empty() { on_output(std.text.from_utf8_lossy(split)) }
     loop {
         if cancel.is_cancelled() { return .Aborted }
         if child.wait_within(POLL_NS)? is .Some(exit) {
-            drain(mut child, log)?
+            drain(mut child, mut recorded, mut split, on_output)?
             return .Exited(exit)
         }
-        let _ = copy_output(mut child, log, 0)?
+        let _ = copy_output(mut child, mut recorded, mut split, on_output, 0)?
         let elapsed = (std.sys.Clock.now() - started).to_f64() / 1e9
         if timeout is .Some(seconds) && elapsed >= seconds { return .TimedOut(seconds) }
     }
@@ -193,23 +323,46 @@ priv fn is_in_session(pid: u64, session: u32) -> bool needs { std.sys.Fs } {
 
 /// Copies what the exited command left in the pipes. That ends at once unless a background process
 /// still holds the stream; then `DRAIN_NS` is enough, and we do not wait for that process.
-priv fn drain(mut child: std.sys.IoChild, log: std.os.Fd) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+priv fn drain(mut child: std.sys.IoChild, mut recorded: Recorded, mut split: std.bytes.Bytes, on_output: str -> ()) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
     let started = std.sys.Clock.now()
     loop {
         let spent = std.sys.Clock.now() - started
-        if spent >= DRAIN_NS || !copy_output(mut child, log, DRAIN_NS - spent)? { return }
+        if spent >= DRAIN_NS || !copy_output(mut child, mut recorded, mut split, on_output, DRAIN_NS - spent)? { return }
     }
 }
 
-/// Appends the next output to `log`, waiting for it at most `wait_ns`. False when there was none.
-priv fn copy_output(mut child: std.sys.IoChild, log: std.os.Fd, wait_ns: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Records the next output, waiting for it at most `wait_ns`. False when there was none.
+priv fn copy_output(mut child: std.sys.IoChild, mut recorded: Recorded, mut split: std.bytes.Bytes, on_output: str -> (), wait_ns: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let bytes = std.bytes.Bytes.new()
     let count = try { child.read_stdout_within(mut bytes, wait_ns)? } catch {
         std.sys.IoError { kind: .TimedOut, .. } => 0,
         _ => ?,
     }
-    std.sys.Fs.write_all(log, bytes)?
-    count > 0
+    if count == 0 { return false }
+    recorded.add(bytes)
+    split.push_bytes(bytes)
+    let ready = whole_characters(split.view_of())
+    if ready > 0 {
+        on_output(std.text.from_utf8_lossy(split.view_of()[..ready]))
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(split.view_of()[ready..])
+        split = rest
+    }
+    true
+}
+
+/// The length of `bytes` without an unfinished UTF-8 character at its end.
+priv fn whole_characters(bytes: [u8]) -> u64 {
+    for back in 1u64..4 {
+        if back > bytes.len() { break }
+        let byte = bytes[bytes.len() - back]
+        if byte < 0x80 { break }
+        if byte >= 0xc0 {
+            let need: u64 = if byte >= 0xf0 { 4 } else if byte >= 0xe0 { 3 } else { 2 }
+            return if need > back { bytes.len() - back } else { bytes.len() }
+        }
+    }
+    bytes.len()
 }
 
 priv fn status_note(end: End) -> Option<str> {
@@ -227,18 +380,6 @@ priv fn add_note(mut text: str, note: str) {
     if !text.is_empty() && !text.ends_with("\n") { text.push("\n") }
     if !text.is_empty() { text.push("\n") }
     text.push(note)
-}
-
-/// Reads slightly more than `tail` keeps, so a character split by the read is always cut off.
-priv fn read_end(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(path, .Read)?
-    defer std.sys.Fs.close_quiet(move fd)
-    let window = MAX_BYTES + 4
-    let size = std.sys.Fs.size(fd)?
-    let bytes = std.bytes.Bytes.new()
-    let from: u64 = if size > window { size - window } else { 0 }
-    while from + bytes.len() < size && std.sys.Fs.read_at(fd, from + bytes.len(), size - from - bytes.len(), mut bytes)? > 0 {}
-    std.text.from_utf8_lossy(bytes)
 }
 
 /// The last `MAX_LINES` lines or `MAX_BYTES` bytes, starting on a line unless one line is too long.

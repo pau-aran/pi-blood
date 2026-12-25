@@ -40,6 +40,7 @@ Keys can also be in a file, and other models added: see [Models and keys](#model
 Blood's TLS is unaudited, so use a separate key with a low spending limit.
 
 The model can use `read`, `bash`, `edit` and `write` in the current directory, without asking first.
+The output of a command shows while it runs; what is too long for the model is kept in a temporary file.
 `grep`, `find` and `ls` are off until a tool option or `defaultTools` in `settings.json` turns them on; they skip what `.gitignore` names.
 
 In a terminal, `pi_blood` opens the interactive view and asks the prompt, if there is one, at once.
