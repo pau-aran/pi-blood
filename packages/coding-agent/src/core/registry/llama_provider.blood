@@ -1,0 +1,52 @@
+/// The models of a llama.cpp router (`core/llama`), as a provider that the user has written in `models.json`.
+/// What the router said last is kept for a start without it: only a refresh talks to it.
+namespace pi_blood.coding_agent.registry
+
+/// The router that `stored`, the credentials, or else the environment names. An address that is none counts as missing.
+priv fn router_in(stored: std.json.Value, env: std.sys.EnvMap) -> Option<pi_blood.coding_agent.llama.Server> {
+    let entry = member(stored, pi_blood.coding_agent.llama.PROVIDER)
+    let url = (text_at(member(entry, "env"), "LLAMA_BASE_URL") ?? "").trim()
+    if url.is_empty() { url = (env.get("LLAMA_BASE_URL") ?? "").trim() }
+    if url.is_empty() { return .None }
+    .Some(pi_blood.coding_agent.llama.Server { url: pi_blood.coding_agent.llama.server_url(url) ?? return .None })
+}
+
+/// `config` with the models that the router had. What the user has written for the provider goes over that.
+priv fn with_router(config: std.json.Value, stored: std.json.Value, env: std.sys.EnvMap, agent_dir: str) -> std.json.Value needs { std.sys.Fs } {
+    let .Some(router) = router_in(stored, env) else { return config.clone() }
+    let models: Vec<std.json.Value> = []
+    for entry in saved_entries(agent_dir, pi_blood.coding_agent.llama.PROVIDER) {
+        // The router can have moved since.
+        let base = if text_at(entry, "api") == .Some("llama-cpp-classify") { router.url.clone() } else { "${router.url}/v1" }
+        models.push(with_member(entry, "baseUrl", .Str(base)))
+    }
+    let own = member(config, pi_blood.coding_agent.llama.PROVIDER)
+    models.append_cloned(pi_blood.coding_agent.extensions.items_in(own, "models"))
+    let o = std.json.object()
+    o.push("baseUrl", .Str("${router.url}/v1"))
+    o.push("api", .Str("openai-completions"))
+    // The server may want none, but the API always sends one.
+    o.push("apiKey", .Str(if (env.get("LLAMA_API_KEY") ?? "").is_empty() { "local" } else { "$$LLAMA_API_KEY" }))
+    let whole = with_member(if own.is_object() { merged_deeply(o.finish(), own) } else { o.finish() }, "models", .List { items: models.items })
+    with_member(if config.is_object() { config } else { std.json.object().finish() }, pi_blood.coding_agent.llama.PROVIDER, whole)
+}
+
+/// The router that the user has set up, with the key to ask it with.
+pub fn Registry.router(r: Registry) -> Option<pi_blood.coding_agent.llama.Server> needs { std.sys.Process } {
+    if !r.has_llama { return .None }
+    let router = router_in(r.stored, r.env)?
+    let is_set = r.stored_key(pi_blood.coding_agent.llama.PROVIDER).is_some() || !(r.env.get("LLAMA_API_KEY") ?? "").is_empty()
+    let key = if is_set { r.key(pi_blood.coding_agent.llama.PROVIDER) ?? "" } else { "" }
+    .Some(pi_blood.coding_agent.llama.Server { url: router.url, key })
+}
+
+/// Asks the router for its models, and saves them for the next `load`. Returns whether there is one.
+pub fn Registry.refresh_router(r: Registry) -> bool
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process }
+    fails { pi_blood.coding_agent.llama.ServerError, std.sys.IoError }
+{
+    let .Some(router) = r.router() else { return false }
+    let models = router.entries(saved_entries(r.agent_dir, pi_blood.coding_agent.llama.PROVIDER))?
+    save_entries(r.agent_dir, pi_blood.coding_agent.llama.PROVIDER, models)?
+    true
+}

@@ -73,7 +73,7 @@ Not yet compared with the real Pi, so assume differences:
 
 From comparing `pi --help` and Pi's `slash-commands.md` with ours, and the lists in `PLAN.md`:
 
-- **Slash commands:** `/share`, `/bug`, `/changelog`, `/llama`.
+- **Slash commands:** `/share`, `/bug`, `/changelog`.
 - **Milestone 14:** done, with extensions written in Blood. What Pi's extensions can do and ours
   cannot is in `packages/extension/README.md`: mostly components, overlays and editors of their own.
 - **OAuth clients:** most sign-ins need a client that the owner registers; `oauth` in `README.md` says how to name it.

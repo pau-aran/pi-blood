@@ -1,0 +1,186 @@
+/// What the models of a router are to the rest of the program: entries as `models.json` has them, in the
+/// order in which they are listed.
+namespace pi_blood.coding_agent.llama
+
+priv const UNKNOWN_CONTEXT: u64 = 128_000
+
+/// A model and where it is from. Those with a lower `rank` are preferred.
+pub struct Placed { pub model: Listed, pub rank: u64 = 0, pub label: str = "" }
+
+/// The models with their labels: those that are loaded first, then by rank and name. An entry of the cache whose
+/// repository a preset uses is the same model without the preset's settings, or its draft model.
+pub fn placed(models: Vec<Listed>) -> Vec<Placed> {
+    let out: Vec<Placed> = []
+    for model in models {
+        out.push(match model.source {
+            "preset" => Placed { model: model.clone(), label: "preset" },
+            "models_dir" => Placed { model: model.clone(), label: "models-dir" },
+            "cache" => if user_of(models, model.id, "--hf-repo") is .Some(preset) {
+                Placed { model: model.clone(), rank: 2, label: "hf cache · same repo as $preset" }
+            } else if user_of(models, model.id, "--hf-repo-draft") is .Some(preset) {
+                Placed { model: model.clone(), rank: 3, label: "hf cache · draft for $preset" }
+            } else { Placed { model: model.clone(), rank: 1, label: "hf cache" } },
+            _ => Placed { model: model.clone() },
+        })
+    }
+    out.sort_by { a, b => (!a.model.is_loaded()).cmp(!b.model.is_loaded()).then(a.rank.cmp(b.rank)).then(sort_name(a.model.id).cmp(sort_name(b.model.id))) }
+    out
+}
+
+/// Capital letters do not count, except between names that are else the same.
+priv fn sort_name(id: str) -> str { "${std.text.lower(id)}\0$id" }
+
+/// The preset that names the repository of the cached model `id` with `flag`. Without a tag it can be any of them.
+priv fn user_of(models: Vec<Listed>, id: str, flag: str) -> Option<str> {
+    let name = std.text.lower(id)
+    for model in models {
+        if model.source != "preset" { continue }
+        for value in values_of(model.args, [flag.clone()]) {
+            let repo = std.text.lower(value)
+            if if repo.contains(":") { name == repo } else { name.starts_with("$repo:") } { return .Some(model.id.clone()) }
+        }
+    }
+    .None
+}
+
+/// What follows any of `flags` on a command line.
+priv fn values_of(args: Vec<str>, flags: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 1..args.len() { if flags.contains(args[i - 1]) { out.push(args[i].clone()) } }
+    out
+}
+
+/// The context that the command line sets, or 0.
+priv fn context_set(args: Vec<str>) -> u64 {
+    for value in values_of(args, ["--ctx-size", "-c", "-ctx"]) {
+        let n = std.num.parse_u64(value) ?? 0
+        if n > 0 { return n }
+    }
+    0
+}
+
+/// `Nk` for a model that runs, as the list shows it.
+pub fn Listed.context_text(m: Listed) -> str {
+    let known = if m.context > 0 { m.context } else if m.trained_context > 0 { m.trained_context } else { context_set(m.args) }
+    if known == 0 { "" } else if known < 1000 { "$known" } else { "${(known + 500) / 1000}k" }
+}
+
+/// Asks the router for its models. Returns those to choose from: ready to answer, or loaded by the first request.
+/// `known` are the entries of the last time, for what only a loaded model tells.
+pub fn Server.entries(s: Server, known: Vec<std.json.Value>) -> Vec<std.json.Value> needs { http.Client } fails { ServerError } {
+    let models = s.list()?
+    let rests = models.any({ model => model.status == "unloaded" })
+    // Whether the first request loads a model. A router that does not say it does not do it.
+    let is_eager = rests && (s.props() ?? Props {}).loads_by_itself
+    let chat: Vec<std.json.Value> = []
+    let judges: Vec<std.json.Value> = []
+    for place in placed(models) {
+        let model = place.model.clone()
+        if !model.is_loaded() && !(is_eager && model.status == "unloaded" && !model.has_failed) { continue }
+        let before: std.json.Value = .Null
+        for entry in known { if member(entry, "id").as_str() == .Some(model.id.clone()) && (before.is_null() || member(entry, "type").is_null()) { before = entry.clone() } }
+        let context = std.json.Value.from_u64(context_of(model, before))
+        if model.outputs.contains("text") || !model.outputs.contains("decisions") {
+            let thinking = if model.is_loaded() { thinking_of(s.props(model.id)?) } else { thinking_before(before) }
+            chat.push(chat_entry(s, place, context, thinking))
+        }
+        judges.push(judge_entry(s, place, context))
+    }
+    chat.append_move(judges)
+    chat
+}
+
+priv fn context_of(model: Listed, before: std.json.Value) -> u64 {
+    if model.context > 0 { return model.context }
+    let set = context_set(model.args)
+    if set > 0 { return set }
+    let old = member(before, "contextWindow").as_f64() ?? 0.0
+    if old >= 1.0 { return old.to_u64() }
+    if model.trained_context > 0 { model.trained_context } else { UNKNOWN_CONTEXT }
+}
+
+priv const PRICE: str = r#"{"input":0,"output":0,"cacheRead":0,"cacheWrite":0}"#
+
+priv fn parsed(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+priv fn chat_entry(s: Server, place: Placed, context: std.json.Value, thinking: Thinking) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", .Str(place.model.id.clone()))
+    o.push("name", .Str(place.model.id.clone()))
+    o.push("api", .Str("openai-completions"))
+    o.push("provider", .Str(PROVIDER))
+    o.push("baseUrl", .Str("${s.url}/v1"))
+    o.push("reasoning", .Bool(thinking.is_on))
+    if !thinking.levels.is_null() { o.push("thinkingLevelMap", thinking.levels.clone()) }
+    o.push("input", parsed(if place.model.inputs.contains("image") { r#"["text","image"]"# } else { r#"["text"]"# }))
+    o.push("cost", parsed(PRICE))
+    o.push("contextWindow", context.clone())
+    o.push("maxTokens", context.clone())
+    push_place(mut o, place)
+    let compat = parsed(r#"{"supportsStore":false,"supportsUsageInStreaming":true,"supportsStrictMode":false,"maxTokensField":"max_tokens"}"#)
+    o.push("compat", pi_blood.ai.provider.merged(compat, thinking.compat))
+    o.finish()
+}
+
+/// A model that decides. One that is made for it does so at an address of its own, and can take images; of any
+/// other the probabilities of its next token are read.
+priv fn judge_entry(s: Server, place: Placed, context: std.json.Value) -> std.json.Value {
+    let is_made_for_it = place.model.outputs.contains("decisions")
+    let sees = is_made_for_it && place.model.inputs.contains("image")
+    let o = std.json.object()
+    o.push("type", .Str("classifier"))
+    o.push("id", .Str(place.model.id.clone()))
+    o.push("name", .Str(place.model.id.clone()))
+    o.push("api", .Str(if is_made_for_it { "typesafe-system-one" } else { "llama-cpp-classify" }))
+    o.push("provider", .Str(PROVIDER))
+    o.push("baseUrl", .Str(if is_made_for_it { "${s.url}/v1" } else { s.url.clone() }))
+    o.push("input", parsed(if sees { r#"["text","image"]"# } else { r#"["text"]"# }))
+    o.push("cost", parsed(PRICE))
+    o.push("contextWindow", context.clone())
+    push_place(mut o, place)
+    if sees { o.push("compat", parsed(r#"{"imageInput":"images","sendImageOptInHeader":false}"#)) }
+    o.finish()
+}
+
+priv fn push_place(mut o: std.json.ObjectBuilder, place: Placed) {
+    o.push("rank", std.json.Value.from_u64(place.rank))
+    if !place.label.is_empty() { o.push("label", .Str(place.label.clone())) }
+}
+
+/// Whether a model thinks, and how it is asked to.
+priv struct Thinking { is_on: bool = false, levels: std.json.Value = .Null, compat: std.json.Value }
+
+priv fn no_thinking() -> Thinking { Thinking { compat: parsed(r#"{"supportsReasoningEffort":false}"#) } }
+
+/// A template with levels of effort gets just those. One that only knows `enable_thinking` can be on or off, and the
+/// server does not say that it does, so that its text has to be searched.
+priv fn thinking_of(props: Props) -> Thinking {
+    let levels = std.json.object()
+    let has_level = false
+    // To say nothing about "off" keeps it, where a null would take it away.
+    if props.efforts.contains("none") { levels.push("off", .Str("none")) }
+    for level in pi_blood.ai.message.THINKING_LEVELS {
+        if level == .Off { continue }
+        let is_there = props.efforts.contains(level.name())
+        has_level = has_level || is_there
+        levels.push(level.name(), if is_there { .Str(level.name()) } else { .Null })
+    }
+    if has_level {
+        let compat = r#"{"supportsReasoningEffort":false,"thinkingFormat":"chat-template","chatTemplateKwargs":{"enable_thinking":{"$var":"thinking.enabled"},"reasoning_effort":{"$var":"thinking.effort"}}}"#
+        return Thinking { is_on: true, levels: levels.finish(), compat: parsed(compat) }
+    }
+    if !props.template.contains("enable_thinking") { return no_thinking() }
+    Thinking {
+        is_on: true, levels: parsed(r#"{"off":"off","minimal":null,"low":null,"medium":"medium","high":null,"xhigh":null}"#),
+        compat: parsed(r#"{"supportsReasoningEffort":false,"thinkingFormat":"qwen-chat-template"}"#),
+    }
+}
+
+/// As the entry of the last time has it: a model that is not loaded does not tell.
+priv fn thinking_before(entry: std.json.Value) -> Thinking {
+    if member(entry, "reasoning").as_bool() != .Some(true) { return no_thinking() }
+    let compat = std.json.object()
+    compat.push("supportsReasoningEffort", .Bool(member(member(entry, "compat"), "supportsReasoningEffort").as_bool() ?? false))
+    for name in ["thinkingFormat", "chatTemplateKwargs"] { if member(entry, "compat").get_view(name) is .Some(value) { compat.push(name, value.to_owned()) } }
+    Thinking { is_on: true, levels: member(entry, "thinkingLevelMap"), compat: compat.finish() }
+}

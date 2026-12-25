@@ -113,7 +113,7 @@ pub fn run(move conversation: pi_blood.coding_agent.conversation.Conversation)
             }
             let warmer = fork { pi_blood.coding_agent.conversation.stay_warm(shared) { entry => tell_warmed(state, entry) } }
             defer std.tasks.Task.cancel(move warmer)
-            let lister = fork { pi_blood.coding_agent.conversation.stay_listed(shared) }
+            let lister = fork { pi_blood.coding_agent.conversation.stay_listed(shared) { c => relist(state, c) } }
             defer std.tasks.Task.cancel(move lister)
             wait_for_end(signals, running_tasks, state, cancels, output)
             std.tasks.Task.join_ok(move reader)
@@ -135,6 +135,10 @@ pub fn run(move conversation: pi_blood.coding_agent.conversation.Conversation)
     std.sync.Channel.close_drain(move bash_jobs) { move job => close_job(move job) }
     std.sync.Channel.close_drain(move asides) { move job => close_job(move job) }
     std.sync.Channel.release(move session_ready)
+}
+
+priv fn relist(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, c: pi_blood.coding_agent.conversation.Conversation) needs { std.sys.Process } {
+    state.with { mut s => s.relist(c) }
 }
 
 priv fn tell_warmed(state: std.sync.Mutex<pi_blood.coding_agent.rpc.State>, entry: std.json.Value) needs { std.sys.Stdio } {
@@ -259,7 +263,7 @@ priv fn accept(
     bash_jobs: std.sync.Channel<Job>,
     asides: std.sync.Channel<Job>,
 ) -> bool needs { pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
-    if request.command.said().is_some() && request.mcp_argument().is_none() && !pi_blood.coding_agent.extensions.Extensions.cards().is_empty() {
+    if request.command.said().is_some() && !request.is_aside() && !pi_blood.coding_agent.extensions.Extensions.cards().is_empty() {
         let job = Job { request: request.clone(), cancel: cancels.with { mut c => usable(mut c.work) }, stage: .Unseen }
         if s.is_working() { enqueue(asides, move job) } else { enqueue(work_jobs, move job) }
         return true
@@ -273,7 +277,7 @@ priv fn accept(
         .Bash { .. } => {
             enqueue(bash_jobs, Job { request: request.clone(), cancel: cancels.with { mut c => usable(mut c.bash) } })
         },
-        .Prompt { .. } if request.mcp_argument().is_some() => {
+        .Prompt { .. } if request.is_aside() => {
             enqueue(bash_jobs, Job { request: request.clone(), cancel: cancels.with { mut c => usable(mut c.commands) } })
         },
         .Compact { .. } if s.interrupts_run() => {
@@ -338,7 +342,7 @@ priv fn run_shells(
 {
     let _ = std.tasks.for_n_bounded(8, 8) { _ =>
         while (try jobs.recv()).ok() is .Some(job) {
-            if job.request.mcp_argument() is .Some(argument) { run_mcp_command(state, place, argument, move job) } else { run_bash(state, conversation, place, env, move job) }
+            if job.request.mcp_argument() is .Some(argument) { run_mcp_command(state, place, argument, move job) } else if job.request.is_llama() { refuse_llama(state, move job) } else { run_bash(state, conversation, place, env, move job) }
         }
     }
 }

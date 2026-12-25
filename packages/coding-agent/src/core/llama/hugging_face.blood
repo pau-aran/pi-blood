@@ -1,0 +1,137 @@
+/// The search for models at Hugging Face. The router fetches them itself; this only finds their names.
+namespace pi_blood.coding_agent.llama
+
+priv const HUB: str = "https://huggingface.co"
+
+/// A repository, and how often it was fetched.
+@derive(Eq)
+pub struct Hit { pub id: str, pub downloads: u64 }
+
+/// One of the sizes that a model comes in, of 0 bytes if that is not known.
+@derive(Eq)
+pub struct Quantization { pub name: str, pub bytes: u64 }
+
+pub struct Repository {
+    pub id: str,
+    /// `auto` or `manual` if one has to ask for access.
+    pub gate: str = "",
+    pub quantizations: Vec<Quantization> = [],
+}
+
+/// The token of the user, from the places where Hugging Face's own tools keep it.
+pub fn hub_token(env: std.sys.EnvMap) -> str needs { std.sys.Fs } {
+    let set = (env.get("HF_TOKEN") ?? "").trim()
+    if !set.is_empty() { return set }
+    let paths: Vec<str> = [env.get("HF_TOKEN_PATH") ?? ""]
+    for (variable, rest) in [("HF_HOME", "token"), ("XDG_CACHE_HOME", "huggingface/token"), ("HOME", ".cache/huggingface/token")] {
+        let dir = env.get(variable) ?? ""
+        if !dir.is_empty() { paths.push(std.path.join(dir, rest)) }
+    }
+    for path in paths {
+        if path.is_empty() { continue }
+        let token = (std.sys.Fs.read_text(path) ?? "").trim()
+        if !token.is_empty() { return token }
+    }
+    ""
+}
+
+/// The most fetched repositories with files for llama.cpp.
+pub fn search_hub(token: str, query: str) -> Vec<Hit> needs { http.Client } fails { ServerError } {
+    let answer = ask_hub(token, "/api/models?search=${component(query)}&filter=gguf&sort=downloads&direction=-1&limit=20")?
+    let .List { items } = answer else { fail ServerError { message: "Hugging Face did not answer with a list" } }
+    let hits: Vec<Hit> = []
+    for i in 0..items.len() {
+        if member(items[i], "id").as_str() is .Some(id) { hits.push(Hit { id, downloads: std.num.max(member(items[i], "downloads").as_f64() ?? 0.0, 0.0).to_u64() }) }
+    }
+    hits
+}
+
+/// What the repository `id` has.
+pub fn look_up(token: str, id: str) -> Repository needs { http.Client } fails { ServerError } {
+    let path = [component(part) for part in id.split("/")]
+    let answer = ask_hub(token, "/api/models/${std.text.join(path, "/")}?blobs=true")?
+    if !answer.is_object() { fail ServerError { message: "Hugging Face did not answer with a model" } }
+    let gate = member(answer, "gated").as_str() ?? ""
+    Repository { id: member(answer, "id").as_str() ?? id, gate: if gate is "auto" | "manual" { gate } else { "" }, quantizations: quantizations_in(member(answer, "siblings")) }
+}
+
+/// The usual one first, then from small to large. The parts of a model count together.
+priv fn quantizations_in(files: std.json.Value) -> Vec<Quantization> {
+    let .List { items } = files else { return [] }
+    let all: Vec<(Quantization, bool)> = []
+    for i in 0..items.len() {
+        let path = member(items[i], "rfilename").as_str() ?? ""
+        let steps = path.split("/")
+        let name = std.text.upper(steps[steps.len() - 1])
+        if !name.ends_with(".GGUF") || name.starts_with("MMPROJ") { continue }
+        let quantization = quantization_of(without_part(name[..name.len() - 5].clone())) ?? continue
+        let size = member(items[i], "size").as_f64()
+        let at = all.find_index({ entry => entry.0.name == quantization }) ?? all.len()
+        if at == all.len() { all.push((Quantization { name: quantization, bytes: 0 }, true)) }
+        if size is .Some(bytes) { all[at].0.bytes += bytes.to_u64() } else { all[at].1 = false }
+    }
+    let known = [if is_whole { q.clone() } else { Quantization { name: q.name.clone(), bytes: 0 } } for (q, is_whole) in all]
+    known.sort_by { a, b => (a.name != USUAL_QUANTIZATION).cmp(b.name != USUAL_QUANTIZATION).then((a.bytes == 0).cmp(b.bytes == 0)).then(a.bytes.cmp(b.bytes)).then(a.name.cmp(b.name)) }
+    known
+}
+
+pub const USUAL_QUANTIZATION: str = "Q4_K_M"
+
+/// `name` without the `-00001-OF-00003` of a model in parts.
+priv fn without_part(name: str) -> str {
+    let size = "-00001-OF-00003".len()
+    if name.len() < size { return name.clone() }
+    let end = name[name.len() - size..].clone()
+    for i in 0..size {
+        let is_right = if i > 0 && i < 6 || i > 9 { is_digit(end.byte(i)) } else { end.byte(i) == "-00001-OF-00003".byte(i) }
+        if !is_right { return name.clone() }
+    }
+    name[..name.len() - size].clone()
+}
+
+priv fn is_digit(byte: u8) -> bool { byte >= '0' && byte <= '9' }
+
+/// The end of a file's name that says how its numbers are written.
+priv fn quantization_of(name: str) -> Option<str> {
+    for i in 0..name.len() {
+        if !name.is_char_boundary(i) || i > 0 && !(name.byte(i - 1) is '-' | '_' | '.') { continue }
+        if is_quantization(name[i..]) { return .Some(name[i..].clone()) }
+    }
+    .None
+}
+
+priv fn is_quantization(name: str) -> bool {
+    let plain = if name.starts_with("UD-") { name[3..].clone() } else { name.clone() }
+    if plain is "BF16" | "F16" | "F32" { return true }
+    let parts = plain.split("_")
+    if parts[1..].any({ part => !is_plain(part) }) { return false }
+    for (start, may_be_all) in [("IQ", false), ("Q", false), ("MXFP", true)] {
+        if parts[0].len() == start.len() + 1 && parts[0].starts_with(start) && is_digit(parts[0].byte(start.len())) { return may_be_all || parts.len() > 1 }
+    }
+    false
+}
+
+/// Whether `part` is made of capital letters and digits.
+priv fn is_plain(part: str) -> bool {
+    for c in part.chars() { if !(c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') { return false } }
+    !part.is_empty()
+}
+
+priv fn ask_hub(token: str, path: str) -> std.json.Value needs { http.Client } fails { ServerError } {
+    let ask = http.ClientRequest.get("$HUB$path").with_timeout(http.ClientTimeout { total_ms: REPLY_LIMIT_MS, connect_ms: REPLY_LIMIT_MS, ..http.ClientTimeout.default() })
+    if !token.is_empty() { ask = ask.with_header("authorization", "Bearer $token") catch { _ => fail ServerError { message: "The token for Hugging Face has a character that a header cannot carry" } } }
+    let reply = http.Client.execute(ask) catch { e => fail ServerError { message: "Could not reach Hugging Face: ${http.ClientError.describe(e)}" } }
+    let answer = std.json.Value.parse(std.text.from_utf8_lossy(reply.body)) ?? .Null
+    if reply.status == 429 {
+        let seconds = std.num.parse_u64(reply.headers.get("retry-after") ?? "") ?? reset_in(reply.headers.get("ratelimit") ?? "")
+        fail ServerError { message: "Hugging Face limits how often one may ask${if seconds > 0 { "; try again in ${seconds}s" } else { "" }}" }
+    }
+    if reply.status < 200 || reply.status > 299 { fail ServerError { message: member(answer, "error").as_str() ?? "Hugging Face returned HTTP ${reply.status}" } }
+    answer
+}
+
+/// The seconds after `t=` in a header such as `"api";r=0;t=55`.
+priv fn reset_in(header: str) -> u64 {
+    for part in header.split(";") { if part.trim().starts_with("t=") { return std.num.parse_u64(part.trim()[2..]) ?? 0 } }
+    0
+}

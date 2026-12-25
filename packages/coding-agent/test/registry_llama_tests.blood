@@ -1,0 +1,48 @@
+namespace pi_blood.coding_agent.registry
+
+test "the models of a llama.cpp router are kept, and stay with the server that is set up" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), pi_blood.coding_agent.llama.Router(std.sync.Mutex.new(0)) } {
+        let dir = std.r#test.TempDir.with_prefix("router")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.write_text(dir.join("models-store-blood.json")?, r#"{"openrouter":{"checkedAt":1,"models":[]}}"#)?
+        let env = std.sys.EnvMap.from([("LLAMA_BASE_URL", "http://router/v1")])?
+        let r = load(dir.path(), env)
+        assert !r.knows("llama.cpp") && r.router() is .Some(router) && router.key.is_empty() && http.ClientStubCtrl.requests().is_empty()
+        assert r.accounts().any({ account => account.id == "llama.cpp" && account.configured == Configured.Key("env: LLAMA_BASE_URL") })
+        assert r.refresh_router()?
+        assert std.sys.Fs.read_text(dir.join("models-store-blood.json")?)?.contains("openrouter")
+
+        r.reload(dir.path())
+        let model = r.choose("org/")?.model
+        // The preset's own entries go last, whatever their names.
+        assert model.id == "org/Other:Q8_0" && label_of(model) == "hf cache" && rank_of(model) == 1
+        assert r.special_of("classifier", "llama.cpp").len() == 6
+        assert r.has_key("llama.cpp") && r.key("llama.cpp")? == "local"
+        let shown = pi_blood.coding_agent.message_json.model_value(model).encode()
+        assert shown.contains(r#""rank":1,"label":"hf cache""#) && !shown.contains(r#""type""#)
+        assert r.model_table("llama").contains("org/Other:Q8_0")
+
+        // The credential goes before the environment, and has the key.
+        std.sys.write_text(dir.join("auth.json")?, r#"{"llama.cpp":{"type":"api_key","key":"secret","env":{"LLAMA_BASE_URL":"http://moved:1"}}}"#)?
+        let moved = load(dir.path(), env)
+        assert moved.model("llama.cpp/chat")?.base_url == "http://moved:1/v1" && moved.router() is .Some(router) && router.key == "secret" && moved.key("llama.cpp")? == "secret"
+        assert text_at(moved.special_of("classifier", "llama.cpp")[0], "baseUrl") == .Some("http://moved:1")
+
+        let off = load(dir.path(), env, false)
+        assert !off.knows("llama.cpp") && off.router().is_none() && !off.accounts().any({ account => account.id == "llama.cpp" })
+        // Without a server there are no models either.
+        std.sys.Fs.remove(dir.join("auth.json")?)?
+        assert !load(dir.path(), std.sys.EnvMap.from([("X", "")])?).knows("llama.cpp")
+    }
+}
+
+test "what models.json says of llama.cpp goes over what the router says" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/models-store.json", r#"{"llama.cpp":{"checkedAt":5,"models":[{"id":"m","name":"m","api":"openai-completions","provider":"llama.cpp","baseUrl":"http://old/v1","contextWindow":10,"maxTokens":10,"rank":2,"label":"hf cache"}]}}"#)?
+        std.sys.write_text("/models.json", r#"{"providers":{"llama.cpp":{"apiKey":"own","modelOverrides":{"m":{"contextWindow":77}}}}}"#)?
+        let r = load("/", std.sys.EnvMap.from([("LLAMA_BASE_URL", "http://new")])?)
+        let m = r.model("llama.cpp/m")?
+        assert m.context_window == 77 && m.base_url == "http://new/v1" && m.api == "openai-completions" && rank_of(m) == 2
+        assert r.written_key("llama.cpp") == .Some("own")
+    }
+}
