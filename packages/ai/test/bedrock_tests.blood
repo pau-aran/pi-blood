@@ -45,9 +45,9 @@ priv const HELLO: str = "000000a100000057dd6aad180b3a6576656e742d747970650700116
 test "streams thinking, text and tool calls from binary frames" {
     let body = provide { std.sys.Host } { std.sys.Fs.read(TOOL_CALLS_PATH)? }
     let want: Vec<str> = [
-        "thinking+ [Look at ]", "thinking+ [both.]", "end", "end", "text+ [I'll read – ]", "text+ [both.]", "end", "end", "end",
+        "thinking+ [Look at ]", "thinking+ [both.]", "end", "thinking+ [[Reasoning redacted]]", "end", "text+ [I'll read – ]", "text+ [both.]", "end", "end", "end",
         "thinking [Look at both.] c2ln",
-        "thinking [] aGlkZGVu redacted",
+        "thinking [[Reasoning redacted]] aGlkZGVu redacted",
         "text [I'll read – both.]",
         r#"call tooluse_a read {"path":"a.txt"}"#,
         "call tooluse_b ls {}",
@@ -102,9 +102,9 @@ test "each kind of model gets its own thinking fields and cache points" {
         == "$start${r#","inferenceConfig":{"maxTokens":64000},"additionalModelRequestFields":{"thinking":{"type":"enabled","budget_tokens":2048,"display":"summarized"},"anthropic_beta":["interleaved-thinking-2025-05-14"]}}"#}"
     assert body_of("global.anthropic.claude-haiku-5-5", .Off, hello(), false)? == "$start${r#","inferenceConfig":{"maxTokens":128000}}"#}"
     let plain = r#"{"system":[{"text":"Be brief."}],"messages":[{"role":"user","content":[{"text":"Hi"}]}]"#
-    assert body_of("global.amazon.nova-2-lite-v1:0", .Low, hello(), false)? == "$plain}"
-    assert body_of("global.zai.glm-5.3", .High, hello(), false)? == "$plain${r#","additionalModelRequestFields":{"reasoning_effort":"high"}}"#}"
-    assert body_of("openai.gpt-oss-120b-1:0", .High, hello(), false)? == "$plain${r#","additionalModelRequestFields":{"reasoning_effort":"high"}}"#}"
+    assert body_of("global.amazon.nova-2-lite-v1:0", .Low, hello(), false)? == "$plain${r#","inferenceConfig":{"maxTokens":65535}}"#}"
+    assert body_of("global.zai.glm-5.3", .High, hello(), false)? == "$plain${r#","inferenceConfig":{"maxTokens":128000},"additionalModelRequestFields":{"reasoning_effort":"high"}}"#}"
+    assert body_of("openai.gpt-oss-120b-1:0", .High, hello(), false)? == "$plain${r#","inferenceConfig":{"maxTokens":126972},"additionalModelRequestFields":{"reasoning_effort":"high"}}"#}"
     assert body_of("global.anthropic.claude-opus-5-5", .High, hello(), true)?.contains(r#"{"cachePoint":{"type":"default","ttl":"1h"}}"#)
 }
 
@@ -141,12 +141,65 @@ test "calls, results and thinking go back in alternating turns" {
     let want: Vec<str> = [
         r#"{"role":"user","content":[{"text":"Hi"},{"image":{"format":"png","source":{"bytes":"aQ=="}}}]}"#,
         r#"{"role":"assistant","content":[{"reasoningContent":{"reasoningText":{"text":"Hm.","signature":"s"}}},{"reasoningContent":{"redactedContent":"cg=="}},{"toolUse":{"toolUseId":"a","name":"read","input":{"path":"x"}}},{"toolUse":{"toolUseId":"b","name":"look","input":{}}}]}"#,
-        r#"{"role":"user","content":[{"toolResult":{"toolUseId":"a","content":[{"text":"(empty)"}],"status":"error"}},{"toolResult":{"toolUseId":"b","content":[{"image":{"format":"jpeg","source":{"bytes":"aQ=="}}}],"status":"success"}},{"text":"Go on"},{"cachePoint":{"type":"default"}}]}"#,
+        r#"{"role":"user","content":[{"toolResult":{"toolUseId":"a","content":[{"text":"(empty)"}],"status":"error"}},{"toolResult":{"toolUseId":"b","content":[{"image":{"format":"jpeg","source":{"bytes":"aQ=="}}}],"status":"success"}}]},{"role":"user","content":[{"text":"Go on"},{"cachePoint":{"type":"default"}}]}"#,
     ]
     assert (body.get_view("messages") ?? std.json.Value.Null).encode() == "[${std.text.join(want, ",")}]"
     assert (body.get_view("toolConfig") ?? std.json.Value.Null).encode() == r#"{"tools":[{"toolSpec":{"name":"read","description":"Reads.","inputSchema":{"json":{"type":"object"}}}}]}"#
     request.tools = []
-    assert encode_request(request)?.contains(r#""toolSpec":{"name":"look","description":"No longer available.","inputSchema":{"json":{"type":"object"}}}"#)
+    assert !encode_request(request)?.contains("toolConfig")
     request.model = pi_blood.ai.provider.select_model("amazon-bedrock/global.moonshotai.kimi-k3")?
     assert !encode_request(request)?.contains("reasoningContent")
 }
+
+/// The messages of a request to `id` that has had `content` from it, and results.
+priv fn messages_sent(id: str, content: Vec<pi_blood.ai.message.Block>, results: Vec<pi_blood.ai.message.Message>) -> str
+fails { pi_blood.ai.provider.SetupError, std.json.Bad, NotFound } {
+    let model = pi_blood.ai.provider.select_model("amazon-bedrock/$id")?
+    let reply = pi_blood.ai.provider.unfinished_reply("bedrock-converse-stream", "amazon-bedrock", id, 0)
+    let messages: Vec<pi_blood.ai.message.Message> = [.Assistant(pi_blood.ai.message.Assistant { content: content.clone(), stop: .ToolUse, error: .None, ..reply })]
+    messages.append_cloned(results)
+    std.json.Value.parse(encode_request(pi_blood.ai.provider.Request { model, api_key: "k", messages, cache: .No })?)?.get("messages")?.encode()
+}
+
+test "thinking goes back signed to Claude and unsigned to the others" {
+    let content: Vec<pi_blood.ai.message.Block> = [
+        .Thinking { text: "One.", signature: "s", redacted: false },
+        .Thinking { text: "Two.", signature: "", redacted: false },
+        .Thinking { text: "[Reasoning redacted]", signature: "not base64", redacted: true },
+        .Text { text: "Hi" },
+    ]
+    assert messages_sent("global.anthropic.claude-opus-5-5", content, [])?
+        == r#"[{"role":"assistant","content":[{"reasoningContent":{"reasoningText":{"text":"One.","signature":"s"}}},{"text":"Two."},{"text":"Hi"}]}]"#
+    assert messages_sent("zai.glm-5", content, [])?
+        == r#"[{"role":"assistant","content":[{"reasoningContent":{"reasoningText":{"text":"One."}}},{"reasoningContent":{"reasoningText":{"text":"Two."}}},{"text":"Hi"}]}]"#
+}
+
+test "Claude gets the images of a failed call behind the results of the turn" {
+    let content: Vec<pi_blood.ai.message.Block> = [
+        .Call(pi_blood.ai.message.ToolCall { id: "a", name: "look", arguments: std.json.Value.parse("{}")? }),
+        .Call(pi_blood.ai.message.ToolCall { id: "b", name: "look", arguments: std.json.Value.parse("{}")? }),
+    ]
+    let image: pi_blood.ai.message.Part = .Image { data: "aQ==", mime_type: "image/jpg" }
+    let results: Vec<pi_blood.ai.message.Message> = [
+        .ToolResult(pi_blood.ai.message.ToolResult { call_id: "a", tool_name: "look", content: [.Text("No"), image.clone(), image], is_error: true, timestamp: 0 }),
+        .ToolResult(pi_blood.ai.message.ToolResult { call_id: "b", tool_name: "look", content: [.Text("Yes")], is_error: false, timestamp: 0 }),
+    ]
+    let picture = r#"{"image":{"format":"jpeg","source":{"bytes":"aQ=="}}}"#
+    let yes = r#"{"toolResult":{"toolUseId":"b","content":[{"text":"Yes"}],"status":"success"}}"#
+    let failed = r#"{"toolResult":{"toolUseId":"a","content":[{"text":"No"},{"text":"(the image is after the tool results)"}],"status":"error"}}"#
+    assert messages_sent("global.anthropic.claude-opus-5-5", content, results)?
+        .ends_with("$failed,$yes,${r#"{"text":"Images from the failed call a of look:"}"#},$picture,$picture]}]")
+    assert messages_sent("global.moonshotai.kimi-k3", content, results)?.contains(r#"{"text":"No"},{"image""#)
+}
+
+test "a model that cannot be recognised gets cache points if the user insists" {
+    let model = pi_blood.ai.provider.select_model("amazon-bedrock/zai.glm-5")?
+    for (value, want) in [("1", true), ("0", false)] {
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("AWS_BEDROCK_FORCE_CACHE", value.clone())])?) } {
+            let ready = pi_blood.ai.provider.configured(model, "k")?
+            assert encode_request(pi_blood.ai.provider.Request { model: ready, api_key: "k", messages: hello() })?.contains("cachePoint") == want
+        }
+    }
+}
+
+test "pieces of hidden thinking become one" { assert joined("YQ==", "YmM=") == "YWJj" }

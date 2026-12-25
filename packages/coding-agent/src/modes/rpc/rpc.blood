@@ -996,28 +996,63 @@ priv fn mode_name(all: bool) -> str {
     if all { "all" } else { "one-at-a-time" }
 }
 
+/// A model of Pi's own list says that it is for chat. The fields of one from `models.json` come in another order there.
 priv fn model_value(m: pi_blood.ai.provider.Model) -> std.json.Value {
-    object([
-        ("id", .Str(m.id.clone())),
-        ("name", .Str(m.label())),
-        ("provider", .Str(m.provider.clone())),
-        ("baseUrl", .Str(m.base_url.clone())),
-        ("input", strings(if m.images { ["text", "image"].to_vec() } else { ["text"].to_vec() })),
-        ("cost", rates_value(m.rates)),
-        ("api", .Str(m.api.clone())),
-        ("reasoning", .Bool(!m.efforts.is_empty())),
+    let listed = pi_blood.ai.provider.find_provider(m.provider).is_some()
+    let of_api: Vec<(str, std.json.Value)> = [("api", .Str(m.api.clone()))]
+    let whose: Vec<(str, std.json.Value)> = [("provider", .Str(m.provider.clone())), ("baseUrl", .Str(m.base_url.clone()))]
+    let reasons: Vec<(str, std.json.Value)> = [("reasoning", .Bool(!m.efforts.is_empty()))]
+    let input: Vec<(str, std.json.Value)> = [("input", strings(if m.images { ["text", "image"].to_vec() } else { ["text"].to_vec() })), ("cost", cost_value(m))]
+    let fields: Vec<(str, std.json.Value)> = [("id", .Str(m.id.clone())), ("name", .Str(m.label()))]
+    for part in if listed { [of_api, whose, reasons, input] } else { [whose, input, of_api, reasons] } { fields.append_cloned(part) }
+    fields.append_move([
         ("contextWindow", std.json.Value.from_u64(m.context_window)),
         ("maxTokens", std.json.Value.from_u64(m.max_output)),
     ])
+    if thinking_map(m) is .Some(levels) { fields.push(("thinkingLevelMap", levels.clone())) }
+    if m.compat.is_object() && m.compat.len() > 0 { fields.push(("compat", m.compat.clone())) }
+    if listed { fields.push(("type", .Str("chat"))) }
+    object(move fields)
 }
 
-priv fn rates_value(rates: pi_blood.ai.provider.Rates) -> std.json.Value {
-    object([
+/// What the model calls the levels, and null for those it does not have. One that is not here goes
+/// by its own name, but for xhigh and max, which most models lack.
+priv fn thinking_map(m: pi_blood.ai.provider.Model) -> Option<std.json.Value> {
+    if m.efforts.is_empty() { return .None }
+    let all: Vec<pi_blood.ai.message.ThinkingLevel> = [.Off, .Minimal, .Low, .Medium, .High, .XHigh, .Max]
+    let o = std.json.object()
+    let count: u64 = 0
+    for level in all {
+        let known = m.efforts.filter { effort => effort.level == level }
+        if known.is_empty() && level <= .High { o.push(level.name(), .Null) }
+        else if !known.is_empty() && (known[0].named || level > .High) { o.push(level.name(), .Str(if known[0].named { known[0].value.clone() } else { level.name() })) }
+        else { continue }
+        count += 1
+    }
+    if count == 0 { .None } else { .Some(o.finish()) }
+}
+
+priv fn cost_value(m: pi_blood.ai.provider.Model) -> std.json.Value {
+    let fields = rates_fields(m.rates)
+    if !m.rate_tiers.is_empty() {
+        let tiers: Vec<std.json.Value> = []
+        for tier in m.rate_tiers {
+            let own: Vec<(str, std.json.Value)> = [("inputTokensAbove", std.json.Value.from_u64(tier.input_above))]
+            own.append_move(rates_fields(tier.rates))
+            tiers.push(object(move own))
+        }
+        fields.push(("tiers", .List { items: tiers.items }))
+    }
+    object(move fields)
+}
+
+priv fn rates_fields(rates: pi_blood.ai.provider.Rates) -> Vec<(str, std.json.Value)> {
+    [
         ("input", pi_blood.coding_agent.message_json.dollars_value(rates.input)),
         ("output", pi_blood.coding_agent.message_json.dollars_value(rates.output)),
         ("cacheRead", pi_blood.coding_agent.message_json.dollars_value(rates.cache_read)),
         ("cacheWrite", pi_blood.coding_agent.message_json.dollars_value(rates.cache_write)),
-    ])
+    ]
 }
 
 /// `text` is that of the newest reply that has any.
