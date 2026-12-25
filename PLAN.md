@@ -61,6 +61,13 @@ milestone is done when every documented item in its pages has a test or is liste
 13. **MCP.** Servers over stdio and HTTP, `mcp.json`, exposure, OAuth, `pi_blood mcp`.
 14. **Extensions, packages and codemode.** Needs the decision below.
 
+### Left out of milestone 8
+
+- `auth.json`: OAuth credentials are passed over until the decision on subscription sign-in.
+- `models.json`: image and decision models and their overrides, which only `codemode` can call; `oauth`; `inputLimits`, as
+  images are not resized; `promptCache`, as caches are not kept warm; and `cost.imageOutput`.
+- Virtual models, `refreshModels` and custom streaming, which extensions register.
+
 ### Left out of milestone 11
 
 - **Commands.** `/share` and `/bug` upload to Pi's own services or a GitHub account. `/login` and `/logout`:

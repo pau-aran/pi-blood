@@ -1,4 +1,4 @@
-/// Keys, in Pi's order: the one given for this run, `auth.json`, then the environment.
+/// Keys, in Pi's order: the one given for this run, `auth.json`, `models.json`, then the environment.
 namespace pi_blood.coding_agent.registry
 
 /// The API key stored for `provider`, as written. OAuth credentials are passed over.
@@ -6,6 +6,12 @@ priv fn Registry.stored_key(r: Registry, provider: str) -> Option<str> {
     let entry = r.stored.get_view(provider)?
     if text_at(entry, "type")? != "api_key" { return .None }
     text_at(entry, "key")
+}
+
+/// The key in either file for `provider`, as written.
+priv fn Registry.written_key(r: Registry, provider: str) -> Option<str> {
+    let stored = r.stored_key(provider)
+    if stored.is_some() { stored } else { text_at(member(r.config, provider), "apiKey") }
 }
 
 /// The environment for `provider`: its credential's own variables go before those of the process.
@@ -23,34 +29,37 @@ pub fn Registry.env_of(r: Registry, provider: str) -> std.sys.EnvMap {
 
 /// Whether there is a key for `provider` to try. Commands are not run to find out.
 pub fn Registry.has_key(r: Registry, provider: str) -> bool {
-    if r.stored_key(provider) is .Some(key) { return is_command(key) || (try interpolate(key, r.env_of(provider))).is_ok() }
+    if r.written_key(provider) is .Some(key) { return is_command(key) || (try interpolate(key, r.env_of(provider))).is_ok() }
     (try r.environment_key(provider)).is_ok()
 }
 
-/// Finds the key for `provider`, which must have one, and remembers it if a stored command prints it.
+/// Checks that `provider` has a key. A command in `auth.json` runs now, and its output is kept; one in
+/// `models.json` waits for the requests.
 pub fn Registry.unlock(mut r: Registry, provider: str) needs { std.sys.Process } fails { pi_blood.ai.provider.SetupError } {
-    let key = r.key(provider)?
-    if r.runtime_key.is_none() && r.stored_key(provider) is .Some(written) && is_command(written) { r.printed.insert(provider.clone(), key) }
-}
-
-/// A model as `provider.stream` takes it, and its key.
-pub struct Ready { pub model: pi_blood.ai.provider.Model, pub api_key: str }
-
-pub fn Registry.ready(r: Registry, model: pi_blood.ai.provider.Model) -> Ready needs { std.sys.Process } fails { pi_blood.ai.provider.SetupError } {
-    let configured = provide { std.sys.Env.Fixed(r.env_of(model.provider)) } { pi_blood.ai.provider.configured(model)? }
-    Ready { model: configured, api_key: r.key(model.provider)? }
+    let commanded = r.written_key(provider) is .Some(key) && is_command(key)
+    if r.runtime_key.is_some() || !commanded {
+        let _ = r.key(provider)?
+    } else if r.stored_key(provider).is_some() {
+        r.printed.insert(provider.clone(), r.key(provider)?)
+    }
 }
 
 pub fn Registry.key(r: Registry, provider: str) -> str needs { std.sys.Process } fails { pi_blood.ai.provider.SetupError } {
     if r.runtime_key is .Some(key) { return key.clone() }
     if r.printed.lookup(provider) is .Some(key) { return key }
-    let .Some(written) = r.stored_key(provider) else { return r.environment_key(provider)? }
+    let .Some(written) = r.written_key(provider) else { return r.environment_key(provider)? }
     resolve_value(written, r.env_of(provider)) catch {
-        Unresolved { reason } => fail pi_blood.ai.provider.SetupError { message: "The key stored for $provider did not resolve: $reason" },
+        Unresolved { reason } => {
+            let place = if r.stored_key(provider).is_some() { "stored" } else { "in models.json" }
+            fail pi_blood.ai.provider.SetupError { message: "The key $place for $provider did not resolve: $reason" }
+        },
     }
 }
 
 priv fn Registry.environment_key(r: Registry, provider: str) -> str fails { pi_blood.ai.provider.SetupError } {
+    if pi_blood.ai.provider.find_provider(provider).is_none() {
+        fail pi_blood.ai.provider.SetupError { message: "There is no key for $provider; set its apiKey in models.json" }
+    }
     provide { std.sys.Env.Fixed(r.env_of(provider)) } { pi_blood.ai.provider.api_key(provider)? }
 }
 
