@@ -21,7 +21,26 @@ export ANTHROPIC_API_KEY=...
 git diff | ./pi_blood -p "Review this change"
 ```
 
-OpenAI models read `OPENAI_API_KEY` instead. Blood's TLS is unaudited, so use a separate key with a low spending limit.
+Each provider has its own key. Models are named `<provider>/<id>`; the ids that start as shown need no provider.
+
+| Provider | Key | Ids |
+|---|---|---|
+| `anthropic` | `ANTHROPIC_API_KEY` | `claude-*` |
+| `openai` | `OPENAI_API_KEY` | `gpt-*` |
+| `google` | `GEMINI_API_KEY` | `gemini-*` |
+
+A key can also be in `auth.json` in the agent directory
+(`~/.pi/agent`), which goes before the environment:
+
+```json
+{ "anthropic": { "type": "api_key", "key": "!pass show anthropic" } }
+```
+
+`key` is the key itself, `$NAME` or `${NAME}` for a variable, or `!command` for what a command prints; `$$` and
+`$!` stand for `$` and `!`. A command runs once, for at most ten seconds. An `env` object next to `key` holds variables that count
+for this provider only. Sign-ins that Pi saved there are left alone but not used.
+
+Blood's TLS is unaudited, so use a separate key with a low spending limit.
 
 The model can use `read`, `bash`, `edit` and `write` in the current directory, without asking first.
 `grep`, `find` and `ls` are off until a tool option turns them on; they skip what `.gitignore` names.
@@ -115,7 +134,7 @@ signing in with OAuth, `auth`, and `/mcp`.
 |---|---|
 | `-p`, `--print` | Run the prompt and exit; implied when stdin or stdout is redirected |
 | `--mode <mode>` | `text`, the default; `json`: write events as JSON lines; `rpc`: serve JSON commands on stdin, without a prompt |
-| `--model <id>` | `claude-*`, `gpt-*`, `anthropic/<id>` or `openai/<id>`; defaults to the resumed model, then settings, then `claude-opus-5-6` |
+| `--model <id>` | `<provider>/<id>`, or an id that starts as in the table above; defaults to the resumed model, then settings, then `claude-opus-5-6` |
 | `-c`, `--continue` | Continue the newest session of the current directory |
 | `--session <path or id>` | Continue a session in the directory it belongs to. The start of an id is enough |
 | `--session-id <id>` | Continue the session of the current directory with this id, or start it |

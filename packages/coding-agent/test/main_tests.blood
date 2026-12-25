@@ -47,10 +47,20 @@ priv fn run_in(home: str, words: Vec<str>, move script: Vec<http.StubReply>) -> 
     needs { pi_blood.coding_agent.interactive.Terminal, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
     fails { cli.Usage, std.Malformed }
 {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } { run_with(home, words, move script)? }
+}
+
+/// `run_in`, for a test that looks at the requests itself.
+priv fn run_with(home: str, words: Vec<str>, move script: Vec<http.StubReply>) -> str
+    needs {
+        http.Client, http.ClientStubCtrl, pi_blood.coding_agent.interactive.Terminal, std.sys.Clock, std.sys.Fs, std.sys.Process,
+        std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+    }
+    fails { cli.Usage, std.Malformed }
+{
     provide {
-        std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone()), ("ANTHROPIC_API_KEY", "test-key")])?),
+        std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone()), ("PATH", "/usr/bin:/bin"), ("ANTHROPIC_API_KEY", "test-key")])?),
         std.sys.Stdio.Capture,
-        http.Client.Stub(http.ClientStubConfig.empty()),
         pi_blood.coding_agent.conversation.ScriptedModel(script),
     } {
         let status = run(args(words)?)
@@ -174,6 +184,22 @@ test "a project's skills need --approve, and are skipped with one warning" {
             assert trusted.contains("More tools") && !trusted.contains("Private instructions")
             assert trusted.contains("Does tidy") && trusted.contains("Does sort") && !trusted.contains("not trusted")
         }
+    }
+}
+
+test "a key in auth.json is used before the environment's" {
+    provide { std.sys.Host, std.tasks.PoolTasks, pi_blood.coding_agent.interactive.Terminal } {
+        let home = std.r#test.TempDir.with_prefix("home")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        std.sys.Fs.make_dir_all(home.join(".pi/agent")?)?
+        let path = home.join(".pi/agent/auth.json")?
+        std.sys.write_text(path, r#"{"anthropic":{"type":"api_key","key":"!echo from-$SOURCE","env":{"SOURCE":"vault"}}}"#)?
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            assert run_with(home.path(), ["-p", "hi"], [pi_blood.coding_agent.conversation.says("Hello")])?.starts_with("0 Hello\n")
+            assert http.ClientStubCtrl.requests()[0].headers.get("x-api-key") == .Some("from-vault")
+        }
+        std.sys.write_text(path, r#"{"anthropic":{"type":"api_key","key":"!exit 1"}}"#)?
+        assert run_in(home.path(), ["-p", "hi"], [])? == "1 pi_blood: The key stored for anthropic did not resolve: its command failed\n"
     }
 }
 
