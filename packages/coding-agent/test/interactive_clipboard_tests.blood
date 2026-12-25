@@ -10,54 +10,107 @@ test "Ctrl-V asks for the clipboard" {
     assert send_keys(mut screen, "\u{16}") == [Request.PasteClipboard]
 }
 
-test "an image goes before text, and the first tool that has something before others" {
-    provide { std.sys.Host } {
-        let clip = read_clipboard([fake_tool("text/plain\nimage/jpeg\nimage/png\n", "words")])
-        assert clip is .Image { .. }
-        if clip is .Image { bytes, extension } { assert extension == "png" && std.text.from_utf8_lossy(bytes) == "data of image/png" }
-        let silent: Vec<ClipboardTool> = [ClipboardTool { text: ["/no/such/tool"] }, ClipboardTool { text: ["false"] }, ClipboardTool { text: ["printf", "words"] }]
-        let textual: Vec<ClipboardTool> = [fake_tool("text/plain\n", "words")]
-        for tools in [silent, textual] {
-            let text = read_clipboard(tools)
-            assert text is .Text(_)
-            if text is .Text(words) { assert words == "words" }
-        }
-        assert read_clipboard([ClipboardTool { text: ["true"] }]) is .Nothing
+priv fn text_tool(command: Vec<str>) -> ClipboardTool { ClipboardTool { text: command.clone() } }
+
+/// The clip in a few words.
+priv fn told(clip: Clip) -> str {
+    match clip {
+        .Nothing => "nothing",
+        .Files(paths) => "files ${std.text.join(paths, ",")}",
+        .Text(text) => "text $text",
+        .Image { bytes, extension } => "$extension ${std.text.from_utf8_lossy(bytes)}",
     }
 }
 
-test "the tools depend on the display" {
-    for (x11, wayland, first) in [("", "", "pbpaste"), (":0", "", "xclip"), (":0", "wayland-0", "wl-paste")] {
+test "files go before an image, and that before text" {
+    provide { std.sys.Host } {
+        let both = fake_tool("text/plain\nimage/jpeg\nimage/PNG;x=1\n", "words")
+        assert told(read_clipboard([both.clone()])) == "png data of image/PNG;x=1"
+        both.files = ["printf", "/a b\n/c\n"]
+        assert told(read_clipboard([both.clone()])) == "files /a b,/c"
+        both.files = ["true"]
+        assert told(read_clipboard([both.clone()])) == "png data of image/PNG;x=1"
+        assert told(read_clipboard([fake_tool("text/plain\n", "words")])) == "text words"
+        assert told(read_clipboard([ClipboardTool { png: ["printf", "aGk="], text: ["false"] }])) == "png hi"
+        assert told(read_clipboard([ClipboardTool { png: ["true"], text: ["printf", "words"] }])) == "text words"
+    }
+}
+
+test "another tool is asked only when one fails" {
+    provide { std.sys.Host } {
+        let words = text_tool(["printf", "words"])
+        assert told(read_clipboard([text_tool(["/no/such/tool"]), text_tool(["false"]), words.clone()])) == "text words"
+        assert told(read_clipboard([text_tool(["true"]), words])) == "nothing"
+        assert told(read_clipboard([fake_tool("text/plain", "new"), fake_tool("image/png", "old")])) == "text new"
+        let broken = ClipboardTool { types: ["false"], ..fake_tool("", "new") }
+        assert told(read_clipboard([broken, fake_tool("image/png", "old")])) == "png data of image/png"
+    }
+}
+
+test "a bitmap from the clipboard becomes a PNG file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("clipboard")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let picture = image.Image { w: 1, h: 1, pixels: [9, 8, 7, 255] }
+        std.sys.Fs.write(dir.join("image")?, image.bmp_encode(picture)?)?
+        let read = ["sh", "-c", "cat '${dir.join("image")?}'"]
+        let clip = read_clipboard([ClipboardTool { types: ["printf", "image/x-other\n"], data: read.to_vec(), text: ["printf", "words"] }])
+        assert clip is .Image { .. }
+        if clip is .Image { bytes, extension } { assert extension == "png" && image.decode(bytes, image.Caps.default())?.pixels == picture.pixels }
+        let unknown = ClipboardTool { types: ["printf", "image/x-other\n"], data: ["printf"], text: ["printf", "words"] }
+        assert told(read_clipboard([unknown])) == "text words"
+    }
+}
+
+test "the tools depend on the display and the system" {
+    for (x11, wayland, first) in [("", "", ""), (":0", "", "xclip"), (":0", "wayland-0", "wl-paste")] {
         provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("DISPLAY", x11.clone()), ("WAYLAND_DISPLAY", wayland.clone())])?) } {
-            assert paste_tools()[0].text[0] == first
+            let tools = paste_tools(false)
+            assert (if tools.is_empty() { "" } else { tools[0].text[0] }) == first
+            let mac = paste_tools(true)
+            assert mac.len() == 1 && mac[0].files[0] == "osascript" && mac[0].png[0] == "osascript" && mac[0].text == ["pbpaste"]
         }
     }
 }
 
 test "a pasted image becomes the path of a file with it" {
     provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("clipboard")?
+        defer std.r#test.TempDir.close_quiet(move dir)
         let screen = open_screen(200, 24)
         let _ = send_keys(mut screen, "what is this?\u{1b}[H\u{1b}[1;3C")
-        let bytes = std.bytes.Bytes.new()
-        bytes.push_str("picture")
-        paste_clip(mut screen.state, .Image { bytes, extension: "png" })
-        let words = screen.state.editor.text().split(" ")
-        assert words.len() == 4 && words[0] == "what" && words[2] == "is"
-        assert words[1].contains("/.pi-clipboard.") && words[1].ends_with("/image.png")
-        assert std.sys.Fs.read_text(words[1])? == "picture"
-        std.sys.Fs.remove_tree(std.path.parent(words[1])?)?
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("TMPDIR", dir.path())])?) } {
+            paste_clip(mut screen.state, image_clip(std.bytes.of_str("picture"), "png"))
+        }
+        let text = screen.state.editor.text()
+        assert text.starts_with("what${dir.path()}/pi-clipboard-") && text.ends_with(".png is this?")
+        assert std.sys.Fs.read_text(text["what".len()..text.len() - " is this?".len()].clone())? == "picture"
     }
 }
 
-test "pasted text is folded when it is long, and an empty clipboard is reported" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
+test "pasted text is not folded, and an empty clipboard changes nothing" {
+    provide { std.sys.Host } {
         let screen = open_screen(120, 24)
         paste_clip(mut screen.state, .Text("one\r\ntwo "))
         assert screen.state.editor.text() == "one\ntwo "
-        paste_clip(mut screen.state, .Text("x".repeat(2000)))
-        assert screen.state.editor.text() == "one\ntwo [paste #1 2000 chars]"
         paste_clip(mut screen.state, .Nothing)
+        paste_clip(mut screen.state, .Text("x".repeat(2000)))
+        assert screen.state.editor.text() == "one\ntwo ${"x".repeat(2000)}"
+    }
+}
+
+test "copied files are pasted as their paths" {
+    provide { std.sys.Host } {
+        let screen = open_screen(120, 24)
+        let _ = send_keys(mut screen, "see")
+        paste_clip(mut screen.state, .Files(["/a b", "/c"]))
+        assert screen.state.editor.text() == "see /a b\n/c"
+        let _ = send_keys(mut screen, "\u{3}!cat ")
+        paste_clip(mut screen.state, .Files(["/a b", "/c"]))
+        assert screen.state.editor.text() == "!cat '/a b' /c"
+        paste_clip(mut screen.state, .Files(["/a\tb"]))
+        assert screen.state.editor.text() == "!cat '/a b' /c"
         redraw(mut screen)
-        assert screen.app.contains("The clipboard has nothing to paste")
+        assert screen.app.contains("control characters")
     }
 }
