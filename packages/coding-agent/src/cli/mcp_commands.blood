@@ -1,0 +1,226 @@
+/// `pi_blood mcp`: changes and checks the MCP servers without a session.
+namespace pi_blood.coding_agent.mcp_commands
+
+/// Adds or replaces a server in mcp.json. A command follows after --
+@derive(cli.Command)
+pub struct Add {
+    @cli.Command(value_name: "URL", help: "Streamable HTTP server, instead of a command")
+    url: Option<str>,
+    @cli.Command(value_name: "KEY=VALUE", help: "Environment variable for the command")
+    env: Vec<str>,
+    @cli.Command(value_name: "DIR", help: "Working directory for the command")
+    cwd: Option<str>,
+    @cli.Command(value_name: "KEY=VALUE", help: "HTTP header")
+    header: Vec<str>,
+    @cli.Command(value_name: "NAME", help: "Send this environment variable as a bearer token")
+    bearer_token_env_var: Option<str>,
+    @cli.Command(value_name: "MODE", help: "codemode, deferred, direct or hidden")
+    exposure: Option<str>,
+    @cli.Command(value_name: "TEXT", help: "What the server offers, for the model")
+    description: Option<str>,
+    @cli.Command(short: "l", help: "Change .pi/mcp.json of this project")
+    local: bool,
+    @cli.Command(positional: true, help: "Name of the server")
+    server: str,
+}
+
+/// Removes a server from mcp.json.
+@derive(cli.Command)
+pub struct Remove {
+    @cli.Command(short: "l", help: "Change .pi/mcp.json of this project")
+    local: bool,
+    @cli.Command(positional: true, help: "Name of the server")
+    server: str,
+}
+
+/// Connects to every enabled server and shows its tools. Fails if one of them does not work.
+@derive(Copy, cli.Command)
+pub struct List {
+    @cli.Command(help: "Write JSON")
+    json: bool,
+}
+
+/// Why a command did nothing.
+priv struct Refused { reason: str }
+
+priv const USAGE: str = "Usage:
+  pi_blood mcp add <server> [options] -- <command> [args...]
+  pi_blood mcp add <server> [options] --url <url>
+  pi_blood mcp remove <server> [-l]
+  pi_blood mcp list [--json]
+
+Use pi_blood mcp add --help for the options."
+
+/// Runs `words`, what follows `pi_blood mcp`, and returns the exit status. `trusted` is whether
+/// the project's servers may be read.
+pub fn run(words: Vec<str>, agent_dir: str, cwd: str, trusted: bool) -> u8
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+{
+    try {
+        if words.is_empty() || words[0] is "--help" | "-h" {
+            std.sys.Stdio.write_out("$USAGE\n")?
+            return 0
+        }
+        let rest = words.slice(1, words.len())
+        match words[0] {
+            "add" => add(rest, agent_dir, cwd, trusted)?,
+            "remove" => remove(cli.parse_versioned<Remove>("pi_blood mcp remove", "0.1.0", rest)?, agent_dir, cwd)?,
+            "list" => return list(cli.parse_versioned<List>("pi_blood mcp list", "0.1.0", rest)?, agent_dir, cwd, trusted)?,
+            other => fail Refused { reason: "Unknown command \"$other\"\n$USAGE" },
+        }
+        0
+    } catch {
+        Refused { reason } => complain(reason),
+        pi_blood.coding_agent.mcp.BadEntry { message } => complain(message),
+        std.sys.IoError { kind, path } => complain("$path: ${kind.message()}"),
+        usage => cli.report(usage),
+    }
+}
+
+priv fn complain(reason: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("pi_blood: $reason")
+    1
+}
+
+/// The file to change and how to call it.
+priv fn target(local: bool, agent_dir: str, cwd: str) -> (str, str) {
+    if local { (pi_blood.coding_agent.mcp.project_config_path(cwd), "project") } else { (pi_blood.coding_agent.mcp.user_config_path(agent_dir), "user") }
+}
+
+priv fn add(words: Vec<str>, agent_dir: str, cwd: str, trusted: bool)
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { cli.Usage, Refused, pi_blood.coding_agent.mcp.BadEntry, std.sys.IoError }
+{
+    let split = words.find_index({ word => word == "--" }) ?? words.len()
+    let args = cli.parse_versioned<Add>("pi_blood mcp add", "0.1.0", words.slice(0, split))?
+    let command: Vec<str> = if split < words.len() { words.slice(split + 1, words.len()) } else { [] }
+    if args.url.is_some() == !command.is_empty() { fail Refused { reason: "Give either --url <url> or -- <command> [args...]" } }
+    let (path, scope_name) = target(args.local, agent_dir, cwd)
+    let entry = entry_of(args, command)?
+    // Refuses what could not be loaded.
+    let _ = pi_blood.coding_agent.mcp.parse_server(args.server, entry, path, args.local)?
+    let replaced = pi_blood.coding_agent.mcp.write_server(path, args.server, .Some(entry))?
+    let done = if replaced { "Replaced" } else { "Added" }
+    std.sys.Stdio.write_out("$done the $scope_name MCP server \"${args.server}\" in $path. Check it with: pi_blood mcp list\n")?
+    if args.local && !trusted { std.sys.Stdio.write_out("$path is ignored until the project is trusted.\n")? }
+}
+
+/// The entry for `mcp.json`, with only what was given.
+priv fn entry_of(args: Add, command: Vec<str>) -> std.json.Value fails { Refused } {
+    let entry = std.json.object()
+    if args.url is .Some(url) {
+        if !args.env.is_empty() || args.cwd.is_some() { fail Refused { reason: "--env and --cwd are for a command, not for --url" } }
+        entry.push("url", .Str(url.clone()))
+        let headers = pairs("--header", args.header)?
+        if args.bearer_token_env_var is .Some(name) { headers.push(("Authorization", .Str("Bearer $${$name}"))) }
+        if !headers.is_empty() { entry.push("headers", pi_blood.mcp.object(headers)) }
+    } else {
+        if !args.header.is_empty() || args.bearer_token_env_var.is_some() { fail Refused { reason: "--header and --bearer-token-env-var are for --url, not for a command" } }
+        entry.push("command", .Str(command[0].clone()))
+        let words: Vec<std.json.Value> = [.Str(word.clone()) for word in command.slice(1, command.len())]
+        if !words.is_empty() { entry.push("args", pi_blood.mcp.list(words)) }
+        if !args.env.is_empty() { entry.push("env", pi_blood.mcp.object(pairs("--env", args.env)?)) }
+        if args.cwd is .Some(dir) { entry.push("cwd", .Str(dir.clone())) }
+    }
+    if args.exposure is .Some(mode) { entry.push("exposure", .Str(mode.clone())) }
+    if args.description is .Some(text) { entry.push("description", .Str(text.clone())) }
+    entry.finish()
+}
+
+priv fn pairs(option: str, words: Vec<str>) -> Vec<(str, std.json.Value)> fails { Refused } {
+    let out: Vec<(str, std.json.Value)> = []
+    for word in words {
+        let at = word.find("=") ?? fail Refused { reason: "$option takes KEY=VALUE, not \"$word\"" }
+        out.push((word[..at].clone(), .Str(word[at + 1..].clone())))
+    }
+    out
+}
+
+priv fn remove(args: Remove, agent_dir: str, cwd: str)
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { Refused, pi_blood.coding_agent.mcp.BadEntry, std.sys.IoError }
+{
+    let (path, scope_name) = target(args.local, agent_dir, cwd)
+    if !pi_blood.coding_agent.mcp.write_server(path, args.server, .None)? {
+        fail Refused { reason: "There is no $scope_name MCP server \"${args.server}\" in $path" }
+    }
+    std.sys.Stdio.write_out("Removed the $scope_name MCP server \"${args.server}\" from $path\n")?
+}
+
+priv fn list(args: List, agent_dir: str, cwd: str, trusted: bool) -> u8
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    let config = pi_blood.coding_agent.mcp.load_config(agent_dir, cwd, trusted)
+    let servers = pi_blood.coding_agent.mcp.open_servers(config, cwd, agent_dir)
+    servers.connect_once()
+    let reports = servers.reports()
+    pi_blood.coding_agent.mcp.close(move servers)
+    let project_file = pi_blood.coding_agent.mcp.project_config_path(cwd)
+    let note = if !trusted && std.sys.Fs.exists(project_file)? { "$project_file is ignored because the project is not trusted" } else { "" }
+    std.sys.Stdio.write_out(if args.json { as_json(reports, config.errors, note) } else { as_text(reports, config.errors, note, agent_dir) })?
+    let works = config.errors.is_empty()
+    for report in reports { works = works && report.status.state is .Connected | .Disabled }
+    if works { 0 } else { 1 }
+}
+
+priv fn scope_of(server: pi_blood.coding_agent.mcp.ServerConfig) -> str { if server.from_project { "project" } else { "user" } }
+
+/// The command line or the URL.
+priv fn address(server: pi_blood.coding_agent.mcp.ServerConfig) -> str {
+    match server.transport {
+        .Stdio { command, args, .. } => if args.is_empty() { command.clone() } else { "$command ${std.text.join(args, " ")}" },
+        .Http { url, .. } => url.clone(),
+    }
+}
+
+priv fn as_text(reports: Vec<pi_blood.coding_agent.mcp.Report>, errors: Vec<str>, note: str, agent_dir: str) -> str {
+    let lines: Vec<str> = []
+    for report in reports {
+        let server = report.config.clone()
+        let details = report.status.state.describe().replace("\n", "\n  ")
+        let colon = details.find(": ") ?? details.len()
+        lines.push("${server.name}: ${details[..colon]} (${server.exposure.name()}, ${scope_of(server)})")
+        lines.push("  ${address(server)}")
+        if colon < details.len() { lines.push("  ${details[colon + 2..]}") }
+        let tools = [if tool.exposure == server.exposure { tool.remote.clone() } else { "${tool.remote} (${tool.exposure.name()})" } for tool in report.status.tools]
+        if !tools.is_empty() { lines.push("  tools: ${std.text.join(tools, ", ")}") }
+        if report.status.has_resources { lines.push("  has resources") }
+    }
+    if reports.is_empty() && errors.is_empty() { lines.push("There are no MCP servers in ${pi_blood.coding_agent.mcp.user_config_path(agent_dir)}") }
+    for error in errors { lines.push("config error: $error") }
+    if !note.is_empty() { lines.push(note.clone()) }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+/// The same fields as `pi mcp list --json`.
+priv fn as_json(reports: Vec<pi_blood.coding_agent.mcp.Report>, errors: Vec<str>, note: str) -> str {
+    let servers: Vec<std.json.Value> = []
+    for report in reports {
+        let server = report.config.clone()
+        let tools: Vec<std.json.Value> = [.Str(tool.remote.clone()) for tool in report.status.tools]
+        let fields: Vec<(str, std.json.Value)> = [
+            ("name", .Str(server.name.clone())), ("scope", .Str(if server.from_project { "project" } else { "global" })), ("source", .Str(server.source.clone())),
+            ("enabled", .Bool(server.enabled)), ("exposure", .Str(server.exposure.name())), ("transport", .Str(address(server))),
+            ("state", .Str(state_name(report.status.state))), ("tools", pi_blood.mcp.list(tools)),
+        ]
+        if report.status.has_resources { fields.push(("resources", .Bool(true))) }
+        if report.status.state is .Failed(message) { fields.push(("error", .Str(message.clone()))) }
+        servers.push(pi_blood.mcp.object(fields))
+    }
+    let texts: Vec<std.json.Value> = [.Str(error.clone()) for error in errors]
+    let all: Vec<(str, std.json.Value)> = [("servers", pi_blood.mcp.list(servers)), ("errors", pi_blood.mcp.list(texts))]
+    if !note.is_empty() { all.push(("note", .Str(note.clone()))) }
+    "${std.json.encode_pretty(pi_blood.mcp.object(all))}\n"
+}
+
+priv fn state_name(state: pi_blood.coding_agent.mcp.State) -> str {
+    match state {
+        .Disabled => "disabled",
+        .Connecting => "connecting",
+        .Connected => "connected",
+        .NeedsSignIn => "needs-auth",
+        .Failed(_) => "failed",
+        .Disconnected(_) => "disconnected",
+    }
+}

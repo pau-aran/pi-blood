@@ -1,0 +1,110 @@
+/// The JSON-RPC messages of the Model Context Protocol: https://modelcontextprotocol.io/specification
+namespace pi_blood.mcp
+
+/// Why a request brought no result. `Rpc` is the server's own answer. `Unauthorized` holds the
+/// `WWW-Authenticate` header. After `Closed` the client is of no more use.
+pub enum Error {
+    Rpc { code: i64, message: str },
+    Unauthorized { challenge: str },
+    Http { status: u16, message: str },
+    Network { message: str },
+    Closed { message: str },
+    Malformed { message: str },
+    TimedOut { seconds: f64 },
+    Cancelled,
+}
+
+pub fn Error.text(e: Error) -> str {
+    match e {
+        .Rpc { message, .. } | .Network { message } | .Closed { message } | .Malformed { message } => message.clone(),
+        .Unauthorized(_) => "The server requires sign-in",
+        .Http { status, message } => if message.is_empty() { "The server returned HTTP $status" } else { "The server returned HTTP $status: $message" },
+        .TimedOut(seconds) => "The server did not answer within $seconds seconds",
+        .Cancelled => "Cancelled",
+    }
+}
+
+/// What a server announces on its own. `text` is the message, as JSON unless it is a string.
+pub enum Notice { ToolsChanged, Log { level: str, logger: str, text: str } }
+
+pub fn object(fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let out = std.json.object()
+    for (key, value) in fields { out.push(key, value) }
+    out.finish()
+}
+
+pub fn list(items: Vec<std.json.Value>) -> std.json.Value { .List(items.items.clone()) }
+
+/// The string `key` of `value`, or an empty one.
+pub fn text_field(value: std.json.Value, key: str) -> str {
+    let .Some(found) = value.get_view(key) else { return "" }
+    found.as_str() ?? ""
+}
+
+priv fn encode(id: Option<std.json.Value>, rest: Vec<(str, std.json.Value)>) -> str {
+    let fields: Vec<(str, std.json.Value)> = [("jsonrpc", .Str("2.0"))]
+    if id is .Some(value) { fields.push(("id", value.clone())) }
+    for (key, value) in rest { fields.push((key.clone(), value.clone())) }
+    object(fields).encode()
+}
+
+/// `params` is left out when it is `Null`.
+priv fn encode_call(id: Option<u64>, method: str, params: std.json.Value) -> str {
+    let rest: Vec<(str, std.json.Value)> = [("method", .Str(method.clone()))]
+    if !params.is_null() { rest.push(("params", params.clone())) }
+    encode(if id is .Some(n) { .Some(std.json.Value.from_u64(n)) } else { .None }, rest)
+}
+
+/// Our answer to a request of the server. We offer it the workspace root and nothing else.
+priv fn encode_answer(request: std.json.Value, root: str) -> str {
+    let id = request.get("id") ?? .Null
+    match text_field(request, "method") {
+        "ping" => encode(.Some(id), [("result", object([]))]),
+        "roots/list" => encode(.Some(id), [("result", roots(root))]),
+        _ => encode(.Some(id), [("error", object([("code", std.json.Value.from_i64(-32601)), ("message", .Str("Method not found"))]))]),
+    }
+}
+
+priv fn roots(root: str) -> std.json.Value {
+    let uri = "file://"
+    std.enc.push_percent(mut uri, root, .Path)
+    object([("roots", list([object([("uri", .Str(uri))])]))])
+}
+
+/// What to add to a request that the server answered with `input_required`.
+priv fn input_responses(result: std.json.Value, root: str) -> Vec<(str, std.json.Value)> fails { Error } {
+    let extra: Vec<(str, std.json.Value)> = []
+    if result.get_view("inputRequests") is .Some(.Object { keys, values }) {
+        let responses = std.json.object()
+        for i in 0..keys.len() {
+            let method = text_field(values[i], "method")
+            if method != "roots/list" { fail Error.Malformed("The server asked for input that is not supported: $method") }
+            responses.push(keys[i], roots(root))
+        }
+        extra.push(("inputResponses", responses.finish()))
+    }
+    if result.get_view("requestState") is .Some(state) { extra.push(("requestState", state.to_owned())) }
+    extra
+}
+
+priv fn result_of(response: std.json.Value) -> std.json.Value fails { Error } {
+    if response.get_view("error") is .Some(error) {
+        let code = if error.get_view("code") is .Some(code) { code.as_i64() ?? 0 } else { 0 }
+        fail Error.Rpc { code, message: text_field(error, "message") }
+    }
+    let .Some(result) = response.get_view("result") else { fail Error.Malformed("The server sent a response without a result") }
+    result.to_owned()
+}
+
+priv fn notice_of(message: std.json.Value) -> Option<Notice> {
+    match text_field(message, "method") {
+        "notifications/tools/list_changed" => .Some(.ToolsChanged),
+        "notifications/message" => {
+            let params = message.get("params") ?? .Null
+            let data = params.get("data") ?? .Null
+            let text = data.as_str() ?? data.encode()
+            .Some(.Log { level: text_field(params, "level"), logger: text_field(params, "logger"), text })
+        },
+        _ => .None,
+    }
+}

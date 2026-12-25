@@ -1,0 +1,85 @@
+namespace pi_blood.coding_agent.mcp
+
+priv fn tool(name: str, description: str = "", schema: str = r#"{"type":"object"}"#) -> pi_blood.mcp.Tool fails { std.json.Bad } {
+    pi_blood.mcp.Tool { name: name.clone(), description: description.clone(), schema: std.json.Value.parse(schema)? }
+}
+
+priv fn server_config(name: str, choices: str = r#"{"command":"x"}"#) -> ServerConfig fails { BadEntry, std.json.Bad } {
+    parse_server(name, std.json.Value.parse(choices)?, "mcp.json", false)?
+}
+
+test "a tool is named after its server, with a hash where that is not enough" {
+    let config = server_config("dir-ect")?
+    let names = [t.name.clone() for t in name_tools(config, "", [tool("get.it")?, tool("a")?])]
+    assert names == ["mcp__dir_ect__get_it", "mcp__dir_ect__a"]
+    // Both hashes were seen in Pi 1.11.0.
+    let same = [t.name.clone() for t in name_tools(server_config("one")?, "", [tool("a-b")?, tool("a.b")?, tool("c")?])]
+    assert same == ["mcp__one__a_b_307f5d65", "mcp__one__a_b_7c83c98e", "mcp__one__c"]
+    let long = "tttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt"
+    assert name_tools(server_config("one")?, "", [tool(long)?])[0].name == "mcp__one__ttttttttttttttttttttttttttttttttttttttttttttt_2f86820e"
+}
+
+test "a declared tool has properties, and a parameter that providers refuse is found" {
+    let tools = name_tools(server_config("s")?, "", [tool("a")?, tool("b", "", r#"{"type":"object","properties":{"ok.a-b":{},"$x":{}}}"#)?])
+    assert spec_of(tools[0]).parameters == r#"{"type":"object","properties":{}}"#
+    assert refused_parameter(tools[0]).is_none() && refused_parameter(tools[1]) == .Some("$$x")
+}
+
+priv fn content(result: str, temp_dir: str) -> Vec<pi_blood.ai.message.Part> needs { std.sys.Fs, std.sys.Random } fails { std.json.Bad } {
+    result_content(std.json.Value.parse(result)?, "srv", temp_dir)
+}
+
+test "every kind of content reaches the model in order" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        let parts = content(r#"{"content":[
+            {"type":"text","text":"one"},
+            {"type":"resource_link","uri":"a://b","name":"b","mimeType":"text/plain"},
+            {"type":"resource_link","uri":"ui://b","name":"app"},
+            {"type":"image","data":"AAAA","mimeType":"image/png"},
+            {"type":"resource","resource":{"uri":"a://c","text":"inside"}},
+            {"type":"resource","resource":{"uri":"a://z","mimeType":"application/zip","blob":"AAAA"}},
+            {"type":"audio","data":"AAAA","mimeType":"audio/wav"}
+        ]}"#, "/tmp")?
+        assert parts.len() == 3 && parts[1] is .Image { data: "AAAA", mime_type: "image/png" }
+        assert parts[0] is .Text(before) && before == "one\n[Resource a://b, b, text/plain; to read it, use read_mcp_resource with server \"srv\"]"
+        assert parts[2] is .Text(after) && after.starts_with("inside\n[a://z (application/zip, 3 bytes) is saved in /tmp/pi-mcp-") && after.ends_with("[audio content of type audio/wav is left out]")
+        assert std.sys.Fs.list("/tmp")?.len() == 1
+        assert content(r#"{"content":[],"structuredContent":{"k":1}}"#, "/tmp")?[0] is .Text(json) && json == "{\n  \"k\": 1\n}"
+    }
+}
+
+test "a long text loses its middle and is saved whole" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        let long = ""
+        for _ in 0..10_000 { long.push("äb") }
+        let whole = pi_blood.mcp.object([("content", pi_blood.mcp.list([pi_blood.mcp.object([("type", .Str("text")), ("text", .Str(long.clone()))])]))])
+        let parts = result_content(whole, "srv", "/tmp")
+        let .Text(text) = parts[0] else { return }
+        assert text.len() < 21_000 && text.starts_with("äb") && text.contains(" chars truncated…")
+        let path = std.path.join("/tmp", std.sys.Fs.list("/tmp")?[0].name)
+        assert text.ends_with("b\n\n[The whole text is in $path]") && std.sys.Fs.read_text(path)? == long
+    }
+}
+
+test "listed resources name their server and leave out icons and apps" {
+    let page = std.json.Value.parse(r#"{"resources":[{"uri":"a://b","name":"b","icons":[]},{"uri":"a://c","mimeType":"text/html;profile=mcp-app"}]}"#)?
+    let listed = listed_resources(page, "resources", "srv")
+    assert listed.len() == 1 && listed[0].encode() == r#"{"server":"srv","uri":"a://b","name":"b"}"#
+}
+
+test "a search ranks by rare words and is remembered by the conversation" {
+    let tools = name_tools(server_config("git")?, "Source control", [
+        tool("createIssue", "Open an issue\nMore.")?, tool("list_issues", "List issues")?, tool("merge", "Merge a branch into another")?,
+    ])
+    assert [t.remote.clone() for t in search(tools, "create an issue", 8)][0] == "createIssue"
+    assert [t.remote.clone() for t in search(tools, "Branch", 8)] == ["merge"]
+    assert search(tools, "control", 2).len() == 2 && search(tools, "weather", 8).is_empty() && search([], "x", 8).is_empty()
+
+    let call = pi_blood.ai.message.ToolCall { id: "c", name: "tool_search", arguments: .Null }
+    let messages: Vec<pi_blood.ai.message.Message> = [.ToolResult(call.text_result(search_answer(search(tools, "create", 8)), false, 0))]
+    let loaded = loaded_tools(messages)
+    assert loaded.len() == 1 && loaded.contains("mcp__git__createIssue")
+    assert search_answer([]) == "No tool matches."
+}
