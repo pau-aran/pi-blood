@@ -1,0 +1,88 @@
+/// Text that the terminal opens when it is clicked (OSC 8).
+namespace pi_blood.tui
+
+/// Cells of the screen that lead to `url`.
+pub struct LinkSpot { pub row: u64, pub col: u64, pub width: u64, pub url: str }
+
+/// Adds the links among `spans`, which begin at `col` of `row`.
+pub fn note_links(mut spots: Vec<LinkSpot>, spans: [StyledText], row: u64, col: u64) {
+    let at = col
+    for part in spans {
+        let width = columns_of(part.text)
+        if !part.link.is_empty() && width > 0 { spots.push(LinkSpot { row, col: at, width, url: part.link.clone() }) }
+        at += width
+    }
+}
+
+/// Makes `spots` the links of the screen; `before` are those of the last frame.
+pub fn draw_links(mut g: terminal.Grid, before: [LinkSpot], spots: [LinkSpot]) {
+    for spot in before { set_link(mut g, spot, 0) }
+    for spot in spots {
+        let slot = terminal.link_slot(mut g, spot.url)
+        set_link(mut g, spot, slot)
+    }
+}
+
+priv fn set_link(mut g: terminal.Grid, spot: LinkSpot, slot: u64) {
+    if spot.row >= g.rows { return }
+    let a: Vec<u64> = []
+    let b: Vec<u64> = []
+    for col in spot.col..std.num.min(spot.col + spot.width, g.cols) {
+        let cell = terminal.cell(g, col, spot.row)
+        let bare = (cell.a << LINK_BITS) >> LINK_BITS
+        a.push(bare | (slot << (64 - LINK_BITS)))
+        b.push(cell.b)
+    }
+    if a.is_empty() { return }
+    let _ = terminal.put_lanes(mut g, spot.row, spot.col, a.view_of(), b.view_of())
+}
+
+/// How many of a cell's bits, from the top, name its link.
+priv const LINK_BITS: u64 = 64 - ui.tokens.CELL_FLAGS_SHIFT
+
+priv const HEX_DIGITS: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F"]
+
+/// The address of a file for a terminal.
+pub fn file_url(path: str) -> str {
+    let url = "file://"
+    for byte in std.bytes.of_str(path) {
+        let letter = std.text.from_utf8_lossy([byte])
+        let is_plain = ((byte >= '0' && byte <= '9') || (byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z') || "/-_.!~*'();:@&=+$,[]".contains(letter))
+        url.push(if is_plain { letter } else { "%${HEX_DIGITS[(byte >> 4).to_u64()]}${HEX_DIGITS[(byte & 15).to_u64()]}" })
+    }
+    url
+}
+
+/// Whether `address` is one that a terminal opens as it is.
+pub fn is_web_address(address: str) -> bool {
+    let lower = std.text.ascii_lower_str(address)
+    lower.starts_with("http:") || lower.starts_with("https:") || lower.starts_with("mailto:") || lower.starts_with("file:")
+}
+
+/// What the links of a Markdown text may lead to that is no web address: files, mostly.
+pub fn linked_files(text: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for opener in ["](", "]: "] {
+        let pieces = text.split(opener)
+        for i in 1..pieces.len() {
+            let rest = pieces[i].trim_start()
+            let target = word_of(rest, if rest.starts_with("<") { '>' } else if opener == "](" { ')' } else { ' ' })
+            if !target.is_empty() && !is_web_address(target) && !found.contains(target) { found.push(target) }
+        }
+    }
+    found
+}
+
+/// The start of `text` up to `end`: a space, the bracket that closes the text, or `>` after a `<`.
+priv fn word_of(text: str, end: u8) -> str {
+    let from: u64 = if end == '>' { 1 } else { 0 }
+    let depth: u64 = 0
+    let at = from
+    for byte in std.bytes.of_str(text[from..]) {
+        if byte < ' ' || (byte == ' ' && end != '>') || (byte == end && depth == 0) { break }
+        if end == ')' && byte == '(' { depth += 1 }
+        if end == ')' && byte == ')' { depth -= 1 }
+        at += 1
+    }
+    text[from..at].clone()
+}

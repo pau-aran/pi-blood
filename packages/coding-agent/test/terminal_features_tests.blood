@@ -1,0 +1,93 @@
+namespace pi_blood.coding_agent.interactive
+
+test "links and true color are for terminals known to have them" {
+    let cases: Vec<(str, str, bool, bool)> = [
+        ("TERM", "xterm-256color", false, false), ("COLORTERM", "TrueColor", false, true), ("TERM", "xterm-direct", false, true),
+        ("KITTY_WINDOW_ID", "1", true, true), ("TERM", "xterm-ghostty", true, true), ("TERM_PROGRAM", "iTerm.app", true, true),
+        ("WT_SESSION", "x", true, true), ("TERM", "alacritty", true, true), ("TERM_PROGRAM", "Apple_Terminal", false, false),
+        ("TERM", "screen-256color", false, false), ("TERMINAL_EMULATOR", "JetBrains-JediTerm", false, true),
+    ]
+    for (name, value, links, true_color) in cases {
+        let known = known_features({ asked => if asked == name { value.clone() } else { "" } })
+        assert known == Known { links, true_color }
+    }
+    // Only tmux itself knows whether it passes links on, whatever is around it.
+    let inside = known_features({ asked => match asked { "TMUX" => "/tmp/x", "KITTY_WINDOW_ID" => "1", _ => "" } })
+    assert inside == Known { asks_tmux: true }
+}
+
+test "the settings of the terminal go before the environment, and that before what is known of it" {
+    provide { std.sys.Host } {
+        let cases: Vec<(str, str, bool, Option<bool>)> = [
+            ("{}", "", true, .Some(true)),
+            ("{}", "0", false, .Some(false)),
+            ("{\"terminal\":{\"hyperlinks\":true,\"trueColor\":\"auto\"}}", "0", true, .Some(false)),
+            ("{\"terminal\":{\"hyperlinks\":\"auto\",\"trueColor\":false}}", "1", true, .Some(false)),
+            ("{\"terminal\":{\"hyperlinks\":false,\"trueColor\":true}}", "auto", false, .Some(true)),
+        ]
+        let dir = std.r#test.TempDir.with_prefix("features")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for (json, variable, links, true_color) in cases {
+            let env = std.sys.EnvMap.from([("TERM", "xterm-kitty"), ("KITTY_WINDOW_ID", "1"), ("PI_HYPERLINKS", variable.clone()), ("PI_TRUE_COLOR", variable.clone())])?
+            std.sys.write_text(std.path.join(dir.path(), "settings.json"), json)?
+            let settings = pi_blood.coding_agent.settings.load_settings(dir.path(), dir.path(), "/", .None)
+            let features = provide { std.sys.Env.Fixed(env.clone()) } { features_of(settings) }
+            assert features == Features { links, true_color }
+        }
+    }
+}
+
+test "what a terminal says of itself does not change what was chosen for it" {
+    for (chosen, depth) in [(Option<bool>.Some(false), terminal.ColorDepth.C256), (.Some(true), .Truecolor), (.None, .Truecolor)] {
+        let caps = terminal.caps_for("xterm-256color", "", .None, .None)
+        let features = Features { links: true, true_color: chosen }
+        follow_features(mut caps, features)
+        assert caps.osc8 && has_features(caps, features)
+        let _ = caps.apply_event(.Truecolor)
+        assert caps.color == depth && caps.osc8 && has_features(caps, features)
+    }
+}
+
+test "a link to a file that is there leads to it, and others show where they would" {
+    provide { std.sys.Host } {
+        let kept = std.r#test.TempDir.with_prefix("links")?
+        defer std.r#test.TempDir.close_quiet(move kept)
+        let dir = kept.path().clone()
+        std.sys.write_text(std.path.join(dir, "a b.blood"), "x")?
+        let s = new_view_state(dir, "test-model")
+        s.startup = .Quiet
+        s.features = Features { links: true }
+        s.transcript.push(Entry { kind: .Assistant, text: "[one](<a b.blood:3>) [two](gone.blood) [web](https://a.example/x)" })
+        find_linked_files(mut s)
+        let app = tui.TestApp.new<Update>(80, 20)
+        let _ = app.draw { mut v => draw_view(mut s, mut v) }
+        assert app.row(1).trim_end() == " one two (gone.blood) web"
+        let places = [(spot.row, spot.col, spot.width, spot.url.clone()) for spot in s.links]
+        assert places == [(1, 1, 3, "file://$dir/a%20b.blood"), (1, 22, 3, "https://a.example/x")]
+        s.shows_addresses = true
+        rewrap(mut s)
+        let _ = app.draw { mut v => draw_view(mut s, mut v) }
+        assert app.row(1).trim_end() == " one (a b.blood:3) two (gone.blood) web (https://a.example/x)"
+        s.features = Features {}
+        rewrap(mut s)
+        let _ = app.draw { mut v => draw_view(mut s, mut v) }
+        assert app.row(1).trim_end() == " one (a b.blood:3) two (gone.blood) web (https://a.example/x)" && s.links.is_empty()
+    }
+}
+
+test "the path of a tool leads to the file" {
+    let s = new_view_state("/work", "test-model")
+    s.startup = .Quiet
+    s.features = Features { links: true }
+    let call = pi_blood.ai.message.ToolCall { id: "1", name: "read", arguments: std.json.Value.parse("{\"path\":\"src/a.blood\"}")? }
+    s.transcript.push(Entry { kind: .ToolOk, text: "x", call: .Some(call) })
+    let app = tui.TestApp.new<Update>(80, 20)
+    let _ = app.draw { mut v => draw_view(mut s, mut v) }
+    assert s.links.len() == 1 && s.links[0].url == "file:///work/src/a.blood" && s.links[0].col == 6 && s.links[0].width == 11
+}
+
+test "the line that follows a file is not part of its name" {
+    for (target, path) in [("a.ts", "a.ts"), ("a.ts:12", "a.ts"), ("a.ts:12:3", "a.ts"), ("a.ts#L12", "a.ts"), ("a.ts#L1-L9", "a.ts"), ("a.ts#top", "a.ts#top"), ("a:b", "a:b")] {
+        assert without_line(target) == path
+    }
+}
