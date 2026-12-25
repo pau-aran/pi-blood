@@ -1,9 +1,66 @@
-/// Providers whose address is the user's own, from the environment.
+/// Providers whose address is the user's own, or that sign in without a key.
 namespace pi_blood.ai.provider
 
-/// `model` with the address that the environment has for it. Most models have theirs already.
-pub fn configured(model: Model) -> Model needs { std.sys.Env } fails { SetupError } {
-    if model.provider == "azure" { azure_endpoint(model)? } else { model.clone() }
+/// `model` with the address that the environment and the key have for it. Most models have theirs already.
+pub fn configured(model: Model, key: str) -> Model needs { std.sys.Env } fails { SetupError } {
+    match model.provider {
+        "azure" => azure_endpoint(model)?,
+        "google-vertex" => vertex_endpoint(model, key)?,
+        _ => model.clone(),
+    }
+}
+
+/// What a provider can use in place of a key.
+priv fn ambient_key(provider: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { SetupError } {
+    if provider == "google-vertex" { google_credential()? } else { .None }
+}
+
+/// Whether a key is really a file of Google's Application Default Credentials.
+pub fn is_google_credential(key: str) -> bool { key.trim().starts_with("{") }
+
+/// The credential that Google's own tools would find:
+/// https://cloud.google.com/docs/authentication/application-default-credentials
+priv fn google_credential() -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { SetupError } {
+    let chosen = std.sys.Env.var_non_empty("GOOGLE_APPLICATION_CREDENTIALS")
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    let path = chosen.clone() ?? "${std.sys.Env.var_non_empty("CLOUDSDK_CONFIG") ?? "$home/.config/gcloud"}/application_default_credentials.json"
+    let text = std.sys.Fs.read_text(path) catch {
+        _ => {
+            if chosen.is_none() { return .None }
+            fail SetupError { message: "GOOGLE_APPLICATION_CREDENTIALS names $path, which cannot be read" }
+        },
+    }
+    let _ = vertex_place()?
+    let kind = std.json.Cursor.new(text).str_or("type", "") ?? ""
+    // A service account signs with RSA, which Blood's std does not have.
+    if kind != "authorized_user" { fail SetupError { message: "google-vertex cannot use the credential of type \"$kind\" in $path; run gcloud auth application-default login, or set GOOGLE_CLOUD_API_KEY" } }
+    .Some(text)
+}
+
+/// The project and the location.
+priv fn vertex_place() -> (str, str) needs { std.sys.Env } fails { SetupError } {
+    let project = std.sys.Env.var_non_empty("GOOGLE_CLOUD_PROJECT") ?? std.sys.Env.var_non_empty("GCLOUD_PROJECT") ?? ""
+    let location = std.sys.Env.var_non_empty("GOOGLE_CLOUD_LOCATION") ?? ""
+    if project.is_empty() || location.is_empty() { fail SetupError { message: "google-vertex without a key needs GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION" } }
+    (project, location)
+}
+
+/// A key says which project it is for.
+priv fn vertex_endpoint(model: Model, key: str) -> Model needs { std.sys.Env } fails { SetupError } {
+    let own = model.base_url
+    if !is_google_credential(key) {
+        let host = if own.is_empty() { "https://aiplatform.googleapis.com" } else { own.clone() }
+        return Model { base_url: "$host/v1/publishers/google", ..model.clone() }
+    }
+    let (project, location) = vertex_place()?
+    let host = if !own.is_empty() { own.clone() } else {
+        match location {
+            "global" => "https://aiplatform.googleapis.com",
+            "us" | "eu" => "https://aiplatform.$location.rep.googleapis.com",
+            _ => "https://$location-aiplatform.googleapis.com",
+        }
+    }
+    Model { base_url: "$host/v1/projects/$project/locations/$location/publishers/google", ..model.clone() }
 }
 
 /// Pi's docs/providers.md describes the variables.

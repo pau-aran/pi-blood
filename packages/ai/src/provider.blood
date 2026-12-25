@@ -65,6 +65,7 @@ pub fn stream(
     let reply = match request.model.api {
         "anthropic-messages" => pi_blood.ai.anthropic.stream(request, on_event)?,
         "google-generative-ai" => pi_blood.ai.google.stream(request, on_event)?,
+        "google-vertex" => pi_blood.ai.google_vertex.stream(request, on_event)?,
         "mistral-conversations" => pi_blood.ai.mistral.stream(request, on_event)?,
         "openai-completions" => pi_blood.ai.openai_completions.stream(request, on_event)?,
         "openai-responses" | "azure-openai-responses" => pi_blood.ai.openai.stream(request, on_event)?,
@@ -226,16 +227,10 @@ pub fn exchange(
     on_sse: http.SseEvent -> bool fails E,
 ) needs { http.Client } fails { Failure, E } {
     let name = request.model.provider.clone()
-    let timeout = http.ClientTimeout { headers_ms: request.timeout_ms, idle_ms: request.timeout_ms, ..http.ClientTimeout.streaming() }
     let query = if request.model.query.is_empty() { "" } else { "?${request.model.query}" }
-    let post = http.ClientRequest.post("${request.model.base_url}$path$query").with_json_body(body).with_timeout(timeout)
     let all = headers.clone()
     for header in request.model.headers { all.push(header.clone()) }
-    for (header, value) in all {
-        post = post.with_header(header, value) catch {
-            _ => fail Failure { stop: .Error, error: "the $header header for $name has a character that a header cannot carry" },
-        }
-    }
+    let post = prepared(request, http.ClientRequest.post("${request.model.base_url}$path$query").with_json_body(body), all)?
     let opened = http.Client.open(post) catch { e => fail client_failure(e) }
     let (status, reply_headers, handle) = http.OpenedResponse.into_parts(move opened)
     defer http.Client.close_body_quiet(move handle)
@@ -246,6 +241,25 @@ pub fn exchange(
         let chunk = http.Client.read_body(mut handle, 16_384) catch { e => fail client_failure(e) }
         done = read_events(name, mut sse, chunk.data, on_sse)? || chunk.done
     }
+}
+
+/// The status and body of a small reply that `request` needs first, such as to a sign-in. The model's
+/// own headers are not sent.
+pub fn fetch(request: Request, move ask: http.ClientRequest, headers: Vec<(str, str)>) -> (u16, str) needs { http.Client } fails { Failure } {
+    let whole = prepared(request, move ask, headers)?
+    let reply = http.Client.execute(whole) catch { e => fail client_failure(e) }
+    (reply.status, std.text.from_utf8_lossy(reply.body))
+}
+
+priv fn prepared(request: Request, move ask: http.ClientRequest, headers: Vec<(str, str)>) -> http.ClientRequest fails { Failure } {
+    let timeout = http.ClientTimeout { headers_ms: request.timeout_ms, idle_ms: request.timeout_ms, ..http.ClientTimeout.streaming() }
+    let out = ask.with_timeout(timeout)
+    for (header, value) in headers {
+        out = out.with_header(header, value) catch {
+            _ => fail Failure { stop: .Error, error: "the $header header for ${request.model.provider} has a character that a header cannot carry" },
+        }
+    }
+    out
 }
 
 /// Whether `on_sse` has seen enough.

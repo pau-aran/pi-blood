@@ -67,6 +67,8 @@ milestone is done when every documented item in its pages has a test or is liste
 - `models.json`: image and decision models and their overrides, which only `codemode` can call; `oauth`; `inputLimits`, as
   images are not resized; `promptCache`, as caches are not kept warm; and `cost.imageOutput`.
 - Virtual models, `refreshModels` and custom streaming, which extensions register.
+- Vertex AI with a service account, workload identity or the metadata server. A service account signs with
+  RSA, and Blood has no RSA signing. An API key and a `gcloud` sign-in work.
 
 ### Left out of milestone 11
 
