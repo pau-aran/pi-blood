@@ -19,33 +19,58 @@ pub fn ancestors(cwd: str) -> Vec<str> {
     dirs
 }
 
-/// The agent directory's context file, then one per directory from the filesystem root down to `cwd`.
+/// The agent directory's context file, then one per directory from the filesystem root down to `cwd`. No
+/// file counts twice, under whatever names it is found.
 pub fn load_context(agent_dir: str, cwd: str) -> Context needs { std.sys.Fs } {
     let context = Context { files: [], warnings: [] }
-    let dirs = ancestors(cwd)
-    dirs.push(std.path.normalize(agent_dir))
-    dirs.reverse()
     let seen = Set.new<str>()
-    for dir in dirs {
-        if seen.insert(dir.clone()) { add_context_file(dir, mut context) }
+    if context_file(std.path.normalize(agent_dir), mut context) is .Some(file) {
+        seen.insert(resolved(file.path))
+        context.files.push(file)
     }
+    let shadowed = shadowed_file(cwd, mut context)
+    let nearest: Vec<ContextFile> = []
+    for dir in ancestors(cwd) {
+        let .Some(file) = context_file(dir, mut context) else { continue }
+        // The place of the file counts here, not where a link leads.
+        if std.path.join(resolved(dir), std.path.file_name(file.path) ?? "") == shadowed { continue }
+        if seen.insert(resolved(file.path)) { nearest.push(file) }
+    }
+    nearest.reverse()
+    context.files.append_move(nearest)
     context
 }
 
-priv fn add_context_file(dir: str, mut context: Context) needs { std.sys.Fs } {
+priv fn context_file(dir: str, mut context: Context) -> Option<ContextFile> needs { std.sys.Fs } {
     for name in CONTEXT_FILE_NAMES {
         let path = std.path.join(dir, name)
-        if !(try std.sys.Fs.exists(path)).ok().unwrap_or(false) { continue }
+        let .Ok(info) = try std.sys.Fs.stat(resolved(path)) else { continue }
+        if !(info.kind is .File) { continue }
         try {
-            let text = std.sys.Fs.read_text(path)?
-            context.files.push(ContextFile { path, text })
+            let text = std.text.from_utf8_lossy(std.sys.Fs.read(path)?)
+            return .Some(ContextFile { path, text: pi_blood.coding_agent.settings.without_mark(text) })
         } catch {
             std.sys.IoError { .. } => context.warnings.push("cannot read context file $path"),
-            std.Malformed { .. } => context.warnings.push("context file $path is not UTF-8"),
         }
-        break
     }
+    .None
 }
+
+/// A linked worktree inside its own repository has a copy of the file that the repository has at its
+/// root. This is the path of the latter, which then does not count; else empty.
+priv fn shadowed_file(cwd: str, mut context: Context) -> str needs { std.sys.Fs } {
+    let .Some(head) = pi_blood.coding_agent.git.head_of(cwd) else { return "" }
+    let common = resolved(head.common)
+    let root = std.path.parent(common) ?? return ""
+    let worktree = resolved(head.repository)
+    if worktree == root || !ancestors(worktree).contains(root) { return "" }
+    // A bare repository and the one around a submodule have nothing checked out there from the same place.
+    if resolved(std.path.join(root, ".git")) != common { return "" }
+    let own = context_file(worktree, mut context)
+    if own is .Some(file) { std.path.join(root, std.path.file_name(file.path) ?? "") } else { "" }
+}
+
+priv fn resolved(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.resolve(path) ?? path.clone() }
 
 priv const PREAMBLE: str = "You are pi-blood, a coding agent working in the user's terminal. Help with their task by reading and changing files and running commands."
 
