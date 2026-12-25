@@ -56,10 +56,13 @@ In a terminal, `pi_blood` opens the interactive view and asks the prompt, if the
 | Alt-Up | Put prompts that are still waiting back in the editor; cancelling does that too |
 | Shift-Enter, Ctrl-J | New line |
 | Up, Down | Move, and past the first or last line go through the prompts sent before |
+| Tab | Complete the command or path before the cursor |
 | Escape | Cancel the turn and kill the running command |
 | Ctrl-C | Clear the editor, or cancel if it is empty; twice in a row exits |
 | Ctrl-D | Exit when the editor is empty |
 | Ctrl-X | Copy the last reply |
+| Ctrl-L | Choose a model; Ctrl-P and Ctrl-Shift-P go to the next and the previous one |
+| Shift-Tab | Next thinking level, which the color of the editor's border shows |
 | Page Up, Page Down, mouse wheel | Scroll; Ctrl-Home and Ctrl-End go to the ends, Ctrl-Up and Ctrl-Down to a prompt |
 
 The keys, their action names and `keybindings.json` in the agent directory follow
@@ -67,11 +70,16 @@ The keys, their action names and `keybindings.json` in the agent directory follo
 with the editor's word, delete, yank and undo keys. A value replaces the default, and an empty list turns
 the action off. Mistakes in the file are reported at startup.
 
+Typing `/` lists the commands, and `@` searches the files of the directory, without those that `.gitignore`
+names. Up, Down and Tab or Enter choose, and Escape closes the list. `autocompleteMaxVisible` in the settings is
+its height, from 3 to 20.
+
 A line that starts with `/` is a command:
 
 | Command | Action |
 |---|---|
-| `/model <provider/model>` | Switch to a model |
+| `/model [provider/model]` | Switch to a model, or choose from those that have a key |
+| `/thinking [level]` | Set how much the model thinks, or choose from the levels it has |
 | `/new` | Start a new session, cancelling the turn |
 | `/name [name]` | Name the session, or show its name |
 | `/session` | Show the session's file, id, messages, tokens and cost |
@@ -84,6 +92,9 @@ A line that starts with `/` is a command:
 | `/hotkeys` | Show the keyboard shortcuts |
 | `/quit` | Exit |
 | `/skill:name [text]`, `/template [text]` | Send the skill's or the prompt template's text |
+
+In a list, typing narrows it down, Enter chooses and Escape closes it. In the lists of models and thinking levels
+Ctrl-S also makes the choice the default of new sessions.
 
 The other commands wait for a running turn to end. A line that starts with `!` is a shell command, whose output the
 model gets to see; with `!!` it does not. Copying uses `pbcopy`, `wl-copy`, `xclip` or `xsel`. Over SSH,
@@ -116,10 +127,18 @@ and events come out as JSON lines on stdout, in the format of
 (echo '{"type":"prompt","message":"Hello"}'; sleep 20) | ./pi_blood --mode rpc --no-session
 ```
 
-It serves `prompt`, `steer`, `follow_up`, `abort`, `new_session`, `compact`, `set_model`,
-`set_session_name`, `get_state`, `get_messages`, `get_last_assistant_text`, `get_session_stats`, `bash` and
-`abort_bash`. Any other command is answered with an error, and so is a prompt with images. During a run,
-`set_model` and `set_session_name` take effect when it ends. Closing stdin, or SIGTERM, cancels
+It serves these commands of [Pi's list](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/rpc-commands.md),
+and answers any other with an error:
+
+- `prompt`, `steer`, `follow_up`, `abort`, `clear_queue`, `compact`
+- `set_model`
+- `get_state`, `get_messages`, `get_last_assistant_text`, `get_session_stats`
+- `new_session`, `switch_session`, `fork`, `clone`, `set_session_name`
+- `get_fork_messages`, `get_entries`, `get_tree`, `export_html`
+- `bash`, `abort_bash`
+
+A prompt with images is refused. During a run, `set_model` and `set_session_name` take effect when it ends, and so
+do queries for entries when the session is not saved. Closing stdin, or SIGTERM, cancels
 what is running, kills its processes and exits. A second signal exits at once.
 
 A prompt that starts with `/name` is replaced by the prompt template `name.md` from `.pi/prompts` in a trusted
@@ -180,6 +199,7 @@ signing in with OAuth, `auth`, and `/mcp`.
 | `-xt`, `--exclude-tools <list>` | Turn these tools off; `*` works here too |
 | `-nbt`, `--no-builtin-tools` | Start from no built-in tools; `--tools` can add some |
 | `-nt`, `--no-tools` | No tools, except those `--tools` names |
+| `--thinking <level>` | Think at `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`, or the closest the model has; `--model name:high` does it too |
 | `--use-theme <name>` | Theme of the interactive view for this run, or `light/dark` with the names of two |
 | `--skill <path>` | Also load this skill file or directory. Repeatable |
 | `-ns`, `--no-skills` | Load only the skills of `--skill` |
