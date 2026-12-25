@@ -1,0 +1,224 @@
+/// Where to cut a session for a compaction, and how full its context is, both counted as Pi does.
+namespace pi_blood.coding_agent.session
+
+/// What an entry of the context means for a compaction.
+struct Piece {
+    /// Index of the entry.
+    entry: u64,
+    tokens: u64,
+    role: str,
+    /// Has a place in the conversation.
+    shown: bool,
+    /// Would have one, but an edit took it out.
+    omitted: bool,
+}
+
+/// What a compaction would summarize, as indices of entries, and the id of the first entry to keep.
+/// `opening` is the first part of a turn that is too long to keep whole.
+pub struct Cut { pub history: Vec<u64>, pub opening: Vec<u64>, pub first_kept: str }
+
+/// `.None` when there is nothing to summarize, or nothing new since the last compaction.
+pub fn Session.cut(s: Session, keep_tokens: u64) -> Option<Cut> fails { pi_blood.coding_agent.message_json.BadMessage } {
+    let path = branch(s.entries, s.leaf)
+    if path.is_empty() || s.entries[path[path.len() - 1]].kind == "compaction" { return .None }
+    let selected = uncompacted(s.entries, path)
+    if s.entries[selected[0]].kind == "compaction" { selected = selected[1..].to_vec() }
+    let pieces = s.pieces(selected)?
+    let kept = first_kept(pieces, keep_tokens)
+    if kept >= pieces.len() { return .None }
+    let start = kept
+    while start > 0 && !pieces[start].starts_turn() { start -= 1 }
+    if !pieces[start].starts_turn() { start = kept }
+    let history = [piece.entry for piece in pieces[..start] if piece.is_said()]
+    let opening = [piece.entry for piece in pieces[start..kept] if piece.is_said()]
+    if history.is_empty() && opening.is_empty() { return .None }
+    .Some(Cut { history, opening, first_kept: s.entries[pieces[kept].entry].id.clone() })
+}
+
+fn Piece.starts_turn(p: Piece) -> bool { p.role is "user" | "bashExecution" | "custom" | "branchSummary" }
+
+/// Part of the conversation, not of the system prompt.
+fn Piece.is_said(p: Piece) -> bool { p.shown && p.role != "system" }
+
+/// Index of the first piece to keep, so that the kept ones have about `keep_tokens`. Tool results stay
+/// with their call. Entries that say nothing stay with what follows them.
+fn first_kept(pieces: [Piece], keep_tokens: u64) -> u64 {
+    let cuts = [i for i in 0..pieces.len() if pieces[i].role == "assistant" || pieces[i].starts_turn()]
+    if cuts.is_empty() { return 0 }
+    let at = cuts[0]
+    let total: u64 = 0
+    for from_end in 0..pieces.len() {
+        let i = pieces.len() - 1 - from_end
+        total += pieces[i].tokens
+        if pieces[i].tokens == 0 || total < keep_tokens { continue }
+        at = cuts[cuts.len() - 1]
+        for cut in cuts { if cut >= i { at = cut; break } }
+        // When only a failed attempt follows, what is to be kept is still to come.
+        let rest = pieces[at + 1..]
+        if rest.any({ piece => piece.omitted }) && !rest.any({ piece => piece.shown }) { at += 1 }
+        break
+    }
+    while at > 0 && !pieces[at - 1].shown { at -= 1 }
+    at
+}
+
+fn Session.pieces(s: Session, selected: Vec<u64>) -> Vec<Piece> fails { pi_blood.coding_agent.message_json.BadMessage } {
+    let values = s.message_values(selected)?
+    let next: u64 = 0
+    let pieces: Vec<Piece> = []
+    for entry in selected {
+        let piece = Piece { entry, tokens: 0, role: "", shown: false, omitted: entry_message(s.entries[entry])?.is_some() }
+        if next < values.len() && values[next].entry == entry {
+            piece = Piece { entry, tokens: estimate(values[next].value), role: text_at(values[next].value, "role") ?? "", shown: true, omitted: false }
+            next += 1
+        }
+        pieces.push(piece)
+    }
+    pieces
+}
+
+/// The newest of `entries` with a message to summarize, as many as `budget` tokens allow. An older summary
+/// may go over that a little, because it stands for a lot. Tool results are left out.
+pub fn Session.newest(s: Session, entries: Vec<u64>, budget: u64) -> Vec<u64> fails { pi_blood.coding_agent.message_json.BadMessage } {
+    let found: Vec<u64> = []
+    let used: u64 = 0
+    let pieces = s.pieces(entries)?
+    pieces.reverse()
+    for piece in pieces {
+        if !piece.is_said() || piece.role == "toolResult" { continue }
+        let fits = budget == 0 || used + piece.tokens <= budget
+        if !fits && !(piece.role is "branchSummary" | "compactionSummary" && used * 10 < budget * 9) { break }
+        found.push(piece.entry)
+        used += piece.tokens
+        if !fits { break }
+    }
+    found.reverse()
+    found
+}
+
+/// About how many tokens the context has: what the last reply reports and an estimate of what follows
+/// it. If the context has changed since that reply, all of it is estimated.
+pub fn Session.context_tokens(s: Session) -> u64 fails { pi_blood.coding_agent.message_json.BadMessage } {
+    let path = branch(s.entries, s.leaf)
+    let changed = last_change(s.entries, path)
+    let values = s.message_values(uncompacted(s.entries, path))?
+    let later: u64 = 0
+    let at = values.len()
+    while at > 0 {
+        at -= 1
+        let used = reported(values[at].value)
+        if used > 0 {
+            if changed is .Some(last) && values[at].entry <= last { break }
+            return used + later
+        }
+        later += estimate(values[at].value)
+    }
+    s.estimated_tokens()?
+}
+
+/// `context_tokens` without a look at what replies report.
+pub fn Session.estimated_tokens(s: Session) -> u64 fails { pi_blood.coding_agent.message_json.BadMessage } {
+    let total = if s.told().whole(.Null) is .Some(system) { estimate(system) } else { 0 }
+    for item in s.message_values(uncompacted(s.entries, branch(s.entries, s.leaf)))? {
+        if text_at(item.value, "role") != .Some("system") { total += estimate(item.value) }
+    }
+    total
+}
+
+/// Index of the last entry of `path` that changed what the context held before.
+fn last_change(entries: Vec<Entry>, path: Vec<u64>) -> Option<u64> {
+    let last: Option<u64> = .None
+    for i in path { if entries[i].kind is "compaction" | "context_edit" { last = .Some(i) } }
+    last
+}
+
+/// Whether the branch has a compaction with no reply behind it that says how much context there is now.
+pub fn Session.is_unmeasured(s: Session) -> bool {
+    let unmeasured = false
+    for i in branch(s.entries, s.leaf) {
+        if s.entries[i].kind == "compaction" { unmeasured = true }
+        if s.entries[i].value.get_view("message") is .Some(message) && reported(message) > 0 { unmeasured = false }
+    }
+    unmeasured
+}
+
+/// Whether the context was compacted after the last reply.
+pub fn Session.is_reply_compacted(s: Session) -> bool {
+    let compacted = false
+    for i in branch(s.entries, s.leaf) {
+        if s.entries[i].kind == "compaction" { compacted = true }
+        if s.is_reply(i) { compacted = false }
+    }
+    compacted
+}
+
+/// Whether a `context_edit` is among what the model gets.
+pub fn Session.is_edited(s: Session) -> bool {
+    uncompacted(s.entries, branch(s.entries, s.leaf)).any({ i => s.entries[i].kind == "context_edit" })
+}
+
+/// The last reply and the results of its tools, as ids of entries.
+pub fn Session.last_attempt(s: Session) -> Vec<str> {
+    let ids: Vec<str> = []
+    for i in branch(s.entries, s.leaf) {
+        if s.is_reply(i) { ids = [s.entries[i].id.clone()]; continue }
+        let message = s.entries[i].value.get_view("message") ?? continue
+        if !ids.is_empty() && text_at(message, "role") == .Some("toolResult") { ids.push(s.entries[i].id.clone()) }
+    }
+    ids
+}
+
+fn Session.is_reply(s: Session, i: u64) -> bool {
+    let message = s.entries[i].value.get_view("message") ?? return false
+    text_at(message, "role") == .Some("assistant")
+}
+
+/// Takes the message of entry `target` out of the context; the file keeps it.
+pub fn Session.append_omission(mut s: Session, target: str) -> str
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    let o = std.json.object()
+    o.push("targetId", .Str(target.clone()))
+    o.push("replacement", .Null)
+    append(mut s, "context_edit", o)?
+}
+
+/// What a reply that ended well says of its context.
+fn reported(message: std.json.Value) -> u64 {
+    if text_at(message, "role") != .Some("assistant") || (text_at(message, "stopReason") ?? "") is "error" | "aborted" { return 0 }
+    let usage = message.get_view("usage") ?? return 0
+    pi_blood.coding_agent.message_json.usage_from(usage).total_tokens()
+}
+
+/// About four characters per token.
+fn estimate(message: std.json.Value) -> u64 {
+    let units = match text_at(message, "role") ?? "" {
+        "system" => return pi_blood.coding_agent.system_messages.estimate_tokens(message),
+        "bashExecution" => {
+            if message.get_view("excludeFromContext").and_then({ move flag => flag.as_bool() }) == .Some(true) { return 0 }
+            units_at(message, "command") + units_at(message, "output")
+        },
+        "branchSummary" | "compactionSummary" => units_at(message, "summary"),
+        _ => content_units(message.get_view("content") ?? return 0),
+    }
+    (units + 3) / 4
+}
+
+fn content_units(content: std.json.Value) -> u64 {
+    if content.as_str() is .Some(text) { return pi_blood.coding_agent.compaction.text_units(text) }
+    let units: u64 = 0
+    for i in 0..content.len() {
+        let block = content.at_view(i) ?? continue
+        units += match text_at(block, "type") ?? "" {
+            "text" => units_at(block, "text"),
+            "thinking" => units_at(block, "thinking"),
+            "image" => pi_blood.coding_agent.compaction.IMAGE_UNITS,
+            "toolCall" => units_at(block, "name") + pi_blood.coding_agent.compaction.text_units((block.get("arguments") ?? .Null).encode()),
+            _ => 0,
+        }
+    }
+    units
+}
+
+fn units_at(v: std.json.Value, name: str) -> u64 { pi_blood.coding_agent.compaction.text_units(text_at(v, name) ?? "") }

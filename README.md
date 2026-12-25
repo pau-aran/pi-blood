@@ -135,7 +135,9 @@ with the editor's word, delete, yank and undo keys. A value replaces the default
 the action off. Mistakes in the file are reported at startup and by `/reload`.
 
 Typing `/` lists the commands, and `@` searches the files of the directory, without those that `.gitignore`
-names. Up, Down and Tab or Enter choose, and Escape closes the list. `autocompleteMaxVisible` in the settings is
+names. Up, Down and Tab or Enter choose, and Escape closes the list. Enter also sends a command that it completes,
+and the arguments of `/model` and `/thinking` are completed too. The `@` goes when a file is chosen, and a path with
+spaces gets quotes. What starts with `/` but is no command is sent as a prompt. `autocompleteMaxVisible` in the settings is
 its height, from 3 to 20.
 
 A line that starts with `/` is a command:
@@ -183,7 +185,9 @@ below with the reason. `quietStartup` set to `true` hides all but those, and `"h
 keys without the lists. A settings or key file that cannot be read, a theme that does not exist and a project
 that is not trusted are told of in the conversation. Prompts and tool results sit on tinted panels. A command is
 shown as `$ command` with how long it took; a file that was read shows only its path until full output is
-on, and an edit shows its diff. A fenced code block keeps its fences and is colored when it names a language. The editor is
+on, and an edit shows its diff. Replies, prompts and thoughts are laid out as Markdown,
+with framed tables, and a code block keeps its fences and is colored by the rules of the language it names; a language
+without rules has one color. The editor is
 between two rules in the color of the thinking level. While the model works, waits to retry or compacts, a sign
 turns on the upper one beside what goes on. Below, one row shows the directory and the next the tokens sent (`↑`), received (`↓`), read
 from the cache (`R`) and written to it (`W`), the cost, and how full the context is, with the model and

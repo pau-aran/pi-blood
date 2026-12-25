@@ -39,28 +39,6 @@ pub fn additions_of(cards: Vec<pi_blood.coding_agent.extensions.Card>) -> Additi
     all
 }
 
-/// What the system prompt is made of besides the tools.
-struct PromptParts {
-    files: Vec<pi_blood.coding_agent.context.ContextFile>,
-    skills: Vec<pi_blood.coding_agent.skills.Skill>,
-    date: str,
-    custom: Option<str>,
-    append: Option<str>,
-}
-
-/// A tool of an extension is listed with its own line, or not at all.
-fn PromptParts.prompt(parts: PromptParts, enabled: Vec<pi_blood.ai.message.ToolSpec>, owned: Vec<pi_blood.coding_agent.extensions.Owned>, cwd: str) -> str {
-    let listed: Vec<pi_blood.ai.message.ToolSpec> = []
-    let guidelines: Vec<str> = []
-    for spec in enabled {
-        if owner_of(owned, spec.name) is .Some(owner) {
-            if !owner.tool.snippet.is_empty() { listed.push(pi_blood.ai.message.ToolSpec { description: owner.tool.snippet.clone(), ..spec.clone() }) }
-            for line in owner.tool.guidelines { if !guidelines.contains(line) { guidelines.push(line.clone()) } }
-        } else { listed.push(spec.clone()) }
-    }
-    pi_blood.coding_agent.context.system_prompt(listed.view_of(), parts.files.view_of(), parts.skills.view_of(), parts.date, cwd, parts.custom, parts.append, guidelines)
-}
-
 /// The names of the tools to start with. Those of extensions count as built in for `--tools` and `--exclude-tools`, but
 /// `--no-builtin-tools` leaves them.
 priv fn starting_tools(options: StartOptions, usual: Vec<str>) -> Vec<str> fails { ConversationError } {
@@ -118,7 +96,7 @@ fn Conversation.facts(c: Conversation) -> pi_blood.coding_agent.extensions.Facts
         cwd: c.cwd.clone(), trusted: c.settings.trusted, session_id: c.session.id.clone(), session_file: c.session.file() ?? "",
         session_name: c.session.name() ?? "", leaf: c.session.leaf.clone() ?? "", entries: [entry.value.clone() for entry in c.session.entries],
         model: pi_blood.coding_agent.registry.model_value(c.model), models: [pi_blood.coding_agent.registry.model_value(model) for model in c.registry.available()],
-        thinking: c.thinking.name(), active_tools: [tool.name.clone() for tool in c.tools], tools, commands: c.commands(), system_prompt: c.forced_system.clone() ?? c.system.clone(),
+        thinking: c.thinking.name(), active_tools: [tool.name.clone() for tool in c.tools], tools, commands: c.commands(), system_prompt: c.own_prompt(),
         settings: c.settings.values.clone(),
         usage: pi_blood.coding_agent.extensions.object([
             ("tokens", if gauge.known { std.json.Value.from_u64(gauge.tokens) } else { .Null }), ("contextWindow", std.json.Value.from_u64(window)),
@@ -220,7 +198,7 @@ fn Conversation.prepare_agent(mut c: Conversation, mut drafts: Vec<Draft>, cance
 {
     if pi_blood.coding_agent.extensions.Extensions.listeners("before_agent_start").is_empty() { return }
     let .Some(fields) = first_fields(drafts[0]) else { return }
-    let before = c.system.clone()
+    let before = c.own_prompt()
     fields.push(("systemPrompt", .Str(before.clone())))
     fields.push(("systemPromptOptions", c.prompt_options()))
     let (added, wanted) = before_start(fields, cancel)
@@ -256,14 +234,14 @@ priv fn before_start(fields: Vec<(str, std.json.Value)>, cancel: std.tasks.Cance
 /// What the system prompt was built from, as Pi's `systemPromptOptions` has it.
 fn Conversation.prompt_options(c: Conversation) -> std.json.Value {
     let snippets: Vec<(str, std.json.Value)> = [(tool.name.clone(), std.json.Value.Str(tool.description.clone())) for tool in c.tools]
-    let files = [pi_blood.coding_agent.extensions.object([("path", .Str(file.path.clone())), ("content", .Str(file.text.clone()))]) for file in c.parts.files]
-    let skills = [pi_blood.coding_agent.extensions.object([("name", .Str(skill.name.clone())), ("description", .Str(skill.description.clone())), ("filePath", .Str(skill.path.clone()))]) for skill in c.parts.skills]
+    let files = [pi_blood.coding_agent.extensions.object([("path", .Str(file.path.clone())), ("content", .Str(file.text.clone()))]) for file in c.prompt.files]
+    let skills = [pi_blood.coding_agent.extensions.object([("name", .Str(skill.name.clone())), ("description", .Str(skill.description.clone())), ("filePath", .Str(skill.path.clone()))]) for skill in c.prompt.skills]
     let fields: Vec<(str, std.json.Value)> = [
         ("selectedTools", pi_blood.coding_agent.extensions.texts([tool.name.clone() for tool in c.tools])), ("toolSnippets", pi_blood.coding_agent.extensions.object(snippets)),
         ("cwd", .Str(c.cwd.clone())), ("contextFiles", pi_blood.coding_agent.extensions.list(files)), ("skills", pi_blood.coding_agent.extensions.list(skills)),
     ]
-    if c.parts.custom is .Some(text) { fields.push(("customPrompt", .Str(text.clone()))) }
-    if c.parts.append is .Some(text) { fields.push(("appendSystemPrompt", .Str(text.clone()))) }
+    if c.prompt.custom is .Some(text) { fields.push(("customPrompt", .Str(text.clone()))) }
+    if c.prompt.append is .Some(text) { fields.push(("appendSystemPrompt", .Str(text.clone()))) }
     pi_blood.coding_agent.extensions.object(fields)
 }
 
@@ -427,12 +405,12 @@ fn Conversation.shown_messages(c: Conversation, cancel: std.tasks.CancelSource) 
 
 /// `ask`, with everything that extensions hear of a reply.
 priv fn asked_openly(
-    c: Conversation, system: str, messages: Vec<pi_blood.ai.message.Message>, tools: Vec<pi_blood.ai.message.ToolSpec>, cancel: std.tasks.CancelSource,
-    emit: pi_blood.ai.message.Event -> (),
+    c: Conversation, system: str, messages: Vec<pi_blood.ai.message.Message>, tools: Vec<pi_blood.ai.message.ToolSpec>, session_id: str,
+    cache: pi_blood.ai.provider.CacheUse, cancel: std.tasks.CancelSource, emit: pi_blood.ai.message.Event -> (),
 ) -> pi_blood.ai.message.Assistant needs { http.Client, pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
     let wants_steps = !pi_blood.coding_agent.extensions.Extensions.listeners("message_update").is_empty()
     let started = false
-    let reply = ask(c, system, messages, tools, cancel) { event =>
+    let reply = ask(c, system, messages, tools, session_id, cache, cancel) { event =>
         if event is .Step { step, .. } {
             if step is .Open(reply) {
                 started = true
@@ -579,7 +557,7 @@ pub fn Conversation.catch_up(mut c: Conversation, cancel: std.tasks.CancelSource
 priv fn Conversation.compact_as_asked(mut c: Conversation, cancel: std.tasks.CancelSource, report: Progress -> ())
     needs { http.Client, pi_blood.coding_agent.extensions.Extensions, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
 {
-    if std.mem.take(mut c.outbox.compaction) is .Some(instructions) { let _ = c.auto_compact(.Manual, cancel, report, instructions) }
+    if std.mem.take(mut c.outbox.compaction) is .Some(instructions) { let _ = c.auto_compact(.Manual, false, cancel, report, instructions) }
 }
 
 /// The model and the thinking level, for `tell_choice`.

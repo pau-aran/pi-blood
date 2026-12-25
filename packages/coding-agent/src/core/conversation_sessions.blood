@@ -22,6 +22,7 @@ pub fn Conversation.move_to(mut c: Conversation, target: str, leaving: Leaving, 
     errdefer c.session.leaf = before
     if summary is .Some(record) { save(mut c.session, record)? }
     c.load_messages()?
+    if c.session.recorded_tools().is_some() { c.tools = builtin_tools(c.session, c.settings, c.options)? }
     there.text.clone()
 }
 
@@ -31,23 +32,25 @@ priv fn Conversation.summarise_branch(c: Conversation, leaf: Option<str>, instru
     fails { ConversationError }
 {
     let abandoned = c.session.abandoned(leaf)
-    let context = c.session.messages_of(abandoned) catch {
+    if abandoned.is_empty() { return .None }
+    let reserve = c.settings.branch_reserve()
+    let budget = c.model.context_window.saturating_sub(reserve)
+    let context = try { c.session.messages_of(c.session.newest(abandoned, budget)?)? } catch {
         pi_blood.coding_agent.message_json.BadMessage { field } => fail bad_message(field),
     }
-    if context.is_empty() { return .None }
+    let from = c.session.leaf.clone() ?? "root"
+    if context.is_empty() { return .Some(.BranchSummary { from, summary: pi_blood.coding_agent.compaction.EMPTY_BRANCH, details: .Null, usage: .Null }) }
     let messages = [item.message.clone() for item in context]
     let files = pi_blood.coding_agent.compaction.TouchedFiles { read: [], modified: [] }
     for message in messages { files.add_calls(message) }
     for i in abandoned {
         if c.session.entries[i].kind == "branch_summary" { files.add_details(c.session.entries[i].value) }
     }
-    let reserve = c.settings.branch_reserve()
-    let budget = c.model.context_window - std.num.min(reserve, c.model.context_window)
-    let request = pi_blood.coding_agent.compaction.branch_request(messages, budget)
+    let request = pi_blood.coding_agent.compaction.branch_request(messages)
     let summary = summarise(c, request, if instructions.is_empty() { "" } else { "\n\nThe user adds: $instructions" }, cancel) { _ => () }?
     .Some(.BranchSummary {
-        from: c.session.leaf.clone() ?? "root",
-        summary: "${summary.text}${files.text()}",
+        from,
+        summary: pi_blood.coding_agent.compaction.branch_text(summary.text, files),
         details: files.details(),
         usage: pi_blood.coding_agent.message_json.usage_value(summary.usage),
     })
@@ -205,10 +208,12 @@ priv fn Conversation.go_on(mut c: Conversation, move storage: Storage)
 {
     c.reload_settings()?
     let next = open_storage(move storage, c.cwd)?
+    let tools = builtin_tools(next, c.settings, c.options)?
     let (model, thinking) = first_choice(c.registry, c.settings, c.scope, next, c.options, mut c.warnings)?
     let budget = budget_for(c.settings, model)?
     c.registry.unlock(model.provider)?
     let (messages, summary) = begin(mut next, model, thinking)?
+    c.tools = tools
     c.budget = budget
     c.model = model
     c.thinking = thinking

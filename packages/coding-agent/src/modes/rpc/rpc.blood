@@ -269,7 +269,9 @@ pub struct State {
     /// What the whole session took so far.
     priv spent: pi_blood.ai.message.Usage,
     /// `messages` starts with a summary.
-    priv compacted: bool,
+    priv gauge: pi_blood.coding_agent.conversation.Gauge,
+    /// What the system prompt and the tools take.
+    priv system_tokens: u64,
     /// A prompt was accepted and `agent_settled` has not been written.
     priv running: bool,
     /// Why a compaction runs, or empty.
@@ -285,7 +287,7 @@ pub struct State {
     /// `turn_start` was written and `turn_end` was not.
     priv turn_open: bool,
     /// What the open run has added.
-    priv run_messages: Vec<pi_blood.ai.message.Message>,
+    priv run_messages: Vec<std.json.Value>,
     /// What the next turn starts with.
     priv prompts: Vec<pi_blood.coding_agent.conversation.Input>,
     priv steering: Vec<pi_blood.coding_agent.conversation.Input>,
@@ -313,7 +315,8 @@ pub fn State.new(move model: pi_blood.ai.provider.Model, move session: SessionIn
         messages,
         others: [],
         spent: pi_blood.ai.message.Usage {},
-        compacted: false,
+        gauge: pi_blood.coding_agent.conversation.Gauge {},
+        system_tokens: 0,
         running: false,
         compacting: "",
         auto_compaction: true,
@@ -346,7 +349,8 @@ pub fn state_of(c: pi_blood.coding_agent.conversation.Conversation) -> State {
     state.commands = object([("commands", pi_blood.coding_agent.extensions.list(c.commands()))])
     state.others = history.other_messages() ?? []
     state.spent = history.usage()
-    state.compacted = history.last_compaction().is_some()
+    state.gauge = c.gauge()
+    state.system_tokens = c.system_tokens()
     state.auto_compaction = c.auto_compact
     state.all_steering = c.settings.steering_mode == "all"
     state.all_follow_up = c.settings.follow_up_mode == "all"
@@ -510,6 +514,7 @@ pub fn State.sync(mut s: State, move fresh: State, moved: bool) -> Vec<str> {
     let out: Vec<str> = []
     if s.thinking != fresh.thinking { out.push(record("thinking_level_changed", [("level", .Str(fresh.thinking.name()))])) }
     if !moved && s.session.name != fresh.session.name { out.push(record("session_info_changed", [("name", if fresh.session.name is .Some(name) { .Str(name.clone()) } else { .Null })])) }
+    s.system_tokens = fresh.system_tokens
     s.model = fresh.model.clone()
     s.thinking = fresh.thinking
     s.available = fresh.available.clone()
@@ -518,7 +523,7 @@ pub fn State.sync(mut s: State, move fresh: State, moved: bool) -> Vec<str> {
         s.messages = fresh.messages.clone()
         s.others = fresh.others.clone()
         s.spent = fresh.spent.clone()
-        s.compacted = fresh.compacted
+        s.gauge = fresh.gauge
         s.run_messages = []
     }
     s.session = SessionInfo { id: fresh.session.id.clone(), file: fresh.session.file.clone(), name: fresh.session.name.clone() }
@@ -585,11 +590,12 @@ pub fn State.progress(mut s: State, progress: pi_blood.coding_agent.conversation
     match progress {
         .Agent { event: reported } => event(mut s, reported),
         .User { message } => user(mut s, message),
+        .System { message } => system(mut s, message),
+        .Omitted(entries) => omitted(mut s, entries),
         .CompactionStart { reason } => auto_compaction_start(mut s, reason),
         .CompactionEnd { reason, outcome } => {
             s.compacting = ""
-            let retry = reason is .Overflow && outcome.is_ok()
-            [compaction_end(mut s, reason.name(), outcome, aborted, retry)]
+            [compaction_end(mut s, reason.name(), outcome, aborted)]
         },
         .RetryWait(wait) => {
             let out: Vec<str> = []
@@ -643,7 +649,14 @@ priv fn user(mut s: State, message: pi_blood.ai.message.Message) -> Vec<str> {
 priv fn custom(mut s: State, message: std.json.Value) -> Vec<str> {
     let read = pi_blood.coding_agent.message_json.from_value(message) ?? .None
     s.others.push(pi_blood.coding_agent.session.OtherMessage { at: s.messages.len(), value: message.clone(), in_context: read.is_some() })
-    if read is .Some(known) { add_message(mut s, known) }
+    if read is .Some(known) { s.messages.push(known) }
+    s.run_messages.push(message.clone())
+    [record("message_start", [("message", message.clone())]), record("message_end", [("message", message.clone())])]
+}
+
+priv fn system(mut s: State, message: std.json.Value) -> Vec<str> {
+    s.others.push(pi_blood.coding_agent.session.OtherMessage { at: s.messages.len(), value: message.clone(), in_context: false })
+    s.run_messages.push(message.clone())
     [record("message_start", [("message", message.clone())]), record("message_end", [("message", message.clone())])]
 }
 
@@ -657,7 +670,8 @@ priv fn push_whole(mut s: State, mut out: Vec<str>, message: pi_blood.ai.message
 
 priv fn add_message(mut s: State, message: pi_blood.ai.message.Message) {
     s.messages.push(message.clone())
-    s.run_messages.push(message.clone())
+    s.gauge.add(message, s.system_tokens)
+    s.run_messages.push(pi_blood.coding_agent.message_json.to_value(message))
 }
 
 priv fn event(mut s: State, event: pi_blood.ai.message.Event) -> Vec<str> {
@@ -799,7 +813,7 @@ priv fn turn_end_record(move message: std.json.Value, tool_results: [pi_blood.ai
 /// Closes an open turn with a synthetic reply that the conversation does not keep.
 priv fn finish_synthetic(mut s: State, mut out: Vec<str>, reply: pi_blood.ai.message.Assistant) {
     push_reply(mut s, mut out, reply)
-    s.run_messages.push(.Assistant { message: reply.clone() })
+    s.run_messages.push(pi_blood.coding_agent.message_json.to_value(.Assistant { message: reply.clone() }))
     s.turn_open = false
     out.push(turn_end_record(pi_blood.coding_agent.message_json.to_value(.Assistant { message: reply.clone() }), []))
 }
@@ -855,7 +869,7 @@ priv fn end_run(mut s: State, mut out: Vec<str>, will_retry: bool = false) {
     s.open = false
     s.turn_open = false
     let added = std.mem.take(mut s.run_messages)
-    out.push(record("agent_end", [("messages", messages_value(added)), ("willRetry", .Bool(will_retry))]))
+    out.push(record("agent_end", [("messages", .List { items: added.items }), ("willRetry", .Bool(will_retry))]))
 }
 
 priv fn answer_aborts(mut s: State, mut out: Vec<str>) {
@@ -919,8 +933,21 @@ pub fn State.session_named(mut s: State, r: Request) -> Vec<str> {
 priv fn auto_compaction_start(mut s: State, reason: pi_blood.coding_agent.conversation.CompactionReason) -> Vec<str> {
     let out: Vec<str> = []
     s.compacting = reason.name()
-    if reason is .Overflow { end_run(mut s, mut out) }
+    // Between the rounds of a run it goes on.
+    if reason is .Overflow || !s.messages.is_empty() && s.messages[s.messages.len() - 1] is .Assistant(_) { end_run(mut s, mut out) }
     out.push(compaction_start(reason.name()))
+    out
+}
+
+/// `entries` took the last reply, and the results of its tools, out of the context.
+priv fn omitted(mut s: State, entries: [std.json.Value]) -> Vec<str> {
+    let out: Vec<str> = []
+    end_run(mut s, mut out)
+    let at = s.messages.len()
+    while at > 0 && !(s.messages[at - 1] is .Assistant(_)) { at -= 1 }
+    if at > 0 { s.messages.truncate(at - 1) }
+    for other in mut s.others { other.at = std.num.min(other.at, s.messages.len()) }
+    for entry in entries { out.push(record("entry_appended", [("entry", entry.clone())])) }
     out
 }
 
@@ -931,7 +958,7 @@ priv fn compaction_start(reason: str) -> str {
 /// Answers `compact`. `aborted` is whether it was cancelled.
 pub fn State.compaction_ended(mut s: State, r: Request, outcome: Result<pi_blood.coding_agent.conversation.Compacted, str>, aborted: bool) -> Vec<str> {
     s.compacting = ""
-    let out: Vec<str> = [compaction_end(mut s, "manual", outcome, aborted, false)]
+    let out: Vec<str> = [compaction_end(mut s, "manual", outcome, aborted)]
     match outcome {
         .Ok(done) => out.push(r.ok(.Some(compaction_result(done)))),
         .Err(error) => out.push(r.failed(if aborted { "Compaction cancelled" } else { error })),
@@ -940,15 +967,16 @@ pub fn State.compaction_ended(mut s: State, r: Request, outcome: Result<pi_blood
     out
 }
 
-priv fn compaction_end(mut s: State, reason: str, outcome: Result<pi_blood.coding_agent.conversation.Compacted, str>, aborted: bool, retry: bool) -> str {
+priv fn compaction_end(mut s: State, reason: str, outcome: Result<pi_blood.coding_agent.conversation.Compacted, str>, aborted: bool) -> str {
     let failed = outcome.is_err()
+    let retry = outcome is .Ok(done) && done.retry
     let fields: Vec<(str, std.json.Value)> = [("reason", .Str(reason.clone())), ("aborted", .Bool(failed && aborted)), ("willRetry", .Bool(retry))]
     match outcome {
         .Ok(done) => {
             s.messages = done.messages.clone()
             s.others = done.others.clone()
             s.spent.add(done.usage)
-            s.compacted = true
+            s.gauge = pi_blood.coding_agent.conversation.Gauge { known: false }
             fields.push(("result", compaction_result(done)))
         },
         .Err(error) => if !aborted { fields.push(("errorMessage", .Str("Compaction failed: $error"))) },
@@ -961,7 +989,7 @@ priv fn compaction_result(done: pi_blood.coding_agent.conversation.Compacted) ->
         ("summary", .Str(done.summary.clone())),
         ("firstKeptEntryId", .Str(done.first_kept_entry_id.clone())),
         ("tokensBefore", std.json.Value.from_u64(done.tokens_before)),
-        ("estimatedTokensAfter", std.json.Value.from_u64(pi_blood.coding_agent.compaction.context_tokens(done.messages.view_of()))),
+        ("estimatedTokensAfter", std.json.Value.from_u64(done.tokens_after)),
         ("usage", pi_blood.coding_agent.message_json.usage_value(done.usage)),
         ("details", done.details.clone()),
     ])
@@ -1005,7 +1033,10 @@ pub fn State.bash_added(mut s: State, executions: Vec<pi_blood.coding_agent.mess
         s.others.push(pi_blood.coding_agent.session.OtherMessage {
             at: s.messages.len(), value: pi_blood.coding_agent.message_json.bash_execution_value(execution), in_context: message.is_some(),
         })
-        if message is .Some(added) { s.messages.push(added) }
+        if message is .Some(added) {
+            s.gauge.add(added, s.system_tokens)
+            s.messages.push(added)
+        }
     }
 }
 
@@ -1091,10 +1122,10 @@ priv fn stats_data(s: State) -> std.json.Value {
 /// Right after a compaction nobody knows how much context there is.
 priv fn context_usage(s: State) -> std.json.Value {
     let window = std.json.Value.from_u64(s.model.context_window)
-    if s.compacted && !pi_blood.coding_agent.compaction.is_measured(s.messages.view_of()) {
+    if !s.gauge.known {
         return object([("tokens", .Null), ("contextWindow", window), ("percent", .Null)])
     }
-    let tokens = pi_blood.coding_agent.compaction.context_tokens(s.messages.view_of())
+    let tokens = s.gauge.tokens
     object([
         ("tokens", std.json.Value.from_u64(tokens)),
         ("contextWindow", window),

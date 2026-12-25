@@ -1,0 +1,271 @@
+/// Reads HTML, CSS, Markdown and diffs.
+namespace pi_blood.tui
+
+priv fn is_tag_letter(c: u8) -> bool { is_word(c) || c is '-' | ':' | '.' }
+
+priv fn tag_name_end(text: str, at: u64, end: u64) -> u64 {
+    if at >= end || is_decimal(text.byte(at)) || text.byte(at) is '-' | '.' { return at }
+    let i = at
+    while i < end && is_tag_letter(text.byte(i)) { i += 1 }
+    i
+}
+
+priv fn read_markup(text: str, mut tokens: Vec<Token>, from: u64, end: u64) {
+    let at = from
+    while at < end {
+        if text.byte(at) != '<' {
+            at += 1
+            continue
+        }
+        let next = at + 1
+        if has_at(text, at, "<!--") {
+            next = past(text, at + 4, end, "-->")
+            paint(mut tokens, at, next, .Comment)
+        } else if has_at(text, at, "<![CDATA[") {
+            next = past(text, at, end, "]]>")
+        } else if byte_at(text, at + 1) == '!' && is_word(byte_at(text, at + 2)) {
+            next = past(text, at, end, ">")
+            // What is declared in brackets has marks of its own.
+            if text[at..next].contains("[") { next = past(text, past(text, at, end, "]"), end, ">") }
+            paint(mut tokens, at, next, .Meta)
+        } else if has_at(text, at, "<?xml") {
+            next = past(text, at, end, "?>")
+            paint(mut tokens, at, next, .Meta)
+        } else if has_at(text, at, "<>") || has_at(text, at, "</>") {
+            next = past(text, at, end, ">")
+            paint(mut tokens, at, next, .Punctuation)
+        } else {
+            next = std.num.max(next, read_tag(text, mut tokens, at, end))
+        }
+        at = next
+    }
+}
+
+/// Marks the tag at `at` and, after `<script>` or `<style>`, the code in it. Returns `at` if it is no tag.
+priv fn read_tag(text: str, mut tokens: Vec<Token>, at: u64, end: u64) -> u64 {
+    let is_end = byte_at(text, at + 1) == '/'
+    let name = if is_end { at + 2 } else { at + 1 }
+    let i = tag_name_end(text, name, end)
+    if i == name { return at }
+    paint(mut tokens, at, name, .Punctuation)
+    paint(mut tokens, name, i, .Keyword)
+    let word = lowered(text[name..i].clone())
+    while i < end && text.byte(i) != '>' {
+        let next = i
+        while next < end && is_tag_letter(text.byte(next)) { next += 1 }
+        if next > i {
+            paint(mut tokens, i, next, .Variable)
+        } else {
+            next = i + 1
+            paint(mut tokens, i, next, .Punctuation)
+            if text.byte(i) == '=' {
+                let value = skip_blank(text, next, end)
+                let c = byte_at(text, value)
+                next = value
+                if value < end && c is '"' | '\'' {
+                    next = past(text, value + 1, end, if c == '"' { "\"" } else { "'" })
+                } else {
+                    while next < end && !(text.byte(next) is ' ' | '\t' | '\n' | '"' | '\'' | '=' | '<' | '>' | '`') { next += 1 }
+                }
+                paint(mut tokens, value, next, .Quoted)
+            }
+        }
+        i = next
+    }
+    if i < end { i += 1 }
+    paint(mut tokens, i - 1, i, if tokens[i - 1] == .Quoted { .Quoted } else { .Punctuation })
+    if is_end || !(word is "script" | "style") || text.byte(i - 1) != '>' { return i }
+    let close = "</$word>"
+    let stop = i
+    while stop < end && !has_at(text, stop, close) { stop += 1 }
+    if word == "script" { read_code(text, mut tokens, i, stop, grammar_of(.Script)) } else { read_css(text, mut tokens, i, stop, false) }
+    stop
+}
+
+priv const CSS_UNITS: str = " em ex ch rem vw vh vmin vmax cm mm in pt pc px deg grad rad turn s ms hz khz dpi dpcm dppx "
+
+/// With `is_nested`, the variables and rules of SCSS too.
+priv fn read_css(text: str, mut tokens: Vec<Token>, from: u64, end: u64, is_nested: bool) {
+    let at = from
+    let is_value = false
+    let is_rule = false
+    while at < end {
+        let c = text.byte(at)
+        let next = at + 1
+        if has_at(text, at, "/*") {
+            next = past(text, at + 2, end, "*/")
+            paint(mut tokens, at, next, .Comment)
+        } else if is_nested && has_at(text, at, "//") {
+            next = line_end(text, at, end)
+            paint(mut tokens, at, next, .Comment)
+        } else if c is '"' | '\'' {
+            next = quote_end(text, at, end, if c == '"' { "\"" } else { "'" })
+            paint(mut tokens, at, next, .Quoted)
+        } else if c is ';' | '{' | '}' {
+            is_value = false
+            is_rule = false
+        } else if c == ':' {
+            // What ends with a brace is a selector, such as `a:hover {`.
+            let stop = at
+            while stop < end && !(text.byte(stop) is ';' | '{' | '}') { stop += 1 }
+            is_value = !is_rule && (stop == end || text.byte(stop) != '{')
+        } else if c == '@' {
+            next = css_word_end(text, at + 1, end)
+            is_rule = true
+            paint(mut tokens, at, next, .Keyword)
+        } else if c == '$' && is_nested {
+            next = css_word_end(text, at + 1, end)
+            paint(mut tokens, at, next, .Variable)
+        } else if has_at(text, at, "!important") {
+            next = at + 10
+            paint(mut tokens, at, next, .Meta)
+        } else if c == '#' && is_value {
+            next = skip_word(text, at + 1, end)
+            paint(mut tokens, at, next, .Number)
+        } else if is_decimal(c) {
+            next = skip_digits(text, at, end, false)
+            if byte_at(text, next) == '.' && is_decimal(byte_at(text, next + 1)) { next = skip_digits(text, next + 1, end, false) }
+            let unit = skip_word(text, next, end)
+            if byte_at(text, next) == '%' { next += 1 } else if is_listed(CSS_UNITS, lowered(text[next..unit].clone())) { next = unit }
+            paint(mut tokens, at, std.num.min(next, end), .Number)
+            next = std.num.max(next, unit)
+        } else if css_word_end(text, at, end) > at {
+            next = css_word_end(text, at, end)
+            // In a value, `-2` at the end of a name is a number.
+            let dash = at + 1
+            while is_value && dash + 1 < next && !(text.byte(dash) == '-' && is_decimal(text.byte(dash + 1))) { dash += 1 }
+            if is_value && dash + 1 < next { next = dash + 1 }
+            let word = text[at..next].clone()
+            if is_rule && word is "and" | "or" | "not" | "only" {
+                paint(mut tokens, at, next, .Keyword)
+            } else if is_value && byte_at(text, next) == '(' && next < end && !is_nested {
+                paint(mut tokens, at, next, .Kind)
+            }
+            if word == "url" && byte_at(text, next) == '(' && !(byte_at(text, next + 1) is '"' | '\'') && is_value {
+                let close = past(text, next, end, ")")
+                paint(mut tokens, next + 1, close - 1, .Quoted)
+                next = close - 1
+            }
+        }
+        at = next
+    }
+}
+
+/// The end of a name, which may hold dashes but not start with a dash and a digit.
+priv fn css_word_end(text: str, at: u64, end: u64) -> u64 {
+    let i = at
+    while i < end && text.byte(i) == '-' { i += 1 }
+    if i >= end || is_decimal(text.byte(i)) || !is_word(text.byte(i)) { return at }
+    while i < end && (is_word(text.byte(i)) || text.byte(i) == '-') { i += 1 }
+    i
+}
+
+/// Markdown shown as code: only emphasis, links and tags stand out.
+priv fn read_marks(text: str, mut tokens: Vec<Token>) {
+    let at: u64 = 0
+    while at < text.len() {
+        if at == 0 || text.byte(at - 1) == '\n' {
+            let end = line_end(text, at, text.len())
+            let line = text[at..end].clone()
+            let indent = indent_of(line)
+            let c = byte_at(line, indent)
+            let n = run_of(line, indent, c)
+            if indent >= 4 || (c is '`' | '~' && n >= 3) {
+                // Code: one line of it, or all up to the fence that closes it.
+                let close = end + 1
+                while indent < 4 && close < text.len() {
+                    let next = line_end(text, close, text.len())
+                    let is_last = run_of(text, close + indent_of(text[close..next]), c) >= n
+                    close = next + 1
+                    if is_last { break }
+                }
+                at = close
+                continue
+            }
+            let address = if c == '[' { line.find("]: ") ?? 0 } else { 0 }
+            if address > 0 {
+                paint(mut tokens, at + address + 3, end, .Address)
+                at = end + 1
+                continue
+            }
+            // The mark of a list item is no emphasis.
+            at += if byte_at(line, indent + 1) is ' ' | '\t' { indent + 1 } else { indent }
+            if at >= text.len() { return }
+        }
+        let c = text.byte(at)
+        if c == '`' {
+            let n = run_of(text, at, '`')
+            let mark = "`".repeat(n)
+            let close = past(text, at + n, line_end(text, at, text.len()), mark)
+            at = if text[at + n..close].ends_with(mark) { close } else { at + n }
+        } else {
+            at = read_mark(text, mut tokens, at, text.len())
+        }
+    }
+}
+
+/// Reads emphasis, a link, a tag or one byte at `at`.
+priv fn read_mark(text: str, mut tokens: Vec<Token>, at: u64, end: u64) -> u64 {
+    let c = text.byte(at)
+    if c == '\\' { return std.num.min(at + 2, end) }
+    if c is '*' | '_' {
+        let n = std.num.min(run_of(text, at, c), 2)
+        let mark = text[at..at + n].clone()
+        let token: Token = if n == 2 { .Strong } else { .Slanted }
+        let i = std.num.min(at + n, end)
+        paint(mut tokens, at, i, token)
+        // Without a mark that closes it, the emphasis goes on to the end.
+        while i < end {
+            if has_at(text, i, mark) && !(n == 1 && byte_at(text, i + 1) == c) {
+                paint(mut tokens, i, i + n, token)
+                return i + n
+            }
+            let next = std.num.max(read_mark(text, mut tokens, i, end), i + 1)
+            if next == i + 1 && tokens[i] == .Plain { paint(mut tokens, i, next, token) }
+            for k in i..next { if tokens[k] == .Plain { tokens[k] = token } }
+            i = next
+        }
+        return end
+    }
+    if c == '[' {
+        let close = past(text, at, line_end(text, at, end), "]")
+        if close > at + 2 && close < end && text.byte(close - 1) == ']' && text.byte(close) is '(' | '[' {
+            paint(mut tokens, at + 1, close - 1, .Quoted)
+            if text.byte(close) == '[' { return close }
+            let next = past(text, close, line_end(text, close, end), ")")
+            if text.byte(next - 1) == ')' { paint(mut tokens, close + 1, next - 1, .Address) }
+            return next
+        }
+    }
+    if c == '<' {
+        let name = if byte_at(text, at + 1) == '/' { at + 2 } else { at + 1 }
+        let name_end = tag_name_end(text, name, end)
+        let is_open = past(text, at, end, ">") == end && text.byte(end - 1) != '>'
+        // `<http://x>` is an address.
+        if !is_open && name_end > name && (name_end >= end || text.byte(name_end) is ' ' | '\n' | '/' | '>') && !text[name..name_end].contains(":") { return std.num.max(read_tag(text, mut tokens, at, end), at + 1) }
+    }
+    at + 1
+}
+
+priv fn read_diff(text: str, mut tokens: Vec<Token>) {
+    let at: u64 = 0
+    while at < text.len() {
+        let end = line_end(text, at, text.len())
+        let line = text[at..end].clone()
+        let close = (line.find(" @@") ?? 0) + 3
+        let numbers = if line.starts_with("@@ -") { line[..close].clone() } else { "" }
+        if numbers.contains(" +") && numbers.split(",").len() == 3 {
+            paint(mut tokens, at, at + close, .Meta)
+        } else if (line.starts_with("*** ") && line.ends_with(" ****")) || (line.starts_with("--- ") && line.ends_with(" ----")) {
+            paint(mut tokens, at, end, .Meta)
+        } else if line.starts_with("---") || line.starts_with("+++") || line.starts_with("diff --git") || line.starts_with("index ") || line.starts_with("Index: ") || line.starts_with("===")
+            || line.starts_with("*****") {
+            paint(mut tokens, at, end, .Comment)
+        } else if line.starts_with("+") || line.starts_with("!") {
+            paint(mut tokens, at, end, .Added)
+        } else if line.starts_with("-") {
+            paint(mut tokens, at, end, .Removed)
+        }
+        at = end + 1
+    }
+}
