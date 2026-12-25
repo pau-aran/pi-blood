@@ -67,8 +67,9 @@ milestone is done when every documented item in its pages has a test or is liste
   are its own, so most providers need a client that the user registers (see `oauth` in README.md).
 - `models.json`: image and decision models and their overrides, which only `codemode` can call; `oauth`; `inputLimits`, which changes no request in Pi either;
   `promptCache`, as caches are not kept warm; and `cost.imageOutput`.
-- Providers that only sign in with a subscription: GitHub Copilot, OpenAI Codex, Google AI Ultra and Radius; and TypeSafe, which has
-  no chat models. OpenRouter's list of the models that a key may use is not fetched.
+- TypeSafe, which has no chat models, and GitHub Copilot's models for decisions. ChatGPT plans are asked over HTTP and not over a
+  WebSocket, which Pi tries first. Requests with a sign-in say that pi_blood asks: Pi names GitHub's editor to Copilot and Anthropic's own
+  program to Anthropic, and a provider may refuse a request that does not. OpenRouter's list of the models that a key may use is not fetched.
 - Models: `rank` and `label`, which only extensions set, and catalog updates from pi.dev (`pi update --models`): the
   list of built-in models is part of the program (`tools/catalog.py` writes it), and other ids of a provider work without being on it.
 - Environment: `PI_OFFLINE`, `PI_SKIP_VERSION_CHECK`, `PI_SELF_UPDATE_COMMAND`, `PI_PACKAGE_DIR` and `PI_RADIUS_GATEWAY` are
