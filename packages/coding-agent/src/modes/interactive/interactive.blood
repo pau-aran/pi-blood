@@ -171,6 +171,18 @@ priv struct ViewState {
     /// Rows above the last full screen, and rows on one screen, as last drawn.
     priv last_top: u64 = 0,
     priv page: u64 = 0,
+    /// The mode in place of the one in the settings, unless empty.
+    priv fixed_mode: str = "",
+    /// Whether the conversation is left on the main screen in the end.
+    priv prints_at_exit: bool = true,
+    /// Whether the main screen is used, and what of the conversation has scrolled into its history.
+    priv regular: bool = false,
+    priv printed: Vec<PrintedRow> = [],
+    /// Only the next rows of the conversation are drawn, so many.
+    priv paging: Option<u64> = .None,
+    /// The size of the terminal in regular mode, or 0 before the first frame.
+    priv screen_cols: u64 = 0,
+    priv screen_rows: u64 = 0,
     /// The time of the last frame.
     priv now_ns: u64 = 0,
 }
@@ -528,7 +540,8 @@ priv fn cancel_turn(mut s: ViewState) -> Request {
 }
 
 priv fn scroll_up(mut s: ViewState, rows: u64) -> Request {
-    if s.last_top > 0 { s.top = .Some((s.top ?? s.last_top).saturating_sub(rows)) }
+    // In regular mode the terminal scrolls.
+    if !s.regular && s.last_top > 0 { s.top = .Some((s.top ?? s.last_top).saturating_sub(rows)) }
     .None
 }
 
@@ -555,6 +568,7 @@ priv fn scroll_key(mut s: ViewState, event: terminal.Event) -> bool {
 
 /// Puts the nearest prompt above or below the top of the screen at the top.
 priv fn scroll_to_prompt(mut s: ViewState, below: bool) {
+    if s.regular { return }
     let top = s.top ?? s.last_top
     let row: u64 = s.header.len()
     let target: Option<u64> = .None
@@ -575,26 +589,48 @@ priv fn draw_view(mut s: ViewState, mut v: tui.View<Update>) {
     v.with_theme(theme) { mut v => draw_screen(mut s, mut v) }
 }
 
+/// What is below the conversation, and how many rows that takes.
+priv struct Lower {
+    priv editor_rows: u64,
+    priv waiting: Vec<Vec<pi_blood.tui.StyledText>>,
+    priv menu: Vec<Vec<pi_blood.tui.StyledText>>,
+    /// The dialog in place of the editor.
+    priv panel: Vec<Vec<pi_blood.tui.StyledText>>,
+    priv below: u64,
+}
+
+priv fn arrange(mut s: ViewState, cols: u64, height: u64) -> Lower {
+    let width = std.num.max(cols, 3) - 2
+    let l = Lower {
+        editor_rows: std.num.clamp(s.editor.line_count(), 1, MAX_EDITOR_ROWS), waiting: queue_rows(s, width),
+        menu: if s.dialog.is_some() { [] } else { completion_rows(s, cols) }, panel: [], below: 0,
+    }
+    if s.dialog is .Some(d) { l.panel = dialog_panel(d, Page { keys: s.keys.clone(), theme: s.theme.clone(), width: cols, height }) }
+    l.below = (if s.dialog.is_some() { l.panel.len() } else { l.editor_rows + 2 }) + 2 + l.waiting.len() + l.menu.len()
+    l
+}
+
 priv fn draw_screen(mut s: ViewState, mut v: tui.View<Update>) {
-    let editor_rows = std.num.clamp(s.editor.line_count(), 1, MAX_EDITOR_ROWS)
     let width = std.num.max(v.width().to_u64(), 3) - 2
-    let waiting = queue_rows(s, width)
-    let menu = if s.dialog.is_some() { [] } else { completion_rows(s, width + 2) }
     let height = v.height().to_u64()
+    if s.paging is .Some(rows) {
+        s.page = rows
+        let top = s.printed.len()
+        v.col(tui.Box.fill()) { mut v => draw_transcript(mut s, top, mut v) }
+        return
+    }
+    let Lower { editor_rows, waiting, menu, panel, below } = arrange(mut s, v.width().to_u64(), if s.regular { s.screen_rows } else { height })
     if s.pictures.screen_cols != width || s.pictures.screen_rows != height {
         s.pictures.screen_cols = width
         s.pictures.screen_rows = height
         s.pictures.on_screen = []
     }
-    let panel: Vec<Vec<pi_blood.tui.StyledText>> = []
-    if s.dialog is .Some(d) { panel = dialog_panel(d, Page { keys: s.keys.clone(), theme: s.theme.clone(), width: v.width().to_u64(), height }) }
-    let below = if s.dialog.is_some() { panel.len() } else { editor_rows + 2 }
-    s.page = height.saturating_sub(below + 2 + waiting.len() + menu.len())
+    s.page = height.saturating_sub(below)
     let padding = std.num.min(s.editor_padding, v.width().to_u64().saturating_sub(1) / 2)
     s.editor.sync_scroll(v.width() - (2 * padding).to_u16(), editor_rows.to_u16())
     s.header = header_rows(s, width)
     let total = wrap_transcript(mut s, width)
-    s.last_top = total.saturating_sub(s.page)
+    s.last_top = if s.regular { s.printed.len() } else { total.saturating_sub(s.page) }
     if s.top is .Some(row) && row >= s.last_top { s.top = .None }
     let top = s.top ?? s.last_top
     v.col(tui.Box.fill()) { mut v =>
@@ -691,9 +727,8 @@ priv fn draw_transcript(mut s: ViewState, top: u64, mut v: tui.View<Update>) {
     s.pictures.wanted = wanted
 }
 
-/// Draws row `i`, or the gap below the entry when `i` is past its rows.
-priv fn draw_row(entry: Entry, i: u64, theme: pi_blood.coding_agent.theme.Theme, mut v: tui.View<Update>) {
-    let background = match entry.kind {
+priv fn background_role(kind: EntryKind) -> str {
+    match kind {
         .User => "userMessageBg",
         .Skill => "customMessageBg",
         .ToolRunning => "toolPendingBg",
@@ -701,8 +736,12 @@ priv fn draw_row(entry: Entry, i: u64, theme: pi_blood.coding_agent.theme.Theme,
         .ToolFailed => "toolErrorBg",
         .Assistant | .Thinking | .Notice | .Warning | .Error => "",
     }
+}
+
+/// Draws row `i`, or the gap below the entry when `i` is past its rows.
+priv fn draw_row(entry: Entry, i: u64, theme: pi_blood.coding_agent.theme.Theme, mut v: tui.View<Update>) {
     let is_gap = i >= entry.rows.len()
-    let color = if is_gap || is_picture_row(entry, i) { tui.Color {} } else { theme.color(background) }
+    let color = if is_gap || is_picture_row(entry, i) { tui.Color {} } else { theme.color(background_role(entry.kind)) }
     v.rich(tui.TextOptions { width: .Fill, height: .fixed(1), background: color }) { mut v =>
         if !is_gap {
             v.span(" ", tui.Style { background: color })

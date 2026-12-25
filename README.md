@@ -190,7 +190,14 @@ on, and an edit shows its diff. Replies, prompts and thoughts are laid out as Ma
 with framed tables, and a code block keeps its fences and is colored by the rules of the language it names; a language
 without rules has one color. The editor is
 between two rules in the color of the thinking level. While the model works, waits to retry or compacts, a sign
-turns on the upper one beside what goes on. Below, one row shows the directory and the next the tokens sent (`↑`), received (`↓`), read
+turns on the upper one beside what goes on. With `tuiMode` set to `regular`, or `--tui-mode regular`, the view stays on the terminal's main screen: it takes only the
+rows it needs, and what no longer fits goes into the terminal's own history, so that its scrolling, search and
+selection work. Images are not shown there. The history is written again when the terminal changes its size, or
+something in it changes, as with the key for full tool output. The usual full screen writes the conversation to the
+main screen when it ends, unless `fullscreenExitOutput` is `"resume-hint"`. Both end with the command that goes on
+with the session.
+
+Below the editor, one row shows the directory and the next the tokens sent (`↑`), received (`↓`), read
 from the cache (`R`) and written to it (`W`), the cost, and how full the context is, with the model and
 its thinking level on the right.
 
@@ -330,6 +337,7 @@ model provider instead.
 | `--theme <path>` | Also load this theme file or directory. Repeatable |
 | `--no-themes` | Load only the built-in themes and those of `--theme` |
 | `--verbose` | Start with the header open, whatever `quietStartup` says |
+| `--tui-mode <mode>` | `fullscreen`, the default, or `regular`; goes before the setting `tuiMode` |
 | `--skill <path>` | Also load this skill file or directory. Repeatable |
 | `-ns`, `--no-skills` | Load only the skills of `--skill` |
 | `--prompt-template <path>` | Also load this template file or directory. Repeatable |

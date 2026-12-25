@@ -1,0 +1,80 @@
+namespace pi_blood.coding_agent.interactive
+
+/// The main screen of a terminal in regular mode: what has scrolled into its history, and the view.
+priv struct Paper { priv app: tui.TestApp<Update>, priv state: ViewState, priv history: Vec<str>, priv restarts: u64 }
+
+priv fn paper(cols: u16) -> Paper {
+    let p = Paper { app: tui.TestApp.new(cols, 12), state: new_view_state("/work/demo", "test-model"), history: [], restarts: 0 }
+    p.state.startup = .Quiet
+    p.state.regular = true
+    p
+}
+
+/// Does with a test screen what `print_frames` does with a terminal of 12 rows, and returns the view.
+priv fn shown_on(mut p: Paper, cols: u16) -> Vec<str> {
+    let plan = plan_print(mut p.state, cols.to_u64(), 12)
+    if plan.restart { p.history = []; p.restarts += 1 }
+    for rows in plan.pages {
+        p.state.paging = .Some(rows)
+        p.app.resize(cols, rows.to_u16())
+        let _ = p.app.draw { mut v => draw_view(mut p.state, mut v) }
+        for i in 0..rows { p.history.push(p.app.row(i).trim_end()) }
+        note_printed(mut p.state, rows)
+    }
+    p.state.paging = .None
+    p.app.resize(cols, plan.rows.to_u16())
+    let _ = p.app.draw { mut v => draw_view(mut p.state, mut v) }
+    [p.app.row(i).trim_end() for i in 0..plan.rows]
+}
+
+test "in regular mode the view takes the rows it needs, and what does not fit goes into the history" {
+    let p = paper(40)
+    assert shown_on(mut p, 40).len() == 6 && p.history.is_empty()
+    for text in ["one", "two", "three"] { p.state.transcript.push(Entry { kind: .User, text: text.clone() }) }
+    let view = shown_on(mut p, 40)
+    assert view.len() == 12 && p.history == ["", " one", "", "", ""] && p.restarts == 0
+    assert view[..7] == [" two", "", "", "", " three", "", ""] && view[10] == "/work/demo"
+    // The editor takes rows and gives them back, but the history stays.
+    p.state.editor.set_text("a\nb\nc")
+    assert shown_on(mut p, 40).len() == 12 && p.history[5..] == [" two", ""]
+    p.state.editor.set_text("")
+    assert shown_on(mut p, 40).len() == 10 && p.history.len() == 7 && p.restarts == 0
+    // Many rows at once.
+    for i in 0..20 { p.state.transcript.push(Entry { kind: .Notice, text: "note $i" }) }
+    let last = shown_on(mut p, 40)
+    assert p.history.len() == 45 && p.history[12] == " note 0" && p.history[44] == " note 16" && last[..2] == ["", " note 17"]
+}
+
+test "the history is printed again when it changes or the terminal does" {
+    let p = paper(40)
+    for i in 0..12 { p.state.transcript.push(Entry { kind: .Notice, text: "note $i" }) }
+    let _ = shown_on(mut p, 40)
+    assert p.restarts == 0 && p.history[1] == " note 0"
+    p.state.transcript[11] = Entry { kind: .Notice, text: "other" }
+    let _ = shown_on(mut p, 40)
+    assert p.restarts == 0
+    p.state.transcript[0] = Entry { kind: .Notice, text: "changed" }
+    let _ = shown_on(mut p, 40)
+    assert p.restarts == 1 && p.history[1] == " changed"
+    let _ = shown_on(mut p, 30)
+    assert p.restarts == 2
+    p.state.transcript = []
+    assert shown_on(mut p, 30).len() == 6 && p.restarts == 3 && p.history.is_empty()
+}
+
+test "in regular mode the keys that scroll are the terminal's, and pictures stay out" {
+    let screen = open_screen(40, 14)
+    screen.state.regular = true
+    for i in 0..20 { screen.state.transcript.push(Entry { kind: .User, text: "line $i" }) }
+    redraw(mut screen)
+    let _ = send_keys(mut screen, "\u{1b}[5~")
+    let _ = send_keys(mut screen, "\u{1b}[1;5A")
+    assert screen.state.top.is_none()
+    screen.state.pictures.settings.protocol = .Some(.Kitty)
+    let _ = plan_print(mut screen.state, 40, 14)
+    assert screen.state.pictures.settings.protocol.is_none()
+}
+
+test "the resume command quotes what a shell would take apart" {
+    assert quoted("a-b/c.jsonl") == "a-b/c.jsonl" && quoted("it's here") == "'it'\\''s here'" && quoted("~x") == "'~x'" && quoted("") == "''"
+}
