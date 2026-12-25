@@ -9,7 +9,7 @@ pub fn to_value(message: pi_blood.ai.message.Message) -> std.json.Value {
     match message {
         .User { content, timestamp } => {
             o.push("role", .Str("user"))
-            o.push("content", if content.len() == 1 && content[0] is .Text(text) { .Str(text.clone()) } else { parts_value(content) })
+            o.push("content", parts_value(content))
             o.push("timestamp", std.json.Value.from_u64(timestamp))
         },
         .Assistant { message: assistant } => push_assistant(mut o, assistant),
@@ -73,11 +73,15 @@ priv fn push_assistant(mut o: std.json.ObjectBuilder, m: pi_blood.ai.message.Ass
     o.push("api", .Str(m.api.clone()))
     o.push("provider", .Str(m.provider.clone()))
     o.push("model", .Str(m.model.clone()))
-    if m.thinking is .Some(level) { o.push("thinkingLevel", .Str(level.name())) }
     o.push("usage", usage_value(m.usage))
     o.push("stopReason", .Str(stop_name(m.stop)))
     if m.error is .Some(error) { o.push("errorMessage", .Str(error.clone())) }
     o.push("timestamp", std.json.Value.from_u64(m.timestamp))
+    if m.response_id is .Some(id) { o.push("responseId", .Str(id.clone())) }
+    if m.response_model is .Some(model) { o.push("responseModel", .Str(model.clone())) }
+    if m.raw_stop is .Some(reason) { o.push("rawStopReason", .Str(reason.clone())) }
+    if m.duration_ms is .Some(took) { o.push("durationMs", std.json.Value.from_u64(took)) }
+    if m.thinking is .Some(level) { o.push("thinkingLevel", .Str(level.name())) }
 }
 
 priv fn push_tool_result(mut o: std.json.ObjectBuilder, r: pi_blood.ai.message.ToolResult) {
@@ -87,6 +91,7 @@ priv fn push_tool_result(mut o: std.json.ObjectBuilder, r: pi_blood.ai.message.T
     o.push("content", parts_value(r.content))
     if r.details is .Some(details) { o.push("details", details) }
     o.push("isError", .Bool(r.is_error))
+    if r.duration_ms is .Some(took) { o.push("durationMs", std.json.Value.from_u64(took)) }
     o.push("timestamp", std.json.Value.from_u64(r.timestamp))
 }
 
@@ -144,7 +149,7 @@ pub fn dollars_value(amount: f64) -> std.json.Value {
     if amount == 0.0 { std.json.Value.from_u64(0) } else { std.json.Value.from_f64(amount) }
 }
 
-/// `cacheWrite1h` and `reasoning` are optional, so they are left out when there are none.
+/// Leaves out what the provider did not tell.
 pub fn usage_value(u: pi_blood.ai.message.Usage) -> std.json.Value {
     let cost = std.json.object()
     cost.push("input", dollars_value(u.cost.input))
@@ -152,13 +157,14 @@ pub fn usage_value(u: pi_blood.ai.message.Usage) -> std.json.Value {
     cost.push("cacheRead", dollars_value(u.cost.cache_read))
     cost.push("cacheWrite", dollars_value(u.cost.cache_write))
     cost.push("total", dollars_value(u.cost.total))
+    if u.cost.from_provider is .Some(known) { cost.push("totalFromProvider", .Bool(known)) }
     let o = std.json.object()
     o.push("input", std.json.Value.from_u64(u.input))
     o.push("output", std.json.Value.from_u64(u.output))
     o.push("cacheRead", std.json.Value.from_u64(u.cache_read))
     o.push("cacheWrite", std.json.Value.from_u64(u.cache_write))
     if u.cache_write_1h > 0 { o.push("cacheWrite1h", std.json.Value.from_u64(u.cache_write_1h)) }
-    if u.reasoning > 0 { o.push("reasoning", std.json.Value.from_u64(u.reasoning)) }
+    if u.reasoning is .Some(tokens) { o.push("reasoning", std.json.Value.from_u64(tokens)) }
     o.push("totalTokens", std.json.Value.from_u64(u.total_tokens()))
     o.push("cost", cost.finish())
     o.finish()
@@ -196,6 +202,10 @@ priv fn assistant_from(v: std.json.Value) -> pi_blood.ai.message.Assistant fails
         error: opt_str(v, "errorMessage"),
         timestamp: timestamp_of(v)?,
         thinking: pi_blood.ai.message.thinking_level(opt_str(v, "thinkingLevel") ?? ""),
+        response_id: opt_str(v, "responseId"),
+        response_model: opt_str(v, "responseModel"),
+        raw_stop: opt_str(v, "rawStopReason"),
+        duration_ms: opt_count(v, "durationMs"),
     }
 }
 
@@ -207,6 +217,7 @@ priv fn tool_result_from(v: std.json.Value) -> pi_blood.ai.message.ToolResult fa
         details: v.get_view("details").map({ move details => details.to_owned() }),
         is_error: flag(v, "isError"),
         timestamp: timestamp_of(v)?,
+        duration_ms: opt_count(v, "durationMs"),
     }
 }
 
@@ -244,7 +255,7 @@ pub fn usage_from(v: std.json.Value) -> pi_blood.ai.message.Usage {
         cache_read: count(v, "cacheRead"),
         cache_write: count(v, "cacheWrite"),
         cache_write_1h: count(v, "cacheWrite1h"),
-        reasoning: count(v, "reasoning"),
+        reasoning: opt_count(v, "reasoning"),
         cost: if v.get_view("cost") is .Some(cost) { cost_from(cost) } else { pi_blood.ai.message.Cost {} },
     }
 }
@@ -256,6 +267,7 @@ priv fn cost_from(v: std.json.Value) -> pi_blood.ai.message.Cost {
         cache_read: dollars(v, "cacheRead"),
         cache_write: dollars(v, "cacheWrite"),
         total: dollars(v, "total"),
+        from_provider: v.get_view("totalFromProvider").and_then({ move known => known.as_bool() }),
     }
 }
 
@@ -326,8 +338,11 @@ priv fn flag(v: std.json.Value, name: str) -> bool {
 }
 
 priv fn count(v: std.json.Value, name: str) -> u64 {
-    let .Some(found) = v.get_view(name) else { return 0 }
-    found.as_u64() ?? 0
+    opt_count(v, name) ?? 0
+}
+
+priv fn opt_count(v: std.json.Value, name: str) -> Option<u64> {
+    v.get_view(name)?.as_u64()
 }
 
 priv fn dollars(v: std.json.Value, name: str) -> f64 {
