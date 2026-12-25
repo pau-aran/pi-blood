@@ -106,10 +106,10 @@ test "chat thinking formats use their own wire keys" {
         ("deepseek", r#""thinking":{"type":"enabled"}"#),
         ("ant-ling", r#""thinking":{"type":"enabled"}"#),
         ("together", r#""reasoning":{"enabled":true}"#),
-        ("zai", r#""thinking":{"type":"enabled"}"#),
+        ("zai", r#""thinking":{"type":"enabled","clear_thinking":false}"#),
         ("qwen", r#""enable_thinking":true"#),
         ("qwen-chat-template", r#""chat_template_kwargs":{"enable_thinking":true,"preserve_thinking":true}"#),
-        ("string-thinking", r#""thinking":"enabled""#),
+        ("string-thinking", r#""thinking":"high""#),
     ] {
         let c = config("{\"thinkingFormat\":\"$format\"}")?
         c.effort = "high"
@@ -163,10 +163,8 @@ test "chat marks the system, last tool and last text for Anthropic caching" {
     assert body.get("tools")?.at(0)?.get("cache_control")?.encode() == marker
     let history = body.get("messages")?
     assert history.at(0)?.get("content")?.at(0)?.get("cache_control")?.encode() == marker
-    assert history.at(1)?.get("content")?.as_str() == .Some("hi")
-    let last = history.at(2)?.get("content")?.at(0)?
-    assert last.get("cache_control")?.encode() == marker
-    assert last.get("text")?.as_str() == .Some("<thinking>plan</thinking>answer")
+    assert history.at(1)?.get("content")?.encode() == r#"[{"type":"text","text":"hi"}]"#
+    assert history.at(2)?.get("content")?.encode() == r#"[{"type":"text","text":"plan"},{"type":"text","text":"answer","cache_control":{"type":"ephemeral","ttl":"1h"}}]"#
 }
 
 test "chat reads Groq usage and tolerates null deltas" {
@@ -178,13 +176,13 @@ test "chat reads Groq usage and tolerates null deltas" {
     assert reply.usage.input == 12 && reply.usage.output == 9 && reply.usage.reasoning == .Some(7)
 }
 
-test "chat never executes calls cut off by a filter or a broken stream" {
+test "chat fails when a filter or a broken stream cuts the reply off, and keeps what came" {
     for ending in [r#"{"choices":[{"finish_reason":"content_filter"}]}"#, "{", r#"{"error":"server busy"}"#] {
         let (reply, _) = chat([
             r#"{"choices":[{"delta":{"content":"before","tool_calls":[{"id":"a","function":{"name":"read","arguments":"{}"}}]}}]}"#,
             ending.clone(),
         ], r#"{"supportsFinishReason":false}"#)?
-        assert reply.stop == .Error && reply.content.len() == 1
+        assert reply.stop == .Error && reply.content.len() == 2
         assert reply.content[0] is .Text { text: "before", .. }
         if ending.contains("server busy") { assert reply.error is .Some("server busy") }
     }
@@ -205,7 +203,9 @@ test "chat handles OpenAI defaults and turns off caching independently of reason
     c.compat = std.json.Value.parse(r#"{"promptCacheKeyMode":"enabled","sendSessionAffinityHeaders":true}"#)?
     assert encode_request(c, "", [], [])?.get_view("prompt_cache_key").is_none()
     let headers = request_headers(c)
-    assert headers.contains(("session_id", "s")) && headers.contains(("x-client-request-id", "s"))
+    assert headers.is_empty()
+    c.cache_retention = "short"
+    assert request_headers(c).contains(("session_id", "s")) && request_headers(c).contains(("x-client-request-id", "s"))
 }
 
 test "chat infers tool use without finish and replays reasoning beside null content" {
@@ -244,7 +244,7 @@ test "chat detects DeepSeek and OpenRouter thinking and disables budgets when of
     c.base_url = "https://openrouter.ai/api/v1"
     c.effort = "off"
     let router = encode_request(c, "", [], [])?
-    assert router.get("reasoning")?.get("enabled")?.encode() == "false"
+    assert router.get("reasoning")?.encode() == r#"{"effort":"none"}"#
     assert router.get_view("thinking_budget").is_none()
 }
 

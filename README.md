@@ -142,13 +142,13 @@ A line that starts with `/` is a command:
 
 | Command | Action |
 |---|---|
-| `/model [provider/model]` | Switch to a model, or choose from those that have a key |
+| `/model [provider/model]` | Switch to a model, or choose from those that have a key. Tab goes between all of them and the scoped ones |
 | `/thinking [level]` | Set how much the model thinks, or choose from the levels it has |
 | `/new` | Start a new session, cancelling the turn |
 | `/resume [id]` | Continue another session, or choose from the saved ones |
 | `/tree` | Go back to an earlier point of the session, on any of its branches |
 | `/fork` | Start a new session from an earlier prompt |
-| `/scoped-models` | Choose and order the models that Ctrl-P goes through; Ctrl-S saves them as `enabledModels` |
+| `/scoped-models` | Choose and order the models that Ctrl-P goes through, at once for this session; Ctrl-S saves them as `enabledModels` |
 | `/settings [key] [value]` | Change common settings, such as the theme, in the settings file of the agent directory |
 | `/name [name]` | Name the session, or show its name |
 | `/session` | Show the session's file, id, messages, tokens and cost |
@@ -176,9 +176,12 @@ model gets to see; with `!!` it does not. Copying uses `pbcopy`, `wl-copy`, `xcl
 with `PI_CLIPBOARD_OSC52=1` and where those are missing, it also asks the terminal, by OSC 52.
 
 The view is laid out as Pi's is. A header stays above the conversation: Pi's mark in three reds, the
-version and the first keys, then the context files, skills, prompt templates and themes that were loaded.
-The key for full tool output also lists every key there. `quietStartup` set to `true` hides the header,
-and `"header"` keeps it without the lists. Prompts and tool results sit on tinted panels. A command is
+version and the first keys, then the context files, skills and prompt templates that were loaded, by name.
+The key for full tool output, ctrl+o, also opens the header: every key, one to a line, and each file with its
+full path below where it comes from. Skills, templates and themes that were left out, or look wrong, are listed
+below with the reason. `quietStartup` set to `true` hides all but those, and `"header"` keeps the mark and the
+keys without the lists. A settings or key file that cannot be read, a theme that does not exist and a project
+that is not trusted are told of in the conversation. Prompts and tool results sit on tinted panels. A command is
 shown as `$ command` with how long it took; a file that was read shows only its path until full output is
 on. A fenced code block keeps its fences and is colored when it names a language. The editor is between two rules in the color of the thinking level, and the upper one says when a
 turn runs. Below, one row shows the directory and the next the tokens sent (`↑`), received (`↓`), read

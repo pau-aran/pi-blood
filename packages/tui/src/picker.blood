@@ -1,39 +1,49 @@
-/// A list to choose from, narrowed by typing.
+/// A list to choose from, narrowed by typing: what is in it and what is selected. `list_view` draws it.
 namespace pi_blood.tui
 
 pub struct PickerItem {
-    /// Shown and searched. Line breaks show as spaces.
     pub text: str,
-    /// Shown fainter behind `text`, and searched too.
+    /// Shown fainter behind `text`.
     pub detail: str = "",
     /// Shown fainter in front of `text`, such as the lines of a tree.
     pub lead: str = "",
     /// Whether the item is the one in use.
     pub current: bool = false,
+    /// What is searched, unless it is empty: then `text` and `detail` are.
+    pub search: str = "",
 }
 
 /// Something to type, asked in place of what is searched for.
 pub struct Question { pub label: str, pub input: tui.TextInputState }
 
+/// What a new query does to the selection.
+@derive(Copy, Eq)
+pub enum AfterSearch {
+    /// Selects the best match. Without a query the selection stays about where it is.
+    First,
+    /// Keeps the selected item, as long as it matches.
+    Keep,
+}
+
 pub struct Picker {
     pub title: str,
     pub items: Vec<PickerItem>,
     pub query: tui.TextInputState,
-    /// Items that match keep their order, instead of the best match coming first.
-    pub keeps_order: bool = false,
+    /// How many items are on screen at once.
+    pub size: u64 = 10,
+    /// Whether the ends hold, instead of leading to one another.
+    pub stops: bool = false,
+    pub after_search: AfterSearch = .First,
     pub question: Option<Question> = .None,
     /// The items that match, and which of these is selected.
     priv shown: Vec<u64> = [],
     priv at: u64 = 0,
-    /// The first of `shown` on screen, and how many there were room for.
-    priv first: u64 = 0,
-    priv page: u64 = 1,
     priv searched: str = "",
 }
 
 /// Starts on the current item, if there is one.
-pub fn new_picker(title: str, items: Vec<PickerItem>, keeps_order: bool = false) -> Picker {
-    let p = Picker { title: title.clone(), items: items.clone(), query: tui.TextInputState.single_line(), keeps_order }
+pub fn new_picker(title: str, items: Vec<PickerItem>, size: u64 = 10) -> Picker {
+    let p = Picker { title: title.clone(), items: items.clone(), query: tui.TextInputState.single_line(), size }
     p.search()
     p.select(items.find_index({ item => item.current }) ?? 0)
     p
@@ -42,9 +52,7 @@ pub fn new_picker(title: str, items: Vec<PickerItem>, keeps_order: bool = false)
 /// Replaces the items, and stays as close as it can to where it was. `selected` is an item to go to.
 pub fn Picker.replace(mut p: Picker, items: Vec<PickerItem>, selected: Option<u64> = .None) {
     p.items = items.clone()
-    let at = p.at
-    p.search()
-    p.at = std.num.min(at, p.shown.len().saturating_sub(1))
+    p.show_only(rank(p.query.text(), search_texts(p)))
     if selected is .Some(item) { p.select(item) }
 }
 
@@ -54,106 +62,61 @@ pub fn Picker.selected(p: Picker) -> Option<u64> { if p.at < p.shown.len() { .So
 /// The indices of the items that match.
 pub fn Picker.matches(p: Picker) -> Vec<u64> { p.shown.clone() }
 
-pub fn Picker.is_empty(p: Picker) -> bool { p.shown.is_empty() }
+/// How many of the matches come before the selected one.
+pub fn Picker.position(p: Picker) -> u64 { p.at }
+
+/// Shows the items `shown` in this order, for a caller that searches by itself.
+pub fn Picker.show_only(mut p: Picker, shown: Vec<u64>) {
+    p.shown = shown.clone()
+    p.at = std.num.min(p.at, shown.len().saturating_sub(1))
+}
 
 /// Selects `item` if it is shown.
 pub fn Picker.select(mut p: Picker, item: u64) {
     if p.shown.find_index({ i => i == item }) is .Some(at) { p.at = at }
 }
 
-/// Past the first item comes the last, and the other way around.
+/// Goes to the first match.
+pub fn Picker.go_to_top(mut p: Picker) { p.at = 0 }
+
 pub fn Picker.step(mut p: Picker, down: bool) {
     let n = p.shown.len()
-    if n > 0 { p.at = if down { (p.at + 1) % n } else { (p.at + n - 1) % n } }
+    if n == 0 { return }
+    if p.stops {
+        p.at = if down { std.num.min(p.at + 1, n - 1) } else { p.at.saturating_sub(1) }
+    } else {
+        p.at = if down { (p.at + 1) % n } else { (p.at + n - 1) % n }
+    }
 }
 
-/// Moves by a page and stops at either end.
+/// Moves by as many items as are on screen, and stops at either end.
 pub fn Picker.turn_page(mut p: Picker, down: bool) {
-    p.at = if down { std.num.min(p.at + p.page, p.shown.len().saturating_sub(1)) } else { p.at.saturating_sub(p.page) }
+    p.at = if down { std.num.min(p.at + p.size, p.shown.len().saturating_sub(1)) } else { p.at.saturating_sub(p.size) }
 }
 
-/// Call it when the query may have changed. A new query selects the first match.
+/// Whether the query has changed since this was last asked.
+pub fn Picker.query_changed(mut p: Picker) -> bool {
+    let query = p.query.text()
+    query != std.mem.replace(mut p.searched, query.clone())
+}
+
+/// Call it when the query may have changed.
 pub fn Picker.search(mut p: Picker) {
-    let query = p.query.text().trim()
-    let found: Vec<(i64, u64)> = []
-    for i in 0..p.items.len() {
-        if score(p.items[i], query) is .Some(points) { found.push((points, i)) }
-    }
-    if !p.keeps_order && !query.is_empty() { found.sort_by { a, b => b.0.cmp(a.0).then(a.1.cmp(b.1)) } }
-    p.shown = [i for (_, i) in found]
-    if query != p.searched { p.at = 0 }
-    p.searched = query
+    if !p.query_changed() && !p.shown.is_empty() { return }
+    let before = p.selected()
+    p.show_only(rank(p.searched, search_texts(p)))
+    if p.searched.is_empty() && p.after_search == .First { return }
+    p.at = 0
+    if p.after_search == .Keep && before is .Some(item) { p.select(item) }
 }
 
-/// Every word of `query` has to be in the item.
-priv fn score(item: PickerItem, query: str) -> Option<i64> {
-    let total: i64 = 0
-    let text = "${item.text} ${item.detail}"
-    for word in query.split(" ") {
-        if !word.is_empty() { total += tui.fuzzy_score(word, text)? }
-    }
-    .Some(total)
+priv fn search_texts(p: Picker) -> Vec<str> {
+    [if item.search.is_empty() { "${item.text} ${item.detail}" } else { item.search.clone() } for item in p.items]
 }
 
-pub struct PickerStyles {
-    pub text: tui.Style = tui.Style {},
-    pub title: tui.Style = tui.Style { bold: true },
-    pub faint: tui.Style = tui.Style { dim: true },
-    pub accent: tui.Style = tui.Style {},
-    pub selected_background: tui.Color = tui.Color {},
-}
-
-/// How many rows `draw_picker` takes for a list of `rows` rows.
-pub fn picker_height(rows: u64) -> u64 { rows + 3 }
-
-/// Draws the title, what is typed, at most `rows` items and, in the last row, `hint`.
-pub fn draw_picker<M>(mut v: tui.View<M>, mut p: Picker, rows: u64, hint: str, styles: PickerStyles) {
-    let width = v.width().to_u64()
-    p.page = std.num.max(rows, 1)
-    if p.at < p.first { p.first = p.at }
-    if p.at >= p.first + p.page { p.first = p.at + 1 - p.page }
-    p.first = std.num.min(p.first, p.shown.len().saturating_sub(p.page))
-    let count = if p.shown.is_empty() { "nothing matches" } else { "${p.at + 1} of ${p.shown.len()}" }
-    draw_cut(mut v, [StyledText { text: " ${p.title}", style: styles.title }, StyledText { text: "  $count", style: styles.faint }], width, tui.Color {})
-    let (label, typed) = if p.question is .Some(q) { (" ${q.label}: ", with_caret(q.input)) } else { (" › ", with_caret(p.query)) }
-    draw_cut(mut v, [StyledText { text: label, style: styles.accent }, StyledText { text: typed, style: styles.text }], width, tui.Color {})
-    for row in 0..rows {
-        let at = p.first + row
-        if at >= p.shown.len() {
-            draw_cut(mut v, [], width, tui.Color {})
-            continue
-        }
-        let item = p.items[p.shown[at]]
-        let is_selected = at == p.at
-        let parts: Vec<StyledText> = [
-            StyledText { text: if is_selected { " ▸ " } else { "   " }, style: styles.accent },
-            StyledText { text: item.lead.clone(), style: styles.faint },
-            StyledText { text: one_line(item.text), style: if item.current { styles.accent } else { styles.text } },
-        ]
-        if item.current { parts.push(StyledText { text: " ✓", style: styles.accent }) }
-        if !item.detail.is_empty() { parts.push(StyledText { text: "  ${one_line(item.detail)}", style: styles.faint }) }
-        draw_cut(mut v, parts, width, if is_selected { styles.selected_background } else { tui.Color {} })
-    }
-    draw_cut(mut v, [StyledText { text: " $hint", style: styles.faint }], width, tui.Color {})
-}
-
-priv fn one_line(text: str) -> str { printable(text).replace("\n", " ") }
-
-/// The caret is drawn as a character, since the picker has no input widget of its own.
-priv fn with_caret(input: tui.TextInputState) -> str {
-    let text = input.text()
-    let caret = std.num.min(input.caret(), text.len())
-    "${text[..caret]}▏${text[caret..]}"
-}
-
-/// One row of `width` columns; what does not fit is cut.
-priv fn draw_cut<M>(mut v: tui.View<M>, parts: Vec<StyledText>, width: u64, background: tui.Color) {
-    v.rich(tui.TextOptions { width: .Fill, height: .fixed(1), background }) { mut v =>
-        let left = width
-        for part in parts {
-            let text = ui.tokens.fit(part.text, left, .Right)
-            left = left.saturating_sub(std.text.str_width(text))
-            if !text.is_empty() { v.span(text, tui.Style { background, ..part.style }) }
-        }
-    }
+/// The places in `matches` that are on screen: the selected one stays in the middle where it can.
+pub fn Picker.window(p: Picker) -> (u64, u64) {
+    let n = p.shown.len()
+    let start = std.num.min(p.at.saturating_sub(p.size / 2), n.saturating_sub(p.size))
+    (start, std.num.min(start + p.size, n))
 }

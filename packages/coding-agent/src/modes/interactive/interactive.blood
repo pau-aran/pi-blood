@@ -34,7 +34,7 @@ priv enum Update {
     /// The settings and files of the user have been read again.
     Preferences { preferences: Preferences },
     /// The conversation goes on in another session, which has these messages.
-    Session { cwd: str, model: str, commands: Vec<CommandInfo>, messages: Vec<pi_blood.ai.message.Message> },
+    Session { cwd: str, model: str, commands: Vec<CommandInfo>, resources: Resources, messages: Vec<pi_blood.ai.message.Message> },
     /// A signal asks the program to end.
     Exit,
 }
@@ -44,7 +44,7 @@ priv enum Update {
 priv enum Request { None, Submit { prompt: str }, Queue { text: str, delivery: Delivery }, Dequeue, ListFiles { listing: Listing }, Copy { text: str }, Save { key: str, value: bool }, PasteClipboard, EditOutside, Suspend, Cancel, Exit }
 
 @derive(Copy, Eq)
-priv enum EntryKind { User, Thinking, Assistant, ToolRunning, ToolOk, ToolFailed, Error, Notice }
+priv enum EntryKind { User, Thinking, Assistant, ToolRunning, ToolOk, ToolFailed, Error, Warning, Notice }
 
 priv struct Entry {
     priv kind: EntryKind,
@@ -90,6 +90,8 @@ priv struct ViewState {
     /// The one of `themes` in use.
     priv theme: pi_blood.coding_agent.theme.Theme,
     priv transcript: Vec<Entry> = [],
+    /// The entry that `say` made last.
+    priv said: Option<u64> = .None,
     priv running: bool = false,
     priv cancelling: bool = false,
     /// When the last event came, and when a key last cleared the editor.
@@ -108,13 +110,15 @@ priv struct ViewState {
     priv visible_choices: u64 = 5,
     /// Tool output in full, and thinking not at all.
     priv full_output: bool = false,
+    /// Whether the header lists every key and whole paths.
+    priv open_header: bool = false,
     priv hide_thinking: bool = false,
-    /// How much is shown above the conversation, and the context files it names.
+    /// How much is shown above the conversation, and what it lists.
     priv startup: Startup = .Full,
     /// Whether a context that is nearly full is compacted.
     priv auto_compact: bool = true,
     priv home: str = "",
-    priv context: Vec<str> = [],
+    priv resources: Resources = Resources {},
     /// The rows above the conversation, as last drawn.
     priv header: Vec<Vec<pi_blood.tui.StyledText>> = [],
     /// The setting, or empty.
@@ -176,13 +180,13 @@ priv fn show_reply(mut s: ViewState, reply: pi_blood.ai.message.Assistant) {
 }
 
 priv fn show_warnings(mut s: ViewState, warnings: Vec<str>) {
-    for warning in warnings { s.transcript.push(Entry { kind: .Notice, text: warning.clone() }) }
+    for warning in warnings { s.transcript.push(Entry { kind: .Warning, text: "Warning: $warning" }) }
 }
 
 priv fn apply_update(mut s: ViewState, move update: Update) {
     match move update {
         .Agent(event) => apply_event(mut s, event),
-        .Notice(text) => s.transcript.push(Entry { kind: .Notice, text }),
+        .Notice(text) => say(mut s, text),
         .TurnFailed(reason) => {
             s.transcript.push(Entry { kind: .Error, text: reason })
             if std.mem.replace(mut s.exit_on_close, false) { s.transcript.push(Entry { kind: .Notice, text: "This session is not saved" }) }
@@ -213,19 +217,29 @@ priv fn apply_update(mut s: ViewState, move update: Update) {
             remove_queued(mut s, text)
             s.transcript.push(Entry { kind: .User, text })
         },
-        .Session { cwd, model, commands, messages } => {
+        .Session { cwd, model, commands, resources, messages } => {
             s.cwd = pi_blood.tui.printable(cwd)
             s.dir = cwd
             s.status = Status { model: pi_blood.tui.printable(model) }
             s.commands = commands
+            set_resources(mut s, resources)
             s.exit_on_close = false
             s.transcript = []
+            s.said = .None
             s.last_reply = ""
             s.top = .None
             show_history(mut s, messages)
         },
         .Exit => {},
     }
+}
+
+/// Tells the user something in passing. It takes the place of the last such notice if nothing has come
+/// between them.
+priv fn say(mut s: ViewState, text: str) {
+    if s.said is .Some(at) && at + 1 == s.transcript.len() { s.transcript.truncate(at) }
+    s.said = .Some(s.transcript.len())
+    s.transcript.push(Entry { kind: .Notice, text: text.clone() })
 }
 
 priv fn apply_event(mut s: ViewState, event: pi_blood.ai.message.Event) {
@@ -236,7 +250,7 @@ priv fn apply_event(mut s: ViewState, event: pi_blood.ai.message.Event) {
         .ToolStart(call) => start_tool(mut s, call),
         .ToolUpdate { call, partial } => update_tool(mut s, call.id, partial),
         .ToolEnd(result) => finish_tool(mut s, result),
-        .ToolMessage(_) => {},
+        .Step { .. } | .ToolMessage(_) => {},
     }
 }
 
@@ -488,8 +502,9 @@ priv fn draw_screen(mut s: ViewState, mut v: tui.View<Update>) {
         s.pictures.screen_rows = height
         s.pictures.on_screen = []
     }
-    let list_rows = if s.dialog is .Some(d) { dialog_rows(d, height) } else { 0 }
-    let below = if s.dialog.is_some() { pi_blood.tui.picker_height(list_rows) } else { editor_rows + 2 }
+    let panel: Vec<Vec<pi_blood.tui.StyledText>> = []
+    if s.dialog is .Some(d) { panel = dialog_panel(d, Page { keys: s.keys.clone(), theme: s.theme.clone(), width: v.width().to_u64(), height }) }
+    let below = if s.dialog.is_some() { panel.len() } else { editor_rows + 2 }
     s.page = height.saturating_sub(below + 2 + waiting.len() + menu.len())
     s.editor.sync_scroll(v.width(), editor_rows.to_u16())
     s.header = header_rows(s, width)
@@ -502,9 +517,8 @@ priv fn draw_screen(mut s: ViewState, mut v: tui.View<Update>) {
             draw_transcript(mut s, top, mut v)
         }
         draw_rows(waiting, mut v)
-        if std.mem.take(mut s.dialog) is .Some(d) {
-            draw_dialog(mut d, list_rows, s.keys, s.theme, mut v)
-            s.dialog = .Some(d)
+        if s.dialog.is_some() {
+            for row in panel { draw_header_row(row, mut v) }
         } else {
             draw_rule(s, activity(s), mut v)
             tui.text_input_themed(mut v, "editor", mut s.editor, "", tui.TextInputOptions { height: .fixed(editor_rows.to_u16()) })
@@ -559,6 +573,7 @@ priv fn entry_rows(entry: Entry, width: u64, theme: pi_blood.coding_agent.theme.
     match entry.kind {
         .User => pi_blood.tui.push_plain(mut r, entry.text, theme.style("userMessageText")),
         .Error => pi_blood.tui.push_plain(mut r, entry.text, theme.style("error")),
+        .Warning => pi_blood.tui.push_plain(mut r, entry.text, theme.style("warning")),
         .Notice => pi_blood.tui.push_plain(mut r, entry.text, theme.style("dim")),
         .Thinking if display.hide_thinking => pi_blood.tui.push_cut(mut r, "Thinking…${in_brackets(display.thinking_key, "shows it")}", theme.style("thinkingText")),
         .Thinking => pi_blood.tui.push_plain(mut r, entry.text, tui.Style { italic: true, ..theme.style("thinkingText") }),
@@ -595,7 +610,7 @@ priv fn draw_row(entry: Entry, i: u64, theme: pi_blood.coding_agent.theme.Theme,
         .ToolRunning => "toolPendingBg",
         .ToolOk => "toolSuccessBg",
         .ToolFailed => "toolErrorBg",
-        .Assistant | .Thinking | .Notice | .Error => "",
+        .Assistant | .Thinking | .Notice | .Warning | .Error => "",
     }
     let is_gap = i >= entry.rows.len()
     let color = if is_gap || is_picture_row(entry, i) { tui.Color {} } else { theme.color(background) }

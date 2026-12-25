@@ -1,0 +1,52 @@
+namespace pi_blood.ai.provider
+
+priv fn chat_model(provider: str) -> Model fails { SetupError } {
+    Model { api: "openai-completions", provider: provider.clone(), id: "m", ..select_model("gpt-next")? }
+}
+
+test "Chat Completions gets the ids of other APIs cut to forty characters, never two the same" {
+    let model = chat_model("proxy")?
+    assert chat_id(model, "call_1|fc_1", true) == "call_1|fc_1"
+    assert chat_id(model, "call_1|fc_1", false) == "call_1_fc_1"
+    assert chat_id(model, "call_1", false) == "call_1"
+    let long = "call_${"x".repeat(40)}|fc_"
+    let (one, two) = (chat_id(model, "${long}1", false), chat_id(model, "${long}2", false))
+    assert one.len() <= 40 && one != two && one.starts_with("call_${"x".repeat(23)}_")
+    assert chat_id(chat_model("openai")?, "y".repeat(50), false).len() == 40
+}
+
+test "a run of images that a model cannot see becomes one note" {
+    let image: pi_blood.ai.message.Part = .Image { data: "AAAA", mime_type: "image/png" }
+    let note = "(an image was here, which this model cannot see)"
+    assert pi_blood.ai.message.text_of(replay_parts([image.clone(), image.clone(), .Text("so"), image.clone()], false)) == "$note\nso\n$note"
+    assert replay_parts([image.clone(), .Text(" "), image], true).len() == 2
+}
+
+/// The longest reply asked for when `prompt` characters go to a model with this window.
+priv fn limit(window: u64, max: u64, prompt: u64) -> u64 fails { SetupError } {
+    let model = Model { context_window: window, max_output: max, ..select_model("gpt-next")? }
+    Request { model, api_key: "", messages: [pi_blood.ai.message.user_message("x".repeat(prompt), 1)] }.reply_limit()
+}
+
+test "a request asks for no more than the context has room for" {
+    assert limit(200_000, 32_000, 350)? == 32_000
+    // 100 000 tokens and 15 % to spare.
+    assert limit(200_000, 128_000, 350_000)? == 85_000
+    // The least reply comes before the 15 %.
+    assert limit(140_000, 128_000, 350_000)? == 32_768
+    assert limit(110_000, 128_000, 350_000)? == 5904
+    assert limit(100_000, 128_000, 350_000)? == 1
+    assert limit(0, 500, 350_000)? == 500
+}
+
+test "the estimate starts from what the last reply reported" {
+    let reply = unfinished_reply("a", "p", "m", 5)
+    reply.stop = .Stop
+    reply.usage = pi_blood.ai.message.Usage { input: 1000, output: 10 }
+    let old = pi_blood.ai.message.user_message("x".repeat(3500), 1)
+    let request = Request { model: select_model("gpt-next")?, api_key: "", messages: [old, .Assistant(reply), pi_blood.ai.message.user_message("x".repeat(35), 6)] }
+    assert estimated_tokens(request) == 1020
+    // A summary, say, that is newer than the reply behind it.
+    request.messages[0] = pi_blood.ai.message.user_message("x".repeat(3500), 9)
+    assert estimated_tokens(request) == 1010
+}
