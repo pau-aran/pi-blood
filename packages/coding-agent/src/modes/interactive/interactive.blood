@@ -12,13 +12,17 @@ priv enum Update {
     /// The turn broke off for a reason other than the model or a tool. `TurnDone` still follows.
     TurnFailed { reason: str },
     TurnDone,
+    /// The model for the next turn.
+    Model { id: str },
+    /// The conversation goes on in another session, which has these messages.
+    Session { cwd: str, model: str, commands: Vec<CommandInfo>, messages: Vec<pi_blood.ai.message.Message> },
     /// A signal asks the program to end.
     Exit,
 }
 
 /// What a key press asks the caller to do.
 @derive(Eq, Show)
-priv enum Request { None, Submit { prompt: str }, Cancel, Exit }
+priv enum Request { None, Submit { prompt: str }, Copy { text: str }, Cancel, Exit }
 
 @derive(Copy, Eq)
 priv enum EntryKind { User, Thinking, Assistant, ToolRunning, ToolOk, ToolFailed, Error, Notice }
@@ -46,6 +50,11 @@ priv struct ViewState {
     priv running: bool = false,
     priv cancelling: bool = false,
     priv exit_armed: bool = false,
+    /// What skills add to `builtin_commands`.
+    priv commands: Vec<CommandInfo> = [],
+    /// Commands to run when the turn has ended.
+    priv after_turn: Vec<str> = [],
+    priv last_reply: str = "",
     priv usage: pi_blood.ai.message.Usage = pi_blood.ai.message.Usage {},
     /// The first transcript row on screen, or none to follow the end.
     priv top: Option<u64> = .None,
@@ -109,6 +118,17 @@ priv fn apply_update(mut s: ViewState, move update: Update) {
             s.running = false
             s.cancelling = false
         },
+        .Model(id) => s.model = pi_blood.tui.printable(id),
+        .Session { cwd, model, commands, messages } => {
+            s.cwd = pi_blood.tui.printable(cwd)
+            s.model = pi_blood.tui.printable(model)
+            s.commands = commands
+            s.transcript = []
+            s.usage = pi_blood.ai.message.Usage {}
+            s.last_reply = ""
+            s.top = .None
+            show_history(mut s, messages)
+        },
         .Exit => {},
     }
 }
@@ -136,6 +156,11 @@ priv fn append_text(mut s: ViewState, kind: EntryKind, text: str) {
 
 priv fn finish_assistant(mut s: ViewState, message: pi_blood.ai.message.Assistant) {
     s.usage.add(message.usage)
+    let text = ""
+    for block in message.content {
+        if block is .Text { text: part, .. } { text.push(part) }
+    }
+    if !text.is_empty() { s.last_reply = text }
     if message.stop == .Error {
         let text = message.error.clone() ?? "The request failed"
         s.transcript.push(Entry { kind: .Error, text })
@@ -210,6 +235,7 @@ priv fn press_key(mut s: ViewState, event: terminal.Event, key: tui.KeyEvent) ->
     }
     if is_key(s.keys, "app.exit", event) && s.editor.is_empty() { return .Exit }
     if is_key(s.keys, "app.interrupt", event) { return cancel_turn(mut s) }
+    if is_key(s.keys, "app.message.copy", event) { return copy_reply(mut s) }
     if scroll_key(mut s, event) { return .None }
     if edit_for(s.keys, event) is .Some(command) {
         pi_blood.tui.edit(mut s.editor, mut s.memory, command)
@@ -229,6 +255,11 @@ priv fn is_text(key: tui.KeyEvent) -> bool {
 }
 
 priv fn submit_prompt(mut s: ViewState) -> Request {
+    if read_command(s.editor.text()) is .Some(typed) { return submit_command(mut s, typed) }
+    submit_text(mut s)
+}
+
+priv fn submit_text(mut s: ViewState) -> Request {
     let prompt = s.editor.text().trim()
     if s.running || prompt.is_empty() { return .None }
     s.editor.clear()

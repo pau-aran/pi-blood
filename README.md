@@ -56,12 +56,34 @@ In a terminal, `pi_blood` opens the interactive view and asks the prompt, if the
 | Escape | Cancel the turn and kill the running command |
 | Ctrl-C | Clear the editor, or cancel if it is empty; twice in a row exits |
 | Ctrl-D | Exit when the editor is empty |
+| Ctrl-X | Copy the last reply |
 | Page Up, Page Down, mouse wheel | Scroll; Ctrl-Home and Ctrl-End go to the ends, Ctrl-Up and Ctrl-Down to a prompt |
 
 The keys, their action names and `keybindings.json` in the agent directory follow
 [Pi's keybindings](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/keybindings.md),
 with the editor's word, delete, yank and undo keys. A value replaces the default, and an empty list turns
 the action off. Mistakes in the file are reported at startup.
+
+A line that starts with `/` is a command:
+
+| Command | Action |
+|---|---|
+| `/model <provider/model>` | Switch to a model |
+| `/new` | Start a new session, cancelling the turn |
+| `/name [name]` | Name the session, or show its name |
+| `/session` | Show the session's file, id, messages, tokens and cost |
+| `/clone` | Go on in a copy of the session |
+| `/compact [instructions]` | Replace older messages with a summary, cancelling the turn |
+| `/import <path>` | Copy a session file to where sessions are kept and continue it |
+| `/export [path]` | Write the session as HTML, or as JSONL when the path ends in `.jsonl` |
+| `/copy` | Copy the last reply |
+| `/trust` | Decide whether to trust the project from the next run on |
+| `/hotkeys` | Show the keyboard shortcuts |
+| `/quit` | Exit |
+| `/skill:name [text]`, `/template [text]` | Send the skill's or the prompt template's text |
+
+The other commands wait for a running turn to end. Copying uses `pbcopy`, `wl-copy`, `xclip` or `xsel`. Over SSH,
+with `PI_CLIPBOARD_OSC52=1` and where those are missing, it also asks the terminal, by OSC 52.
 
 The view uses the terminal's own colors. `--use-theme` or the `theme` setting picks `dark`, `light` or a
 theme of yours; `light/dark` follows the terminal's background. Themes are files in

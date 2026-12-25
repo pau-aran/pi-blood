@@ -34,13 +34,14 @@ pub fn run(
 ) -> i32
     needs {
         Terminal, http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals,
-        std.tasks.Tasks,
+        std.sys.Stdio, std.tasks.Tasks,
     }
     fails { std.sys.IoError }
 {
     let state = new_view_state(cwd, conversation.model().id)
     show_history(mut state, conversation.messages())
     show_warnings(mut state, conversation.warnings)
+    state.commands = resource_commands(conversation)
     let _ = state.editor.paste(prompt)
     let agent = pi_blood.coding_agent.conversation.agent_dir()
     let file_warnings: Vec<str> = []
@@ -58,16 +59,12 @@ pub fn run(
     defer exit.close()
     let status = try pi_blood.coding_agent.bash_tool.cancel_on_interrupt(exit) {
         with_worker(exit, { prompt, cancel, reporter =>
-            let answer = pending_trust.with { mut pending => pi_blood.coding_agent.trust.handle_command(mut pending, agent, cwd, prompt) }
-            if answer is .Some(text) {
-                send_update(reporter, .Notice(text))
-            } else {
-                run_prompt(shared, prompt, cancel, reporter)
-            }
+            run_submission(shared, pending_trust, prompt, cancel, reporter)
         }) {
             prompts, latest_cancel, updates, wake =>
-                let _ = perform(submit_prompt(mut state), prompts, latest_cancel)
-                show_view(mut state, prompts, latest_cancel, updates, wake)
+                if perform(submit_prompt(mut state), prompts, latest_cancel) is .Quit { 0 } else {
+                    show_view(mut state, prompts, latest_cancel, updates, wake)
+                }
         }
     }
     let _ = std.sync.Mutex.into_inner(move pending_trust)
@@ -153,7 +150,9 @@ priv fn show_view(
     latest_cancel: std.sync.Mutex<std.tasks.CancelSource>,
     updates: std.sync.Channel<Update>,
     wake: terminal.WakeChannel,
-) -> i32 needs { std.sys.Env, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+) -> i32
+    needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys }
+{
     let config = tui.RunConfig { title: "pi-blood" }
     let caps = terminal.caps_from_env()
     let runtime = tui.Runtime.new<Update>(80, 24, ui.tokens.Theme.Dark, caps, config)
@@ -165,9 +164,13 @@ priv fn show_view(
         { mut s, move update =>
             let exits = update is .Exit
             apply_update(mut s, move update)
-            if exits { tui.Action.Quit } else { tui.Action.Redraw }
+            if exits { tui.Action.Quit } else { perform(next_command(mut s), prompts, latest_cancel) }
         },
-        { mut s, event, input => perform(handle_input(mut s, event, input), prompts, latest_cancel) },
+        { mut s, event, input =>
+            let request = handle_input(mut s, event, input)
+            if request is .Copy(text) { copy_text(text) }
+            perform(request, prompts, latest_cancel)
+        },
     )
 }
 
@@ -186,7 +189,7 @@ priv fn perform(
             let _ = prompts.send(prompt.clone())
         },
         .Cancel => latest_cancel.with { source => source.cancel() },
-        .None => (),
+        .Copy(_) | .None => (),
     }
     .Redraw
 }

@@ -1,0 +1,50 @@
+/// Puts text on the user's clipboard.
+namespace pi_blood.coding_agent.interactive
+
+const COPY_WAIT_NS: u64 = 2_000_000_000
+
+/// The commands to try, best first: each is a program and its arguments.
+priv fn copy_commands() -> Vec<Vec<str>> needs { std.sys.Env } {
+    let commands: Vec<Vec<str>> = [["pbcopy"]]
+    if std.sys.Env.var_non_empty("WAYLAND_DISPLAY").is_some() { commands.push(["wl-copy"]) }
+    if std.sys.Env.var_non_empty("DISPLAY").is_some() {
+        commands.push(["xclip", "-selection", "clipboard"])
+        commands.push(["xsel", "--clipboard", "--input"])
+    }
+    commands
+}
+
+/// Uses this machine's clipboard. Over SSH, with `PI_CLIPBOARD_OSC52=1` and where that fails, also
+/// asks the terminal, which may be on another machine. Not every terminal does as it is asked.
+priv fn copy_text(text: str) needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let copied = false
+    for command in copy_commands() {
+        if !copied { copied = pipe_to(command, text) ?? false }
+    }
+    let is_remote = std.sys.Env.var_non_empty("SSH_CONNECTION").is_some() || std.sys.Env.var_non_empty("SSH_TTY").is_some()
+    if !copied || is_remote || std.sys.Env.var("PI_CLIPBOARD_OSC52") == .Some("1") {
+        std.sys.Stdio.write_out(terminal.clip_seq_for(text, terminal.caps_from_env().mux)) ?? ()
+    }
+}
+
+/// Whether `command` took `text` and succeeded.
+priv fn pipe_to(command: Vec<str>, text: str) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let program = std.sys.command(command[0])
+    for i in 1..command.len() { std.sys.arg(mut program, command[i]) }
+    let child = std.sys.spawn_io(program, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true,
+    })?
+    let exit = try {
+        child.write_all(std.bytes.of_str(text))?
+        child.close_stdin()
+        child.wait_within(COPY_WAIT_NS)?
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if exit is .Some(.Code(0)) {
+        let _ = std.sys.IoChild.wait(move child)?
+        return true
+    }
+    std.sys.IoChild.abort(move child)
+    false
+}
