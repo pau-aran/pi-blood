@@ -38,6 +38,22 @@ pub fn encoded(text: str) -> str {
 /// Whether what stands in for an API key was made by `credential`.
 pub fn is_credential(key: str) -> bool { key.starts_with("{") }
 
+pub const USUAL_REGION: str = "us-east-1"
+
+/// The region in the name of an inference profile, such as `arn:aws:bedrock:eu-west-1:1:…`, or nothing.
+pub fn arn_region(id: str) -> str {
+    let parts = [part.clone() for part in id.split(":")]
+    if parts.len() > 4 && parts[0] == "arn" && parts[1].starts_with("aws") && parts[2] == "bedrock" { parts[3].clone() } else { "" }
+}
+
+/// The region in Bedrock's own address, or nothing for any other.
+pub fn host_region(url: str) -> str {
+    if !url.starts_with("https://bedrock-runtime.") { return "" }
+    let rest = url[24..].clone()
+    let end = rest.find(".amazonaws.com") catch { NotFound => return "" }
+    rest[..end].clone()
+}
+
 /// The region that the environment names.
 pub fn chosen_region() -> Option<str> needs { std.sys.Env } {
     let name = std.sys.Env.var_non_empty("AWS_REGION")
@@ -52,7 +68,8 @@ pub fn credential() -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { pi_
     let name = chosen.clone() ?? "default"
     let shared = section(settings_file("AWS_SHARED_CREDENTIALS_FILE", "credentials"), [name.clone()])
     let config = section(settings_file("AWS_CONFIG_FILE", "config"), ["profile $name", if name == "default" { name.clone() } else { "" }])
-    let place = chosen_region() ?? value_of(config, "region") ?? value_of(shared, "region") ?? "us-east-1"
+    let place = chosen_region() ?? value_of(config, "region") ?? value_of(shared, "region") ?? ""
+    if std.sys.Env.var("AWS_BEDROCK_SKIP_AUTH") == .Some("1") { return .Some(credential_text(place, [("id", "dummy-access-key"), ("secret", "dummy-secret-key")])) }
     if chosen.is_none() && std.sys.Env.var_non_empty("AWS_ACCESS_KEY_ID") is .Some(id) && std.sys.Env.var_non_empty("AWS_SECRET_ACCESS_KEY") is .Some(secret) {
         return .Some(credential_text(place, [("id", id), ("secret", secret), ("token", std.sys.Env.var_non_empty("AWS_SESSION_TOKEN") ?? "")]))
     }
@@ -128,7 +145,8 @@ pub fn keys_of(request: pi_blood.ai.provider.Request, credential: std.json.Curso
         let form = "Action=AssumeRoleWithWebIdentity&Version=2011-06-15"
         form.push("&RoleArn=${encoded(role)}&RoleSessionName=${encoded(credential.str_or("session", "")?)}")
         form.push("&WebIdentityToken=${encoded(credential.str_or("identity", "")?)}")
-        let place = credential.field("region")?.as_str()?
+        let place = credential.str_or("region", "")?
+        if place.is_empty() { place = USUAL_REGION }
         let url = "https://sts.$place.${domain(place)}/"
         let ask = http.ClientRequest.post(url).with_bytes_body(std.bytes.of_str(form))
         let (status, body) = pi_blood.ai.provider.fetch(request, ask, [("content-type", "application/x-www-form-urlencoded")])?
