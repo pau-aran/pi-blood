@@ -6,8 +6,8 @@ It is an independent, unofficial implementation modelled on the documented behav
 [Pi](https://github.com/earendil-works/pi) (MIT, Copyright (c) 2026 Earendil Inc.).
 The code, prompts and themes here are its own.
 
-Status: interactive, print and RPC modes work in offline tests, but not yet tried with a live model. See
-[PLAN.md](PLAN.md).
+Status: interactive, print and RPC modes work in offline tests, but not yet tried with a live model.
+It runs on Linux; Windows is not supported.
 
 ## Usage
 
@@ -565,7 +565,7 @@ those to `openai`, `openrouter`, `meta` and `github-copilot` can be renewed too.
 That model is `ollama/qwen2.5-coder:7b`. The fields are those of
 [Pi's reference](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models-configuration.md), also for the image and decision models
 that [scripts](docs/codemode.md#models) call;
-[PLAN.md](PLAN.md) lists what is left out. As in Pi, one wrong value makes the whole file unused, and a provider with a model that
+left out are `oauth`, the APIs `pi-decision` and `pi-image`, `jpegQuality` and limits such as `maxPerMessage`. As in Pi, one wrong value makes the whole file unused, and a provider with a model that
 cannot work, such as one without an `api`, is left out; a warning says why. Keys and headers are written as in `auth.json`, but their commands run for every request.
 
 ### llama.cpp
