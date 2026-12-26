@@ -28,8 +28,8 @@ the exclusions below. The core workflow came first, in milestones 1 to 6.
 
 Each one ends with a program that runs and tests that need no network or API key.
 
-Status on 2026-12-24: all six are implemented and tested offline. No reply from a live model has been
-received yet; that needs a real API key.
+Status on 2026-12-26: all fourteen are implemented and tested offline, apart from what is listed below as left out.
+No reply from a live model has been received yet; that needs a real API key.
 
 1. **Print mode.** `pi_blood -p "..."` streams one Anthropic reply to stdout.
    Done when a recorded SSE stream split at every byte offset decodes to the same message.
